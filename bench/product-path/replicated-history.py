@@ -51,7 +51,7 @@ ERRORS = (
 )
 
 
-def ready(cluster):
+def ready(cluster, tablets=TABLETS):
     cluster.wait_ready(timeout_s=45)
     until = time.monotonic() + 45
     while time.monotonic() < until:
@@ -60,7 +60,7 @@ def ready(cluster):
         if (
             len(data["nodes"]) == 3
             and all(n["healthy"] for n in data["nodes"])
-            and len(data["tablets"]) == TABLETS
+            and len(data["tablets"]) == tablets
             and all(
                 t["primary_lease_valid"]
                 and t["primary_caught_up"]

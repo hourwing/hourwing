@@ -230,7 +230,7 @@ Each independent process calculates its own target. For three processes sharing 
 | HTTP write credits | 1/8, up to 1 GiB | Wait under existing admission deadlines. |
 | Primary queue credits | 1/16, up to 192 MiB | Limit concurrent retained batches. The existing overload error applies when full. |
 | Accounted query bytes | 1/4 | Shared by local query coordination and storage readers. Reject an over-budget operation with HTTP 503 and `errorType=query_memory`. |
-| HTTP PromQL | Slots derived from the same 1/4 | Run 1–32 queries. Waiting counts against the query deadline. |
+| HTTP PromQL | Slots derived from the same 1/4 | Run 1–32 queries. Waiting counts against the query deadline. Short queries can pass known large waiters at most twice in succession. |
 | HTTP reads and peer reads | 1/8 in 64 MiB slots per lane | Each lane has 1–16 slots. Keep separate replication and control capacity. |
 | [Exemplars](#8-otlp-metrics--exemplars) | Per-request limits | Protobuf decoding allows 16 MiB of exemplar scratch space. Each request can add up to 100,000 exemplars. Excess exemplars are dropped and counted. Reads use the shared query budget. |
 

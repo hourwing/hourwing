@@ -6,6 +6,7 @@ mod metadata;
 pub(crate) mod product;
 mod query_memory;
 mod read_selection;
+mod window_cost;
 
 use self::query_memory::*;
 use crate::memory::{QueryBusy, QueryMemory, QueryOutput, QueryReservation, QUERY_BUSY};
@@ -922,6 +923,7 @@ pub struct ClusterMetricsSnapshot {
     pub query_errors: u64,
     pub pushdown_queries_executed: u64,
     pub storage_rate_queries: u64,
+    pub storage_window_queries: u64,
     pub fallback_queries_executed: u64,
 }
 
@@ -935,6 +937,7 @@ struct ClusterAtomicMetrics {
     query_errors: AtomicU64,
     pushdown_queries_executed: AtomicU64,
     storage_rate_queries: AtomicU64,
+    storage_window_queries: AtomicU64,
     fallback_queries_executed: AtomicU64,
 }
 
@@ -1184,6 +1187,7 @@ pub struct ClusterRuntime {
     metadata_by_scope: RwLock<BTreeMap<ScopeId, Arc<MetadataCatalog>>>,
     persist_lock: Mutex<()>,
     metrics: ClusterAtomicMetrics,
+    window_planner: Arc<window_cost::Planner>,
     pub(crate) query_memory: Arc<QueryMemory>,
     exemplars: exemplars::Exemplars,
     // Set once readiness has seen every tablet served by a live, leased primary.
@@ -1551,6 +1555,7 @@ impl ClusterRuntime {
             metadata_by_scope: RwLock::new(metadata_map),
             persist_lock: Mutex::new(()),
             metrics: ClusterAtomicMetrics::default(),
+            window_planner: Arc::default(),
             serving_observed: AtomicBool::new(false),
         })
     }
@@ -1756,6 +1761,7 @@ impl ClusterRuntime {
                 .pushdown_queries_executed
                 .load(Ordering::Relaxed),
             storage_rate_queries: self.metrics.storage_rate_queries.load(Ordering::Relaxed),
+            storage_window_queries: self.metrics.storage_window_queries.load(Ordering::Relaxed),
             fallback_queries_executed: self
                 .metrics
                 .fallback_queries_executed
@@ -4432,37 +4438,52 @@ impl ClusterRuntime {
             .with_start_timestamps(use_start_timestamps)
             .with_max_steps(PROMQL_MAX_STEPS);
         let partial_started = Instant::now();
-        let force_raw_evaluator = match self
-            .try_product_rate_partials(&auth, &snapshot, expression, expr, grid, deadline)?
-        {
-            product::ProductRateOutcome::Complete(value, tickets) => {
-                check_deadline(deadline)?;
-                let stats = first_param(params, "stats").map(|mode| WireStats {
-                    mode,
-                    execution: started.elapsed(),
-                    evaluation: partial_started.elapsed(),
-                });
-                let bytes = encode_promql_success(
-                    &SeriesMemory::new(self.query_memory.reservation()),
+        let mut ordinary_window = None;
+        let force_raw_evaluator =
+            match self.try_product_partials(&auth, &snapshot, expression, expr, grid, deadline)? {
+                product::ProductPartialOutcome::Complete {
                     value,
-                    start,
-                    limit,
-                    stats,
-                    (Vec::new(), Vec::new()),
-                    deadline,
-                )?;
-                self.verify_tickets_before_return(&tickets)?;
-                self.metrics
-                    .storage_rate_queries
-                    .fetch_add(1, Ordering::Relaxed);
-                self.metrics
-                    .pushdown_queries_executed
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok((bytes, auth.passthrough_scope_org_id));
-            }
-            product::ProductRateOutcome::UseRawEvaluator => true,
-            product::ProductRateOutcome::Ineligible => false,
-        };
+                    tickets,
+                    rate,
+                    sample_next,
+                } => {
+                    check_deadline(deadline)?;
+                    let stats = first_param(params, "stats").map(|mode| WireStats {
+                        mode,
+                        execution: started.elapsed(),
+                        evaluation: partial_started.elapsed(),
+                    });
+                    let bytes = encode_promql_success(
+                        &SeriesMemory::new(self.query_memory.reservation()),
+                        value,
+                        start,
+                        limit,
+                        stats,
+                        (Vec::new(), Vec::new()),
+                        deadline,
+                    )?;
+                    self.verify_tickets_before_return(&tickets)?;
+                    if let Some(plan) = sample_next {
+                        plan.sample_next(&self.window_planner);
+                    }
+                    let completed = if rate {
+                        &self.metrics.storage_rate_queries
+                    } else {
+                        &self.metrics.storage_window_queries
+                    };
+                    completed.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .pushdown_queries_executed
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok((bytes, auth.passthrough_scope_org_id));
+                }
+                product::ProductPartialOutcome::UseRawEvaluator => true,
+                product::ProductPartialOutcome::Ordinary(plan) => {
+                    ordinary_window = Some(plan);
+                    false
+                }
+                product::ProductPartialOutcome::Ineligible => false,
+            };
 
         let pinned = if storage_plan.selectors.is_empty() && storage_plan.info.is_empty() {
             PinnedClusterRead {
@@ -4512,9 +4533,12 @@ impl ClusterRuntime {
             // Only single-scope queries preserve global group-key disjointness without scope tags;
             // multi-scope `<tenant>:*` wildcard queries fall back to central evaluation.
             if auth.authorized_scopes.len() <= 1 {
-                if let Some(pushdown_val) =
-                    self.try_execute_pushdown(&spec, &pinned.views, deadline)?
-                {
+                if let Some(pushdown_val) = self.try_execute_pushdown(
+                    &spec,
+                    &pinned.views,
+                    deadline,
+                    ordinary_window.as_mut(),
+                )? {
                     check_deadline(deadline)?;
                     let memory = SeriesMemory::new(self.query_memory.reservation());
                     let (result, annotations) = if let Some((plan, timing)) = split {
@@ -4553,6 +4577,9 @@ impl ClusterRuntime {
                         deadline,
                     )?;
                     self.verify_tickets_before_return(&pinned.tickets)?;
+                    if let Some(plan) = ordinary_window {
+                        plan.verified(&self.window_planner);
+                    }
                     return Ok((bytes, auth.passthrough_scope_org_id));
                 }
             }
@@ -4612,6 +4639,7 @@ impl ClusterRuntime {
         spec: &PushdownSpec,
         views: &[PinnedTabletView],
         deadline: Instant,
+        mut ordinary_window: Option<&mut window_cost::Plan>,
     ) -> Result<Option<Value>, ClusterHttpError> {
         let engine_matchers = compile_prom_matchers_for_storage(spec.matchers())?;
         let read_tr = TimeRange::inclusive(*spec.read_window.start(), *spec.read_window.end())
@@ -4682,6 +4710,9 @@ impl ClusterRuntime {
                 return Err(qerr);
             }
             partials_held.add(partial.heap_bytes())?;
+            if let Some(plan) = ordinary_window.as_deref_mut() {
+                plan.observe(&read_budget, &partial);
+            }
             partials.push(partial);
         }
 
@@ -7248,11 +7279,16 @@ impl StreamReadBudget {
         Ok(())
     }
 
-    fn charge_samples(&mut self, samples: &[TimedSample]) -> Result<(), ClusterHttpError> {
+    fn charge_rows(&mut self, rows: usize) -> Result<(), ClusterHttpError> {
         self.remaining_rows = self
             .remaining_rows
-            .checked_sub(samples.len())
+            .checked_sub(rows)
             .ok_or_else(|| ClusterHttpError::cost_limit("query selected sample budget exceeded"))?;
+        Ok(())
+    }
+
+    fn charge_samples(&mut self, samples: &[TimedSample]) -> Result<(), ClusterHttpError> {
+        self.charge_rows(samples.len())?;
         if self.charge_histograms {
             for s in samples {
                 let extra = sample_weight(&s.value).saturating_sub(1);
@@ -8195,16 +8231,35 @@ impl io::Write for BoundedResponseWriter {
     }
 }
 
+enum PromResult {
+    General(Value),
+    Extrema(hourwing_promql::pushdown::CompactExtrema),
+}
+
+impl From<Value> for PromResult {
+    fn from(value: Value) -> Self {
+        Self::General(value)
+    }
+}
+
 fn encode_promql_success(
     memory: &SeriesMemory,
-    value: Value,
+    value: impl Into<PromResult>,
     time: i64,
     limit: usize,
     stats: Option<WireStats<'_>>,
     annotations: (Vec<String>, Vec<String>),
     deadline: Instant,
 ) -> Result<QueryOutput, ClusterHttpError> {
-    let _result = memory.reserve_result(&value)?;
+    let value = value.into();
+    let _result = match &value {
+        PromResult::General(v) => memory.reserve_result(v)?,
+        PromResult::Extrema(rows) => {
+            let mut held = memory.held.temporary();
+            held.add(rows.result_bytes())?;
+            held
+        }
+    };
     let mut out = BoundedResponseWriter {
         bytes: Vec::new(),
         held: memory.held.temporary(),
@@ -8233,7 +8288,7 @@ fn encode_promql_success(
 
 fn write_promql_json(
     out: &mut BoundedResponseWriter,
-    value: Value,
+    value: PromResult,
     time: i64,
     limit: usize,
     stats: Option<WireStats<'_>>,
@@ -8242,47 +8297,75 @@ fn write_promql_json(
 ) -> io::Result<()> {
     let limit = if limit == 0 { usize::MAX } else { limit };
     let (kind, truncated) = match &value {
-        Value::Scalar(_) => ("scalar", false),
-        Value::String(_) => ("string", false),
-        Value::Vector(rows) => ("vector", rows.len() > limit),
-        Value::Matrix(rows) => ("matrix", rows.len() > limit),
+        PromResult::General(Value::Scalar(_)) => ("scalar", false),
+        PromResult::General(Value::String(_)) => ("string", false),
+        PromResult::General(Value::Vector(rows)) => ("vector", rows.len() > limit),
+        PromResult::General(Value::Matrix(rows)) => ("matrix", rows.len() > limit),
+        PromResult::Extrema(rows) => ("vector", rows.iter().len() > limit),
     };
     write!(
         out,
         r#"{{"status":"success","data":{{"resultType":"{kind}","result":"#
     )?;
     match value {
-        Value::Scalar(v) => {
+        PromResult::General(Value::Scalar(v)) => {
             out.write_all(b"[")?;
             write_wire_timestamp(out, time)?;
             write!(out, ",\"{}\"]", format_float(v))?;
         }
-        Value::String(s) => {
+        PromResult::General(Value::String(s)) => {
             out.write_all(b"[")?;
             write_wire_timestamp(out, time)?;
             out.write_all(b",")?;
             serde_json::to_writer(&mut *out, &s)?;
             out.write_all(b"]")?;
         }
-        Value::Vector(rows) => {
+        PromResult::Extrema(rows) => {
             out.write_all(b"[")?;
+            let mut stamp = [0u8; 24];
+            let stamp = vector_timestamp(&mut stamp, time)?;
+            for (i, (key, value)) in rows.iter().take(limit).enumerate() {
+                check_io_deadline(deadline)?;
+                if i > 0 {
+                    out.write_all(b",")?;
+                }
+                out.write_all(br#"{"metric":{"#)?;
+                if !key.is_empty() {
+                    write_jsoniter_raw_string(out, rows.name().as_bytes())?;
+                    out.write_all(b":")?;
+                    write_jsoniter_raw_string(out, key.as_bytes())?;
+                }
+                out.write_all(b"}")?;
+                write_vector_float(out, stamp, value)?;
+            }
+            out.write_all(b"]")?;
+        }
+        PromResult::General(Value::Vector(rows)) => {
+            out.write_all(b"[")?;
+            // An instant vector has one evaluation time. Format it once,
+            // including the negative sign and the trimmed millisecond part.
+            let mut stamp = [0u8; 24];
+            let stamp = vector_timestamp(&mut stamp, time)?;
             for (i, row) in rows.into_iter().take(limit).enumerate() {
                 check_io_deadline(deadline)?;
                 if i > 0 {
                     out.write_all(b",")?;
                 }
                 write_wire_metric(out, &row.labels)?;
-                let field = match &row.value {
-                    SampleValue::Float(_) => br#","value":"#.as_slice(),
-                    SampleValue::Histogram(_) => br#","histogram":"#,
-                };
-                out.write_all(field)?;
-                write_wire_sample(out, time, &row.value, deadline)?;
-                out.write_all(b"}")?;
+                match &row.value {
+                    SampleValue::Float(value) => {
+                        write_vector_float(out, stamp, *value)?;
+                    }
+                    SampleValue::Histogram(_) => {
+                        out.write_all(br#","histogram":"#)?;
+                        write_wire_sample(out, time, &row.value, deadline)?;
+                        out.write_all(b"}")?;
+                    }
+                }
             }
             out.write_all(b"]")?;
         }
-        Value::Matrix(rows) => {
+        PromResult::General(Value::Matrix(rows)) => {
             out.write_all(b"[")?;
             for (i, row) in rows.into_iter().take(limit).enumerate() {
                 check_io_deadline(deadline)?;
@@ -8368,6 +8451,21 @@ fn check_io_deadline(deadline: Instant) -> io::Result<()> {
     Ok(())
 }
 
+fn vector_timestamp(buf: &mut [u8; 24], time: i64) -> io::Result<&[u8]> {
+    let mut cursor = io::Cursor::new(&mut buf[..]);
+    write_wire_timestamp(&mut cursor, time)?;
+    let used = cursor.position() as usize;
+    Ok(&buf[..used])
+}
+
+fn write_vector_float(out: &mut BoundedResponseWriter, stamp: &[u8], value: f64) -> io::Result<()> {
+    out.write_all(br#","value":["#)?;
+    out.write_all(stamp)?;
+    out.write_all(b",")?;
+    write_wire_number_string(out, value)?;
+    out.write_all(b"]}")
+}
+
 fn write_wire_metric(out: &mut BoundedResponseWriter, labels: &PromLabels) -> io::Result<()> {
     out.write_all(br#"{"metric":{"#)?;
     for (i, (name, value)) in labels.iter().enumerate() {
@@ -8435,6 +8533,14 @@ fn write_wire_sample(
 }
 
 fn write_wire_number_string(out: &mut BoundedResponseWriter, value: f64) -> io::Result<()> {
+    // Exactly representable integers have the same shortest spelling on
+    // this interval. Preserve the sign bit of zero through the usual path.
+    if value.abs() < 9_007_199_254_740_992.0
+        && value.to_bits() != (-0.0f64).to_bits()
+        && value == value as i64 as f64
+    {
+        return write!(out, "\"{}\"", value as i64);
+    }
     let decimal = format_float_with_exponent(value, |_| !(1e-6..1e21).contains(&value.abs()));
     write!(out, "\"{decimal}\"")
 }
@@ -8486,7 +8592,7 @@ fn write_wire_histogram(
     out.write_all(b"}")
 }
 
-fn write_wire_timestamp(out: &mut BoundedResponseWriter, ms: i64) -> io::Result<()> {
+fn write_wire_timestamp(out: &mut impl io::Write, ms: i64) -> io::Result<()> {
     if ms < 0 {
         out.write_all(b"-")?;
     }
@@ -8642,6 +8748,131 @@ mod http_write_lease_tests;
 mod budget_tests {
     use super::*;
     use hourwing_remote::histogram::{Histogram, HistogramCounts, ResetHint, Span};
+
+    #[test]
+    fn window_compact_vector_matches_full_json_and_charges_the_result_before_limiting() {
+        use hourwing_promql::pushdown::{
+            merge_extrema_frames, CompactExtrema, PartialAggOp, QueryMemoryBudget,
+            TabletPartialBatch,
+        };
+        let values = [
+            ("", -0.0),
+            ("zone", f64::NAN),
+            ("西", f64::INFINITY),
+            ("a\n\"\\", 0.012345),
+        ];
+        let pool = QueryMemory::new(1 << 20);
+        let budget = QueryMemoryBudget::unlimited();
+        for op in [PartialAggOp::Min, PartialAggOp::Max] {
+            let frames = [
+                TabletPartialBatch::encode_instant_extrema(op, "zone", values.into_iter(), 1 << 20)
+                    .unwrap(),
+                TabletPartialBatch::encode_instant_extrema(
+                    op,
+                    "zone",
+                    [("西", -7.), ("zone", 1e-8)].into_iter(),
+                    1 << 20,
+                )
+                .unwrap(),
+            ];
+            for limit in [0, 1, 4] {
+                let encode = |value| {
+                    encode_promql_success(
+                        &SeriesMemory::new(pool.reservation()),
+                        value,
+                        -1207,
+                        limit,
+                        Some(WireStats {
+                            mode: "all",
+                            execution: Duration::from_millis(6),
+                            evaluation: Duration::from_millis(2),
+                        }),
+                        (vec![], vec![]),
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .unwrap()
+                    .bytes
+                };
+                let (vector, _) = merge_extrema_frames(op, "zone", &frames, &budget).unwrap();
+                let (compact, _) = CompactExtrema::merge(op, "zone", &frames, &budget).unwrap();
+                let held = SeriesMemory::new(pool.reservation())
+                    .reserve_result(&vector)
+                    .unwrap();
+                assert_eq!(pool.used(), compact.result_bytes());
+                drop(held);
+                assert_eq!(
+                    encode(PromResult::General(vector)),
+                    encode(PromResult::Extrema(compact))
+                );
+                assert_eq!(pool.used(), 0);
+            }
+            let (compact, _) = CompactExtrema::merge(op, "zone", &frames, &budget).unwrap();
+            let tight = QueryMemory::new(compact.result_bytes() - 1);
+            assert!(encode_promql_success(
+                &SeriesMemory::new(tight.reservation()),
+                PromResult::Extrema(compact),
+                10,
+                1,
+                None,
+                (vec![], vec![]),
+                Instant::now() + Duration::from_secs(2)
+            )
+            .is_err());
+            assert_eq!(tight.used(), 0);
+            assert_eq!(budget.used_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn window_vector_wire_keeps_float_spelling_and_one_exact_timestamp() {
+        let values = [
+            -0.0,
+            0.0,
+            1.0,
+            -7.,
+            9_007_199_254_740_991.,
+            9_007_199_254_740_992.,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.012345,
+            1e-7,
+            1e22,
+        ];
+        let pool = QueryMemory::new(1 << 20);
+        for (time, stamp) in [
+            (-7, "-0.007"),
+            (1_200, "1.2"),
+            (i64::MIN, "-9223372036854775.808"),
+        ] {
+            let rows = values
+                .into_iter()
+                .map(|v| hourwing_promql::InstantSample {
+                    labels: PromLabels::new(),
+                    value: SampleValue::Float(v),
+                    drop_name: false,
+                })
+                .collect();
+            let out = encode_promql_success(
+                &SeriesMemory::new(pool.reservation()),
+                Value::Vector(rows),
+                time,
+                0,
+                None,
+                (vec![], vec![]),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+            let wire = std::str::from_utf8(&out.bytes).unwrap();
+            assert_eq!(wire.matches(stamp).count(), values.len());
+            let doc: serde_json::Value = serde_json::from_slice(&out.bytes).unwrap();
+            for (i, v) in values.iter().enumerate() {
+                let decimal = format_float_with_exponent(*v, |_| !(1e-6..1e21).contains(&v.abs()));
+                assert_eq!(doc["data"]["result"][i]["value"][1], decimal);
+            }
+        }
+        assert_eq!(pool.used(), 0);
+    }
 
     #[test]
     fn inspection_rank_reuses_its_limit_and_streams_escaped_pairs() {

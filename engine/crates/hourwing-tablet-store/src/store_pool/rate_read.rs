@@ -557,6 +557,19 @@ impl<F: Fs> RateReadView<F> {
         use_start_timestamps: bool,
         time_expired: &impl Fn() -> bool,
     ) -> ReadResult<RateReadScan<F>> {
+        self.prepare_with_equalities(metric, &[], use_start_timestamps, time_expired)
+    }
+
+    /// Restrict staging and disk reads with any small posting for a required
+    /// equality. This is an accelerator only. The cursor must still apply the
+    /// whole conjunction, including the chosen equality, to every returned ID.
+    pub fn prepare_with_equalities(
+        self,
+        metric: String,
+        required: &[(&str, &str)],
+        use_start_timestamps: bool,
+        time_expired: &impl Fn() -> bool,
+    ) -> ReadResult<RateReadScan<F>> {
         let mut left = MAX_SCAN_BYTES;
         charge(
             &mut left,
@@ -610,8 +623,16 @@ impl<F: Fs> RateReadView<F> {
         let mut allow_candidates = left >= LOOKUP_BYTES && lookups.resize(LOOKUP_BYTES);
         let candidates = if allow_candidates {
             left -= LOOKUP_BYTES;
-            self.directory
-                .bounded_metric_candidates(self.scope, &metric, MAX_CANDIDATES)
+            required
+                .iter()
+                .find_map(|&(name, value)| {
+                    self.directory
+                        .narrow_exact_candidates(self.scope, name, value)
+                })
+                .or_else(|| {
+                    self.directory
+                        .bounded_metric_candidates(self.scope, &metric, MAX_CANDIDATES)
+                })
         } else {
             None
         };
@@ -627,6 +648,9 @@ impl<F: Fs> RateReadView<F> {
         let mut staging = Vec::new();
         let mut match_cache = None;
         for (idx, (scope, sample)) in self.staging.iter().enumerate() {
+            if filter.candidates.as_ref().is_some_and(Vec::is_empty) {
+                break;
+            }
             if idx % 1024 == 0 && time_expired() {
                 return Err(RateReadError::Timeout);
             }

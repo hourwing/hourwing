@@ -365,6 +365,277 @@ fn instant_rate_reuse_respects_late_samples_scope_and_current_tickets() {
 }
 
 #[test]
+fn storage_windows_match_raw_across_peers_filters_boundaries_and_sparse_steps() {
+    let root = tempfile::tempdir().unwrap();
+    let (nodes, _, _) = start_nodes(
+        root.path(),
+        json!({"cluster":"window-merge","route_key_shared_k":{"large":8}}),
+    );
+    wait_for_ready_ingresses(&nodes);
+    let mut raw = Vec::new();
+    for index in 0..256 {
+        let id = index.to_string();
+        let mut labels = vec![
+            ("__name__", "sensor"),
+            ("cloud", "east"),
+            ("device", "a"),
+            ("env", if index % 7 == 0 { "dev" } else { "prod" }),
+            ("host", if index % 2 == 0 { "one" } else { "two" }),
+            ("id", &id),
+        ];
+        if index % 3 == 0 {
+            labels.push(("rack", "west"));
+        }
+        // At T with offset -59s999ms the exact bounds are (T-1ms, T+59999ms].
+        let v = if index % 7 == 0 {
+            1000.0
+        } else {
+            -(index as f64)
+        };
+        let samples = [
+            Sample {
+                timestamp: TIME_MS - 1,
+                value: 9999.0,
+            },
+            Sample {
+                timestamp: TIME_MS,
+                value: v - 1.0,
+            },
+            Sample {
+                timestamp: TIME_MS + 30_000,
+                value: f64::from_bits(0x7ff0_0000_0000_0002),
+            },
+            Sample {
+                timestamp: TIME_MS + 59_999,
+                value: v,
+            },
+            Sample {
+                timestamp: TIME_MS + 60_000,
+                value: 19999.0,
+            },
+        ];
+        encode_series(&mut raw, &labels, &samples);
+    }
+    let (code, body) = nodes[0]
+        .http("POST", "/r/large/api/v1/write", &snappy_compress(&raw))
+        .unwrap();
+    assert_eq!(code, 204, "{}", String::from_utf8_lossy(&body));
+    let time = TIME_MS / 1000;
+    let selector = r#"sensor{env="prod",host=~"one|two",rack!="west",absent="",id!~"1",id!="4"}"#;
+    let reference = selector.replace("sensor{", r#"{__name__=~"sensor","#);
+    let completed = "hourwing_storage_window_queries_total";
+    let bytes = |node: &Node, kind: &str| {
+        metric_count(
+            node,
+            &format!("hourwing_peer_read_body_bytes_total{{kind=\"{kind}\"}}"),
+        )
+    };
+    for node in &nodes {
+        let expression =
+            format!("max by (host,cloud,device) (max_over_time({selector}[1m] offset -59s999ms))");
+        let before = metric_count(node, completed);
+        let (raw, partial) = (bytes(node, "raw"), bytes(node, "partial"));
+        assert_eq!(values(node, ROUTE, &expression, time), ["-2", "-5"]);
+        assert_eq!(metric_count(node, completed), before + 1);
+        assert_eq!(bytes(node, "raw"), raw);
+        assert!(bytes(node, "partial") > partial);
+        assert_eq!(
+            values(node, ROUTE, &expression.replace(selector, &reference), time),
+            ["-2", "-5"]
+        );
+        assert_eq!(metric_count(node, completed), before + 1);
+        assert!(bytes(node, "raw") > raw);
+    }
+    let node = &nodes[0];
+    // Exercise borrowed keys (including the omitted rack), stale markers
+    // and both ends of a shifted one-step window against the raw evaluator.
+    for (outer, inner, label) in [
+        ("min", "min", "rack"),
+        ("max", "max", "host"),
+        ("min", "first", "host"),
+        ("max", "last", "rack"),
+        ("max", "count", "host"),
+        ("min", "max", "rack,cloud"),
+        ("max", "min", "cloud,host"),
+        ("min", "min", "cloud,host"),
+        ("max", "max", "rack,cloud"),
+        ("max", "avg", "rack,cloud"),
+    ] {
+        let input = r#"sensor{env="prod"}"#;
+        let expr =
+            format!("{outer} by ({label}) ({inner}_over_time({input}[1m] offset -59s999ms))");
+        let raw = expr.replace(input, r#"{__name__=~"sensor",env="prod"}"#);
+        let before = metric_count(node, completed);
+        let actual = values(node, ROUTE, &expr, time);
+        assert_eq!(actual.len(), 2);
+        assert_eq!(metric_count(node, completed), before + 1);
+        assert_eq!(actual, values(node, ROUTE, &raw, time), "{expr}");
+        assert_eq!(metric_count(node, completed), before + 1);
+    }
+    let matrix = |expr: &str| {
+        let params = form_urlencoded::Serializer::new(String::new())
+            .append_pair("query", expr)
+            .append_pair("start", &(time - 90).to_string())
+            .append_pair("end", &(time + 180).to_string())
+            .append_pair("step", "30")
+            .finish();
+        let (code, body) = node
+            .http("GET", &format!("{ROUTE}/api/v1/query_range?{params}"), &[])
+            .unwrap();
+        assert_eq!(code, 200, "{expr}: {}", String::from_utf8_lossy(&body));
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let rows = value["data"]["result"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        let mut points = BTreeMap::new();
+        for row in rows {
+            for pair in row["values"].as_array().unwrap() {
+                let key = (row["metric"].to_string(), pair[0].to_string());
+                let value = pair[1].as_str().unwrap().parse::<f64>().unwrap();
+                assert!(points.insert(key, value).is_none());
+            }
+        }
+        points
+    };
+    for (op, func, offset) in [
+        ("max", "max", " offset -59s999ms"),
+        ("sum", "sum", " offset 30s"),
+        ("min", "min", ""),
+        ("avg", "avg", ""),
+        ("avg", "count", ""),
+        ("sum", "present", ""),
+        ("max", "last", ""),
+        ("min", "first", ""),
+    ] {
+        let expr =
+            format!("{op} by (device,absent,host) ({func}_over_time({selector}[1m]{offset}))");
+        let before = metric_count(node, completed);
+        let actual = matrix(&expr);
+        assert_eq!(metric_count(node, completed), before + 1, "{expr}");
+        let expected = matrix(&expr.replace(selector, &reference));
+        assert_eq!(metric_count(node, completed), before + 1);
+        assert_eq!(actual.len(), expected.len());
+        for (key, v) in expected {
+            assert!((actual[&key] - v).abs() < 1e-9, "{expr} {key:?}");
+        }
+    }
+}
+
+#[test]
+fn storage_windows_replan_without_reusing_data_or_repeating_declines() {
+    let root = tempfile::tempdir().unwrap();
+    let (nodes, _, _) = start_nodes(
+        root.path(),
+        json!({"cluster":"window-cost","route_key_shared_k":{"large":8}}),
+    );
+    wait_for_ready_ingresses(&nodes);
+    let node = &nodes[0];
+    let write = |ids: std::ops::Range<i64>, timestamp| {
+        let mut raw = Vec::new();
+        for id in ids {
+            encode_series(
+                &mut raw,
+                &[
+                    ("__name__", "temperature"),
+                    ("env", "prod"),
+                    ("id", &id.to_string()),
+                ],
+                &[Sample {
+                    timestamp,
+                    value: id as f64,
+                }],
+            );
+        }
+        let (code, body) = nodes[1]
+            .http("POST", "/r/large/api/v1/write", &snappy_compress(&raw))
+            .unwrap();
+        assert_eq!(code, 204, "{}", String::from_utf8_lossy(&body));
+    };
+    let plans = |kind| {
+        metric_count(
+            node,
+            &format!("hourwing_window_plans_total{{placement=\"{kind}\"}}"),
+        )
+    };
+    let partial_bytes = || {
+        metric_count(
+            node,
+            r#"hourwing_peer_read_body_bytes_total{kind="partial"}"#,
+        )
+    };
+    let expr = r#"max(max_over_time(temperature{env="prod"}[1m]))"#;
+    let time = TIME_MS / 1000;
+    write(0..1, TIME_MS);
+    assert_eq!(values(node, ROUTE, expr, time), ["0"]);
+    let initial_bytes = partial_bytes();
+    assert!(initial_bytes > 0);
+    assert_eq!(values(node, ROUTE, expr, time), ["0"]);
+    assert_eq!(plans("sample_raw"), 1);
+    assert_eq!(values(node, ROUTE, expr, time), ["0"]);
+    assert_eq!(plans("raw_bytes"), 1);
+    assert_eq!(partial_bytes(), initial_bytes);
+
+    // Preserve the filter and grid but add new contributors. The next ordinary
+    // evaluation must see them, and the one after that should reduce remotely.
+    write(1..512, TIME_MS + 1000);
+    assert_eq!(values(node, ROUTE, expr, time + 1), ["511"]);
+    assert_eq!(plans("raw_bytes"), 2);
+    assert_eq!(values(node, ROUTE, expr, time + 2), ["511"]);
+    assert!(partial_bytes() > initial_bytes);
+    assert_eq!(plans("storage"), 2);
+
+    let unique = "max by (id) (max_over_time(temperature[1m]))";
+    let first = values(node, ROUTE, unique, time + 2);
+    assert_eq!(first.len(), 512);
+    let after_decline = partial_bytes();
+    assert_eq!(metric_count(node, "hourwing_window_declines_total"), 1);
+    assert_eq!(values(node, ROUTE, unique, time + 3), first);
+    assert_eq!(plans("raw_groups"), 1);
+    assert_eq!(partial_bytes(), after_decline);
+    assert_eq!(metric_count(node, "hourwing_window_declines_total"), 1);
+
+    // With several samples per ID the same cardinality ratio can now
+    // justify transmitting just one compact extremum per series.
+    let mut raw = Vec::new();
+    for id in 0..2048 {
+        let samples: Vec<_> = (0..12)
+            .map(|j| Sample {
+                timestamp: TIME_MS + j * 1000,
+                value: (id * 100 + j) as f64,
+            })
+            .collect();
+        encode_series(
+            &mut raw,
+            &[
+                ("__name__", "watts"),
+                ("id", &id.to_string()),
+                ("zone", if id % 2 == 0 { "east" } else { "west" }),
+            ],
+            &samples,
+        );
+    }
+    let (status, _) = nodes[1]
+        .http("POST", "/r/large/api/v1/write", &snappy_compress(&raw))
+        .unwrap();
+    assert_eq!(status, 204);
+    let dense = "max by (id) (max_over_time(watts[1m]))";
+    let result = values(node, ROUTE, dense, time + 12);
+    assert_eq!(result.len(), 2048);
+    assert!(result.iter().any(|v| v == "204711"));
+    assert_eq!(metric_count(node, "hourwing_window_declines_total"), 1);
+    let before = partial_bytes();
+    let narrow = r#"max(max_over_time(watts{id="15"}[1m]))"#;
+    assert_eq!(values(node, ROUTE, narrow, time + 12), ["1511"]);
+    assert_eq!(metric_count(node, "hourwing_window_first_raw_total"), 1);
+    assert_eq!(partial_bytes(), before);
+    let grouped = "max by (zone) (max_over_time(watts[1m]))";
+    let mut result = values(node, ROUTE, grouped, time + 12);
+    result.sort();
+    assert_eq!(result, ["204611", "204711"]);
+    assert!(metric_count(node, "hourwing_window_node_batches_total") > 0);
+    assert!(metric_count(node, "hourwing_window_node_merges_total") > 0);
+}
+
+#[test]
 fn storage_rate_matches_full_selection_with_resets_and_missing_groups() {
     let root = tempfile::tempdir().unwrap();
     let (nodes, _, _) = start_nodes(

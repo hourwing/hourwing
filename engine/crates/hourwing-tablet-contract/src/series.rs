@@ -3296,6 +3296,29 @@ impl ReplicaSeriesDirectory {
             .filter(|ids| ids.capacity() <= max_ids)
     }
 
+    /// A small superset for a required, nonempty exact label. Never scan the
+    /// directory or return a prefix on a miss. A shared index can also contain
+    /// queued or newer IDs, so callers must still check all labels and visibility.
+    pub fn narrow_exact_candidates(
+        &self,
+        scope: ScopeId,
+        name: &str,
+        value: &str,
+    ) -> Option<Vec<SeriesId>> {
+        const LIMIT: usize = 128;
+        if value.is_empty() {
+            return None; // An absent label also matches the empty string.
+        }
+        let terms = [vec![LabelTerm::Require {
+            name: name.as_bytes(),
+            values: crate::label_index::ValueSelector::Exact(value.as_bytes()),
+        }]];
+        self.label_index
+            .candidates_if(scope, &terms, |count| count <= LIMIT)
+            .or_else(|| self.cached_candidates(scope, &terms, LIMIT, true, || false))
+            .filter(|ids| ids.capacity() <= LIMIT)
+    }
+
     /// Ascending candidate IDs in `scope` for the disjunction of `clauses`: a superset of the
     /// series whose labels satisfy them. `None` when a clause cannot be restricted.
     pub fn label_candidates(
@@ -3990,6 +4013,36 @@ mod tests {
         assert!(allocator
             .lookup_packed_entry(collision, ScopeId(2), b"unrelated")
             .is_none());
+    }
+
+    #[test]
+    fn narrow_exact_never_returns_a_prefix_or_filters_absent_labels() {
+        let mut dir = ReplicaSeriesDirectory::new(TabletId(1), SlotRange::new(0, 127).unwrap());
+        let scope = ScopeId(1);
+        for local in 1..=128 {
+            dir.apply_series_def(cold_definition(local, 1, "many"))
+                .unwrap();
+        }
+        assert_eq!(
+            dir.narrow_exact_candidates(scope, "host", "many")
+                .unwrap()
+                .len(),
+            128
+        );
+        dir.apply_series_def(cold_definition(129, 1, "many"))
+            .unwrap();
+        assert!(dir.narrow_exact_candidates(scope, "host", "many").is_none());
+        assert!(dir.narrow_exact_candidates(scope, "unset", "").is_none());
+        let one = cold_definition(130, 1, "only");
+        dir.apply_series_def(one.clone()).unwrap();
+        assert_eq!(
+            dir.narrow_exact_candidates(scope, "host", "only").unwrap(),
+            [one.series_id]
+        );
+        assert!(dir
+            .narrow_exact_candidates(ScopeId(2), "host", "only")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

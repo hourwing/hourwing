@@ -1,0 +1,2450 @@
+{
+  "purpose": "Feedback selection versus the same storage windows without feedback. One shared host, loopback. No external comparison or release gate.",
+  "git_head": "2df524ac17ec60ef7027c293cd5270c1f2f817b7",
+  "source_changes_before_after_sha256": {
+    "engine/crates/hourwing-cluster/src/runtime.rs": ["ed2764dad3c27abf8e20c3d23978ec6d74c17d12eee5efbb7a94a3e74f442cfc", "60abf8b89c2ef3cdcb28a0c22525808d97afe428dcc9d5f56d19969471795cb1"],
+    "engine/crates/hourwing-cluster/src/runtime/product.rs": ["35ad57b120acf83a14607930b9451964077c1cd4dd9777e263935245008d02f6", "63bdd38cc4633219b4f28d69901c3f46a36dad00848a757ca769c149d4673c73"],
+    "engine/crates/hourwing-cluster/src/runtime/product/partial_rate.rs": ["480cfd666a164f577d6dad45c13631869a646fcae6daddff7e0cdb0a9affa4aa", "5fa27d2976cf132753473383575e17bda78e83638f709322c3cd15f3ff6583f9"],
+    "engine/crates/hourwing/tests/tablet_product/scale.rs": ["4f0f3f0718dc3f06f375d50d11963fa9a9af43f3397b177d8a1e50898faf6879", "a03302ab1705f84b2dec5bee383117e751584b271140687e55fb55350ed5c9ee"],
+    "engine/crates/hourwing-cluster/src/runtime/window_cost.rs": [null, "5ccb4dc9d6b07c59ecda7e7ad7a106796a902775f0433a6c7f0af7e61e2242e0"]
+  },
+  "environment": {
+    "test_os": "Linux",
+    "machine": "x86_64",
+    "cpu": "General Processors",
+    "vcpus": 4,
+    "ram_mib": 15485,
+    "python": "3.12.3",
+    "rustc": "rustc 1.88.0 (6b00bc388 2025-06-23)",
+    "build_settings": {"incremental": false, "test_debug": 0, "dev_debug": 0, "test_jobs": 2, "test_threads": 1},
+    "sha256": {
+      "base-server": "3b3bfd21c84f8be5edb840276664bb8c8baced0081edf182b8f92a1949275dde",
+      "final-server": "653ec7e44b8b7d70042cef0445fe8a53e90780932924f79e04d0fd1525e1ffdc",
+      "target/debug/hourwing": "653ec7e44b8b7d70042cef0445fe8a53e90780932924f79e04d0fd1525e1ffdc",
+      "target/debug/hourwing-tablet-cluster": "cb1c588694f070c89bdde02e1d3fbcc23fa17518f6156ce9aa4472bcb560d52c",
+      "base.inputs": "47d7412b23c7bb9845e014357cce734a1aa753f13bc9108c4bd068f24153b8f4",
+      "final.inputs": "951a072839d7b5429dd3d145201334584192bb980e905e77c961fc65a15f3859",
+      "src/bench/product-path/storage-windows.py": "1c8b9a06e3421a2959e421fb73033cbeb409a209f1c99f1b531af635171e75fd",
+      "corpus.jsonl.gz": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6"
+    }
+  },
+  "probe_hashes": {
+    "bench/product-path/window-history.py": "93dda407e1423b985fe9bb88873af0cbe05381a3afece0a04113eed8baa75402",
+    "bench/product-path/storage-windows.py": "1c8b9a06e3421a2959e421fb73033cbeb409a209f1c99f1b531af635171e75fd",
+    "bench/product-path/wire.py": "f859e65a0fb8a041126b69bc4e96621f14d09c8d8ad50deef5bd6702b8900262",
+    "bench/product-path/query-latency.py": "fa92106b7d058979d3055fed89f23160fbb34c448c56ac61a4cffecd23675aba",
+    "bench/product-path/replicated-history.py": "63b47ea4ba0ddb8b0ae8b9b41413be8c80df0b8278c13490ccb0a369b2840ffb",
+    "bench/product-path/history-memory.py": "84bd9a06f99462bcfd390c22438d61960a39457c598863cf2e6ad1b3274b238d",
+    "bench/product-path/single-node.py": "fa8bce9e342983f02a6f3c1397dae4d8fd5bb81a1be98fb222d40ccfaf21ec15",
+    "bench/product-path/online-scale.py": "500ee00f8bed0b60afa524a22354d658bca7753fcce86b20e5bed3c7dab700a6",
+    "bench/product-path/capacity.py": "52a7ba9dbbfa18acb724c237077ed8a9a90c64f46916c773fbba63b2f0ebaa76"
+  },
+  "sliding_and_current_history_sha256": "c0127b86544eb3fd42992b2902aead70b7149a3cc90549b1205f8ec40c5e303e",
+  "reverse_control_patch": "--- a/engine/crates/hourwing-cluster/src/runtime.rs\n+++ b/engine/crates/hourwing-cluster/src/runtime.rs\n@@ -6,7 +6,6 @@\n pub(crate) mod product;\n mod query_memory;\n mod read_selection;\n-mod window_cost;\n \n use self::query_memory::*;\n use crate::memory::{QueryBusy, QueryMemory, QueryOutput, QueryReservation, QUERY_BUSY};\n@@ -1187,7 +1186,6 @@\n     metadata_by_scope: RwLock<BTreeMap<ScopeId, Arc<MetadataCatalog>>>,\n     persist_lock: Mutex<()>,\n     metrics: ClusterAtomicMetrics,\n-    window_planner: window_cost::Planner,\n     pub(crate) query_memory: Arc<QueryMemory>,\n     exemplars: exemplars::Exemplars,\n     // Set once readiness has seen every tablet served by a live, leased primary.\n@@ -1555,7 +1553,6 @@\n             metadata_by_scope: RwLock::new(metadata_map),\n             persist_lock: Mutex::new(()),\n             metrics: ClusterAtomicMetrics::default(),\n-            window_planner: window_cost::Planner::default(),\n             serving_observed: AtomicBool::new(false),\n         })\n     }\n@@ -4438,14 +4435,12 @@\n             .with_start_timestamps(use_start_timestamps)\n             .with_max_steps(PROMQL_MAX_STEPS);\n         let partial_started = Instant::now();\n-        let mut ordinary_window = None;\n         let force_raw_evaluator =\n             match self.try_product_partials(&auth, &snapshot, expression, expr, grid, deadline)? {\n                 product::ProductPartialOutcome::Complete {\n                     value,\n                     tickets,\n                     rate,\n-                    sample_next,\n                 } => {\n                     check_deadline(deadline)?;\n                     let stats = first_param(params, \"stats\").map(|mode| WireStats {\n@@ -4463,9 +4458,6 @@\n                         deadline,\n                     )?;\n                     self.verify_tickets_before_return(&tickets)?;\n-                    if let Some(plan) = sample_next {\n-                        plan.sample_next(&self.window_planner);\n-                    }\n                     let completed = if rate {\n                         &self.metrics.storage_rate_queries\n                     } else {\n@@ -4478,10 +4470,6 @@\n                     return Ok((bytes, auth.passthrough_scope_org_id));\n                 }\n                 product::ProductPartialOutcome::UseRawEvaluator => true,\n-                product::ProductPartialOutcome::Ordinary(plan) => {\n-                    ordinary_window = Some(plan);\n-                    false\n-                }\n                 product::ProductPartialOutcome::Ineligible => false,\n             };\n \n@@ -4533,12 +4521,9 @@\n             // Only single-scope queries preserve global group-key disjointness without scope tags;\n             // multi-scope `<tenant>:*` wildcard queries fall back to central evaluation.\n             if auth.authorized_scopes.len() <= 1 {\n-                if let Some(pushdown_val) = self.try_execute_pushdown(\n-                    &spec,\n-                    &pinned.views,\n-                    deadline,\n-                    ordinary_window.as_mut(),\n-                )? {\n+                if let Some(pushdown_val) =\n+                    self.try_execute_pushdown(&spec, &pinned.views, deadline)?\n+                {\n                     check_deadline(deadline)?;\n                     let memory = SeriesMemory::new(self.query_memory.reservation());\n                     let (result, annotations) = if let Some((plan, timing)) = split {\n@@ -4577,9 +4562,6 @@\n                         deadline,\n                     )?;\n                     self.verify_tickets_before_return(&pinned.tickets)?;\n-                    if let Some(plan) = ordinary_window {\n-                        plan.verified(&self.window_planner);\n-                    }\n                     return Ok((bytes, auth.passthrough_scope_org_id));\n                 }\n             }\n@@ -4639,7 +4621,6 @@\n         spec: &PushdownSpec,\n         views: &[PinnedTabletView],\n         deadline: Instant,\n-        mut ordinary_window: Option<&mut window_cost::Plan>,\n     ) -> Result<Option<Value>, ClusterHttpError> {\n         let engine_matchers = compile_prom_matchers_for_storage(spec.matchers())?;\n         let read_tr = TimeRange::inclusive(*spec.read_window.start(), *spec.read_window.end())\n@@ -4710,9 +4691,6 @@\n                 return Err(qerr);\n             }\n             partials_held.add(partial.heap_bytes())?;\n-            if let Some(plan) = ordinary_window.as_deref_mut() {\n-                plan.observe(&read_budget, &partial);\n-            }\n             partials.push(partial);\n         }\n \n--- a/engine/crates/hourwing-cluster/src/runtime/product.rs\n+++ b/engine/crates/hourwing-cluster/src/runtime/product.rs\n@@ -1036,7 +1036,6 @@\n         let Some(product) = &self.product else {\n             return;\n         };\n-        self.window_planner.append_metrics(out);\n         let _ = writeln!(out, \"# TYPE hourwing_peer_read_body_bytes_total counter\");\n         for (kind, bytes) in [\"raw\", \"partial\", \"verify\"]\n             .into_iter()\n--- a/engine/crates/hourwing-cluster/src/runtime/product/partial_rate.rs\n+++ b/engine/crates/hourwing-cluster/src/runtime/product/partial_rate.rs\n@@ -21,12 +21,10 @@\n pub(in crate::runtime) enum ProductPartialOutcome {\n     Ineligible,\n     UseRawEvaluator,\n-    Ordinary(window_cost::Plan),\n     Complete {\n         value: Value,\n         tickets: Vec<PinnedReadTicket>,\n         rate: bool,\n-        sample_next: Option<window_cost::Plan>,\n     },\n }\n \n@@ -235,19 +233,6 @@\n         }\n         let Some((spec, _)) = classify(expr, grid) else {\n             return Ok(ProductPartialOutcome::Ineligible);\n-        };\n-        let window = if is_rate(&spec) {\n-            None\n-        } else {\n-            let plan =\n-                self.window_planner\n-                    .plan(scope, snapshot.catalog_version(), expression, &spec);\n-            if plan.ordinary() {\n-                // The ordinary read performs its own authorization, fanout,\n-                // coverage, matcher checks and ticket verification.\n-                return Ok(ProductPartialOutcome::Ordinary(plan));\n-            }\n-            Some(plan)\n         };\n         // The PromQL parser accepts larger regex programs than storage. Keep\n         // the storage limit and let ordinary reads report the original error.\n@@ -444,11 +429,10 @@\n         if needs_evaluator {\n             // Older peers and low-reduction windows should take exactly the\n             // same pinned-view path as a coordinator without this extension.\n-            return Ok(if let Some(plan) = window {\n-                plan.declined(&self.window_planner);\n-                ProductPartialOutcome::Ordinary(plan)\n+            return Ok(if is_rate(&spec) {\n+                ProductPartialOutcome::UseRawEvaluator\n             } else {\n-                ProductPartialOutcome::UseRawEvaluator\n+                ProductPartialOutcome::Ineligible\n             });\n         }\n         if exceeds_partial_budget {\n@@ -487,7 +471,6 @@\n             value: merged,\n             tickets,\n             rate: is_rate(&spec),\n-            sample_next: window.filter(|plan| plan.needs_sample(&spec, &batches)),\n         })\n     }\n \n--- a/engine/crates/hourwing/tests/tablet_product/scale.rs\n+++ b/engine/crates/hourwing/tests/tablet_product/scale.rs\n@@ -493,80 +493,6 @@\n             assert!((actual[&key] - v).abs() < 1e-9, \"{expr} {key:?}\");\n         }\n     }\n-}\n-\n-#[test]\n-fn storage_windows_replan_without_reusing_data_or_repeating_declines() {\n-    let root = tempfile::tempdir().unwrap();\n-    let (nodes, _, _) = start_nodes(\n-        root.path(),\n-        json!({\"cluster\":\"window-cost\",\"route_key_shared_k\":{\"large\":8}}),\n-    );\n-    wait_for_ready_ingresses(&nodes);\n-    let node = &nodes[0];\n-    let write = |ids: std::ops::Range<i64>, timestamp| {\n-        let mut raw = Vec::new();\n-        for id in ids {\n-            encode_series(\n-                &mut raw,\n-                &[\n-                    (\"__name__\", \"temperature\"),\n-                    (\"env\", \"prod\"),\n-                    (\"id\", &id.to_string()),\n-                ],\n-                &[Sample {\n-                    timestamp,\n-                    value: id as f64,\n-                }],\n-            );\n-        }\n-        let (code, body) = nodes[1]\n-            .http(\"POST\", \"/r/large/api/v1/write\", &snappy_compress(&raw))\n-            .unwrap();\n-        assert_eq!(code, 204, \"{}\", String::from_utf8_lossy(&body));\n-    };\n-    let plans = |kind| {\n-        metric_count(\n-            node,\n-            &format!(\"hourwing_window_plans_total{{placement=\\\"{kind}\\\"}}\"),\n-        )\n-    };\n-    let partial_bytes = || {\n-        metric_count(\n-            node,\n-            r#\"hourwing_peer_read_body_bytes_total{kind=\"partial\"}\"#,\n-        )\n-    };\n-    let expr = r#\"max(max_over_time(temperature{env=\"prod\"}[1m]))\"#;\n-    let time = TIME_MS / 1000;\n-    write(0..1, TIME_MS);\n-    assert_eq!(values(node, ROUTE, expr, time), [\"0\"]);\n-    let initial_bytes = partial_bytes();\n-    assert!(initial_bytes > 0);\n-    assert_eq!(values(node, ROUTE, expr, time), [\"0\"]);\n-    assert_eq!(plans(\"sample_raw\"), 1);\n-    assert_eq!(values(node, ROUTE, expr, time), [\"0\"]);\n-    assert_eq!(plans(\"raw_bytes\"), 1);\n-    assert_eq!(partial_bytes(), initial_bytes);\n-\n-    // Preserve the filter and grid but add new contributors. The next ordinary\n-    // evaluation must see them, and the one after that should reduce remotely.\n-    write(1..512, TIME_MS + 1000);\n-    assert_eq!(values(node, ROUTE, expr, time + 1), [\"511\"]);\n-    assert_eq!(plans(\"raw_bytes\"), 2);\n-    assert_eq!(values(node, ROUTE, expr, time + 2), [\"511\"]);\n-    assert!(partial_bytes() > initial_bytes);\n-    assert_eq!(plans(\"storage\"), 2);\n-\n-    let unique = \"max by (id) (max_over_time(temperature[1m]))\";\n-    let first = values(node, ROUTE, unique, time + 2);\n-    assert_eq!(first.len(), 512);\n-    let after_decline = partial_bytes();\n-    assert_eq!(metric_count(node, \"hourwing_window_declines_total\"), 1);\n-    assert_eq!(values(node, ROUTE, unique, time + 3), first);\n-    assert_eq!(plans(\"raw_groups\"), 1);\n-    assert_eq!(partial_bytes(), after_decline);\n-    assert_eq!(metric_count(node, \"hourwing_window_declines_total\"), 1);\n }\n \n #[test]\n",
+  "candidate_tracked_engine_diff_sha256": "99ab0b56a69edd6378e8af19aa033a54badc60da21a05ef788e2cb25d797b090",
+  "capture": {
+    "end": 1797404652,
+    "seconds": 900,
+    "series": 1954,
+    "points": 16590,
+    "rows_sha256": "dd03b6a054ec77c88caf82dfd8a70c06c8799e77929c21138336b4a21c7a8b82",
+    "spec_sha256": "794bbc3536441485470b626451bcfcaa4858b8289712ae40fd838625f82052db",
+    "reference": {
+      "grouped": {"outputs": 3, "sha256": "394bbbaf757cad40ea59a3d52a5d36ad8e15daf5887fd3bd0714518c397b9460"},
+      "unique": {"outputs": 1954, "sha256": "8f52714264a38459af8bb273066478768f78dc915bd8e972582da314e90f4cba"},
+      "selective": {"outputs": 1, "sha256": "865c4df4f7bcb91634a9e0a4e442ead29d1a3cce28b379b61b4b23856f8be423"}
+    }
+  },
+  "live_reader": {"commit": "9773db2", "sha256": "b0d951725e0bb51b8374b6eb09dde557b4ed9e7425cd3482078801987405a188"},
+  "run_order_per_workload": ["base-1", "final-1", "final-2", "base-2", "base-3", "final-3"],
+  "trials": {
+    "synthetic": {
+      "base-1": {
+        "binary_sha256": "3b3bfd21c84f8be5edb840276664bb8c8baced0081edf182b8f92a1949275dde",
+        "series": 8192,
+        "start": 1797402528,
+        "trials": 100,
+        "unique_trials": 100,
+        "tablets": 8,
+        "interval_ms": 100,
+        "instant": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 64,
+          "queries": {
+            "p50_ms": 21.8445,
+            "p99_ms": 39.538,
+            "us": [24127, 39538, 41641, 32856, 32991, 29757, 27009, 25218, 28277, 27165, 27610, 28596, 26695, 23324, 24534, 25518, 18546, 21872, 28628, 31784, 22170, 24136, 21911, 31039, 20105, 19095, 21523, 15651, 14699, 15749, 14741, 14801, 12612, 18406, 23449, 22333, 21599, 21017, 20419, 16291, 13124, 12421, 12030, 11848, 14814, 20029, 14452, 15088, 17639, 20209, 18392, 14880, 17486, 19901, 23114, 26423, 23454, 19883, 17943, 17911, 20062, 21218, 18934, 24136, 27504, 29750, 24914, 21494, 19467, 21767, 21671, 21173, 22152, 21595, 25780, 22405, 21758, 20639, 21582, 21922, 18644, 23743, 21680, 21817, 23428, 21991, 31103, 22005, 30340, 36172, 37890, 37739, 22431, 22075, 20214, 22418, 20767, 30631, 21263, 22271]
+          },
+          "cpu_seconds": 2.71,
+          "rss_start": 103944192,
+          "rss_end": 99536896,
+          "warmup": {"us": 26191, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 7207, "verify": 223}},
+          "completed": 100,
+          "body_bytes_per_query": 7430.0,
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 720700, "verify": 22300}
+        },
+        "range": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 384,
+          "queries": {
+            "p50_ms": 33.081,
+            "p99_ms": 51.814,
+            "us": [45079, 52917, 39545, 36107, 35725, 34971, 40255, 46138, 40497, 36019, 38233, 36946, 31017, 38204, 33552, 34742, 34784, 25992, 29202, 34818, 32918, 25144, 25352, 31256, 33956, 33274, 25407, 32497, 30303, 28563, 20198, 20908, 21008, 25413, 20682, 34065, 24936, 24867, 20684, 20770, 23032, 24801, 24848, 29718, 35567, 38348, 28517, 24141, 24971, 24339, 24289, 24102, 28492, 37060, 38554, 48759, 50047, 41639, 39660, 40812, 33569, 31431, 34685, 39103, 51814, 44028, 44009, 40296, 46316, 37735, 31981, 37751, 46383, 40645, 37883, 41800, 41797, 44296, 47852, 34547, 22453, 34485, 30110, 25259, 33358, 24892, 27783, 23790, 30502, 26447, 28364, 24701, 25142, 32261, 28452, 25287, 24248, 25278, 33244, 27109]
+          },
+          "cpu_seconds": 3.94,
+          "rss_start": 99672064,
+          "rss_end": 99946496,
+          "warmup": {"us": 48316, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 17370, "verify": 223}},
+          "completed": 100,
+          "body_bytes_per_query": 17593.0,
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 1737000, "verify": 22300}
+        },
+        "unique": {
+          "expr": "max by (id) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 6528,
+          "queries": {
+            "p50_ms": 123.6825,
+            "p99_ms": 166.881,
+            "us": [75849, 74086, 90466, 75532, 119818, 127031, 141075, 126666, 166881, 134440, 134962, 134942, 138360, 112701, 92902, 122545, 77971, 122322, 112024, 121721, 122087, 135109, 126603, 132730, 134817, 126590, 142043, 130607, 126606, 122409, 119956, 121070, 107241, 123521, 129026, 76896, 79172, 78460, 122759, 80404, 117153, 120035, 119155, 154336, 143014, 168353, 129548, 112162, 99995, 80941, 86572, 116471, 127647, 78218, 112679, 112627, 146998, 131576, 121395, 121229, 118340, 121599, 130148, 112878, 127721, 118965, 130657, 133357, 129179, 112840, 118333, 119847, 132005, 116912, 127827, 124386, 115421, 146958, 134602, 123844, 124646, 122357, 130317, 116952, 94980, 119836, 150916, 143639, 127364, 118834, 134198, 145329, 156596, 138617, 149626, 155922, 137815, 136831, 147889, 133871]
+          },
+          "cpu_seconds": 12.73,
+          "rss_start": 115957760,
+          "rss_end": 117657600,
+          "warmup": {"us": 83187, "changes": {"pushed": 0, "rejected": 0, "raw": 406804, "partial": 404, "verify": 158}},
+          "completed": 100,
+          "body_bytes_per_query": 407366.0,
+          "changes": {"pushed": 0, "rejected": 0, "raw": 40680400, "partial": 40400, "verify": 15800}
+        },
+        "selective": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{id=\"129\"}[1m] offset -59s999ms))",
+          "points": 1,
+          "queries": {
+            "p50_ms": 2.9705,
+            "p99_ms": 9.891,
+            "us": [3472, 3540, 4576, 10924, 2265, 5627, 1743, 5722, 4439, 1694, 3297, 3207, 2374, 2724, 3366, 2521, 4291, 2735, 4113, 4152, 2167, 2653, 4352, 3268, 7257, 2634, 5253, 2939, 3150, 2087, 7783, 4719, 1373, 8473, 1578, 2350, 3320, 4213, 2589, 1400, 6411, 4940, 7396, 4379, 2638, 1551, 3678, 4615, 3002, 1516, 4360, 8120, 4868, 9891, 5723, 9164, 4259, 1563, 1433, 1829, 2079, 4180, 3517, 4938, 3617, 2730, 2488, 4250, 3287, 1506, 1716, 2378, 1920, 3507, 4961, 2759, 4211, 2305, 3271, 2601, 2421, 1566, 1875, 1781, 4256, 2467, 2671, 4281, 2510, 2449, 1625, 1556, 2592, 3886, 1659, 2282, 2361, 1769, 1276, 2435]
+          },
+          "cpu_seconds": 0.17,
+          "rss_start": 116109312,
+          "rss_end": 104341504,
+          "warmup": {"us": 2870, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 708, "verify": 223}},
+          "completed": 100,
+          "body_bytes_per_query": 931.0,
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 70800, "verify": 22300}
+        },
+        "writes": {
+          "writes": {
+            "p50_ms": 11.568,
+            "p99_ms": 27.92,
+            "us": [12501, 11714, 14805, 13296, 10501, 8773, 9279, 10736, 11171, 12965, 10744, 10092, 10407, 12196, 12273, 11664, 27920, 11728, 10919, 11594, 10379, 8335, 8165, 8464, 10012, 9583, 10318, 11820, 9698, 16189, 7757, 10941, 8952, 10190, 10117, 12481, 12527, 11479, 12944, 11567, 10425, 11374, 15071, 13606, 13008, 14114, 10254, 10359, 10690, 9699, 10192, 11368, 13152, 12241, 12285, 11714, 9083, 10212, 10515, 9544, 8819, 12491, 14566, 10043, 10209, 10941, 11065, 15150, 28138, 9631, 18570, 10400, 10874, 13959, 9854, 10211, 9931, 13427, 14060, 14898, 14357, 8095, 11272, 9716, 7819, 19392, 11717, 12077, 11293, 12573, 12876, 16163, 8322, 13086, 10440, 16351, 15059, 11253, 10685, 10099, 10898, 9190, 14016, 12943, 11705, 11443, 10272, 14039, 13335, 11322, 7819, 15673, 9101, 14877, 12428, 9614, 15582, 10596, 11380, 14948, 13148, 12567, 9744, 10380, 11967, 17158, 11239, 15170, 9198, 11569, 23778, 7549, 10966, 16248, 12282, 15091, 11543, 11427, 11925, 10875, 18076, 10130, 13123, 13342, 12904, 16924, 28697, 10563, 13533, 10438, 8359, 15683, 19673, 11106, 9505, 14057, 16449, 11588, 9675, 13635, 9420, 10394, 14145, 9893, 8925, 13413, 10667, 10036, 11759, 10199, 11035, 8599, 10638, 14675, 11850, 13332, 12531, 10395, 12219, 8230, 12630, 13291, 13124, 9513, 11815, 12042, 10545, 14191, 15293, 17436, 9439, 11790, 11808, 26828, 10249, 8707, 13926, 15316, 12040, 11749],
+            "completed": 200,
+            "elapsed_s": 9.961868395097554
+          },
+          "cpu_seconds": 0.95,
+          "rss_start": 104341504,
+          "rss_end": 96862208,
+          "changes": {"pushed": 0, "rejected": 0, "raw": 0, "partial": 0, "verify": 31764}
+        },
+        "mixed": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 384,
+          "queries": {
+            "p50_ms": 40.3785,
+            "p99_ms": 54.475,
+            "us": [50783, 53952, 37582, 47185, 38554, 35563, 44842, 36153, 39742, 40602, 37579, 37427, 31964, 38571, 37698, 36207, 51278, 34183, 38476, 43072, 39576, 34899, 41234, 32912, 37331, 43444, 38125, 48050, 39968, 44908, 35783, 37634, 34946, 40804, 50165, 47796, 33262, 40946, 43573, 40045, 40321, 47373, 44568, 30495, 33397, 27335, 37915, 33764, 28017, 36655, 39685, 36744, 39791, 39662, 42573, 42613, 46173, 39729, 41515, 53302, 42017, 40776, 40135, 35675, 39100, 42550, 41578, 51263, 38361, 43961, 40436, 45041, 37442, 39773, 42551, 50601, 54698, 44519, 46170, 38545, 37907, 35726, 38536, 39562, 53565, 54475, 40796, 42638, 40787, 42430, 42992, 40218, 53483, 47132, 43131, 38214, 48008, 47097, 54314, 49339]
+          },
+          "writes": {
+            "p50_ms": 15.67,
+            "p99_ms": 36.571,
+            "us": [26985, 15135, 24712, 11984, 29745, 14766, 20205, 14753, 23288, 10707, 23320, 10704, 31260, 10523, 26503, 8662, 15664, 14299, 15876, 21713, 29372, 9463, 16531, 11298, 21314, 11971, 30449, 9354, 27805, 12515, 17923, 11448, 21973, 19586, 21800, 9590, 27496, 13843, 19381, 10052, 16510, 14588, 20506, 17765, 19552, 9569, 20003, 12403, 14229, 11476, 15030, 9604, 26775, 10337, 24992, 13041, 15792, 10628, 18385, 9762, 17979, 13741, 27562, 9082, 14389, 16759, 24609, 17726, 24641, 13298, 24586, 9279, 52799, 12427, 16756, 10372, 11941, 10570, 17281, 9794, 23029, 15738, 28937, 9365, 23504, 15966, 19342, 14138, 14152, 9689, 17133, 13452, 13774, 13363, 13297, 8918, 15497, 8076, 24631, 11758, 30334, 11515, 15710, 10838, 36571, 12494, 14521, 9721, 23037, 12181, 18408, 10863, 20966, 15573, 13491, 9702, 20786, 14433, 17749, 17542, 13794, 9176, 21514, 27986, 23529, 12448, 17501, 9793, 23494, 17931, 22503, 13099, 19526, 16732, 19489, 10817, 17529, 14702, 20294, 13526, 12500, 11208, 23951, 12754, 15905, 12268, 15051, 11156, 33381, 14021, 23499, 14477, 16502, 17730, 20517, 9212, 18494, 20187, 16718, 17711, 21685, 10669, 29761, 13373, 12532, 13895, 22513, 19495, 33826, 30788, 28653, 13902, 20638, 11570, 32619, 12307, 15676, 10452, 15619, 14208, 31288, 10373, 28382, 9622, 14883, 12747, 26353, 8431, 26675, 11873, 26780, 16791, 19733, 12754, 21700, 11503, 24288, 12639, 37589, 9527],
+            "completed": 200,
+            "elapsed_s": 9.959628285840154
+          },
+          "cpu_seconds": 5.17,
+          "rss_start": 97751040,
+          "rss_end": 100151296,
+          "warmup": {"us": 38917, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 17372, "verify": 224}},
+          "completed": 100,
+          "body_bytes_per_query": 17914.0,
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 1737200, "verify": 54200}
+        },
+        "verified_write_points": 25600,
+        "resources": {
+          "min_available_mib": 9039,
+          "min_disk_free_mib": 20652,
+          "start": 1797404328.4233046,
+          "end": 1797404378.1423924,
+          "max_load1": 4.267578125,
+          "cgroup_cpu_delta": {"usage_usec": 34140727, "nr_periods": 494, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "76b746a5e00c56fa20289a3e189f7c27bfe39034b94ab7a22081cc3176f8b601",
+          "stats": "301de5c5fee56055411651641acb5f39f8bfc6754b6a253db5584a4437b7e803"
+        }
+      },
+      "final-1": {
+        "binary_sha256": "653ec7e44b8b7d70042cef0445fe8a53e90780932924f79e04d0fd1525e1ffdc",
+        "series": 8192,
+        "start": 1797402528,
+        "trials": 100,
+        "unique_trials": 100,
+        "tablets": 8,
+        "interval_ms": 100,
+        "instant": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 64,
+          "queries": {
+            "p50_ms": 23.2635,
+            "p99_ms": 37.392,
+            "us": [22783, 19687, 31124, 36964, 25468, 26184, 33929, 28775, 38879, 27216, 29371, 25383, 26638, 20340, 34578, 31793, 28056, 29210, 34161, 25447, 34418, 32891, 26522, 37392, 28912, 34074, 23362, 21459, 34650, 26600, 24368, 32547, 25264, 22262, 24912, 25395, 25596, 18717, 34404, 23489, 19470, 24543, 33531, 25713, 26479, 29124, 19906, 31602, 24427, 20687, 27773, 23165, 26295, 21208, 24612, 20840, 27917, 20606, 19187, 23642, 21171, 21608, 29701, 26050, 28157, 24996, 15249, 15581, 15163, 16992, 16421, 16159, 17768, 15353, 19673, 16008, 19572, 19603, 16057, 18402, 20900, 14692, 17489, 21814, 20052, 16175, 22794, 22860, 22281, 21602, 13252, 15885, 15395, 19626, 15702, 15912, 16852, 15125, 15374, 18674]
+          },
+          "cpu_seconds": 2.75,
+          "rss_start": 106500096,
+          "rss_end": 105205760,
+          "warmup": {
+            "us": 29392,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 7207,
+              "verify": 223
+            }
+          },
+          "completed": 100,
+          "body_bytes_per_query": 7430.0,
+          "changes": {
+            "pushed": 100,
+            "rejected": 0,
+            "plan_storage": 100,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 720700,
+            "verify": 22300
+          }
+        },
+        "range": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 384,
+          "queries": {
+            "p50_ms": 37.409,
+            "p99_ms": 50.57,
+            "us": [34300, 37601, 32061, 32907, 29533, 34097, 29494, 27015, 24611, 25618, 24490, 29337, 33073, 37017, 39583, 35922, 39717, 39397, 44496, 36588, 42996, 33287, 32935, 37871, 37610, 37593, 37807, 40001, 36941, 40228, 39453, 34965, 38232, 47282, 44010, 39350, 39801, 36765, 34783, 37129, 39449, 42965, 39865, 42660, 41769, 50492, 34099, 42224, 44130, 33685, 35317, 45782, 38385, 34255, 42261, 33592, 41566, 44121, 35193, 33326, 40820, 39540, 33514, 35982, 36203, 31264, 36466, 34176, 43418, 36265, 44497, 44106, 34712, 35706, 33060, 36982, 34512, 33156, 32436, 60968, 42677, 41266, 48493, 49530, 35465, 42890, 45881, 46967, 40587, 50570, 44159, 45956, 32930, 34198, 30898, 35625, 37225, 36322, 38317, 44299]
+          },
+          "cpu_seconds": 4.31,
+          "rss_start": 105242624,
+          "rss_end": 105734144,
+          "warmup": {
+            "us": 25223,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 17370,
+              "verify": 223
+            }
+          },
+          "completed": 100,
+          "body_bytes_per_query": 17593.0,
+          "changes": {
+            "pushed": 100,
+            "rejected": 0,
+            "plan_storage": 100,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 1737000,
+            "verify": 22300
+          }
+        },
+        "unique": {
+          "expr": "max by (id) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 6528,
+          "queries": {
+            "p50_ms": 119.484,
+            "p99_ms": 146.59,
+            "us": [112693, 111565, 125744, 115074, 119358, 100670, 102205, 98014, 85193, 77870, 110359, 89849, 85508, 106867, 134227, 132581, 118858, 136092, 134282, 134788, 131607, 126634, 139724, 123069, 126232, 114993, 101116, 92470, 104601, 108823, 122984, 119570, 121809, 137714, 139629, 133022, 148611, 125626, 98770, 117873, 117557, 124072, 114943, 133419, 126402, 118301, 116970, 125233, 119519, 117219, 119016, 138821, 102151, 125765, 128786, 119449, 126556, 118955, 116393, 105619, 92490, 92944, 117129, 87683, 106423, 108569, 75328, 113488, 119659, 119642, 114903, 125184, 126060, 135969, 141248, 125282, 125086, 127714, 130538, 125280, 123865, 124511, 127453, 109647, 127475, 112523, 130483, 119035, 128517, 121838, 146590, 141251, 133178, 120378, 107025, 75134, 79165, 70928, 88470, 80527]
+          },
+          "cpu_seconds": 12.36,
+          "rss_start": 121319424,
+          "rss_end": 122523648,
+          "warmup": {
+            "us": 129204,
+            "changes": {
+              "pushed": 0,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 1,
+              "raw": 406804,
+              "partial": 404,
+              "verify": 158
+            }
+          },
+          "completed": 100,
+          "body_bytes_per_query": 406962.0,
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 100,
+            "declined": 0,
+            "raw": 40680400,
+            "partial": 0,
+            "verify": 15800
+          }
+        },
+        "selective": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{id=\"129\"}[1m] offset -59s999ms))",
+          "points": 1,
+          "queries": {
+            "p50_ms": 1.0445,
+            "p99_ms": 2.844,
+            "us": [1035, 1028, 1018, 980, 975, 992, 1077, 1719, 1034, 1164, 1071, 1879, 1143, 2387, 1263, 1174, 1170, 2282, 1171, 1331, 1165, 1137, 1127, 1127, 1121, 1235, 3845, 1520, 1238, 1421, 1182, 1052, 1022, 1005, 1004, 1046, 1010, 1042, 1323, 2844, 1111, 1120, 1357, 1137, 1074, 1117, 1136, 1053, 1043, 1160, 1084, 1035, 1059, 1015, 1025, 1053, 1034, 1019, 1016, 1115, 1089, 1013, 1051, 1132, 1021, 1042, 1062, 1033, 1043, 1069, 1029, 1106, 1029, 1249, 1029, 1011, 1047, 1002, 1011, 1034, 1042, 1001, 1010, 1001, 1022, 992, 1020, 1026, 1021, 989, 1018, 1018, 995, 1014, 986, 1006, 1021, 1018, 1237, 1036]
+          },
+          "cpu_seconds": 0.11,
+          "rss_start": 121573376,
+          "rss_end": 115073024,
+          "warmup": {
+            "us": 1663,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 708,
+              "verify": 223
+            }
+          },
+          "completed": 100,
+          "body_bytes_per_query": 692.0,
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 1,
+            "plan_raw_bytes": 99,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 53400,
+            "partial": 0,
+            "verify": 15800
+          }
+        },
+        "writes": {
+          "writes": {
+            "p50_ms": 11.2845,
+            "p99_ms": 23.322,
+            "us": [9252, 9208, 14832, 15210, 10471, 14446, 15681, 12281, 12764, 12016, 26844, 12546, 13830, 13829, 12313, 8389, 13084, 15764, 8820, 16163, 8705, 13425, 10379, 10190, 15614, 10034, 13880, 13379, 11284, 17785, 12151, 10263, 12925, 13326, 9188, 14880, 8323, 10709, 9675, 19911, 11305, 10700, 9570, 15820, 11780, 17109, 9054, 14395, 8709, 13867, 12003, 13544, 12607, 11372, 11249, 10155, 12884, 12263, 9262, 9185, 13041, 11820, 14688, 13351, 9574, 10253, 13056, 10168, 15995, 13950, 11297, 11787, 9709, 13188, 9709, 10624, 15459, 8651, 8080, 9826, 18763, 9859, 9369, 11208, 10859, 12901, 14029, 15616, 11846, 11910, 12751, 9391, 22734, 13563, 9901, 8880, 10432, 9156, 9718, 9429, 9166, 10181, 8898, 10730, 7590, 11072, 8747, 10617, 13730, 10139, 10406, 10693, 8282, 19990, 9139, 9764, 12857, 15192, 9530, 11142, 11405, 15547, 13639, 11762, 13291, 10584, 10400, 14307, 11293, 9329, 11995, 10054, 8094, 9259, 13200, 13223, 10908, 10007, 10072, 8662, 9922, 9240, 11285, 9385, 12369, 8774, 11484, 10441, 12071, 11480, 9915, 11108, 12321, 11253, 23322, 12339, 16000, 10736, 10853, 14761, 13200, 11928, 11667, 9617, 12186, 12317, 11990, 13259, 12049, 22036, 10329, 12919, 14287, 13266, 9124, 16537, 14213, 11015, 10354, 10076, 8774, 12064, 25764, 15761, 11294, 8612, 11045, 11091, 9251, 8406, 9928, 10708, 9690, 9256, 8462, 9282, 8615, 11593, 8805, 10227],
+            "completed": 200,
+            "elapsed_s": 9.960318899946287
+          },
+          "cpu_seconds": 0.9,
+          "rss_start": 115073024,
+          "rss_end": 98287616,
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 0,
+            "verify": 31764
+          }
+        },
+        "mixed": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 384,
+          "queries": {
+            "p50_ms": 36.2695,
+            "p99_ms": 54.631,
+            "us": [33295, 48027, 37582, 49749, 49559, 45734, 39894, 59866, 48804, 39285, 43214, 54404, 40346, 40445, 41279, 38486, 45949, 41685, 25800, 34036, 24125, 25912, 29811, 26913, 23811, 25363, 26884, 33377, 29377, 36773, 36020, 46003, 42862, 40740, 44959, 44497, 42926, 47597, 39664, 50862, 34023, 46481, 48579, 52075, 43812, 38481, 54631, 41356, 34318, 37399, 36088, 36052, 31393, 24018, 24159, 32858, 34500, 21805, 25868, 23356, 29758, 37877, 36328, 30181, 35615, 33813, 54038, 46484, 34408, 38437, 36453, 38510, 33560, 34331, 25630, 34670, 34381, 36211, 38367, 39531, 36982, 36808, 27147, 23291, 26583, 25056, 32825, 31279, 28321, 31762, 25085, 35631, 26819, 32178, 34669, 36442, 34751, 41775, 36678, 43053]
+          },
+          "writes": {
+            "p50_ms": 14.042,
+            "p99_ms": 37.5,
+            "us": [10580, 10623, 18195, 12906, 21425, 14484, 14315, 10040, 24908, 14028, 21361, 10057, 18917, 10899, 27776, 15492, 23601, 14325, 17919, 11725, 20218, 11219, 22986, 13472, 16283, 14549, 37500, 17034, 16134, 17529, 21530, 9958, 20474, 12041, 27291, 27620, 14782, 8976, 18182, 9008, 14385, 9722, 24066, 9169, 14374, 8639, 13552, 9625, 15519, 8521, 12730, 12374, 19393, 13629, 13210, 8631, 41938, 11610, 14816, 9061, 18311, 9460, 18954, 11313, 21555, 10478, 13175, 12391, 21114, 14856, 14841, 11249, 23670, 14861, 20173, 9508, 18318, 16516, 29048, 12241, 17945, 13942, 22968, 12579, 14834, 10261, 21501, 22485, 17084, 11370, 19875, 11921, 31524, 11906, 35030, 15826, 19188, 8459, 14688, 9765, 14425, 12580, 25689, 10190, 11829, 7866, 11753, 11376, 12584, 8172, 12654, 10305, 16157, 10682, 11844, 9759, 14077, 14056, 20173, 10826, 12149, 13483, 36436, 10928, 15289, 14420, 13951, 15438, 15283, 13289, 21978, 10888, 38015, 16738, 16502, 9918, 26675, 18205, 27123, 15158, 14515, 13380, 15634, 16676, 21378, 11231, 12940, 8302, 18288, 10317, 14235, 14066, 13457, 11891, 17808, 11849, 11745, 11576, 12949, 24394, 15877, 20439, 15628, 11239, 12024, 10379, 12440, 11002, 14760, 9664, 11736, 14883, 16331, 9309, 12448, 7959, 10463, 8717, 9236, 10412, 9417, 9848, 16792, 12467, 21517, 12440, 16234, 9184, 16523, 8461, 15991, 7917, 18067, 14861, 13259, 11208, 15183, 10428, 25747, 9833],
+            "completed": 200,
+            "elapsed_s": 9.959948039846495
+          },
+          "cpu_seconds": 5.02,
+          "rss_start": 99328000,
+          "rss_end": 100044800,
+          "warmup": {
+            "us": 29674,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 17372,
+              "verify": 224
+            }
+          },
+          "completed": 100,
+          "body_bytes_per_query": 17914.0,
+          "changes": {
+            "pushed": 100,
+            "rejected": 0,
+            "plan_storage": 100,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 1737200,
+            "verify": 54200
+          }
+        },
+        "verified_write_points": 25600,
+        "resources": {
+          "min_available_mib": 9080,
+          "min_disk_free_mib": 20648,
+          "start": 1797404378.2273562,
+          "end": 1797404427.7283702,
+          "max_load1": 4.578125,
+          "cgroup_cpu_delta": {"usage_usec": 33882567, "nr_periods": 494, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "674c12b9548fe57d96bd5d8b081ffcb81d09829f35aac80ecdad8387766e9a2d",
+          "stats": "7e6bff6ece2a393fc098ffc91bff62bc9cf2d661de24870d9c7fef24baa37342"
+        }
+      },
+      "final-2": {
+        "binary_sha256": "653ec7e44b8b7d70042cef0445fe8a53e90780932924f79e04d0fd1525e1ffdc",
+        "series": 8192,
+        "start": 1797402528,
+        "trials": 100,
+        "unique_trials": 100,
+        "tablets": 8,
+        "interval_ms": 100,
+        "instant": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 64,
+          "queries": {
+            "p50_ms": 22.609,
+            "p99_ms": 48.89,
+            "us": [20404, 20912, 22968, 27682, 24570, 21951, 20573, 17847, 24429, 21181, 16088, 21063, 18425, 24777, 20709, 21651, 15605, 20621, 15442, 13152, 13836, 20639, 12799, 12895, 12766, 15177, 12454, 13105, 21747, 17655, 12655, 22668, 20854, 21273, 19811, 18245, 12784, 13635, 13054, 21479, 25061, 20475, 26806, 20633, 30488, 20611, 20867, 22830, 22395, 22625, 24625, 19233, 19565, 22720, 27817, 22989, 26842, 22081, 17141, 25637, 32676, 21514, 25436, 23933, 23708, 31138, 36692, 32693, 22257, 20406, 20462, 22176, 25709, 27039, 48890, 27845, 25392, 50249, 24639, 25807, 27428, 24742, 22593, 29296, 26903, 31433, 27679, 29806, 28165, 28604, 31404, 34744, 26968, 24028, 31893, 36269, 23356, 22924, 26037, 22516]
+          },
+          "cpu_seconds": 2.75,
+          "rss_start": 105279488,
+          "rss_end": 99725312,
+          "warmup": {
+            "us": 21827,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 7207,
+              "verify": 223
+            }
+          },
+          "completed": 100,
+          "body_bytes_per_query": 7430.0,
+          "changes": {
+            "pushed": 100,
+            "rejected": 0,
+            "plan_storage": 100,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 720700,
+            "verify": 22300
+          }
+        },
+        "range": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 384,
+          "queries": {
+            "p50_ms": 33.007,
+            "p99_ms": 48.539,
+            "us": [41567, 52042, 48539, 37135, 39482, 33795, 33001, 46803, 41249, 35259, 34635, 33038, 35013, 29922, 35877, 34852, 43149, 32854, 33013, 34495, 34996, 32548, 41351, 38959, 35334, 25553, 30384, 25596, 33146, 30575, 25720, 24608, 25044, 29778, 25877, 27848, 34515, 34717, 38595, 35090, 35627, 35261, 43732, 34575, 31699, 34971, 33776, 38034, 31724, 31977, 34746, 31621, 36373, 33946, 37008, 36896, 39676, 33510, 40183, 31634, 24190, 24675, 34428, 34975, 32289, 29067, 28281, 27890, 27993, 30539, 34417, 27222, 31433, 32856, 31820, 29409, 23989, 30970, 32648, 28732, 29884, 28698, 30382, 34927, 24306, 24865, 31709, 26429, 32210, 35617, 33152, 32599, 25998, 32619, 28275, 25640, 34829, 35229, 32577, 43454]
+          },
+          "cpu_seconds": 4.09,
+          "rss_start": 99807232,
+          "rss_end": 100528128,
+          "warmup": {
+            "us": 37855,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 17370,
+              "verify": 223
+            }
+          },
+          "completed": 100,
+          "body_bytes_per_query": 17593.0,
+          "changes": {
+            "pushed": 100,
+            "rejected": 0,
+            "plan_storage": 100,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 1737000,
+            "verify": 22300
+          }
+        },
+        "unique": {
+          "expr": "max by (id) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 6528,
+          "queries": {
+            "p50_ms": 117.145,
+            "p99_ms": 148.378,
+            "us": [117683, 123688, 123374, 126532, 118986, 125503, 129485, 117943, 83051, 96163, 115298, 101127, 86769, 105080, 109276, 104354, 119979, 117432, 81777, 97493, 98701, 84182, 124197, 145979, 123943, 121811, 125369, 123612, 134023, 119404, 110481, 79128, 116955, 120341, 127921, 123268, 114184, 120077, 120580, 141464, 119381, 116295, 124241, 110083, 79990, 84593, 106733, 74904, 96412, 79575, 114949, 98263, 113231, 112823, 122209, 130752, 117597, 158796, 127049, 114833, 125846, 121446, 123311, 111830, 84172, 113540, 87958, 79870, 73142, 77055, 73971, 97172, 87646, 78581, 85678, 79580, 98403, 117335, 129573, 131330, 145514, 144648, 141796, 138464, 119854, 120217, 125776, 87950, 112195, 77195, 114062, 108358, 122933, 110558, 81688, 148378, 129342, 147689, 121394, 121400]
+          },
+          "cpu_seconds": 11.99,
+          "rss_start": 116563968,
+          "rss_end": 117489664,
+          "warmup": {
+            "us": 131624,
+            "changes": {
+              "pushed": 0,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 1,
+              "raw": 406804,
+              "partial": 404,
+              "verify": 158
+            }
+          },
+          "completed": 100,
+          "body_bytes_per_query": 406962.0,
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 100,
+            "declined": 0,
+            "raw": 40680400,
+            "partial": 0,
+            "verify": 15800
+          }
+        },
+        "selective": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{id=\"129\"}[1m] offset -59s999ms))",
+          "points": 1,
+          "queries": {
+            "p50_ms": 1.226,
+            "p99_ms": 3.846,
+            "us": [2197, 1474, 1304, 3477, 1305, 2502, 1214, 2012, 1130, 1388, 1539, 2952, 1344, 1692, 1256, 1155, 1261, 1137, 1251, 1096, 1226, 1192, 1095, 1812, 1248, 1167, 1268, 1390, 1143, 1444, 2399, 2129, 1105, 1132, 1680, 1226, 1388, 2080, 1096, 2581, 1317, 1167, 1254, 1241, 1319, 1706, 1163, 1268, 1195, 1310, 3932, 1015, 1135, 1043, 2892, 1335, 1557, 1604, 1203, 1899, 1114, 1303, 1380, 1227, 1355, 2587, 3846, 1857, 1088, 2114, 1137, 1263, 1089, 965, 954, 1094, 1131, 986, 925, 912, 945, 855, 888, 902, 916, 879, 1658, 954, 997, 996, 1014, 990, 1031, 975, 1007, 1010, 1055, 1022, 989, 1009]
+          },
+          "cpu_seconds": 0.1,
+          "rss_start": 116359168,
+          "rss_end": 112246784,
+          "warmup": {
+            "us": 3231,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 708,
+              "verify": 223
+            }
+          },
+          "completed": 100,
+          "body_bytes_per_query": 692.0,
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 1,
+            "plan_raw_bytes": 99,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 53400,
+            "partial": 0,
+            "verify": 15800
+          }
+        },
+        "writes": {
+          "writes": {
+            "p50_ms": 12.1465,
+            "p99_ms": 25.084,
+            "us": [8575, 10675, 10885, 10547, 8874, 11817, 12177, 14472, 10983, 9645, 13514, 10665, 15362, 8318, 12028, 11651, 11866, 8415, 10670, 11415, 9914, 10517, 14583, 11049, 8469, 16642, 12493, 10109, 9367, 9409, 10452, 10020, 9729, 10055, 8320, 23379, 10436, 16805, 13211, 12036, 13431, 11523, 9129, 9735, 12657, 13113, 13645, 12598, 13441, 15337, 17411, 9886, 10272, 11414, 13064, 14766, 11989, 14334, 12266, 13694, 9488, 18241, 10851, 8431, 14189, 11243, 21412, 10344, 12053, 14170, 13376, 19257, 9657, 7618, 15520, 10360, 37878, 10567, 14440, 11344, 21625, 16761, 16799, 11551, 15629, 11592, 17840, 11956, 11343, 13324, 12461, 16280, 14507, 11307, 23274, 10265, 10889, 33177, 9148, 15751, 10174, 10629, 11658, 9132, 13603, 9675, 9992, 8375, 13813, 11691, 9362, 9675, 8462, 10517, 7532, 10635, 10794, 10302, 11019, 12229, 10568, 11486, 14979, 12931, 9993, 12104, 18453, 13166, 13911, 14102, 11457, 10193, 22296, 12471, 17410, 22099, 11161, 10281, 19207, 10152, 16665, 14113, 11538, 15847, 16080, 9916, 13363, 17855, 12555, 15683, 17261, 13017, 11811, 11617, 9839, 12275, 13733, 13503, 10640, 10781, 12676, 21731, 21088, 13126, 13544, 9737, 18095, 12506, 15055, 11281, 16580, 16662, 11998, 17501, 17608, 14367, 25084, 15428, 9338, 21898, 14077, 11204, 13639, 12116, 15678, 13854, 19649, 12083, 12098, 10404, 12981, 10603, 15796, 14600, 11679, 13317, 15332, 23090, 19762, 20523],
+            "completed": 200,
+            "elapsed_s": 9.970644143875688
+          },
+          "cpu_seconds": 0.96,
+          "rss_start": 112246784,
+          "rss_end": 98496512,
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 0,
+            "verify": 31764
+          }
+        },
+        "mixed": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 384,
+          "queries": {
+            "p50_ms": 39.607,
+            "p99_ms": 54.088,
+            "us": [40769, 36353, 38645, 38228, 39813, 32094, 31260, 29257, 34432, 33288, 34444, 28838, 35547, 34436, 29558, 40116, 41881, 40001, 45832, 39256, 43908, 37583, 47184, 45535, 44488, 43675, 45606, 48031, 43875, 43823, 34997, 44522, 38018, 35149, 30263, 28885, 39127, 34250, 36488, 44399, 41940, 36319, 44752, 46835, 44544, 51303, 36957, 42310, 46374, 43371, 40310, 42484, 38042, 40991, 42770, 50788, 41734, 39650, 38085, 41303, 35232, 39139, 31109, 29948, 26193, 27914, 35378, 32243, 36741, 39114, 26845, 37380, 49890, 41780, 41332, 43064, 41020, 43340, 44093, 49163, 38811, 37241, 44094, 39564, 43520, 35307, 38416, 37585, 28827, 28250, 35588, 37918, 44163, 36083, 50779, 45103, 42073, 51626, 54871, 54088]
+          },
+          "writes": {
+            "p50_ms": 16.13,
+            "p99_ms": 36.983,
+            "us": [20187, 10175, 23441, 12200, 25279, 9646, 16075, 10247, 24161, 13339, 20754, 8812, 19590, 9809, 15906, 14979, 19520, 9270, 17211, 12582, 19510, 7655, 18023, 9571, 15168, 9367, 18256, 12169, 21215, 11066, 27748, 17644, 15621, 16822, 24442, 11384, 36983, 12295, 17956, 24986, 20600, 12973, 17983, 15585, 22216, 14757, 16040, 13931, 13984, 9574, 22292, 10430, 19413, 11606, 16772, 13278, 19193, 37936, 17755, 11218, 18664, 24109, 14451, 12744, 22257, 15972, 15157, 11660, 20434, 16230, 20374, 11213, 17578, 15043, 13293, 10290, 19606, 9765, 20762, 15960, 35980, 17457, 17250, 13374, 17277, 10963, 18594, 14604, 22471, 13462, 14868, 18480, 18273, 10527, 16116, 13877, 28533, 11257, 23052, 26497, 29997, 12809, 25744, 10207, 17998, 24232, 27992, 15363, 16504, 20950, 38959, 12544, 18153, 15278, 22278, 9937, 27445, 12070, 28617, 11292, 21045, 9093, 19516, 19794, 16144, 7908, 12900, 8437, 16063, 10156, 9842, 11998, 21246, 11142, 26851, 9981, 13946, 11870, 16441, 13465, 20587, 12580, 13876, 12147, 20457, 11073, 28966, 16211, 15695, 14851, 16911, 8882, 21032, 16318, 29746, 10760, 28370, 13087, 20630, 14220, 18956, 9954, 23824, 16677, 28898, 11799, 23085, 12467, 22008, 14219, 16872, 9406, 24594, 16790, 26312, 13002, 16722, 12758, 16554, 12141, 19521, 16166, 25108, 11615, 23985, 23729, 21473, 9214, 21755, 11517, 27367, 13685, 15756, 14493, 19533, 20970, 20750, 12878, 15280, 13317],
+            "completed": 200,
+            "elapsed_s": 9.963427347829565
+          },
+          "cpu_seconds": 5.19,
+          "rss_start": 99577856,
+          "rss_end": 102203392,
+          "warmup": {
+            "us": 40052,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 17372,
+              "verify": 224
+            }
+          },
+          "completed": 100,
+          "body_bytes_per_query": 17914.0,
+          "changes": {
+            "pushed": 100,
+            "rejected": 0,
+            "plan_storage": 100,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 1737200,
+            "verify": 54200
+          }
+        },
+        "verified_write_points": 25600,
+        "resources": {
+          "min_available_mib": 8886,
+          "min_disk_free_mib": 20652,
+          "start": 1797404427.8056428,
+          "end": 1797404476.2123375,
+          "max_load1": 4.36279296875,
+          "cgroup_cpu_delta": {"usage_usec": 33385871, "nr_periods": 480, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "95c272af99557c553a7c1766fbec9045966ca2c7e010b082b9c75b445259447d",
+          "stats": "63b75267ec81c7384450c42118ef12ed01ce6bb23ad0597390754d3932ee46cf"
+        }
+      },
+      "base-2": {
+        "binary_sha256": "3b3bfd21c84f8be5edb840276664bb8c8baced0081edf182b8f92a1949275dde",
+        "series": 8192,
+        "start": 1797402528,
+        "trials": 100,
+        "unique_trials": 100,
+        "tablets": 8,
+        "interval_ms": 100,
+        "instant": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 64,
+          "queries": {
+            "p50_ms": 24.8115,
+            "p99_ms": 43.704,
+            "us": [23386, 22197, 29427, 21273, 25544, 20092, 20938, 22362, 23594, 21428, 24926, 22542, 22031, 19768, 19896, 22293, 16072, 14105, 16802, 22854, 15620, 20840, 14977, 15205, 18492, 21214, 23096, 21560, 22742, 20259, 26261, 23230, 19101, 20993, 16952, 20961, 23006, 18422, 21418, 43704, 35274, 40150, 41993, 40104, 34204, 28867, 33470, 23676, 24372, 27566, 30106, 22306, 22565, 24697, 30563, 26407, 35993, 34588, 29815, 37322, 27724, 33059, 29784, 25347, 34537, 30068, 29470, 43094, 33823, 28398, 35249, 33454, 23788, 24643, 40133, 28042, 23760, 17154, 24429, 20533, 23699, 31908, 29739, 23626, 22731, 29163, 22224, 27359, 34933, 28351, 30959, 30128, 28469, 34190, 42313, 32922, 50901, 28557, 40378, 39379]
+          },
+          "cpu_seconds": 2.89,
+          "rss_start": 105472000,
+          "rss_end": 105979904,
+          "warmup": {"us": 29911, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 7207, "verify": 223}},
+          "completed": 100,
+          "body_bytes_per_query": 7430.0,
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 720700, "verify": 22300}
+        },
+        "range": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 384,
+          "queries": {
+            "p50_ms": 31.4315,
+            "p99_ms": 46.796,
+            "us": [46796, 31503, 43886, 33399, 38074, 36961, 31805, 41363, 39269, 44273, 40917, 45365, 39623, 31680, 37904, 36213, 39281, 42292, 41624, 41655, 27137, 43095, 32436, 23578, 23788, 25276, 25131, 29314, 25364, 27986, 24004, 34183, 23411, 33678, 31127, 29894, 30268, 27149, 24466, 23895, 23514, 24078, 23695, 34011, 34973, 37390, 28695, 30646, 34366, 29486, 22890, 24125, 32463, 31254, 24291, 23642, 29597, 31678, 35331, 23739, 33871, 31360, 26426, 23745, 28014, 24452, 25645, 23829, 23788, 32630, 28642, 31707, 24740, 30067, 34171, 26757, 25490, 33143, 32053, 29901, 24201, 29314, 29339, 31346, 34505, 29170, 32574, 32892, 35517, 37481, 41748, 33860, 45877, 33732, 39684, 49355, 39862, 27652, 32117, 28880]
+          },
+          "cpu_seconds": 3.94,
+          "rss_start": 104763392,
+          "rss_end": 104919040,
+          "warmup": {"us": 54318, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 17370, "verify": 223}},
+          "completed": 100,
+          "body_bytes_per_query": 17593.0,
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 1737000, "verify": 22300}
+        },
+        "unique": {
+          "expr": "max by (id) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 6528,
+          "queries": {
+            "p50_ms": 123.82,
+            "p99_ms": 161.776,
+            "us": [121678, 123058, 99172, 87253, 116600, 129568, 136601, 159740, 130266, 169670, 120057, 122801, 119131, 123797, 123242, 124135, 126421, 127749, 133353, 121804, 127221, 130635, 124996, 123843, 127856, 128119, 116992, 122541, 118910, 121335, 134558, 124252, 129104, 116330, 117284, 102069, 101887, 95626, 96309, 108780, 109576, 111093, 102099, 89736, 100076, 107162, 125461, 140554, 161776, 135797, 148457, 148326, 133669, 137292, 134312, 127699, 157100, 121808, 124329, 122042, 121838, 122506, 122897, 120832, 121693, 104964, 112115, 121037, 86530, 87611, 106618, 95259, 105353, 111499, 108393, 122986, 124540, 128695, 150907, 135337, 129794, 122851, 147159, 150259, 126013, 131023, 138047, 122789, 120872, 128431, 135122, 120616, 135553, 131220, 140658, 147348, 131278, 137806, 142280, 149019]
+          },
+          "cpu_seconds": 12.87,
+          "rss_start": 121065472,
+          "rss_end": 119287808,
+          "warmup": {"us": 123153, "changes": {"pushed": 0, "rejected": 0, "raw": 406804, "partial": 404, "verify": 158}},
+          "completed": 100,
+          "body_bytes_per_query": 407366.0,
+          "changes": {"pushed": 0, "rejected": 0, "raw": 40680400, "partial": 40400, "verify": 15800}
+        },
+        "selective": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{id=\"129\"}[1m] offset -59s999ms))",
+          "points": 1,
+          "queries": {
+            "p50_ms": 1.9,
+            "p99_ms": 6.806,
+            "us": [3673, 7767, 1498, 4667, 1392, 5340, 5280, 4535, 1824, 4128, 3780, 1538, 4363, 4326, 2534, 4446, 5368, 1384, 1629, 1797, 2969, 3948, 2750, 3637, 1201, 1198, 1255, 1225, 1194, 1175, 1453, 1822, 1919, 4200, 1765, 1952, 2679, 3613, 2522, 1907, 1436, 1746, 1514, 3481, 1879, 5091, 3423, 1425, 6806, 2348, 3495, 1485, 5632, 1893, 2474, 2916, 1677, 3474, 1452, 2128, 1817, 1385, 1691, 2461, 2236, 2089, 2270, 2029, 2151, 1615, 2919, 2878, 2103, 1297, 1817, 1569, 2564, 3751, 1668, 1742, 1555, 3633, 1690, 2225, 1769, 1791, 1539, 4658, 1706, 1603, 3518, 1359, 1196, 1086, 1539, 1272, 1341, 1157, 1467, 1456]
+          },
+          "cpu_seconds": 0.16,
+          "rss_start": 117760000,
+          "rss_end": 109109248,
+          "warmup": {"us": 6083, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 708, "verify": 223}},
+          "completed": 100,
+          "body_bytes_per_query": 931.0,
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 70800, "verify": 22300}
+        },
+        "writes": {
+          "writes": {
+            "p50_ms": 10.8325,
+            "p99_ms": 20.88,
+            "us": [14598, 9599, 10216, 10780, 9498, 10284, 9286, 8738, 13455, 12111, 9735, 8784, 9192, 9307, 9944, 10458, 9268, 10860, 9607, 9756, 9161, 10631, 9031, 8719, 12118, 7507, 10200, 11493, 11693, 12016, 8953, 11667, 10056, 9274, 10882, 9833, 11261, 8829, 11366, 12422, 11665, 12162, 10814, 13129, 13232, 11577, 12447, 11897, 10851, 14429, 8559, 9294, 9805, 9008, 13116, 9104, 11818, 11899, 9947, 13528, 15499, 11596, 14978, 12549, 10211, 16193, 13170, 9899, 9992, 14075, 11966, 11876, 13700, 11540, 27372, 11515, 14918, 12185, 9837, 10456, 12426, 10885, 11505, 8705, 9435, 11269, 9702, 12334, 12618, 9952, 17945, 11155, 14716, 10643, 9435, 9939, 12962, 10736, 11534, 9338, 8871, 14105, 11471, 10200, 21048, 14806, 11647, 11110, 9026, 20880, 8560, 9914, 11186, 10493, 10407, 10781, 11579, 11100, 12530, 9522, 9701, 10243, 8932, 11867, 10107, 10698, 10544, 10270, 9387, 7784, 8318, 9697, 11150, 11323, 9162, 7712, 8402, 7515, 9027, 15283, 12090, 8782, 13513, 11153, 9561, 12009, 8854, 15292, 11545, 10606, 12143, 10160, 14322, 10493, 10262, 10482, 10557, 8430, 10707, 11107, 15198, 11875, 10355, 18153, 11964, 19968, 19590, 15913, 10513, 10919, 10102, 10180, 16508, 7885, 9992, 12486, 11403, 8200, 8128, 8550, 9700, 13829, 9492, 10256, 13064, 12587, 10913, 9095, 8699, 11492, 13276, 13178, 10136, 11543, 13183, 13934, 10562, 11450, 11621, 13047],
+            "completed": 200,
+            "elapsed_s": 9.963165013119578
+          },
+          "cpu_seconds": 0.94,
+          "rss_start": 107831296,
+          "rss_end": 98254848,
+          "changes": {"pushed": 0, "rejected": 0, "raw": 0, "partial": 0, "verify": 31764}
+        },
+        "mixed": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 384,
+          "queries": {
+            "p50_ms": 36.796,
+            "p99_ms": 53.816,
+            "us": [34546, 33883, 25563, 31451, 37464, 37419, 37368, 32849, 37324, 35627, 27680, 43871, 40474, 42001, 50183, 43672, 44769, 32460, 34415, 34407, 34520, 28948, 24926, 33067, 30430, 28936, 26287, 36373, 33604, 36968, 37631, 33233, 51969, 41836, 50714, 40681, 42394, 36790, 38676, 54356, 37973, 45551, 43424, 30168, 31869, 25497, 26284, 33320, 20913, 26908, 22693, 29251, 33231, 27151, 21904, 26110, 22872, 28734, 37302, 24579, 44242, 31633, 36904, 40147, 33613, 36927, 48399, 33724, 41163, 26240, 35342, 29450, 26731, 33368, 34467, 38280, 28076, 37813, 36957, 34852, 35977, 45235, 37352, 36802, 43411, 53036, 35006, 39182, 50977, 40675, 49740, 51471, 39754, 53816, 49526, 46163, 48545, 42514, 39315, 47307]
+          },
+          "writes": {
+            "p50_ms": 13.5015,
+            "p99_ms": 34.334,
+            "us": [13474, 9835, 15514, 10778, 11840, 11275, 25511, 14829, 13306, 9515, 15513, 8276, 14715, 9609, 12069, 8864, 17428, 8502, 14896, 7562, 18927, 10268, 15634, 13944, 14141, 10981, 23899, 10754, 24250, 12684, 11553, 10293, 38529, 13801, 15435, 9657, 14473, 8438, 12140, 11550, 20347, 10367, 22511, 13529, 11806, 11738, 10360, 8084, 10595, 8349, 13631, 11278, 8685, 13341, 29737, 11026, 16295, 10155, 18435, 14941, 32362, 12345, 14375, 13860, 27134, 17131, 15769, 13325, 23854, 12525, 15043, 23805, 22969, 8893, 22350, 9558, 17076, 11408, 26024, 10469, 16359, 13457, 22364, 11940, 25347, 9083, 16577, 7777, 12340, 8132, 10177, 8679, 19598, 8167, 13029, 8035, 12085, 8115, 11886, 7905, 11978, 9238, 15608, 9874, 11072, 11723, 24716, 10013, 13777, 10860, 17433, 11838, 13712, 9735, 12161, 10165, 14713, 7946, 10557, 9499, 24004, 12409, 13927, 9548, 16525, 12520, 20349, 9255, 14551, 12421, 19190, 13278, 18459, 12636, 13780, 11705, 21137, 10698, 15998, 8776, 15586, 15992, 14647, 12036, 13742, 10412, 15024, 13233, 16188, 8815, 16722, 12444, 21864, 16381, 15115, 9785, 16045, 12950, 15070, 11911, 16986, 9507, 21655, 12393, 17322, 17999, 18561, 15260, 26757, 14744, 31368, 18017, 17294, 11982, 15842, 14164, 27376, 15687, 24223, 20243, 34334, 14612, 30736, 8922, 24322, 10688, 35355, 15675, 19928, 10417, 10566, 9412, 24498, 12458, 14138, 16634, 15135, 8933, 22136, 10026],
+            "completed": 200,
+            "elapsed_s": 9.960171641781926
+          },
+          "cpu_seconds": 4.98,
+          "rss_start": 99282944,
+          "rss_end": 101126144,
+          "warmup": {"us": 35480, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 17372, "verify": 224}},
+          "completed": 100,
+          "body_bytes_per_query": 17914.0,
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 1737200, "verify": 54200}
+        },
+        "verified_write_points": 25600,
+        "resources": {
+          "min_available_mib": 9189,
+          "min_disk_free_mib": 20657,
+          "start": 1797404476.2952888,
+          "end": 1797404527.0983353,
+          "max_load1": 4.8291015625,
+          "cgroup_cpu_delta": {"usage_usec": 34518267, "nr_periods": 509, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "aa359ed007cf68c08e81d2f3afabf1a5c3c3d246521e5aee09802c27767d190b",
+          "stats": "c5ef2801ff5d2399ae1e0c1d32d3189f58d97b31548bbf7e1642bd4642fa5fa5"
+        }
+      },
+      "base-3": {
+        "binary_sha256": "3b3bfd21c84f8be5edb840276664bb8c8baced0081edf182b8f92a1949275dde",
+        "series": 8192,
+        "start": 1797402528,
+        "trials": 100,
+        "unique_trials": 100,
+        "tablets": 8,
+        "interval_ms": 100,
+        "instant": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 64,
+          "queries": {
+            "p50_ms": 22.442,
+            "p99_ms": 34.247,
+            "us": [21217, 18892, 18840, 22711, 20324, 23241, 23955, 21803, 25959, 25616, 24509, 27774, 23617, 29524, 36716, 22645, 25802, 22212, 21558, 20341, 23021, 26392, 23589, 26690, 21904, 19966, 21513, 22396, 21755, 22496, 22249, 18395, 19727, 15382, 25628, 19614, 20087, 22347, 22488, 18809, 17860, 15635, 15707, 20857, 22134, 16989, 20504, 22013, 23219, 26305, 23397, 22909, 30080, 22222, 29319, 19557, 21250, 27920, 23371, 19637, 16379, 28976, 22150, 23431, 20814, 29606, 21653, 23282, 21781, 28190, 16003, 15902, 24016, 25528, 23737, 22807, 18590, 24737, 28198, 30181, 21670, 22020, 20538, 20791, 21657, 24098, 34247, 25594, 24441, 18485, 23814, 24600, 24473, 22581, 21422, 14776, 18435, 22703, 25033, 23688]
+          },
+          "cpu_seconds": 2.8,
+          "rss_start": 105070592,
+          "rss_end": 102526976,
+          "warmup": {"us": 22837, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 7207, "verify": 223}},
+          "completed": 100,
+          "body_bytes_per_query": 7430.0,
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 720700, "verify": 22300}
+        },
+        "range": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 384,
+          "queries": {
+            "p50_ms": 33.7425,
+            "p99_ms": 51.545,
+            "us": [48903, 50748, 36054, 32926, 24758, 24622, 24521, 26960, 32280, 33087, 43057, 33878, 30251, 33789, 34980, 34854, 37839, 42020, 34753, 37573, 33985, 43387, 35315, 37389, 51545, 45631, 38367, 31545, 30850, 31132, 24213, 24235, 24908, 35459, 33048, 35366, 43358, 31321, 34608, 33986, 32999, 32067, 33683, 31230, 41104, 24193, 36078, 34061, 34331, 29450, 32073, 34982, 24194, 31322, 31538, 32966, 35105, 33644, 38845, 30089, 35644, 39850, 36748, 26204, 31996, 30136, 33696, 34107, 34763, 29530, 30823, 36047, 29241, 24143, 23561, 22615, 24748, 25708, 24517, 23934, 35511, 36098, 38010, 28785, 38187, 32456, 35444, 37202, 34994, 52503, 48249, 35345, 41434, 32909, 27336, 24321, 29885, 30934, 39270, 36062]
+          },
+          "cpu_seconds": 4.09,
+          "rss_start": 104472576,
+          "rss_end": 102916096,
+          "warmup": {"us": 55129, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 17370, "verify": 223}},
+          "completed": 100,
+          "body_bytes_per_query": 17593.0,
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 1737000, "verify": 22300}
+        },
+        "unique": {
+          "expr": "max by (id) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 6528,
+          "queries": {
+            "p50_ms": 121.013,
+            "p99_ms": 170.282,
+            "us": [95390, 92179, 78319, 125607, 130267, 136045, 87565, 90549, 110096, 125357, 79456, 115143, 120510, 103700, 142450, 159050, 140998, 131124, 157592, 133882, 94490, 127602, 118798, 86901, 105082, 122919, 132987, 120325, 128455, 89788, 110512, 121006, 103209, 87257, 87718, 95447, 170282, 133551, 120760, 111974, 122466, 129550, 116049, 104366, 89836, 77506, 75115, 74813, 78466, 104206, 128351, 141591, 138190, 126010, 129092, 123010, 126195, 126808, 128363, 127559, 108989, 126600, 126520, 116670, 112047, 111488, 107916, 149795, 123261, 130170, 136961, 121020, 124349, 128786, 114229, 82681, 104301, 97244, 79557, 80055, 92355, 81125, 97995, 110291, 93155, 111380, 128343, 172585, 128819, 123548, 131219, 128317, 132403, 128954, 132174, 116210, 124911, 128826, 122596, 124923]
+          },
+          "cpu_seconds": 12.26,
+          "rss_start": 118915072,
+          "rss_end": 120135680,
+          "warmup": {"us": 103764, "changes": {"pushed": 0, "rejected": 0, "raw": 406804, "partial": 404, "verify": 158}},
+          "completed": 100,
+          "body_bytes_per_query": 407366.0,
+          "changes": {"pushed": 0, "rejected": 0, "raw": 40680400, "partial": 40400, "verify": 15800}
+        },
+        "selective": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{id=\"129\"}[1m] offset -59s999ms))",
+          "points": 1,
+          "queries": {
+            "p50_ms": 2.121,
+            "p99_ms": 6.704,
+            "us": [3547, 6344, 6179, 7550, 2022, 3031, 1839, 4511, 4573, 4015, 2777, 4944, 1410, 3954, 1599, 5698, 4113, 1323, 6195, 3663, 1556, 3790, 3627, 2863, 1611, 2400, 1743, 3216, 1972, 3300, 1826, 2191, 1348, 1287, 1645, 1329, 1883, 1352, 1598, 2298, 1846, 1773, 1373, 2481, 3065, 1468, 2387, 2098, 1858, 1566, 2446, 1824, 1466, 1685, 1740, 1918, 1404, 1551, 1721, 1919, 1475, 3254, 3391, 1847, 3235, 1573, 1428, 3600, 1824, 1762, 2741, 3685, 1997, 1351, 3498, 3468, 2659, 2862, 1761, 1543, 1846, 2609, 2249, 3358, 5241, 1903, 1443, 3103, 2977, 1581, 1634, 6704, 4574, 2727, 1424, 1349, 5329, 5031, 2639, 2144]
+          },
+          "cpu_seconds": 0.17,
+          "rss_start": 118525952,
+          "rss_end": 108826624,
+          "warmup": {"us": 3348, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 708, "verify": 223}},
+          "completed": 100,
+          "body_bytes_per_query": 931.0,
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 70800, "verify": 22300}
+        },
+        "writes": {
+          "writes": {
+            "p50_ms": 10.801,
+            "p99_ms": 29.074,
+            "us": [11389, 12860, 14106, 23506, 12351, 25021, 10729, 12373, 8371, 13495, 10981, 9479, 10207, 12037, 12302, 8887, 10034, 12120, 12039, 9323, 9908, 8980, 15016, 18818, 9776, 13812, 29074, 11637, 18332, 9536, 8972, 10600, 14382, 11364, 9011, 27310, 15692, 9992, 12478, 11328, 7983, 12710, 8294, 9250, 19825, 8743, 10293, 8317, 10824, 9235, 9570, 9477, 10692, 8798, 7856, 10050, 7656, 9532, 11691, 13600, 10796, 10327, 12078, 16321, 8512, 10064, 10837, 25297, 11786, 10087, 12384, 12509, 10603, 13093, 9450, 15553, 8881, 8598, 9700, 10768, 11244, 27429, 16309, 9128, 12711, 16688, 13832, 10358, 52105, 12851, 12066, 8154, 11879, 8437, 14392, 9915, 8230, 10447, 8492, 15664, 10159, 11890, 10401, 9987, 11135, 8697, 13143, 10426, 13701, 14974, 14338, 10445, 11647, 9795, 12359, 9136, 10714, 10401, 13621, 10932, 10477, 15541, 10125, 11302, 10406, 11630, 12783, 8450, 10806, 11039, 12957, 9321, 21785, 11859, 9604, 12169, 9875, 9261, 17531, 11880, 8687, 9869, 10053, 11102, 12080, 23944, 8769, 8797, 7876, 9731, 7807, 10043, 8247, 13397, 9358, 10081, 9607, 10747, 10903, 9692, 13304, 9725, 10555, 17701, 13840, 10815, 11740, 12995, 12692, 12612, 58458, 27995, 16822, 9211, 10062, 10145, 11217, 10539, 21201, 11464, 11203, 14221, 8881, 9752, 8333, 9822, 8495, 10588, 11726, 9453, 9540, 8948, 10961, 11934, 11039, 8060, 13461, 11248, 9219, 8776],
+            "completed": 200,
+            "elapsed_s": 9.958860425977036
+          },
+          "cpu_seconds": 0.91,
+          "rss_start": 108826624,
+          "rss_end": 97136640,
+          "changes": {"pushed": 0, "rejected": 0, "raw": 0, "partial": 0, "verify": 31764}
+        },
+        "mixed": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 384,
+          "queries": {
+            "p50_ms": 39.607,
+            "p99_ms": 53.713,
+            "us": [36052, 40095, 38811, 40516, 39322, 57830, 49806, 50359, 39809, 44271, 45996, 51309, 48023, 45116, 51187, 44729, 35373, 46665, 40772, 48584, 49780, 48393, 34940, 35897, 39123, 27958, 35214, 34041, 46669, 44325, 37775, 44869, 39812, 50734, 45875, 45554, 41938, 40854, 43300, 49074, 52804, 53713, 47864, 37806, 49121, 40570, 46757, 47896, 42323, 50919, 39640, 36590, 31765, 36557, 43169, 34637, 37778, 38047, 36617, 38574, 37359, 33354, 32234, 31361, 25360, 30094, 25640, 31876, 27165, 38710, 34550, 32578, 42228, 41642, 36613, 43387, 39655, 39574, 37684, 34739, 40894, 34962, 37183, 37677, 29904, 29854, 32807, 34421, 38405, 36673, 36725, 40713, 40545, 39777, 35747, 38797, 45583, 36309, 37040, 41394]
+          },
+          "writes": {
+            "p50_ms": 15.871,
+            "p99_ms": 34.787,
+            "us": [26606, 10042, 20971, 10508, 20346, 11318, 13197, 14169, 24521, 17531, 15827, 17507, 22417, 12153, 26749, 18972, 15884, 9841, 17835, 11716, 19393, 7507, 24516, 14332, 25204, 8781, 23030, 8936, 26934, 12941, 19524, 12590, 22361, 9318, 28287, 10141, 18729, 9634, 19008, 16378, 28095, 11877, 30105, 12811, 18485, 16520, 34787, 15540, 17830, 10198, 15988, 19544, 38410, 19016, 14590, 12491, 22287, 9872, 16125, 14947, 19558, 10923, 23520, 14758, 21296, 11315, 17067, 15321, 19032, 11712, 23477, 15858, 29651, 10418, 27120, 13081, 18736, 11610, 21813, 11656, 21833, 12981, 18741, 13887, 21625, 9986, 22958, 12429, 23924, 8435, 26057, 30762, 14016, 10320, 25933, 10872, 18651, 13354, 27597, 17757, 20485, 9273, 19444, 12878, 22494, 16203, 20510, 13920, 17501, 11563, 25727, 8106, 18281, 13790, 16998, 9133, 19550, 10728, 11457, 27630, 19760, 11085, 16719, 9625, 17280, 15482, 17491, 12537, 34994, 10917, 12483, 12829, 17557, 12354, 12602, 13281, 17792, 11447, 14261, 10094, 15641, 11027, 20724, 12518, 22697, 11843, 17527, 9691, 26596, 8676, 15084, 24576, 16508, 9760, 18169, 11855, 26027, 12045, 26951, 10839, 18575, 12826, 14494, 14136, 21192, 10452, 26173, 12319, 17631, 13467, 18451, 8807, 17203, 9789, 21189, 12018, 18290, 10791, 15481, 8397, 23468, 10272, 29636, 9100, 21035, 11014, 12389, 12518, 17905, 11624, 16902, 13731, 22134, 15136, 16016, 14228, 21029, 16490, 22619, 13526],
+            "completed": 200,
+            "elapsed_s": 9.963640700094402
+          },
+          "cpu_seconds": 5.2,
+          "rss_start": 98058240,
+          "rss_end": 102518784,
+          "warmup": {"us": 30934, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 17372, "verify": 224}},
+          "completed": 100,
+          "body_bytes_per_query": 17914.0,
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 1737200, "verify": 54200}
+        },
+        "verified_write_points": 25600,
+        "resources": {
+          "min_available_mib": 8721,
+          "min_disk_free_mib": 20679,
+          "start": 1797404527.178577,
+          "end": 1797404576.0159454,
+          "max_load1": 4.81982421875,
+          "cgroup_cpu_delta": {"usage_usec": 33604658, "nr_periods": 486, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "61a32a29a035b987009ea15314abd42abf5fa0f8f988ccf25e1e8e4be4466172",
+          "stats": "00dbc68da806d44eb169cacb74ea4ab6f2b95ee81d6ad19be2cc5951d15c7b42"
+        }
+      },
+      "final-3": {
+        "binary_sha256": "653ec7e44b8b7d70042cef0445fe8a53e90780932924f79e04d0fd1525e1ffdc",
+        "series": 8192,
+        "start": 1797402528,
+        "trials": 100,
+        "unique_trials": 100,
+        "tablets": 8,
+        "interval_ms": 100,
+        "instant": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 64,
+          "queries": {
+            "p50_ms": 26.4825,
+            "p99_ms": 43.207,
+            "us": [22521, 31434, 24006, 21897, 24447, 20337, 30284, 25860, 27258, 27346, 26143, 25561, 22049, 15244, 18992, 21580, 21905, 21779, 19071, 19274, 19469, 24126, 37789, 34247, 27730, 22322, 28849, 36031, 43518, 40281, 31513, 34283, 34877, 33615, 33932, 33744, 30444, 29194, 27300, 32878, 31013, 30454, 27992, 43207, 35993, 38052, 27053, 28812, 31206, 28014, 31477, 29917, 27280, 27185, 29864, 37977, 32687, 28202, 36267, 26563, 26377, 21025, 24417, 35264, 31983, 34196, 33728, 26402, 24205, 27337, 22603, 20850, 23553, 27299, 23478, 24908, 19914, 18415, 29580, 22545, 24535, 28188, 20196, 25507, 24501, 29085, 24272, 20442, 25391, 20123, 22355, 21518, 19516, 18996, 18603, 20443, 23107, 23494, 22262, 21244]
+          },
+          "cpu_seconds": 2.92,
+          "rss_start": 106577920,
+          "rss_end": 99983360,
+          "warmup": {
+            "us": 29492,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 7207,
+              "verify": 223
+            }
+          },
+          "completed": 100,
+          "body_bytes_per_query": 7430.0,
+          "changes": {
+            "pushed": 100,
+            "rejected": 0,
+            "plan_storage": 100,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 720700,
+            "verify": 22300
+          }
+        },
+        "range": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 384,
+          "queries": {
+            "p50_ms": 34.9645,
+            "p99_ms": 47.636,
+            "us": [38338, 36309, 35196, 34563, 29503, 30174, 33798, 30626, 34664, 33642, 31307, 34236, 33218, 35217, 34545, 24895, 28575, 30588, 33332, 23859, 23876, 27613, 34926, 23514, 23934, 31311, 34752, 28983, 26537, 33613, 33594, 24955, 25887, 32602, 28877, 31331, 37288, 41228, 35933, 41349, 39170, 34639, 33510, 41369, 43325, 36766, 35545, 37946, 38820, 36324, 40435, 46034, 34472, 33696, 33720, 37029, 40251, 34895, 33912, 34531, 35356, 41718, 38599, 31912, 40577, 33306, 34612, 35180, 41457, 41826, 44219, 35342, 39552, 40481, 47636, 47710, 35149, 33775, 34924, 35025, 39273, 36887, 36047, 35525, 32961, 37014, 34229, 35003, 33100, 34547, 38337, 37239, 39968, 37818, 38885, 34763, 35439, 39751, 35479, 36614]
+          },
+          "cpu_seconds": 4.26,
+          "rss_start": 100052992,
+          "rss_end": 100253696,
+          "warmup": {
+            "us": 27509,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 17370,
+              "verify": 223
+            }
+          },
+          "completed": 100,
+          "body_bytes_per_query": 17593.0,
+          "changes": {
+            "pushed": 100,
+            "rejected": 0,
+            "plan_storage": 100,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 1737000,
+            "verify": 22300
+          }
+        },
+        "unique": {
+          "expr": "max by (id) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 6528,
+          "queries": {
+            "p50_ms": 117.034,
+            "p99_ms": 147.062,
+            "us": [108797, 121659, 122654, 123656, 122655, 117790, 148811, 122838, 131339, 128309, 120292, 137704, 116508, 108066, 108000, 115064, 114121, 100324, 111881, 117678, 116846, 123855, 120814, 132167, 120004, 129954, 129682, 117242, 106714, 101489, 118452, 103391, 107674, 102587, 96332, 100747, 82512, 76697, 104615, 78996, 78850, 108376, 117130, 132881, 101209, 113171, 115971, 128711, 118470, 133720, 120902, 125019, 120764, 123187, 117903, 107640, 91409, 90037, 116108, 84719, 80716, 80264, 96189, 92332, 110129, 103819, 126649, 113653, 122437, 119093, 123242, 124107, 113357, 129343, 135543, 105389, 111327, 106503, 82669, 96840, 112355, 106049, 119492, 90017, 118352, 100424, 129414, 131977, 145787, 147062, 145764, 137595, 120595, 138354, 116938, 117516, 116700, 116685, 128477, 118504]
+          },
+          "cpu_seconds": 12.3,
+          "rss_start": 116490240,
+          "rss_end": 117465088,
+          "warmup": {
+            "us": 121985,
+            "changes": {
+              "pushed": 0,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 1,
+              "raw": 406804,
+              "partial": 404,
+              "verify": 158
+            }
+          },
+          "completed": 100,
+          "body_bytes_per_query": 406962.0,
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 100,
+            "declined": 0,
+            "raw": 40680400,
+            "partial": 0,
+            "verify": 15800
+          }
+        },
+        "selective": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{id=\"129\"}[1m] offset -59s999ms))",
+          "points": 1,
+          "queries": {
+            "p50_ms": 1.2865,
+            "p99_ms": 3.623,
+            "us": [1696, 1104, 1685, 1318, 3814, 1419, 1219, 2128, 1254, 1484, 1222, 1270, 1161, 2064, 1224, 2297, 2293, 1556, 2027, 3623, 1298, 1576, 1278, 2029, 2143, 1176, 1273, 1189, 1326, 1436, 1369, 1333, 1190, 1340, 1291, 1165, 1348, 1200, 1263, 1226, 1524, 1392, 1343, 1290, 1356, 1306, 1149, 1227, 1180, 1326, 1160, 1288, 1178, 1250, 1146, 1240, 1186, 1197, 1345, 1240, 1209, 1130, 1259, 1162, 1219, 1221, 1212, 1324, 1236, 1135, 1793, 1171, 1698, 1107, 1175, 1204, 1118, 3506, 2324, 1765, 1106, 1554, 1285, 1228, 2080, 2461, 1193, 3176, 1373, 1656, 1349, 2327, 1063, 3331, 1162, 1222, 1359, 2756, 1228, 1070]
+          },
+          "cpu_seconds": 0.1,
+          "rss_start": 116142080,
+          "rss_end": 106356736,
+          "warmup": {
+            "us": 4424,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 708,
+              "verify": 223
+            }
+          },
+          "completed": 100,
+          "body_bytes_per_query": 692.0,
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 1,
+            "plan_raw_bytes": 99,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 53400,
+            "partial": 0,
+            "verify": 15800
+          }
+        },
+        "writes": {
+          "writes": {
+            "p50_ms": 11.709,
+            "p99_ms": 30.378,
+            "us": [15110, 13817, 9847, 10233, 12233, 12584, 12391, 15059, 11861, 9632, 8191, 9581, 11367, 11883, 11985, 9758, 18253, 11814, 13055, 16426, 17947, 12217, 11170, 14679, 12520, 18093, 10640, 10792, 14086, 15634, 15094, 13520, 9144, 10484, 10573, 13167, 9947, 16641, 14610, 11137, 8375, 11865, 13449, 13313, 9213, 25840, 12959, 10857, 10344, 11289, 11075, 15489, 10327, 13548, 10635, 10370, 12901, 12891, 10692, 14037, 12497, 9233, 10660, 8022, 9496, 8765, 9601, 8565, 14483, 11731, 10841, 13192, 10909, 14306, 11252, 14490, 11844, 12562, 11392, 31163, 11096, 30378, 11954, 10799, 11179, 11826, 12543, 10950, 8715, 11834, 8821, 9101, 14804, 9507, 24776, 11670, 10377, 8592, 9565, 10056, 11075, 8726, 9175, 10308, 9052, 11032, 9807, 10441, 11142, 12801, 14360, 11703, 17230, 12197, 12125, 17442, 11715, 14133, 10906, 12842, 16787, 9161, 15199, 9673, 8954, 11066, 12386, 10237, 9174, 12100, 10685, 9602, 11790, 12828, 12323, 14532, 11933, 10121, 14292, 17626, 12253, 14831, 19073, 22614, 17180, 13779, 14698, 12987, 13969, 15537, 23372, 12995, 17291, 9553, 12746, 9624, 12891, 11689, 11952, 11546, 9182, 15101, 14077, 31493, 14969, 11622, 11041, 11295, 13490, 12822, 13897, 10484, 8693, 10772, 8708, 9524, 8932, 9250, 9000, 7920, 12051, 10160, 10086, 9556, 12217, 9197, 9767, 8916, 11815, 10058, 11248, 8254, 8840, 11422, 11310, 10247, 11504, 18199, 13604, 16249],
+            "completed": 200,
+            "elapsed_s": 9.966366236796603
+          },
+          "cpu_seconds": 0.94,
+          "rss_start": 106356736,
+          "rss_end": 97951744,
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 0,
+            "verify": 31764
+          }
+        },
+        "mixed": {
+          "expr": "max by (cloud,host,device) (max_over_time(probe_gauge{env=\"prod\",host=~\"h[0-7]\",missing!=\"skip\"}[1m] offset -59s999ms))",
+          "points": 384,
+          "queries": {
+            "p50_ms": 39.539,
+            "p99_ms": 65.038,
+            "us": [39489, 32385, 37512, 52783, 41624, 55976, 52605, 40406, 38592, 39053, 48649, 49815, 46637, 46474, 54282, 46246, 52874, 50952, 55995, 39396, 39533, 38544, 34907, 37385, 37803, 40151, 40308, 38590, 39060, 34892, 38084, 49388, 56376, 60707, 46711, 34869, 42286, 43963, 42645, 46585, 36312, 73294, 53203, 47134, 42117, 40951, 33460, 27352, 26607, 37922, 36270, 41943, 43335, 41991, 42581, 35560, 25636, 47411, 30621, 50248, 43502, 39445, 34495, 36092, 36271, 40783, 26606, 41528, 34225, 29506, 26739, 27388, 34603, 36332, 34875, 35189, 37019, 41775, 48192, 43261, 39398, 41154, 38076, 37475, 56557, 52862, 42103, 39285, 65038, 46593, 34940, 33680, 38339, 47449, 47972, 38664, 39545, 38911, 39463, 29544]
+          },
+          "writes": {
+            "p50_ms": 15.6445,
+            "p99_ms": 42.43,
+            "us": [16965, 9465, 15422, 29389, 19667, 12902, 22863, 12430, 13890, 10147, 39426, 8569, 22960, 15362, 28092, 48640, 19346, 20750, 18628, 13584, 20048, 15205, 28805, 23189, 28690, 14753, 12040, 10582, 21349, 12779, 31153, 14294, 20691, 36784, 21399, 10142, 23636, 11220, 20105, 9253, 15632, 13525, 21653, 10694, 17988, 8285, 17369, 13247, 20112, 15170, 14916, 10303, 23532, 13340, 19287, 11601, 15783, 16177, 42430, 16419, 22763, 10557, 24878, 9516, 16110, 16476, 16718, 24000, 13990, 12185, 17369, 18927, 20894, 12450, 37621, 10864, 10891, 10430, 17320, 17843, 16611, 14225, 21411, 17298, 29899, 12868, 26982, 10427, 29444, 12309, 26093, 10344, 22277, 12524, 18606, 9353, 18466, 11660, 19123, 8408, 15086, 10738, 15186, 8892, 18866, 9152, 19361, 15437, 26124, 9313, 15562, 11259, 17927, 12341, 29725, 17258, 20248, 9806, 15335, 11704, 16589, 12405, 16175, 10336, 23185, 9032, 30660, 9314, 19018, 8364, 27863, 11087, 15657, 8865, 38480, 12768, 20489, 11464, 19959, 12527, 11308, 10378, 14033, 13093, 20291, 10354, 17410, 10671, 17741, 14735, 14680, 9718, 14003, 15454, 25790, 11390, 20504, 11250, 20662, 15263, 26577, 12303, 15810, 9773, 19927, 11652, 20166, 12641, 20091, 14588, 24359, 12277, 29739, 9166, 36376, 16993, 23347, 11380, 20535, 10973, 24180, 12239, 19366, 14943, 17230, 9303, 27363, 9247, 16567, 46174, 25425, 8181, 16016, 15734, 30111, 8707, 12818, 12408, 17934, 11721],
+            "completed": 200,
+            "elapsed_s": 9.961855499073863
+          },
+          "cpu_seconds": 5.2,
+          "rss_start": 98877440,
+          "rss_end": 101343232,
+          "warmup": {
+            "us": 40481,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 17372,
+              "verify": 224
+            }
+          },
+          "completed": 100,
+          "body_bytes_per_query": 17914.0,
+          "changes": {
+            "pushed": 100,
+            "rejected": 0,
+            "plan_storage": 100,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 1737200,
+            "verify": 54200
+          }
+        },
+        "verified_write_points": 25600,
+        "resources": {
+          "min_available_mib": 9243,
+          "min_disk_free_mib": 20644,
+          "start": 1797404576.1002567,
+          "end": 1797404625.5136223,
+          "max_load1": 5.169921875,
+          "cgroup_cpu_delta": {"usage_usec": 34113961, "nr_periods": 492, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "f6e08f02325dc54aca38a4e82236590357164a3507b879a835defa99486d5b7e",
+          "stats": "41f230823ea9689ffeceb5ff36ebbf64331bea8e4e819adb65aab10e7408be0a"
+        }
+      }
+    },
+    "history": {
+      "base-1": {
+        "binary_sha256": "3b3bfd21c84f8be5edb840276664bb8c8baced0081edf182b8f92a1949275dde",
+        "trials": 100,
+        "grouped": {
+          "warmup": {"us": 11522, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 4530, "verify": 867}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 10.1545,
+            "p99_ms": 21.963,
+            "us": [11120, 9427, 8790, 7518, 7588, 8506, 6170, 7106, 6699, 5887, 6845, 4814, 6563, 8084, 7269, 5153, 5227, 5599, 6412, 4713, 5123, 8146, 6977, 5469, 6739, 5207, 7552, 12482, 19088, 15622, 18852, 13775, 13300, 16356, 14199, 10984, 11158, 7696, 9161, 6537, 9621, 11437, 8629, 8565, 9383, 7916, 9432, 7950, 8380, 7348, 10047, 8542, 7096, 10262, 6942, 10034, 10271, 12297, 14177, 9430, 8924, 15218, 14005, 14948, 8353, 14830, 14301, 16773, 12415, 9303, 11281, 12665, 11615, 10532, 14647, 11621, 14338, 14446, 16246, 10567, 8768, 12089, 17007, 15673, 12142, 17267, 11166, 13097, 21963, 9550, 5825, 14217, 11772, 13294, 16018, 14602, 15269, 11324, 10514, 28632]
+          },
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 453052, "verify": 86700},
+          "body_bytes_per_query": 5397.52
+        },
+        "unique": {
+          "warmup": {"us": 51102, "changes": {"pushed": 0, "rejected": 0, "raw": 652561, "partial": 755, "verify": 607}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 38.084,
+            "p99_ms": 63.324,
+            "us": [53306, 69008, 54407, 57961, 48749, 63324, 63033, 61235, 51090, 50548, 33336, 52721, 38228, 40573, 38313, 35288, 36743, 41674, 45130, 37793, 42797, 41655, 42299, 37015, 44931, 27273, 28974, 35651, 37329, 35950, 32847, 24405, 29088, 37603, 37361, 47446, 34799, 37329, 37788, 39835, 37550, 38511, 43493, 39892, 34943, 34458, 29295, 26348, 32119, 38463, 54430, 42654, 38952, 40587, 35118, 27352, 27357, 24952, 32341, 31325, 25207, 25215, 24781, 25970, 27342, 36537, 38636, 44375, 39475, 39540, 35093, 37936, 28665, 38700, 34495, 38122, 46472, 36952, 37482, 28199, 36193, 39740, 36408, 28155, 25418, 38046, 30922, 45945, 44019, 45560, 42855, 33688, 38807, 45607, 43485, 41129, 49660, 44978, 45861, 41943]
+          },
+          "changes": {"pushed": 0, "rejected": 0, "raw": 65256100, "partial": 75500, "verify": 61096},
+          "body_bytes_per_query": 653926.96
+        },
+        "selective": {
+          "warmup": {"us": 7422, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 3135, "verify": 871}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 2.869,
+            "p99_ms": 9.794,
+            "us": [4168, 3064, 2026, 1974, 2726, 4004, 2999, 2072, 3300, 2174, 2192, 1942, 2315, 1904, 2004, 1822, 1796, 1765, 2020, 1715, 1809, 1820, 1772, 1905, 1851, 2037, 1769, 2023, 1781, 1779, 1933, 1987, 2257, 2002, 1824, 1812, 1704, 1958, 1807, 2321, 3600, 3380, 2023, 2027, 2310, 3391, 2735, 2829, 3407, 3845, 6289, 1978, 3788, 5593, 9739, 4658, 3097, 5967, 7153, 5122, 9794, 7098, 8729, 7019, 7094, 4511, 5541, 8661, 9271, 4183, 11014, 6077, 4854, 6926, 2378, 4951, 2904, 3014, 3018, 2843, 2656, 2450, 2494, 4407, 4260, 5761, 3616, 4354, 2668, 2855, 5676, 3419, 2883, 3477, 4944, 2356, 2986, 3458, 4085, 2449]
+          },
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 313500, "verify": 87100},
+          "body_bytes_per_query": 4006.0
+        },
+        "resources": {
+          "min_available_mib": 9343,
+          "min_disk_free_mib": 20673,
+          "start": 1797404736.7035742,
+          "end": 1797404747.326432,
+          "max_load1": 4.7099609375,
+          "cgroup_cpu_delta": {"usage_usec": 7150179, "nr_periods": 102, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "d547e3c620667545ddedd993bd8d37f02fcfecf53683a2e0db62b446ab2b5fc1",
+          "stats": "c72f0cc84cea485cac10f1d5de90c1077d96569b798d58b3125f4a91604ce3c9"
+        }
+      },
+      "final-1": {
+        "binary_sha256": "653ec7e44b8b7d70042cef0445fe8a53e90780932924f79e04d0fd1525e1ffdc",
+        "trials": 100,
+        "grouped": {
+          "warmup": {
+            "us": 9423,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 4530,
+              "verify": 867
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 6.7965,
+            "p99_ms": 18.048,
+            "us": [20257, 13436, 14861, 12105, 7829, 17592, 10138, 11920, 16851, 18048, 13793, 9189, 4979, 6350, 7217, 8591, 8787, 8230, 6765, 9259, 8403, 6662, 5557, 6716, 6482, 5934, 5134, 5105, 6349, 5801, 6950, 6230, 6568, 6458, 4993, 6264, 6157, 5574, 8940, 6128, 7565, 6704, 7482, 7229, 9238, 9919, 7935, 7018, 9559, 10430, 7119, 10777, 11204, 10859, 7302, 7539, 7177, 7571, 6828, 8051, 4976, 7883, 6504, 6418, 6412, 4859, 6376, 7147, 5703, 7099, 5002, 6398, 5037, 5786, 8207, 6079, 4017, 3203, 4240, 8055, 7665, 7679, 10312, 8595, 5963, 4892, 5409, 5840, 7801, 8970, 5185, 6559, 5643, 4403, 4791, 4951, 3917, 4525, 5894, 5869]
+          },
+          "changes": {
+            "pushed": 100,
+            "rejected": 0,
+            "plan_storage": 100,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 453000,
+            "verify": 86700
+          },
+          "body_bytes_per_query": 5397.0
+        },
+        "unique": {
+          "warmup": {
+            "us": 37679,
+            "changes": {
+              "pushed": 0,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 1,
+              "raw": 652557,
+              "partial": 753,
+              "verify": 607
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 38.069,
+            "p99_ms": 58.9,
+            "us": [22324, 24619, 32379, 36605, 25418, 25227, 30384, 30862, 24336, 23135, 33616, 24122, 31224, 32805, 41244, 39751, 32792, 32046, 42798, 40193, 43597, 47325, 38621, 37701, 36789, 38393, 58900, 43675, 39326, 35459, 41260, 48154, 45004, 51808, 40101, 36698, 39879, 39183, 39202, 39579, 44876, 25065, 28114, 26270, 37447, 37695, 30561, 29669, 26548, 23665, 23806, 29874, 27727, 40495, 38340, 26388, 24954, 42358, 37242, 39273, 37798, 35395, 27852, 28861, 22757, 21850, 22894, 24336, 29821, 40133, 34041, 40758, 30695, 41506, 40110, 31521, 51071, 40614, 42060, 42291, 37557, 44419, 46841, 51536, 53840, 42604, 45102, 65455, 49587, 41904, 48488, 45838, 39637, 39224, 36923, 42741, 40562, 41404, 42413, 37273]
+          },
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 100,
+            "declined": 0,
+            "raw": 65256096,
+            "partial": 0,
+            "verify": 61076
+          },
+          "body_bytes_per_query": 653171.72
+        },
+        "selective": {
+          "warmup": {
+            "us": 2846,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 3135,
+              "verify": 871
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 2.841,
+            "p99_ms": 6.506,
+            "us": [2625, 5010, 3802, 2643, 2804, 3584, 3102, 4366, 2032, 3833, 1989, 3207, 3328, 1943, 2539, 2054, 3159, 1868, 1669, 3345, 1780, 1658, 3476, 1749, 2660, 4510, 1800, 2220, 2818, 1866, 1736, 2242, 2237, 2025, 2555, 4269, 2828, 4641, 1931, 1565, 1682, 6920, 4122, 3906, 2519, 5662, 3762, 1901, 2862, 2048, 1713, 4501, 3112, 2507, 4282, 1962, 6506, 2854, 2914, 5592, 4392, 5907, 5529, 4681, 1804, 3109, 4644, 2252, 2351, 5145, 2926, 2000, 2050, 5940, 2469, 2209, 4582, 3591, 2226, 4026, 3867, 3661, 3138, 2003, 2126, 5250, 6121, 2261, 3211, 2004, 3542, 1822, 3051, 4520, 4139, 3623, 1868, 1903, 1953, 2073]
+          },
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 1,
+            "plan_raw_bytes": 99,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 315000,
+            "partial": 0,
+            "verify": 61100
+          },
+          "body_bytes_per_query": 3761.0
+        },
+        "resources": {
+          "min_available_mib": 9146,
+          "min_disk_free_mib": 20683,
+          "start": 1797404747.3543413,
+          "end": 1797404757.6269057,
+          "max_load1": 4.92724609375,
+          "cgroup_cpu_delta": {"usage_usec": 6885463, "nr_periods": 102, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "707a584a3a6e666036023f3a0d783b70260c76c5e741eeb917c2ce2061837336",
+          "stats": "38ac3940e2337b48df35979c0340e1eb08b18a22be2638a4b864aac1758f36c1"
+        }
+      },
+      "final-2": {
+        "binary_sha256": "653ec7e44b8b7d70042cef0445fe8a53e90780932924f79e04d0fd1525e1ffdc",
+        "trials": 100,
+        "grouped": {
+          "warmup": {
+            "us": 10224,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 4534,
+              "verify": 867
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 8.7805,
+            "p99_ms": 15.425,
+            "us": [8605, 9228, 5748, 7978, 12935, 7873, 10235, 12358, 9505, 8956, 7025, 8491, 6962, 7538, 10218, 9653, 12004, 10619, 9859, 11396, 13446, 14760, 8291, 7067, 7635, 16570, 11992, 9116, 8884, 10436, 5424, 6267, 10277, 9208, 8000, 9033, 11012, 6091, 6536, 8622, 13809, 9290, 5703, 5874, 7096, 9185, 7707, 9025, 14305, 9525, 9399, 9143, 10140, 6368, 7567, 8510, 9511, 11863, 10656, 14362, 6009, 6264, 9786, 10206, 7161, 9128, 9419, 8483, 10868, 7356, 5663, 7734, 11341, 7444, 7038, 5554, 5855, 15425, 11696, 11923, 10068, 6040, 8916, 5339, 5529, 6169, 8053, 7188, 8677, 11288, 9052, 8569, 8090, 10873, 8361, 6098, 5077, 5946, 5648, 7229]
+          },
+          "changes": {
+            "pushed": 100,
+            "rejected": 0,
+            "plan_storage": 100,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 453603,
+            "verify": 86903
+          },
+          "body_bytes_per_query": 5405.06
+        },
+        "unique": {
+          "warmup": {
+            "us": 41207,
+            "changes": {
+              "pushed": 0,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 1,
+              "raw": 652561,
+              "partial": 755,
+              "verify": 611
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 44.117,
+            "p99_ms": 65.759,
+            "us": [43748, 41329, 45922, 39994, 30489, 51614, 53481, 41975, 47527, 46703, 66407, 52092, 47660, 46267, 47452, 60775, 48692, 38318, 37612, 39113, 37698, 40804, 44446, 47272, 63744, 36518, 38563, 41310, 43562, 46894, 49693, 49920, 40192, 40633, 45635, 37258, 38945, 41395, 40732, 33577, 47649, 39580, 39578, 44080, 42593, 43316, 38485, 44085, 35973, 50503, 37677, 37622, 39329, 43402, 43024, 37523, 40725, 40543, 47163, 41945, 41462, 44149, 39556, 48091, 49256, 65759, 50571, 57231, 48926, 44372, 54819, 46024, 45781, 59436, 42727, 53603, 48231, 42684, 49991, 49588, 49600, 49413, 47992, 40380, 44160, 44286, 49533, 38939, 49847, 47695, 40966, 38511, 39949, 39902, 51810, 47079, 41620, 59750, 54845, 37653]
+          },
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 100,
+            "declined": 0,
+            "raw": 65256100,
+            "partial": 0,
+            "verify": 61100
+          },
+          "body_bytes_per_query": 653172.0
+        },
+        "selective": {
+          "warmup": {
+            "us": 9259,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 3135,
+              "verify": 871
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 2.4775,
+            "p99_ms": 5.306,
+            "us": [5306, 2194, 5037, 2344, 2056, 1633, 1626, 2433, 2702, 1541, 1609, 2711, 3685, 3071, 2057, 2878, 3645, 3608, 2195, 2454, 1727, 2217, 2270, 2278, 2783, 3776, 2104, 2177, 1876, 3138, 2341, 2599, 2413, 2430, 4144, 4899, 4345, 1966, 3217, 2450, 2163, 4741, 2341, 3381, 2659, 2236, 1689, 2036, 1836, 4309, 2303, 3612, 4165, 3132, 6811, 1887, 1830, 2528, 2627, 1851, 3853, 2285, 3253, 1610, 2501, 2168, 2679, 2521, 3176, 3945, 3963, 3091, 5015, 2912, 2331, 2080, 2845, 3457, 4234, 2344, 1504, 3082, 1515, 2135, 3058, 2836, 2668, 2118, 2284, 2073, 1879, 2082, 2273, 3057, 5231, 4194, 2097, 3154, 2943, 2017]
+          },
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 1,
+            "plan_raw_bytes": 99,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 315000,
+            "partial": 0,
+            "verify": 61100
+          },
+          "body_bytes_per_query": 3761.0
+        },
+        "resources": {
+          "min_available_mib": 9447,
+          "min_disk_free_mib": 20665,
+          "start": 1797404757.6552181,
+          "end": 1797404769.5802422,
+          "max_load1": 5.2587890625,
+          "cgroup_cpu_delta": {"usage_usec": 7490658, "nr_periods": 115, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "38710636100078c304a005a0a9ea9b83c58f0a4a29375715af15c2e0c7f44162",
+          "stats": "97d9fe9fc34f2253d7f83451e355648b262570c06512a284020ca133f3afd837"
+        }
+      },
+      "base-2": {
+        "binary_sha256": "3b3bfd21c84f8be5edb840276664bb8c8baced0081edf182b8f92a1949275dde",
+        "trials": 100,
+        "grouped": {
+          "warmup": {"us": 7460, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 4530, "verify": 867}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 11.447,
+            "p99_ms": 21.262,
+            "us": [10082, 12964, 25579, 14420, 19352, 21262, 17770, 13973, 15906, 17649, 12834, 11090, 12141, 15324, 7601, 8857, 11410, 11199, 11923, 10031, 9990, 11889, 14503, 16139, 7241, 14989, 11981, 14739, 8286, 8134, 12054, 8770, 14405, 17720, 13961, 13401, 9645, 10534, 12940, 9220, 9125, 8530, 18470, 19044, 9226, 13242, 13416, 15406, 7357, 9688, 13377, 12412, 11785, 8082, 20584, 9080, 11484, 9969, 13671, 17601, 8443, 11335, 10988, 8793, 11614, 11702, 13374, 7935, 9975, 6156, 8601, 12947, 9827, 12757, 11508, 12688, 8731, 7897, 17830, 10162, 17077, 12183, 7426, 10630, 6075, 7661, 6577, 16911, 15060, 7797, 7706, 8946, 9480, 9754, 10595, 12265, 7670, 6187, 5832, 5661]
+          },
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 453186, "verify": 86750},
+          "body_bytes_per_query": 5399.36
+        },
+        "unique": {
+          "warmup": {"us": 32738, "changes": {"pushed": 0, "rejected": 0, "raw": 652561, "partial": 755, "verify": 611}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 39.5295,
+            "p99_ms": 57.736,
+            "us": [35076, 39014, 27855, 36380, 39552, 35865, 34477, 33601, 30695, 26130, 25975, 27672, 23491, 37725, 28350, 24685, 29267, 27029, 36534, 26667, 36132, 27591, 26684, 33599, 25141, 27792, 42665, 42479, 47975, 42626, 37450, 39565, 38000, 39050, 46825, 39507, 38152, 41671, 38495, 37846, 49992, 39499, 42961, 44251, 40423, 48168, 44262, 38073, 49604, 41836, 43693, 44747, 40326, 40506, 45045, 36252, 40471, 43941, 41049, 41384, 35281, 36352, 42817, 40380, 29398, 33783, 32974, 34200, 36969, 32512, 28742, 36287, 43650, 41015, 38514, 43464, 49633, 45806, 44656, 44879, 43016, 38061, 34943, 43031, 43291, 55071, 45845, 43119, 40389, 43365, 61394, 42476, 57736, 52370, 51783, 39437, 42119, 32831, 41223, 39990]
+          },
+          "changes": {"pushed": 0, "rejected": 0, "raw": 65256100, "partial": 75500, "verify": 61100},
+          "body_bytes_per_query": 653927.0
+        },
+        "selective": {
+          "warmup": {"us": 3127, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 3135, "verify": 871}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 3.694,
+            "p99_ms": 7.447,
+            "us": [4901, 3628, 3198, 2513, 6067, 2604, 6442, 3005, 2511, 3342, 6329, 2830, 2371, 3532, 2230, 5831, 5383, 3562, 3939, 3774, 3604, 3482, 3760, 4029, 2451, 2767, 2577, 4590, 4660, 3517, 3285, 2410, 2760, 5406, 2533, 3595, 3548, 3394, 2389, 3052, 4774, 3875, 5118, 6386, 5603, 2608, 3339, 2983, 5726, 2259, 2561, 3157, 4576, 3549, 3394, 3890, 5222, 3408, 4801, 6237, 3594, 7350, 5865, 4927, 4853, 2990, 4163, 4098, 5292, 3428, 4082, 3042, 4692, 3390, 5026, 6432, 6037, 3022, 7890, 2310, 7447, 2744, 3971, 7269, 2409, 4883, 3094, 6025, 4302, 2516, 5407, 4823, 2877, 2848, 5114, 7016, 4498, 6938, 2577, 6530]
+          },
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 313500, "verify": 87100},
+          "body_bytes_per_query": 4006.0
+        },
+        "resources": {
+          "min_available_mib": 9530,
+          "min_disk_free_mib": 20662,
+          "start": 1797404769.608009,
+          "end": 1797404780.5359535,
+          "max_load1": 5.3984375,
+          "cgroup_cpu_delta": {"usage_usec": 7277497, "nr_periods": 107, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "2e18c026964c038a6c0d2cef257f6c53f440340997aa927232ff1a7e6b43e2fb",
+          "stats": "00b8b7f381b607ab0b59973c94de26ee8c485b60dd716f519677ca8ce8fdb023"
+        }
+      },
+      "base-3": {
+        "binary_sha256": "3b3bfd21c84f8be5edb840276664bb8c8baced0081edf182b8f92a1949275dde",
+        "trials": 100,
+        "grouped": {
+          "warmup": {"us": 13365, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 4534, "verify": 867}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 11.345,
+            "p99_ms": 22.287,
+            "us": [15531, 10341, 10283, 10558, 18348, 5885, 5198, 6249, 8759, 9598, 8879, 10273, 15168, 12712, 12470, 6742, 7098, 13471, 18210, 17448, 8642, 6790, 12028, 14505, 7765, 14542, 12135, 18821, 6655, 16822, 11774, 7153, 9605, 13108, 14068, 11558, 14630, 12949, 11919, 14102, 10407, 14543, 17689, 13608, 10504, 10483, 9905, 16080, 17274, 18561, 8893, 19322, 13238, 15480, 13747, 11945, 13777, 8708, 33855, 13435, 10492, 6620, 12037, 12401, 10758, 8224, 13435, 11132, 12861, 8427, 6490, 12060, 12321, 22287, 16585, 12418, 10598, 12233, 16405, 9735, 11778, 6530, 8726, 6513, 7755, 8295, 15024, 10597, 8742, 11722, 8111, 8978, 8838, 7663, 9022, 7969, 10038, 7172, 8564, 9066]
+          },
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 453602, "verify": 86902},
+          "body_bytes_per_query": 5405.04
+        },
+        "unique": {
+          "warmup": {"us": 49837, "changes": {"pushed": 0, "rejected": 0, "raw": 652561, "partial": 755, "verify": 611}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 41.9035,
+            "p99_ms": 57.12,
+            "us": [43293, 46880, 41222, 46610, 41865, 36725, 45422, 46062, 37657, 38259, 39159, 38588, 41010, 27260, 37056, 47740, 43887, 32271, 42516, 44456, 45708, 50036, 46622, 45273, 43946, 44608, 40049, 38187, 43004, 48697, 42050, 46651, 49929, 50756, 60050, 52847, 50108, 57120, 40531, 52318, 56596, 44439, 37973, 43721, 47534, 39286, 48573, 46855, 48906, 40882, 46653, 52467, 41206, 43177, 44414, 42738, 39703, 39292, 44963, 44482, 39314, 38388, 36855, 38064, 29373, 37893, 29878, 26755, 39354, 39944, 33210, 41008, 38235, 33878, 43914, 27875, 30465, 41516, 41830, 37501, 39379, 36942, 29472, 45763, 42933, 42888, 41920, 38988, 40341, 41887, 43671, 45528, 46322, 41547, 38700, 47703, 40804, 40548, 40857, 48751]
+          },
+          "changes": {"pushed": 0, "rejected": 0, "raw": 65256100, "partial": 75500, "verify": 61100},
+          "body_bytes_per_query": 653927.0
+        },
+        "selective": {
+          "warmup": {"us": 3796, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 3135, "verify": 871}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 3.62,
+            "p99_ms": 8.181,
+            "us": [2664, 3239, 3156, 4325, 6290, 3615, 4013, 3173, 2951, 4885, 4846, 3108, 3526, 2929, 5987, 2579, 2915, 3748, 3212, 3109, 5606, 3117, 3496, 4698, 3263, 3668, 3100, 3487, 2344, 2696, 2249, 2681, 5048, 2672, 4458, 4543, 6070, 3391, 4168, 2618, 3346, 7246, 8181, 6930, 2444, 5948, 7938, 8249, 5949, 4982, 1786, 2195, 1887, 1935, 1964, 3172, 2281, 4600, 7360, 8071, 5996, 3625, 6841, 5340, 7519, 5207, 3743, 3440, 6098, 5388, 2639, 3504, 3578, 3686, 3086, 3178, 5706, 4080, 3487, 3800, 2280, 3850, 2574, 2565, 3659, 3961, 2925, 2561, 6151, 4729, 4882, 2008, 6226, 2944, 4839, 2870, 4448, 4032, 3738, 2638]
+          },
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 313500, "verify": 87100},
+          "body_bytes_per_query": 4006.0
+        },
+        "resources": {
+          "min_available_mib": 9264,
+          "min_disk_free_mib": 20674,
+          "start": 1797404780.5668159,
+          "end": 1797404792.4444146,
+          "max_load1": 5.32275390625,
+          "cgroup_cpu_delta": {"usage_usec": 7563704, "nr_periods": 116, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "ca1d3093da50dc5770ba86249566e9826d872a2bc370443f3cb6baf227e93c21",
+          "stats": "4073f1e90191dc87e09455b7b1d904d39f3e6e6d45220a9549b64e35eb11033c"
+        }
+      },
+      "final-3": {
+        "binary_sha256": "653ec7e44b8b7d70042cef0445fe8a53e90780932924f79e04d0fd1525e1ffdc",
+        "trials": 100,
+        "grouped": {
+          "warmup": {
+            "us": 32200,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 4534,
+              "verify": 867
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 9.211,
+            "p99_ms": 14.11,
+            "us": [10997, 10940, 8986, 9151, 7987, 8626, 9356, 8826, 9964, 7523, 8791, 12513, 8092, 10173, 9691, 10453, 10590, 10047, 8823, 9910, 7935, 10431, 9271, 9356, 9980, 12990, 10636, 9539, 8077, 7306, 8618, 11755, 8214, 10210, 5905, 7404, 8352, 7229, 9340, 10125, 8076, 9069, 7776, 9668, 9038, 7307, 8084, 10019, 14110, 13477, 7974, 13122, 12561, 7880, 9015, 6807, 10634, 9015, 9381, 7821, 11719, 10085, 10250, 8904, 13748, 5857, 8101, 10042, 7124, 10273, 13703, 9741, 8132, 10745, 10865, 6949, 10678, 7593, 8471, 8185, 11136, 10517, 10849, 8783, 8695, 8519, 8720, 7149, 6833, 15315, 9581, 9624, 11406, 5374, 5466, 6644, 6106, 5302, 9435, 12481]
+          },
+          "changes": {
+            "pushed": 100,
+            "rejected": 0,
+            "plan_storage": 100,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 453599,
+            "verify": 86899
+          },
+          "body_bytes_per_query": 5404.98
+        },
+        "unique": {
+          "warmup": {
+            "us": 41660,
+            "changes": {
+              "pushed": 0,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 1,
+              "raw": 652561,
+              "partial": 755,
+              "verify": 611
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 38.806,
+            "p99_ms": 47.981,
+            "us": [36722, 33282, 37462, 36732, 33809, 41148, 41768, 45839, 36786, 41442, 40488, 45927, 42118, 39297, 36271, 38954, 37597, 40462, 41100, 38065, 38111, 38882, 39778, 42758, 42972, 35927, 38080, 37662, 45065, 42447, 40460, 47405, 42789, 39025, 44442, 37980, 41222, 36607, 43068, 37553, 38326, 48976, 40333, 45440, 39652, 42535, 36018, 47981, 38766, 40457, 44269, 39954, 38054, 41963, 38338, 38810, 42546, 31941, 25904, 40226, 38070, 33534, 29684, 38588, 32104, 33520, 29406, 26716, 29535, 25822, 32112, 33445, 32160, 39891, 37810, 35449, 43662, 37001, 28977, 39598, 37676, 28384, 37519, 34335, 41006, 39290, 38554, 42583, 33783, 42710, 38820, 37279, 38802, 43232, 41976, 34850, 38941, 40502, 39161, 36155]
+          },
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 100,
+            "declined": 0,
+            "raw": 65256100,
+            "partial": 0,
+            "verify": 61100
+          },
+          "body_bytes_per_query": 653172.0
+        },
+        "selective": {
+          "warmup": {
+            "us": 3943,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 3135,
+              "verify": 871
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 2.277,
+            "p99_ms": 4.835,
+            "us": [1794, 1705, 3112, 1652, 1533, 1545, 1620, 1534, 2034, 1841, 1589, 1569, 1842, 1799, 2891, 3848, 2046, 2502, 2617, 2418, 6497, 3397, 2283, 4835, 1965, 2364, 2871, 1999, 1997, 2997, 3529, 2421, 2898, 1964, 2535, 3351, 2360, 3124, 1923, 1896, 4120, 1977, 2478, 1975, 4812, 2571, 3350, 2332, 2889, 3454, 2274, 2646, 2246, 4510, 2000, 2924, 2387, 2241, 2136, 2883, 2182, 2031, 2163, 2171, 2043, 1932, 2223, 2362, 2247, 2189, 4534, 2416, 2998, 2903, 3055, 2050, 2295, 2359, 2307, 2192, 2320, 2474, 2295, 2320, 2149, 2280, 2040, 1913, 2062, 2228, 2054, 1862, 1600, 3664, 1794, 1650, 2259, 1669, 3614, 2677]
+          },
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 1,
+            "plan_raw_bytes": 99,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 315000,
+            "partial": 0,
+            "verify": 61100
+          },
+          "body_bytes_per_query": 3761.0
+        },
+        "resources": {
+          "min_available_mib": 9707,
+          "min_disk_free_mib": 20688,
+          "start": 1797404792.4725983,
+          "end": 1797404803.6452851,
+          "max_load1": 5.3662109375,
+          "cgroup_cpu_delta": {"usage_usec": 7194228, "nr_periods": 111, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "0fd3c21345c03090c69203c6905d950af400f0db5335a4fa2c0931bf782a1c99",
+          "stats": "c26923355c0f138b1b07043edd8d314e24d42489eed180df1b0bdc78808ac245"
+        }
+      }
+    },
+    "rolling": {
+      "base-1": {
+        "binary_sha256": "3b3bfd21c84f8be5edb840276664bb8c8baced0081edf182b8f92a1949275dde",
+        "trials": 100,
+        "advance_seconds": 6,
+        "window_seconds": 300,
+        "grouped": {
+          "warmup": {"us": 18015, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 4536, "verify": 871}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 8.27,
+            "p99_ms": 19.282,
+            "us": [6995, 9258, 8419, 10527, 16701, 7753, 8012, 4799, 9500, 5418, 6833, 6808, 6356, 8375, 7267, 8588, 7469, 9653, 5661, 5222, 7093, 4665, 5000, 4716, 5752, 5033, 4716, 4798, 4977, 4414, 5833, 7923, 6846, 6332, 7205, 7725, 6018, 5269, 6429, 6839, 5228, 5351, 5466, 7944, 11460, 12655, 10108, 10295, 6764, 7909, 5408, 9956, 10143, 7303, 6919, 11369, 13037, 13151, 13759, 14434, 9136, 6583, 6942, 6723, 5639, 5762, 10631, 12175, 13826, 8349, 6809, 10596, 6129, 9897, 7093, 8191, 12270, 10071, 12345, 19282, 10357, 14615, 16240, 10431, 16725, 20642, 10999, 13896, 9504, 14602, 13111, 13571, 11129, 12708, 14000, 10946, 18610, 9839, 16448, 12187]
+          },
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 453674, "verify": 87100},
+          "body_bytes_per_query": 5407.74,
+          "outputs_including_first": [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3],
+          "distinct_answers": 7,
+          "answers_sha256": "b1c97da98eff720bd2b7476cd1c2ebb22d59e0f58bc9215ea7c9e41f3b9b6b25"
+        },
+        "unique": {
+          "warmup": {"us": 52164, "changes": {"pushed": 0, "rejected": 0, "raw": 338457, "partial": 755, "verify": 611}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 34.18,
+            "p99_ms": 60.945,
+            "us": [52242, 54944, 50987, 45733, 48425, 41437, 56277, 34614, 37006, 30314, 37645, 25250, 30317, 20688, 21353, 32953, 32382, 21717, 20926, 21333, 23027, 27986, 20404, 20203, 21129, 24249, 27895, 26623, 21190, 22267, 22103, 21224, 24860, 20713, 20757, 20751, 21360, 30587, 38560, 39236, 38814, 35595, 35350, 67140, 42384, 41444, 53688, 50781, 55689, 60945, 49611, 37508, 40063, 47294, 55755, 32444, 53271, 42954, 46088, 55891, 50886, 60216, 46543, 29245, 35327, 21794, 22217, 26151, 22574, 23128, 21622, 27939, 31881, 35887, 52703, 49287, 27047, 33575, 33596, 30856, 33122, 30071, 34090, 27528, 35829, 35366, 35096, 36859, 39276, 44288, 36131, 34270, 39696, 40202, 30839, 42335, 41439, 30673, 21954, 30310]
+          },
+          "changes": {"pushed": 0, "rejected": 0, "raw": 34071856, "partial": 75500, "verify": 61100},
+          "body_bytes_per_query": 342084.56,
+          "outputs_including_first": [1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954],
+          "distinct_answers": 42,
+          "answers_sha256": "a4ac2527a22d984ca71140006753a6792c603b56a7177e4627c3154c7145bbe2"
+        },
+        "selective": {
+          "warmup": {"us": 3259, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 3136, "verify": 871}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 2.217,
+            "p99_ms": 5.544,
+            "us": [4546, 5544, 4478, 2845, 2782, 2342, 2195, 2405, 2596, 2422, 2646, 3834, 4600, 2663, 2675, 2119, 2698, 2403, 2153, 2136, 3196, 3039, 2938, 2652, 2903, 2995, 2653, 3212, 3013, 2417, 3195, 2102, 2074, 2177, 2043, 2015, 1951, 2144, 2047, 2090, 1917, 2004, 2722, 2542, 2494, 1942, 1912, 2813, 2442, 2069, 2090, 2044, 2073, 2203, 2180, 2002, 1891, 1806, 1940, 1828, 2140, 2067, 1900, 2155, 1915, 2180, 2270, 2316, 2466, 2202, 2014, 1987, 2300, 2635, 2949, 1798, 3001, 5715, 2585, 2562, 2834, 2665, 2375, 2745, 2461, 2157, 2255, 2177, 1994, 2033, 1974, 2279, 1947, 1894, 2205, 1942, 1878, 2229, 2025, 2026]
+          },
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 313490, "verify": 87100},
+          "body_bytes_per_query": 4005.9,
+          "outputs_including_first": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+          "distinct_answers": 5,
+          "answers_sha256": "7fcf783ad02177c385291baff66b1964f1d58e01b0ea7b3af46aac42efa0fd89"
+        },
+        "resources": {
+          "min_available_mib": 9480,
+          "min_disk_free_mib": 20178,
+          "start": 1797405964.3242078,
+          "end": 1797405980.2048817,
+          "max_load1": 3.38916015625,
+          "cgroup_cpu_delta": {"usage_usec": 10279282, "nr_periods": 156, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "010aad47724d85ef77c0c8578e81a277dc3031bddd5afb1f4985c93758dc7c10",
+          "stats": "82672954e1f31cf0c8d36afe313125fbc4cd16f033e88c1d3fda80924278f8a2"
+        }
+      },
+      "final-1": {
+        "binary_sha256": "653ec7e44b8b7d70042cef0445fe8a53e90780932924f79e04d0fd1525e1ffdc",
+        "trials": 100,
+        "advance_seconds": 6,
+        "window_seconds": 300,
+        "grouped": {
+          "warmup": {
+            "us": 15753,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 4540,
+              "verify": 871
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 7.8855,
+            "p99_ms": 19.65,
+            "us": [7761, 7861, 9341, 13549, 8666, 10145, 7435, 9544, 10090, 12515, 19650, 21382, 16740, 11875, 8210, 6998, 8030, 10861, 8447, 7750, 10784, 14089, 12587, 14111, 12353, 9705, 10007, 12330, 10825, 8057, 7241, 7872, 5705, 8322, 8020, 7899, 10660, 8676, 6763, 4850, 4408, 4606, 5184, 4678, 4588, 4676, 5480, 5056, 5595, 5304, 4946, 6531, 7092, 11843, 7220, 8174, 7978, 5461, 7222, 8545, 5060, 7392, 7964, 5843, 9782, 12264, 10396, 10265, 6279, 8589, 7299, 5005, 4521, 5208, 4917, 4726, 5666, 7033, 6293, 5866, 6751, 6445, 6915, 12399, 10900, 8102, 13327, 8513, 8276, 9324, 8017, 6601, 5434, 6786, 7904, 7671, 5966, 6526, 6570, 13051]
+          },
+          "changes": {
+            "pushed": 100,
+            "rejected": 0,
+            "plan_storage": 100,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 453854,
+            "verify": 87100
+          },
+          "body_bytes_per_query": 5409.54,
+          "outputs_including_first": [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3],
+          "distinct_answers": 7,
+          "answers_sha256": "b1c97da98eff720bd2b7476cd1c2ebb22d59e0f58bc9215ea7c9e41f3b9b6b25"
+        },
+        "unique": {
+          "warmup": {
+            "us": 35811,
+            "changes": {
+              "pushed": 0,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 1,
+              "raw": 338457,
+              "partial": 755,
+              "verify": 611
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 29.8675,
+            "p99_ms": 47.966,
+            "us": [32110, 26351, 30134, 26303, 32372, 25494, 20306, 25238, 21975, 26131, 19912, 19627, 19277, 20078, 24940, 27490, 37417, 33312, 20521, 22424, 21021, 29569, 30824, 20795, 20611, 21202, 21691, 40455, 38114, 39168, 47866, 35470, 47437, 34854, 46848, 37549, 35320, 32969, 53062, 47966, 42319, 42026, 47526, 47392, 46071, 39950, 33267, 29561, 38806, 33105, 38829, 31838, 32577, 35867, 29312, 30937, 23550, 22848, 30822, 25395, 21724, 25591, 21835, 31036, 22188, 28413, 28835, 30839, 29115, 37849, 35186, 31527, 29807, 29928, 30368, 24283, 22638, 19954, 22124, 20693, 34180, 30859, 32510, 29412, 28614, 29723, 23855, 33751, 29502, 23424, 29156, 22388, 40407, 35596, 31445, 23339, 21472, 27948, 34621, 31162]
+          },
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 100,
+            "declined": 0,
+            "raw": 34071856,
+            "partial": 0,
+            "verify": 61100
+          },
+          "body_bytes_per_query": 341329.56,
+          "outputs_including_first": [1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954],
+          "distinct_answers": 42,
+          "answers_sha256": "a4ac2527a22d984ca71140006753a6792c603b56a7177e4627c3154c7145bbe2"
+        },
+        "selective": {
+          "warmup": {
+            "us": 2975,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 3136,
+              "verify": 871
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 2.893,
+            "p99_ms": 6.125,
+            "us": [2213, 2204, 2022, 1799, 1798, 1614, 1777, 4076, 2213, 2403, 2043, 2113, 2332, 2189, 2577, 2398, 2271, 2082, 1957, 4667, 5218, 3129, 5003, 3390, 3076, 2876, 3463, 2880, 5042, 3073, 3923, 3236, 3407, 2715, 3231, 3806, 3571, 3034, 4412, 2807, 3020, 2597, 4653, 4002, 3277, 4501, 2908, 3451, 3877, 3282, 4449, 3372, 2788, 4487, 2906, 2274, 1978, 2259, 2351, 2381, 2498, 5552, 2676, 5508, 3174, 2662, 5490, 4267, 6125, 3961, 4059, 3874, 2928, 2462, 2287, 2737, 2637, 3657, 2964, 3257, 2685, 6792, 3495, 2995, 2807, 2868, 3299, 3015, 2107, 2574, 3016, 2447, 2101, 1926, 2643, 1941, 1769, 2244, 1814, 1879]
+          },
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 1,
+            "plan_raw_bytes": 99,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 300412,
+            "partial": 0,
+            "verify": 61100
+          },
+          "body_bytes_per_query": 3615.12,
+          "outputs_including_first": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+          "distinct_answers": 5,
+          "answers_sha256": "7fcf783ad02177c385291baff66b1964f1d58e01b0ea7b3af46aac42efa0fd89"
+        },
+        "resources": {
+          "min_available_mib": 8875,
+          "min_disk_free_mib": 20183,
+          "start": 1797405980.2333095,
+          "end": 1797405995.4624176,
+          "max_load1": 3.48974609375,
+          "cgroup_cpu_delta": {"usage_usec": 9897658, "nr_periods": 149, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "9004920501dcf03c6be4a6e77869e6e8bb5299b832fdbc9f7e2f4216e0346391",
+          "stats": "0fdf1d32a346f28d13d48e174115084a0f4bf518ef3228991f71d97c8a2fe5a2"
+        }
+      },
+      "final-2": {
+        "binary_sha256": "653ec7e44b8b7d70042cef0445fe8a53e90780932924f79e04d0fd1525e1ffdc",
+        "trials": 100,
+        "advance_seconds": 6,
+        "window_seconds": 300,
+        "grouped": {
+          "warmup": {
+            "us": 9561,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 4536,
+              "verify": 871
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 10.382,
+            "p99_ms": 21.281,
+            "us": [10028, 10985, 8819, 10941, 8188, 12037, 7321, 12789, 10558, 13098, 6658, 8453, 10032, 7641, 8325, 6752, 10658, 15478, 8256, 7536, 11431, 9487, 7953, 10125, 12680, 23567, 12733, 7421, 9716, 9306, 7474, 7206, 10665, 10860, 9515, 4888, 12399, 11019, 8181, 8070, 6821, 16322, 9929, 8085, 10769, 9406, 8132, 14780, 8262, 17426, 12851, 13382, 18333, 8462, 9027, 10135, 14233, 17597, 9953, 12023, 14787, 8791, 14598, 12228, 21281, 8105, 10395, 19041, 9629, 11770, 13501, 9953, 11436, 13329, 17449, 8926, 11034, 18435, 8876, 17067, 12748, 8167, 9690, 19205, 10025, 15096, 16565, 10250, 14703, 11031, 13500, 8743, 10369, 8077, 16886, 14808, 10557, 9031, 8440, 6995]
+          },
+          "changes": {
+            "pushed": 100,
+            "rejected": 0,
+            "plan_storage": 100,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 453718,
+            "verify": 87100
+          },
+          "body_bytes_per_query": 5408.18,
+          "outputs_including_first": [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3],
+          "distinct_answers": 7,
+          "answers_sha256": "b1c97da98eff720bd2b7476cd1c2ebb22d59e0f58bc9215ea7c9e41f3b9b6b25"
+        },
+        "unique": {
+          "warmup": {
+            "us": 47060,
+            "changes": {
+              "pushed": 0,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 1,
+              "raw": 338457,
+              "partial": 755,
+              "verify": 611
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 35.522,
+            "p99_ms": 50.414,
+            "us": [27724, 25565, 31894, 32072, 38382, 38881, 43313, 35250, 37681, 33976, 31922, 38366, 33478, 32882, 34572, 36563, 35907, 31229, 50414, 48451, 36191, 42990, 31256, 31380, 39804, 31796, 36728, 28511, 37607, 36817, 36309, 33261, 34279, 39452, 34020, 35433, 41413, 34946, 40921, 39359, 35877, 39335, 39066, 33792, 31215, 33733, 34621, 30540, 37195, 33443, 31286, 32023, 42432, 28379, 39612, 34999, 35174, 22440, 32790, 33967, 27215, 39021, 35965, 32961, 28461, 33213, 31291, 34524, 42347, 30290, 36294, 38375, 36928, 36620, 35965, 47204, 35611, 30763, 31747, 33933, 31628, 36044, 37690, 28580, 35703, 36712, 38738, 36174, 34303, 38218, 37312, 34805, 43996, 35019, 47511, 34154, 37530, 43518, 37575, 56370]
+          },
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 100,
+            "declined": 0,
+            "raw": 34071856,
+            "partial": 0,
+            "verify": 61100
+          },
+          "body_bytes_per_query": 341329.56,
+          "outputs_including_first": [1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954],
+          "distinct_answers": 42,
+          "answers_sha256": "a4ac2527a22d984ca71140006753a6792c603b56a7177e4627c3154c7145bbe2"
+        },
+        "selective": {
+          "warmup": {
+            "us": 10467,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 3136,
+              "verify": 871
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 4.169,
+            "p99_ms": 8.736,
+            "us": [6820, 2689, 4232, 5596, 5522, 5994, 5076, 3434, 5728, 3294, 4868, 5308, 4312, 2959, 11438, 3817, 5722, 5646, 6785, 3095, 2917, 7466, 7425, 5971, 6202, 5394, 5952, 5356, 5076, 5880, 3909, 4226, 2966, 3008, 5787, 4516, 4245, 3678, 3881, 4003, 4112, 3083, 8023, 5529, 5453, 7334, 6125, 7022, 6119, 3824, 8736, 5345, 4772, 2913, 5145, 4027, 2329, 2827, 3269, 6866, 3423, 2980, 3306, 3334, 4895, 4872, 4838, 2856, 4502, 7086, 3503, 4813, 4308, 4997, 2637, 2604, 3511, 4263, 5064, 3757, 3277, 2656, 4333, 2537, 2459, 3085, 2815, 2462, 2679, 2140, 3541, 2432, 2611, 1740, 1834, 1752, 1633, 2129, 1816, 2757]
+          },
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 1,
+            "plan_raw_bytes": 99,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 300412,
+            "partial": 0,
+            "verify": 61100
+          },
+          "body_bytes_per_query": 3615.12,
+          "outputs_including_first": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+          "distinct_answers": 5,
+          "answers_sha256": "7fcf783ad02177c385291baff66b1964f1d58e01b0ea7b3af46aac42efa0fd89"
+        },
+        "resources": {
+          "min_available_mib": 9149,
+          "min_disk_free_mib": 20175,
+          "start": 1797405995.4932775,
+          "end": 1797406012.1799076,
+          "max_load1": 3.82373046875,
+          "cgroup_cpu_delta": {"usage_usec": 11065177, "nr_periods": 164, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "b9cb4640964ebb26431a5254cdf97e323df7447dbbd423a1538c042dccb9cb39",
+          "stats": "ece6ce1d17379285b5a46a0393061303d94101ae42421d7cd61affc72a187c01"
+        }
+      },
+      "base-2": {
+        "binary_sha256": "3b3bfd21c84f8be5edb840276664bb8c8baced0081edf182b8f92a1949275dde",
+        "trials": 100,
+        "advance_seconds": 6,
+        "window_seconds": 300,
+        "grouped": {
+          "warmup": {"us": 11562, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 4536, "verify": 867}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 9.8365,
+            "p99_ms": 20.266,
+            "us": [19236, 11597, 8941, 10533, 8961, 11848, 10575, 9753, 8637, 13382, 13257, 7709, 9332, 9100, 6975, 15359, 11661, 6206, 5632, 6397, 8409, 13009, 17039, 8537, 8141, 14490, 19893, 11158, 14837, 15309, 18266, 13703, 11722, 10564, 10941, 17832, 20266, 17738, 9059, 21639, 9014, 7684, 8458, 8264, 8291, 7773, 9167, 14690, 6274, 7660, 7463, 10789, 14810, 9985, 14996, 18162, 11646, 17172, 12685, 13493, 18722, 8651, 15294, 9825, 11879, 8694, 16703, 9848, 13553, 7995, 7702, 14270, 10579, 13666, 13301, 9344, 7343, 7587, 6422, 11137, 10576, 7253, 8960, 7490, 8136, 6710, 9848, 8449, 9269, 8409, 9535, 8805, 11746, 7312, 8226, 6819, 9004, 10963, 9264, 9006]
+          },
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 453766, "verify": 87012},
+          "body_bytes_per_query": 5407.78,
+          "outputs_including_first": [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3],
+          "distinct_answers": 7,
+          "answers_sha256": "b1c97da98eff720bd2b7476cd1c2ebb22d59e0f58bc9215ea7c9e41f3b9b6b25"
+        },
+        "unique": {
+          "warmup": {"us": 40962, "changes": {"pushed": 0, "rejected": 0, "raw": 338457, "partial": 755, "verify": 611}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 34.0865,
+            "p99_ms": 57.238,
+            "us": [31882, 30965, 33752, 32179, 22447, 24298, 34620, 27650, 22492, 24215, 23951, 30805, 32101, 31186, 32032, 31659, 26782, 23626, 23859, 23023, 25220, 30952, 24876, 29026, 28137, 30586, 29848, 33528, 30486, 27973, 24585, 22672, 33651, 31935, 26664, 29409, 32102, 22197, 33179, 32206, 35586, 34116, 34613, 35436, 45308, 23321, 38593, 35480, 55174, 49803, 38840, 50056, 43983, 54121, 41208, 57238, 51878, 52339, 50149, 45219, 43787, 34057, 40722, 67707, 32673, 39438, 51630, 35062, 36660, 35313, 33688, 37417, 36346, 41934, 38169, 34804, 26720, 33535, 33652, 28149, 32138, 37089, 35581, 39787, 36740, 38342, 30243, 36281, 37457, 32445, 38548, 36464, 42948, 37520, 36757, 46145, 56251, 46812, 43577, 45043]
+          },
+          "changes": {"pushed": 0, "rejected": 0, "raw": 34071856, "partial": 75500, "verify": 61100},
+          "body_bytes_per_query": 342084.56,
+          "outputs_including_first": [1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954],
+          "distinct_answers": 42,
+          "answers_sha256": "a4ac2527a22d984ca71140006753a6792c603b56a7177e4627c3154c7145bbe2"
+        },
+        "selective": {
+          "warmup": {"us": 5465, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 3136, "verify": 871}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 5.861,
+            "p99_ms": 12.072,
+            "us": [4262, 2728, 2766, 8993, 11332, 8431, 7887, 10957, 8790, 6026, 5314, 5144, 5364, 5696, 3003, 6974, 5052, 3991, 10295, 3103, 9275, 7705, 4551, 6432, 3493, 7443, 5702, 7055, 4326, 4694, 7981, 6803, 7985, 8947, 7544, 4967, 5190, 5421, 5142, 12031, 9711, 5407, 15014, 6734, 8045, 6021, 3989, 9511, 8048, 7054, 5437, 4039, 3243, 7557, 10502, 6144, 5007, 7157, 8077, 4928, 7336, 12072, 4845, 8124, 7615, 7554, 5754, 10951, 9431, 5327, 8346, 5602, 5264, 5014, 10684, 5938, 5784, 9304, 6709, 4983, 6025, 3619, 2864, 6798, 3797, 4859, 7828, 6421, 3707, 5408, 4545, 4191, 5395, 4508, 4802, 3191, 5068, 4352, 5004, 6413]
+          },
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 313490, "verify": 87100},
+          "body_bytes_per_query": 4005.9,
+          "outputs_including_first": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+          "distinct_answers": 5,
+          "answers_sha256": "7fcf783ad02177c385291baff66b1964f1d58e01b0ea7b3af46aac42efa0fd89"
+        },
+        "resources": {
+          "min_available_mib": 9423,
+          "min_disk_free_mib": 20171,
+          "start": 1797406012.2181373,
+          "end": 1797406028.0519013,
+          "max_load1": 3.97705078125,
+          "cgroup_cpu_delta": {"usage_usec": 11065046, "nr_periods": 155, "nr_throttled": 0, "throttled_usec": 0}
+        },
+        "evidence_sha256": {
+          "json": "a7e32645b7805efd78eb116dc9dd219677c5c57decba954377276aed86b4de90",
+          "stats": "fc986a932e989b5b4fdc390b1ec09d7461cb94f63840cf59a9f758f51b7af381"
+        }
+      },
+      "base-3": {
+        "binary_sha256": "3b3bfd21c84f8be5edb840276664bb8c8baced0081edf182b8f92a1949275dde",
+        "trials": 100,
+        "advance_seconds": 6,
+        "window_seconds": 300,
+        "grouped": {
+          "warmup": {"us": 13905, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 4540, "verify": 871}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 7.899,
+            "p99_ms": 18.801,
+            "us": [9020, 7640, 11851, 5465, 8821, 9714, 10048, 7986, 9517, 9581, 10286, 8701, 6748, 9653, 7695, 9426, 10478, 9857, 10874, 10831, 8526, 12722, 18801, 8606, 12446, 9639, 8326, 5309, 19051, 8342, 9004, 8983, 5471, 17498, 4812, 7758, 7338, 9013, 7364, 5708, 6838, 10056, 7483, 8295, 6393, 10409, 5666, 6692, 7366, 4900, 5103, 5632, 5148, 4916, 5380, 5331, 5169, 9574, 7812, 9218, 6649, 5727, 6442, 7373, 5252, 9311, 9538, 8058, 5142, 10876, 7667, 8142, 5076, 7560, 4907, 5546, 9120, 5747, 8126, 6393, 9569, 10237, 6936, 11858, 6577, 7402, 9873, 5284, 8636, 7646, 10050, 8615, 6898, 9183, 4947, 5465, 5918, 8011, 5963, 5441]
+          },
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 453854, "verify": 87100},
+          "body_bytes_per_query": 5409.54,
+          "outputs_including_first": [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3],
+          "distinct_answers": 7,
+          "answers_sha256": "b1c97da98eff720bd2b7476cd1c2ebb22d59e0f58bc9215ea7c9e41f3b9b6b25"
+        },
+        "unique": {
+          "warmup": {"us": 25841, "changes": {"pushed": 0, "rejected": 0, "raw": 338457, "partial": 755, "verify": 611}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 36.6865,
+            "p99_ms": 54.952,
+            "us": [29163, 25837, 32129, 22275, 30206, 28408, 31142, 36299, 33534, 39114, 41894, 41364, 34279, 27836, 31990, 39693, 32230, 37902, 41004, 41038, 34523, 35360, 35601, 34899, 36394, 35108, 30723, 33265, 37644, 36270, 37367, 41692, 38154, 30071, 42144, 33585, 31288, 36979, 35456, 32114, 29253, 38311, 39481, 35441, 37224, 35521, 35259, 50345, 43637, 38650, 41883, 45167, 46569, 41176, 46743, 51610, 35961, 38234, 38789, 35650, 37410, 44845, 35835, 49315, 68849, 54952, 39111, 45091, 50928, 46960, 41836, 45330, 37747, 40359, 35938, 42478, 47052, 40297, 42474, 39889, 44276, 38812, 43025, 32953, 33482, 34111, 29802, 28723, 33450, 31770, 28094, 34054, 34136, 29319, 30438, 33436, 35703, 36012, 37171, 41509]
+          },
+          "changes": {"pushed": 0, "rejected": 0, "raw": 34071856, "partial": 75500, "verify": 61100},
+          "body_bytes_per_query": 342084.56,
+          "outputs_including_first": [1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954],
+          "distinct_answers": 42,
+          "answers_sha256": "a4ac2527a22d984ca71140006753a6792c603b56a7177e4627c3154c7145bbe2"
+        },
+        "selective": {
+          "warmup": {"us": 7179, "changes": {"pushed": 1, "rejected": 0, "raw": 0, "partial": 3136, "verify": 871}},
+          "completed": 100,
+          "queries": {
+            "p50_ms": 4.83,
+            "p99_ms": 9.959,
+            "us": [3324, 3775, 4663, 4267, 3535, 4067, 6355, 4941, 4868, 4641, 4866, 5136, 6228, 2927, 5231, 4337, 3328, 5469, 6204, 4354, 5334, 9197, 10589, 4883, 7067, 8191, 5416, 8059, 5756, 4304, 3784, 9959, 6955, 7193, 6145, 6191, 8403, 3596, 6926, 5262, 7532, 5643, 3024, 5208, 2825, 4945, 3679, 5241, 6735, 4748, 5388, 5744, 5667, 4658, 9006, 6248, 3858, 3444, 4624, 2959, 4536, 3709, 3916, 9380, 4383, 4864, 3327, 3669, 3102, 3950, 5967, 4804, 3235, 4490, 8143, 4278, 5915, 3441, 4100, 3685, 6870, 3880, 4457, 4834, 4459, 5491, 4826, 3049, 3693, 5349, 3496, 5226, 6408, 5189, 3365, 9529, 3559, 4289, 3644, 3616]
+          },
+          "changes": {"pushed": 100, "rejected": 0, "raw": 0, "partial": 313490, "verify": 87100},
+          "body_bytes_per_query": 4005.9,
+          "outputs_including_first": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+          "distinct_answers": 5,
+          "answers_sha256": "7fcf783ad02177c385291baff66b1964f1d58e01b0ea7b3af46aac42efa0fd89"
+        },
+        "resources": {
+          "min_available_mib": 9660,
+          "min_disk_free_mib": 20178,
+          "start": 1797406028.0790899,
+          "end": 1797406044.3570142,
+          "max_load1": 4.134765625,
+          "cgroup_cpu_delta": {"usage_usec": 10985322, "nr_periods": 160, "nr_throttled": 1, "throttled_usec": 338}
+        },
+        "evidence_sha256": {
+          "json": "0177ea6465c88066b36969ca55a8634809211111d148007424b9e44b62d5ed5f",
+          "stats": "6ce4da02deddb52f26a623726c23c0192b8b6dbf7f1d080206070528252b2943"
+        }
+      },
+      "final-3": {
+        "binary_sha256": "653ec7e44b8b7d70042cef0445fe8a53e90780932924f79e04d0fd1525e1ffdc",
+        "trials": 100,
+        "advance_seconds": 6,
+        "window_seconds": 300,
+        "grouped": {
+          "warmup": {
+            "us": 8120,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 4540,
+              "verify": 871
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 7.455,
+            "p99_ms": 13.313,
+            "us": [5647, 4962, 4938, 5705, 6840, 5996, 5358, 5699, 5868, 4752, 5142, 7010, 5090, 7859, 6284, 6964, 9169, 7606, 5582, 5357, 6312, 6991, 5034, 4629, 4823, 4989, 5063, 5236, 4772, 4771, 4794, 4787, 5361, 8185, 5891, 10603, 9160, 9450, 8994, 6178, 8448, 6757, 5912, 6894, 5488, 5687, 5427, 10250, 4996, 8900, 8550, 13313, 9402, 5694, 7770, 10421, 10184, 7954, 8332, 11854, 8074, 8342, 10042, 7736, 12138, 11050, 9510, 16673, 10747, 6324, 10695, 11006, 10398, 9031, 9789, 9413, 10077, 8986, 10212, 7838, 6921, 11124, 7053, 11037, 7253, 7304, 6590, 11767, 9593, 11638, 12153, 9640, 9535, 8604, 9010, 6921, 11129, 5875, 5636, 5257]
+          },
+          "changes": {
+            "pushed": 100,
+            "rejected": 0,
+            "plan_storage": 100,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 0,
+            "partial": 453854,
+            "verify": 87100
+          },
+          "body_bytes_per_query": 5409.54,
+          "outputs_including_first": [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3],
+          "distinct_answers": 7,
+          "answers_sha256": "b1c97da98eff720bd2b7476cd1c2ebb22d59e0f58bc9215ea7c9e41f3b9b6b25"
+        },
+        "unique": {
+          "warmup": {
+            "us": 33467,
+            "changes": {
+              "pushed": 0,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 1,
+              "raw": 338457,
+              "partial": 755,
+              "verify": 611
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 25.395,
+            "p99_ms": 37.121,
+            "us": [24674, 28446, 30446, 23855, 26737, 20823, 20950, 30036, 23270, 19335, 18892, 25221, 29779, 29678, 23586, 20043, 20223, 21374, 31801, 19928, 19328, 21184, 29065, 36539, 41685, 37121, 31332, 30321, 30015, 31954, 32349, 31265, 32787, 35387, 32057, 32798, 32778, 30852, 36025, 29170, 22308, 21504, 22997, 33371, 22041, 25896, 20158, 20249, 27568, 24720, 20622, 19514, 25569, 19802, 22170, 28832, 24415, 23661, 28632, 23483, 26850, 30327, 21204, 19585, 22033, 33001, 28664, 24011, 27781, 21071, 22838, 27622, 19840, 20361, 28046, 20386, 29416, 27942, 21778, 20771, 20110, 22513, 28124, 20221, 20248, 26051, 20583, 19174, 19724, 20875, 22451, 26098, 29996, 28941, 28646, 30224, 26417, 27397, 20627, 26013]
+          },
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 0,
+            "plan_raw_bytes": 0,
+            "plan_raw_groups": 100,
+            "declined": 0,
+            "raw": 34071856,
+            "partial": 0,
+            "verify": 61100
+          },
+          "body_bytes_per_query": 341329.56,
+          "outputs_including_first": [1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954, 1954],
+          "distinct_answers": 42,
+          "answers_sha256": "a4ac2527a22d984ca71140006753a6792c603b56a7177e4627c3154c7145bbe2"
+        },
+        "selective": {
+          "warmup": {
+            "us": 7131,
+            "changes": {
+              "pushed": 1,
+              "rejected": 0,
+              "plan_storage": 1,
+              "plan_sample_raw": 0,
+              "plan_raw_bytes": 0,
+              "plan_raw_groups": 0,
+              "declined": 0,
+              "raw": 0,
+              "partial": 3136,
+              "verify": 871
+            }
+          },
+          "completed": 100,
+          "queries": {
+            "p50_ms": 3.8825,
+            "p99_ms": 8.188,
+            "us": [4936, 3062, 4272, 7164, 2563, 2224, 3065, 4112, 3723, 6544, 5214, 3753, 5463, 4457, 4452, 6645, 3617, 4077, 3738, 3689, 2457, 2656, 3277, 3345, 2303, 5669, 3489, 3078, 3183, 4592, 2930, 2840, 2754, 4264, 3050, 3037, 2995, 2542, 3336, 3869, 4007, 4328, 2213, 5392, 4998, 2727, 2886, 5738, 5102, 2866, 2536, 3861, 7257, 4129, 5568, 7635, 4523, 3419, 5490, 2256, 4323, 3194, 2285, 4626, 2613, 4613, 4529, 4899, 2462, 5033, 5605, 2693, 2637, 2795, 2591, 3185, 3571, 5360, 5725, 5295, 3748, 7536, 3339, 6055, 4145, 4198, 5183, 5637, 4345, 8188, 3277, 2373, 3733, 5138, 2951, 5220, 3896, 5553, 4542, 9587]
+          },
+          "changes": {
+            "pushed": 0,
+            "rejected": 0,
+            "plan_storage": 0,
+            "plan_sample_raw": 1,
+            "plan_raw_bytes": 99,
+            "plan_raw_groups": 0,
+            "declined": 0,
+            "raw": 300412,
+            "partial": 0,
+            "verify": 61100
+          },
+          "body_bytes_per_query": 3615.12,
+          "outputs_including_first": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+          "distinct_answers": 5,
+          "answers_sha256": "7fcf783ad02177c385291baff66b1964f1d58e01b0ea7b3af46aac42efa0fd89"
+        },
+        "resources": {
+          "min_available_mib": 9331,
+          "min_disk_free_mib": 20187,
+          "start": 1797406044.3878722,
+          "end": 1797406058.7104156,
+          "max_load1": 4.8154296875,
+          "cgroup_cpu_delta": {"usage_usec": 9656939, "nr_periods": 143, "nr_throttled": 1, "throttled_usec": 3332}
+        },
+        "evidence_sha256": {
+          "json": "d45124f363ab795f7085b348bb5c22d37490574b12b1ff19273e71701b90f894",
+          "stats": "2f0a7e292f955edf47a08f1b5df6f1c3c53f60cf396b7c10fc81e7582d980f70"
+        }
+      }
+    }
+  },
+  "median_of_three": {
+    "synthetic": {
+      "instant": {
+        "base": {"bytes": 7430.0, "p50_ms": 22.442, "p99_ms": 39.538, "first_ms": 26.191, "process_cpu_ms": 2800.0},
+        "final": {"bytes": 7430.0, "p50_ms": 23.2635, "p99_ms": 43.207, "first_ms": 29.392, "process_cpu_ms": 2750.0}
+      },
+      "range": {
+        "base": {"bytes": 17593.0, "p50_ms": 33.081, "p99_ms": 51.545, "first_ms": 54.318, "process_cpu_ms": 3940.0},
+        "final": {"bytes": 17593.0, "p50_ms": 34.9645, "p99_ms": 48.539, "first_ms": 27.509, "process_cpu_ms": 4260.0}
+      },
+      "unique": {
+        "base": {"bytes": 407366.0, "p50_ms": 123.6825, "p99_ms": 166.881, "first_ms": 103.764, "process_cpu_ms": 12730.0},
+        "final": {"bytes": 406962.0, "p50_ms": 117.145, "p99_ms": 147.062, "first_ms": 129.204, "process_cpu_ms": 12300.0}
+      },
+      "selective": {
+        "base": {"bytes": 931.0, "p50_ms": 2.121, "p99_ms": 6.806, "first_ms": 3.348, "process_cpu_ms": 170.0},
+        "final": {"bytes": 692.0, "p50_ms": 1.226, "p99_ms": 3.623, "first_ms": 3.231, "process_cpu_ms": 100.0}
+      },
+      "writes": {
+        "base": {"process_cpu_ms": 940.0, "write_p50_ms": 10.8325, "write_p99_ms": 27.92, "points_s": 1284.899528},
+        "final": {"process_cpu_ms": 940.0, "write_p50_ms": 11.709, "write_p99_ms": 25.084, "points_s": 1284.31965}
+      },
+      "mixed": {
+        "base": {
+          "bytes": 17914.0,
+          "p50_ms": 39.607,
+          "p99_ms": 53.816,
+          "first_ms": 35.48,
+          "process_cpu_ms": 5170.0,
+          "write_p50_ms": 15.67,
+          "write_p99_ms": 34.787,
+          "points_s": 1285.118416
+        },
+        "final": {
+          "bytes": 17914.0,
+          "p50_ms": 39.539,
+          "p99_ms": 54.631,
+          "first_ms": 40.052,
+          "process_cpu_ms": 5190.0,
+          "write_p50_ms": 15.6445,
+          "write_p99_ms": 37.5,
+          "points_s": 1284.901191
+        }
+      }
+    },
+    "history": {
+      "grouped": {
+        "base": {"bytes": 5399.36, "p50_ms": 11.345, "p99_ms": 21.963, "first_ms": 11.522},
+        "final": {"bytes": 5404.98, "p50_ms": 8.7805, "p99_ms": 15.425, "first_ms": 10.224}
+      },
+      "unique": {
+        "base": {"bytes": 653927.0, "p50_ms": 39.5295, "p99_ms": 57.736, "first_ms": 49.837},
+        "final": {"bytes": 653172.0, "p50_ms": 38.806, "p99_ms": 58.9, "first_ms": 41.207}
+      },
+      "selective": {
+        "base": {"bytes": 4006.0, "p50_ms": 3.62, "p99_ms": 8.181, "first_ms": 3.796},
+        "final": {"bytes": 3761.0, "p50_ms": 2.4775, "p99_ms": 5.306, "first_ms": 3.943}
+      }
+    },
+    "rolling": {
+      "grouped": {
+        "base": {"bytes": 5407.78, "p50_ms": 8.27, "p99_ms": 19.282, "first_ms": 13.905},
+        "final": {"bytes": 5409.54, "p50_ms": 7.8855, "p99_ms": 19.65, "first_ms": 9.561}
+      },
+      "unique": {
+        "base": {"bytes": 342084.56, "p50_ms": 34.18, "p99_ms": 57.238, "first_ms": 40.962},
+        "final": {"bytes": 341329.56, "p50_ms": 29.8675, "p99_ms": 47.966, "first_ms": 35.811}
+      },
+      "selective": {
+        "base": {"bytes": 4005.9, "p50_ms": 4.83, "p99_ms": 9.959, "first_ms": 5.465},
+        "final": {"bytes": 3615.12, "p50_ms": 3.8825, "p99_ms": 8.188, "first_ms": 7.131}
+      }
+    }
+  },
+  "limits": {
+    "synthetic": {
+      "memory.max": "4294967296",
+      "cpu.max": "175000 100000",
+      "cpu.weight": "60",
+      "memory.high": "3565158400",
+      "memory.swap.max": "0"
+    },
+    "history": {
+      "memory.max": "4294967296",
+      "cpu.max": "175000 100000",
+      "cpu.weight": "60",
+      "memory.high": "3565158400",
+      "memory.swap.max": "0"
+    },
+    "rolling": {
+      "memory.max": "4294967296",
+      "cpu.max": "125000 100000",
+      "cpu.weight": "20",
+      "memory.high": "3565158400",
+      "memory.swap.max": "0"
+    }
+  },
+  "verified": {
+    "synthetic": {"queries_including_first": 3030, "points_including_first": 4460766, "write_points_checked": 153600},
+    "history": {"queries_including_first": 1818, "points_including_first": 1186548, "write_points_checked": 0},
+    "rolling": {"queries_including_first": 1818, "points_including_first": 1186548, "write_points_checked": 0}
+  },
+  "method": {
+    "rf": 2,
+    "per_process_target_mib": 512,
+    "synthetic": {"storage_and_gateway_threads": [1, 1, 1], "tablets": 8, "tablets_in_scope": 4},
+    "history_and_rolling": {"storage_threads": [2, 2, 2], "gateway_threads": [2, 4], "tablets": 32},
+    "tails": "Nearest rank per run, then median of three runs per build. First request separate.",
+    "status": "All measured runs completed. No failed requests, comparison mismatches or timeouts. Short pilots excluded."
+  },
+  "validation": {
+    "workspace": {"passed": 1266, "failed": 0, "ignored": 1},
+    "manual": {"passed": 1, "failed": 0, "ignored": 0},
+    "unit": {"passed": 4, "failed": 0, "ignored": 0},
+    "planner": {"passed": 2, "failed": 0, "ignored": 0},
+    "prometheus": {
+      "reference": "Prometheus 3.16.0",
+      "reference_revision": "e2e28adeee2c5883d000fc82aca6008cfbf7e96d",
+      "directives": 2434,
+      "counts": {"pass": 2434},
+      "checks_generated": 23312,
+      "checks_executed": 23312,
+      "binary_sha256": "cb1c588694f070c89bdde02e1d3fbcc23fa17518f6156ce9aa4472bcb560d52c",
+      "binary_verified": true,
+      "replay_report_sha256": "c8afe6f9b1e6a80c28e80ce1abcc2f2cc29d4c589210fd8279fff1a2a8e7beab",
+      "commitment_groups_passed": 13
+    },
+    "logs_sha256": {
+      "workspace.log": "e14b7a86c7735af6e819dfcf69093adf6478e941b3cb1e980c200d17cff5ce6c",
+      "planner.log": "1dc67fa0d6bdc72701bc03b185d312fd75d186368cf64c224d5c992cb3f38e98",
+      "unit.log": "b62d8ecae7ddae9d4ad3a2a5d0974beb56fcb4ca168ca27a33e87df9bffb5a52",
+      "manual.log": "1cdd64cca367d72f80fa7332c5fed0a5863298abe0b9822dd83a8e1bc84ac646",
+      "audit.json": "a4a8e7d8a48e71d5d42dca07d874590a5a04eba8d0d07f18802e6a5461368341",
+      "replay.json": "c8afe6f9b1e6a80c28e80ce1abcc2f2cc29d4c589210fd8279fff1a2a8e7beab",
+      "replay.log": "30598abf9bcf09e1a9225cdabafbf63ab3a6a4da6d4908248ad80fdb7e846aa8"
+    }
+  },
+  "schema": 1
+}

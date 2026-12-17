@@ -99,7 +99,7 @@ Hourwing 目前是**开发预览版**。以下结果来自不同测试，适用�
 - **故障与运维**。单台 Linux 主机上的[断电、分区和慢盘测试](docs/evidence/2026-12-13-single-host-failure-gate.md)未丢失已确认写入。支持不停机[吊销节点或网关证书](docs/evidence/2026-12-13-certificate-revocation.md)。
 - **指标与链路**。[OTLP 对照测试](docs/evidence/2026-12-13-otlp-and-exemplars.md)在相同输入下对比了 Hourwing 与 Prometheus 3.17 的结果。当前版本把[有效的 exemplar](docs/configuration.md#8-otlp-metrics--exemplars)随样本写入 WAL 和数据文件，重启后仍可查询。完整链路由外部系统保存。
 - **资源与性能**。[最新共享 WAL 微基准](docs/evidence/2026-12-15-engine-performance-and-catalog.md)通过 12 项中的 11 项。单并发写 32 个分片的吞吐为单分片的 94.8%，低于 95% 的目标。200 万序列的两轮定时写入均超时。此前的[四小时磁盘对比](docs/evidence/2026-12-13-product-path-disk-bytes.md)早于目录优化，仍需重测。
-- **近期重点。** [路线图](ROADMAP.md)优先解决序列频繁更替下的内存增长、持续写入、压缩、PromQL 查询延迟和资源隔离。保留现有集群的故障恢复要求。[集群副本数可选](docs/product-design.md#集群副本数如何选择)还在设计阶段。`v1.0` 前仍需在独立主机上完成千万序列（G7）和从 3 台扩至 6 台（G8）的测试。
+- **近期重点。** [路线图](ROADMAP.md)在 `v0.1` 前于单机完成：序列频繁更替下的内存、千万序列、持续写入与压缩、分布式计算、租户与产品隔离、持续负载下的故障恢复。[集群副本数可选](docs/product-design.md#集群副本数如何选择)还在设计阶段。独立主机上的千万序列（G7）和从 3 台扩至 6 台（G8）在 `v0.1` 之后进行，是 `v1.0` 的条件。
 
 #### 集群故障时客户端会看到什么
 

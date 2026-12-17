@@ -72,6 +72,104 @@ The two RouteKeys share a primary node. The probe compares B's write p99 with an
 
 `soak_30m.py` drives a 3-node RF=2 cluster (32 tablets, `--retention-period 15m`) under continuous 100k-series writes, concurrent PromQL/label queries, `SIGTERM` and `SIGKILL` original-disk restart faults, and exact client-ledger vs retention-window reconciliation. See the [30-minute soak report](../../docs/evidence/2026-12-08-m1-g7-v9-retention-ttl-and-30m-soak.md) for parameters and sealed receipts.
 
+## Storage-side windows (`storage-windows.py`)
+
+Use one idle machine and a fresh directory per trial. This probe starts three local product processes with one worker and a 512 MiB target each. It uses eight tablets, RF=2 and a single scope striped over four tablets. Install `psutil` and run from this directory with a recent fixed start time in whole seconds. Leave room for 120 seconds of input and four seconds per trial before the present time.
+
+```sh
+START=$(($(date +%s) - 1800))
+python3 -B storage-windows.py "$BINARY" run.json --start "$START" --trials 100 --interval-ms 100
+python3 -B storage-windows.py "$BINARY" planner.json --start "$START" --trials 100 --unique-trials 100 --interval-ms 100
+python3 -B storage-windows.py "$BINARY" mixed-version.json --start "$START" --trials 5 --prior-readers "$OLDER_BINARY"
+```
+
+Keep `START` fixed for all runs. Compare three alternating pairs of the same build profile. For versions without the peer byte counters, apply only the measurement changes to the baseline first. The optional older readers on nodes 2 and 3 must understand the original rate request and decline new window shapes. The probe checks for discarded partials followed by raw reads.
+
+The default fixture has 8,192 input series, 12 points per series and 64 business groups. The production filter selects 6,528 series. Each query uses a one-minute window shifted forward by 59,999 ms. Verify every output label, timestamp and value against the generator. Compare instant and six-step range queries, grouping by a unique ID and an equality filter selecting one ID. The unique-ID control defaults to five requests. Set `--unique-trials` up to `--trials` to measure more. The first request of each phase is verified and reported separately under `warmup`. It is excluded from steady-state latency, CPU and body-byte statistics.
+
+For a [planner comparison](../../docs/design-proposals/distributed-query-execution.md#window-placement-feedback), use the second command on both binaries. Keep the earlier storage-window implementation as the control. Check `changes` for selected plans, actual partial completions, declines and peer body bytes. A first decline can result in ordinary reads for the remaining requests. A repeated query still has to observe new inputs. The `storage_windows_replan_without_reusing_data_or_repeating_declines` integration test changes the data under a fixed selector and advances the evaluation time.
+
+The optional interval schedules two 64-point writes per query interval, first alone and then with one range query per interval. Latency includes any delay after the scheduled arrival. The second node reads back both sets of writes. This measures interference at a fixed offered rate. A saturation test is still needed to estimate maximum throughput. Only the isolated query phases attribute all remote read and verification bytes to the measured queries. See the [execution plan](../../docs/design-proposals/promql-execution.md#p0--aggregate-windows-on-the-owning-primaries) for the counter boundaries.
+
+### Compare compact window replies
+
+Use the same [window workload](#storage-side-windows-storage-windowspy) on a build with feedback and a build with [node-level extrema](../../docs/design-proposals/distributed-query-execution.md#co-located-extrema). Compare the first query separately. The per-ID grouping precedes the one-ID lookup so the latter can use verified dimension statistics. Check `first_raw`, `node_batches`, `node_merges` and completed queries alongside peer body bytes.
+
+```sh
+python3 -B storage-windows.py "$AFTER" compatible.json --start "$START" --trials 5 --compat-readers "$BEFORE"
+python3 -B storage-windows.py "$BEFORE" wide-before.json --start "$START" --all-ids --series 53300 --trials 10 --unique-trials 10
+python3 -B storage-windows.py "$AFTER" wide-after.json --start "$START" --all-ids --series 53300 --trials 10 --unique-trials 10
+```
+
+`--compat-readers` exercises a newer coordinator with per-tablet window readers. Use `--prior-readers` for the older rate-only version. The `--all-ids` workload stripes one scope across 32 tablets, includes both environment values and checks one result per input series. It runs only the unique grouping query. Repeat with `--scope-width 4` to check a concentrated placement on the same 32-tablet cluster. Configure the full tenant and product key. The probe requires nonzero committed sequence numbers on both replicas of the expected number of tablets. With ten observations per run use medians and report the maximum as a sample maximum. Increase the sample count before interpreting a tail percentile.
+
+### Check large results on a four-tablet scope
+
+Use the [previous node-window build](../../docs/evidence/2026-12-16-node-windows.md) as the control. Both builds understand the same binary reply. The former control for the feedback planner is one generation earlier. Use the same `START` on both binaries and fresh output files for each run.
+
+```sh
+python3 -B storage-windows.py "$BEFORE" four-before.json --start "$START" --all-ids --series 53300 --scope-width 4 --trials 10 --unique-trials 10 --expect-id-plan raw
+python3 -B storage-windows.py "$AFTER" four-after.json --start "$START" --all-ids --series 53300 --scope-width 4 --trials 10 --unique-trials 10 --expect-id-plan storage
+python3 -B storage-windows.py "$AFTER" overflow.json --start "$START" --all-ids --series 65536 --scope-width 4 --trials 5 --unique-trials 5 --expect-id-plan raw
+python3 -B storage-windows.py "$AFTER" mixed-readers.json --start "$START" --all-ids --series 53300 --scope-width 4 --trials 5 --unique-trials 5 --compat-readers "$BEFORE" --expect-id-plan raw
+```
+
+The probe verifies each result and checks the path on the first request and in the timed phase. A storage result must complete without declines or raw reads. A raw result must include ordinary peer reads and no completed pushdown. Compare the same 53,300 series at width 32 with `--expect-id-plan storage` on both builds. The overflow and mixed-reader runs check whole-query fallback separately. See [measurements](../../docs/evidence/2026-12-16-paged-extrema.md).
+
+### Replay a fixed slice from a running cluster (`window-history.py`)
+
+Use a permitted, loopback-accessible query gateway and a narrow, finite gauge selector. Choose one exact label match, an ID unique within that slice and a completed interval in Unix seconds. Keep the snapshot and its labels in a private directory outside the checkout. Run with Python 3.11+ and `psutil`, with assertions enabled.
+
+```sh
+python3 -B window-history.py --out "$PRIVATE/source.json" capture "$PORT" "$PRIVATE/rows.json" \
+  --scope "$SCOPE" --metric "$GAUGE" --match "$LABEL=$VALUE" --by "$GROUPS_CSV" \
+  --identity "$ID_LABEL" --end "$END" --seconds 3600
+python3 -B window-history.py --out "$PRIVATE/before.json" replay "$BEFORE" "$PRIVATE/rows.json" --trials 100
+python3 -B window-history.py --out "$PRIVATE/after.json" replay "$AFTER" "$PRIVATE/rows.json" --trials 100
+```
+
+Capture makes two GET exports around three instant queries. It requires identical exports and checks the source's grouped, per-ID and single-ID maxima against the raw samples in the left-open window. Choose a smaller slice if a response exceeds 16 MiB or 16,384 series. Replay has no source port. It starts three storage processes and two gateways with 32 tablets and RF=2, writes through one gateway and verifies the millisecond export through the other. Each measured query and the separate first request must reproduce the reference labels, timestamps and values. Alternate binary order across runs and use new output paths. This reproduces inputs and roles. It does not reproduce the source's compaction history or live write pressure.
+
+To check moving windows on the same data, use a 900-second snapshot and add `--trials 100 --advance-seconds 6` to both replays. The first query covers 300 seconds, then 100 queries advance six seconds each. The ID is fixed, even if a window has no samples for it. Each timestamp gets an independent reference computed from the snapshot. Compare `answers_sha256`, output counts and the number of distinct answers. This advances event time without waiting for wall time or issuing new writes.
+
+For the [500-request tail comparison](../../docs/evidence/2026-12-16-window-tail.md), keep the same 101 reference windows. In a fresh cluster, replay the first window once, then cycle through windows 1–100 five times without resetting the process. Run the three-group query before the per-ID query. Passing `--trials 500` with the same six-second step would change the time range and exhaust the snapshot. Report the nearest-rank p99 of each run, then the median across runs. Record the whole sequence so slow requests and run order remain visible.
+
+### Measure interference on one query gateway
+
+Use the same private gauge snapshot as the [history replay](#replay-a-fixed-slice-from-a-running-cluster-window-historypy). Run each binary separately with the same resource limits. Each invocation starts a fresh cluster and verifies the export before replay.
+
+```sh
+python3 -B window-isolation.py "$BEFORE" "$PRIVATE/rows.json" "$PRIVATE/before-1.json" --trials 500
+python3 -B window-isolation.py "$AFTER" "$PRIVATE/rows.json" "$PRIVATE/after-1.json" --trials 500
+```
+
+Repeat in the opposite build order with `--reverse` on both commands, then repeat the original order. Use new filenames. The flag reverses the three concurrent phases inside a run. The serial phases always measure a warmed point lookup, the two wider queries and a second block of point lookups. Each burst starts four large readers and submits two point lookups after a nominal 2 ms lead. The sustained phase uses four large clients and a point client with no think time. Each runs the same number of calls. Compare client overlap counts, query percentiles, elapsed time for equal work, errors and queued or prioritized requests. See [the paired results](../../docs/evidence/2026-12-16-read-isolation.md).
+
+### Separate gateway queues while sharing storage
+
+Repeat the six runs above with `--separate-lookups` on both versions. This keeps the data and process topology fixed. Once the import is complete the two-thread writer gateway serves only lookups. The four-thread query gateway runs the other requests. Each gateway has its own execution slots and both contact the same three storage processes. No writes overlap the timed phases.
+
+Compare each build to its control **within** a gateway arrangement. The two arrangements have different active gateway capacity. Check the sum of storage `hourwing_storage_lookup_offered_total` and `hourwing_storage_lookup_served_total` across nodes, separately from the gateway priority count. The storage counters cover individual tablet reads. A point query can issue several. The probe reads these counters outside the timed phases and skips any counter a build does not emit (these storage counters were emitted by the reverted experimental build in the linked report). See the [storage comparison](../../docs/evidence/2026-12-16-storage-turns.md).
+
+### Advance point lookups on frozen data
+
+Repeat the [shared-gateway runs](#measure-interference-on-one-query-gateway) with `--moving-lookups` and fresh output paths. The probe advances the evaluation timestamp by 125 ms on every timed point lookup, starting just after the export end. With 500 trials, four phases make 2,000 point calls covering 250 seconds. The duration, identity and wide query stay fixed. The test cluster receives no more writes. Each expected maximum is recomputed from the imported samples remaining in the shifted interval, and every result timestamp is checked. The first identity must retain at least one sample through the final step.
+
+Use this control to distinguish a short request at a new instant from repeated identical storage requests. Inspect gateway holds, direct claims and queue wait counters alongside completed wide work when comparing builds that emit them (the 1 ms slot hold and those counters were reverted; compact extrema result encoding was retained). See the [comparison](../../docs/evidence/2026-12-17-gateway-turns.md).
+
+### Read new samples while the same metric is being written (`window-fresh.py`)
+
+Run on temporary RF=2 clusters with three storage processes and separate write and query gateways. Pick a Unix timestamp at least five minutes in the past. Keep it fixed for both binaries.
+
+```sh
+python3 -B window-fresh.py "$BEFORE" fresh-before.json --start "$START" --trials 100
+python3 -B window-fresh.py "$AFTER" fresh-after.json --start "$START" --trials 100
+```
+
+Each phase starts from the same 8,192-series fixture. One 64-sample batch arrives every 50 ms by default. Event time advances one second per batch. The mixed phase reads the same metric every 100 ms. It waits for the odd event-time tick to be acknowledged and evaluates a five-minute maximum at that tick while the even tick is due. Each of the 64 groups has a different advancing maximum. A stale result, an extra group or a future sample fails the check. Export both phases through the read gateway and check every written timestamp, label and value. Use `--mixed-first` to reverse the phase order on both binaries.
+
+The first evaluation counts toward the deadline. `queries` measures completion from the scheduled time, `http` starts at dispatch and `ack_delay` measures how late the required write acknowledgement was. `missed` counts queries that finished after the next evaluation was due. These are probe deadlines. This fixed-rate experiment cannot establish sustainable throughput. See the [paired results](../../docs/evidence/2026-12-16-node-windows.md).
+
 ## Query latency (`query-latency.py`)
 
 `query-latency.py` measures PromQL latency at a fixed rate on a loopback 3-process RF=2 cluster with 32 tablets. It runs on Linux and macOS and needs only Python 3 and the `hourwing` and `hourwing-loadgen` release binaries.

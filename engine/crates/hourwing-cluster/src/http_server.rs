@@ -22,9 +22,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 
 mod otlp;
+mod query_slots;
+use query_slots::QuerySlots;
 
 /// Maximum compressed Remote Write request body (`32 MiB`).
 pub const MAX_WRITE_BODY_BYTES: usize = 32 << 20;
@@ -57,18 +59,18 @@ impl<B> ClusterRequestBody for B where
 {
 }
 
-struct PermittedBytes {
+struct PermittedBytes<P> {
     bytes: crate::memory::QueryOutput,
-    _permit: OwnedSemaphorePermit,
+    _permit: P,
 }
 
-impl AsRef<[u8]> for PermittedBytes {
+impl<P> AsRef<[u8]> for PermittedBytes<P> {
     fn as_ref(&self) -> &[u8] {
         self.bytes.as_ref()
     }
 }
 
-fn attach_permit(bytes: crate::memory::QueryOutput, permit: OwnedSemaphorePermit) -> Bytes {
+fn attach_permit(bytes: crate::memory::QueryOutput, permit: impl Send + 'static) -> Bytes {
     Bytes::from_owner(PermittedBytes {
         bytes,
         _permit: permit,
@@ -81,7 +83,7 @@ pub struct ClusterHttpApp {
     write_inflight: Arc<Semaphore>,
     write_credits: Arc<Semaphore>,
     query_admission: Arc<Semaphore>,
-    query_slots: Arc<Semaphore>,
+    query_slots: Arc<QuerySlots>,
     inspection_slots: Arc<Semaphore>,
     read_slots: Arc<Semaphore>,
     listen_addr: Option<SocketAddr>,
@@ -146,7 +148,7 @@ impl ClusterHttpApp {
             write_inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_WRITES)),
             write_credits: Arc::new(Semaphore::new(memory.write_bytes())),
             query_admission: Arc::new(Semaphore::new(MAX_INFLIGHT_QUERIES)),
-            query_slots: Arc::new(Semaphore::new(memory.query_slots())),
+            query_slots: QuerySlots::new(memory.query_slots()),
             inspection_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_INSPECTIONS)),
             read_slots: Arc::new(Semaphore::new(memory.read_slots())),
             listen_addr,
@@ -397,6 +399,12 @@ impl ClusterHttpApp {
             "hourwing_storage_rate_queries_total {}",
             m.storage_rate_queries
         );
+        let _ = writeln!(out, "# TYPE hourwing_storage_window_queries_total counter");
+        let _ = writeln!(
+            out,
+            "hourwing_storage_window_queries_total {}",
+            m.storage_window_queries
+        );
         let _ = writeln!(out, "# TYPE hourwing_storage_poisoned gauge");
         let _ = writeln!(
             out,
@@ -405,6 +413,7 @@ impl ClusterHttpApp {
         );
         self.runtime.config().memory.append_metrics(&mut out);
         self.runtime.query_memory.append_metrics(&mut out);
+        self.query_slots.append_metrics(&mut out);
         self.runtime.append_exemplar_metrics(&mut out);
         crate::peer_tls::append_metrics(&mut out);
         self.runtime.append_product_maintenance_metrics(&mut out);
@@ -658,12 +667,9 @@ impl ClusterHttpApp {
         let deadline = started + timeout;
         // Smaller machines queue a bounded number of queries under the caller's deadline.
         // A cancelled worker keeps its execution permit until it really stops.
-        let Ok(Ok(permit)) = tokio::time::timeout_at(
-            deadline.into(),
-            Arc::clone(&self.query_slots).acquire_owned(),
-        )
-        .await
-        else {
+        let slots = self.query_slots.clone();
+        let key = slots.key(&raw_uri, &raw_headers, &params, is_range);
+        let Ok(permit) = tokio::time::timeout_at(deadline.into(), slots.acquire(key)).await else {
             self.runtime.record_query_error();
             return json_error_response(&ClusterHttpError::timeout());
         };
@@ -671,6 +677,7 @@ impl ClusterHttpApp {
 
         let worker = tokio::task::spawn_blocking(move || {
             let _admission = admission;
+            let executing = Instant::now();
             let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
                 .iter()
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
@@ -686,7 +693,10 @@ impl ClusterHttpApp {
                     deadline,
                 )
             })
-            .map(|(bytes, _)| attach_permit(bytes, permit))
+            .map(|(bytes, _)| {
+                slots.observe(key, is_range, bytes.as_ref().len(), executing.elapsed());
+                attach_permit(bytes, permit)
+            })
         });
 
         match tokio::time::timeout_at(deadline.into(), worker).await {
@@ -1480,7 +1490,7 @@ mod memory_tests {
         let runtime = ClusterRuntime::open(config).unwrap();
         let app = ClusterHttpApp::new(runtime.clone());
         assert_eq!(app.query_slots.available_permits(), 1);
-        let held = app.query_slots.clone().try_acquire_owned().unwrap();
+        let held = app.query_slots.acquire(None).await;
         let request = |timeout: &str| {
             Request::get(format!("/api/v1/query?query=1&timeout={timeout}"))
                 .body(Full::new(Bytes::new()))

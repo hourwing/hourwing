@@ -21,7 +21,7 @@ pub(crate) mod repair;
 mod wire;
 mod write;
 pub(crate) use fanout::FanoutPool;
-pub(super) use partial_rate::{ProductRateOutcome, RateReplies};
+pub(super) use partial_rate::{ProductPartialOutcome, RateReplies};
 pub(crate) use write::PrimaryWrites;
 
 pub(crate) struct ProductRuntime {
@@ -1036,6 +1036,17 @@ impl ClusterRuntime {
         let Some(product) = &self.product else {
             return;
         };
+        self.window_planner.append_metrics(out);
+        let _ = writeln!(out, "# TYPE hourwing_peer_read_body_bytes_total counter");
+        for (kind, bytes) in ["raw", "partial", "verify"]
+            .into_iter()
+            .zip(product.rpc.read_body_bytes())
+        {
+            let _ = writeln!(
+                out,
+                "hourwing_peer_read_body_bytes_total{{kind=\"{kind}\"}} {bytes}"
+            );
+        }
         if !self.node_role.has_storage() {
             return;
         }
@@ -2374,6 +2385,11 @@ impl ClusterRuntime {
             peer_rpc::READ_PARTIAL_RATE => {
                 return self
                     .reply_rate_partial(parse(body)?)
+                    .map_err(|e| e.to_string())
+            }
+            peer_rpc::READ_WINDOW_NODE => {
+                return self
+                    .reply_node_window(parse(body)?)
                     .map_err(|e| e.to_string())
             }
             peer_rpc::VERIFY => {

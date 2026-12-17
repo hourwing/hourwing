@@ -150,19 +150,80 @@ impl TabletPartialBatch {
                 .sum::<usize>()
     }
 
+    fn write_header(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(WIRE_MAGIC);
+        out.push(WIRE_VERSION);
+        let (agg_tag, k) = self.agg_op.wire_tag_and_k();
+        out.push(agg_tag);
+        put_u32(out, k);
+        put_u32(out, self.effective_steps);
+        out.push(u8::from(self.step_invariant));
+    }
+
+    /// Emit the standard one-step batch directly from distinct, borrowed
+    /// key/value pairs. An empty key denotes an omitted grouping label.
+    pub fn encode_instant_extrema<'a>(
+        op: PartialAggOp,
+        name: &str,
+        groups: impl Iterator<Item = (&'a str, f64)> + Clone,
+        limit: usize,
+    ) -> Option<Vec<u8>> {
+        if !matches!(op, PartialAggOp::Min | PartialAggOp::Max) || name.is_empty() {
+            return None;
+        }
+        // Header and the two counts, followed by the shared label name.
+        let mut bytes = 23usize.checked_add(4 + name.len())?;
+        let mut symbols = 1u32;
+        let mut count = 0u32;
+        for (key, _) in groups.clone() {
+            count = count.checked_add(1)?;
+            // Pair count, step count, step number, state tag and float.
+            bytes = bytes.checked_add(if key.is_empty() { 21 } else { 29 })?;
+            if !key.is_empty() && key != name {
+                bytes = bytes.checked_add(4 + key.len())?;
+                symbols = symbols.checked_add(1)?;
+            }
+        }
+        if bytes > limit || bytes > u32::MAX as usize {
+            return None;
+        }
+        let mut out = Vec::with_capacity(bytes);
+        Self::empty(op, 1, false).write_header(&mut out);
+        put_u32(&mut out, symbols);
+        put_u32(&mut out, name.len() as u32);
+        out.extend_from_slice(name.as_bytes());
+        for (key, _) in groups.clone() {
+            if !key.is_empty() && key != name {
+                put_u32(&mut out, key.len() as u32);
+                out.extend_from_slice(key.as_bytes());
+            }
+        }
+        put_u32(&mut out, count);
+        let mut index = 0;
+        for (key, value) in groups {
+            if key.is_empty() {
+                put_label_pairs(&mut out, &[]);
+            } else if key == name {
+                put_label_pairs(&mut out, &[(0, 0)]);
+            } else {
+                index += 1;
+                put_label_pairs(&mut out, &[(0, index)]);
+            }
+            put_u32(&mut out, 1);
+            put_u32(&mut out, 0);
+            encode_step_state(&mut out, &PartialStepState::Extrema(value));
+        }
+        debug_assert_eq!(bytes, out.len());
+        Some(out)
+    }
+
     /// Encode this partial batch into a compact lossless binary frame preserving IEEE-754 bit
     /// patterns (`NaN` payloads, `+/-Inf`, `-0.0`, sparse histogram compensations, and finite
     /// overflow weighted-mean fallbacks).
     pub fn encode_bytes(&self) -> Vec<u8> {
         let mut out =
             Vec::with_capacity(64 + self.exported_symbols.len() * 16 + self.groups.len() * 32);
-        out.extend_from_slice(WIRE_MAGIC);
-        out.push(WIRE_VERSION);
-        let (agg_tag, k) = self.agg_op.wire_tag_and_k();
-        out.push(agg_tag);
-        put_u32(&mut out, k);
-        put_u32(&mut out, self.effective_steps);
-        out.push(u8::from(self.step_invariant));
+        self.write_header(&mut out);
 
         put_u32(&mut out, self.exported_symbols.len() as u32);
         for sym in &self.exported_symbols {
@@ -196,46 +257,14 @@ impl TabletPartialBatch {
         let mut tracker = DecodeBudgetTracker::new(budget);
         let mut r = Reader { b: bytes, pos: 0 };
 
-        let magic = r.take(4)?;
-        if magic != WIRE_MAGIC {
-            return Err(PushdownError::Codec("bad magic header".into()));
-        }
-        let version = r.u8()?;
-        if version != WIRE_VERSION {
-            return Err(PushdownError::Codec(format!(
-                "unsupported wire version {version}"
-            )));
-        }
-        let agg_tag = r.u8()?;
-        let k = r.u32()?;
-        let agg_op = PartialAggOp::from_wire(agg_tag, k)
-            .ok_or_else(|| PushdownError::Codec("invalid PartialAggOp tag or k".into()))?;
-        let effective_steps = r.u32()?;
-        let step_invariant = match r.u8()? {
-            0 => false,
-            1 => true,
-            other => {
-                return Err(PushdownError::Codec(format!(
-                    "invalid step_invariant flag {other}"
-                )))
-            }
-        };
-        if step_invariant && effective_steps > 1 {
-            return Err(PushdownError::Codec(
-                "step_invariant batch cannot declare effective_steps > 1".into(),
-            ));
-        }
-
+        let (agg_op, effective_steps, step_invariant) = r.header()?;
         tracker.charge(std::mem::size_of::<Self>())?;
 
         let sym_count = r.bounded_len(4)?;
         tracker.charge(sym_count.saturating_mul(std::mem::size_of::<String>()))?;
         let mut exported_symbols = Vec::with_capacity(sym_count);
         for _ in 0..sym_count {
-            let len = r.u32()? as usize;
-            let raw = r.take(len)?;
-            let text = std::str::from_utf8(raw)
-                .map_err(|_| PushdownError::Codec("non-UTF-8 exported symbol".into()))?;
+            let text = r.symbol()?;
             tracker.charge(text.len())?;
             exported_symbols.push(text.to_owned());
         }
@@ -302,6 +331,52 @@ impl TabletPartialBatch {
             groups,
         })
     }
+}
+
+// The coordinator borrows keys from one validated frame at a time. Its
+// winner map also rejects duplicate keys by text, even with aliased IDs.
+pub(super) fn visit_extrema<'a>(
+    bytes: &'a [u8],
+    op: PartialAggOp,
+    label: &str,
+    budget: &QueryMemoryBudget,
+    mut visit: impl FnMut(&'a str, f64) -> Result<(), PushdownError>,
+) -> Result<usize, PushdownError> {
+    let invalid = || PushdownError::Codec("invalid instant extremum".into());
+    let mut r = Reader { b: bytes, pos: 0 };
+    if r.header()? != (op, 1, false) {
+        return Err(invalid());
+    }
+    let mut scratch = DecodeBudgetTracker::new(budget);
+    let symbols = r.bounded_len(4)?;
+    scratch.charge(symbols.saturating_mul(std::mem::size_of::<&str>()))?;
+    let mut names = Vec::with_capacity(symbols);
+    for _ in 0..symbols {
+        names.push(r.symbol()?);
+    }
+    let groups = r.bounded_len(21)?;
+    for _ in 0..groups {
+        let key = match r.u32()? {
+            0 => "",
+            1 => {
+                let name = names.get(r.u32()? as usize).ok_or_else(invalid)?;
+                let value = names.get(r.u32()? as usize).ok_or_else(invalid)?;
+                if *name != label || value.is_empty() {
+                    return Err(invalid());
+                }
+                *value
+            }
+            _ => return Err(invalid()),
+        };
+        if r.u32()? != 1 || r.u32()? != 0 || r.u8()? != STATE_EXTREMA {
+            return Err(invalid());
+        }
+        visit(key, r.f64()?)?;
+    }
+    if r.remaining() != 0 {
+        return Err(invalid());
+    }
+    Ok(groups)
 }
 
 fn encode_bucket_side(out: &mut Vec<u8>, side: &CompBucketSide) {
@@ -732,6 +807,46 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    fn header(&mut self) -> Result<(PartialAggOp, u32, bool), PushdownError> {
+        let magic = self.take(4)?;
+        if magic != WIRE_MAGIC {
+            return Err(PushdownError::Codec("bad magic header".into()));
+        }
+        let version = self.u8()?;
+        if version != WIRE_VERSION {
+            return Err(PushdownError::Codec(format!(
+                "unsupported wire version {version}"
+            )));
+        }
+        let agg_tag = self.u8()?;
+        let k = self.u32()?;
+        let agg_op = PartialAggOp::from_wire(agg_tag, k)
+            .ok_or_else(|| PushdownError::Codec("invalid PartialAggOp tag or k".into()))?;
+        let effective_steps = self.u32()?;
+        let step_invariant = match self.u8()? {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(PushdownError::Codec(format!(
+                    "invalid step_invariant flag {other}"
+                )))
+            }
+        };
+        if step_invariant && effective_steps > 1 {
+            return Err(PushdownError::Codec(
+                "step_invariant batch cannot declare effective_steps > 1".into(),
+            ));
+        }
+
+        Ok((agg_op, effective_steps, step_invariant))
+    }
+
+    fn symbol(&mut self) -> Result<&'a str, PushdownError> {
+        let len = self.u32()? as usize;
+        std::str::from_utf8(self.take(len)?)
+            .map_err(|_| PushdownError::Codec("non-UTF-8 exported symbol".into()))
+    }
+
     fn remaining(&self) -> usize {
         self.b.len().saturating_sub(self.pos)
     }

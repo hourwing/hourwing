@@ -84,6 +84,8 @@ pub(crate) const METADATA_READ: u8 = 29;
 pub(crate) const EXEMPLAR_READ: u8 = 31;
 /// Optional storage-only membership check for a paused backfilling peer.
 pub(crate) const KNOWN_SERIES: u8 = 32;
+/// Query-only extension. Up to four co-located tablets share a window plan.
+pub(crate) const READ_WINDOW_NODE: u8 = 33;
 
 /// Sender ID of stateless gateways (`--role=gateway`). Gateways prove the shared gateway
 /// certificate and may call only client-coordinator and status RPCs (never Raft or replication).
@@ -214,6 +216,7 @@ fn is_known_method(method: u8) -> bool {
             | METADATA_READ
             | EXEMPLAR_READ
             | KNOWN_SERIES
+            | READ_WINDOW_NODE
     )
 }
 
@@ -247,6 +250,7 @@ pub(crate) fn is_gateway_method(method: u8) -> bool {
             | PRIMARY_WRITE
             | READ
             | READ_PARTIAL_RATE
+            | READ_WINDOW_NODE
             | VERIFY
             | VERIFY_BATCH
             | METADATA_READ
@@ -264,6 +268,7 @@ fn is_retryable(method: u8) -> bool {
             | HEARTBEAT
             | READ
             | READ_PARTIAL_RATE
+            | READ_WINDOW_NODE
             | VERIFY
             | VERIFY_BATCH
             | STATUS
@@ -327,6 +332,9 @@ struct Mux {
     state: Mutex<MuxState>,
     keepalive: Keepalive,
     opened: AtomicU64,
+    // Completed coordinator reads only. Includes both bodies, not framing,
+    // TLS, abandoned attempts or replication. Shared by clones of this mux.
+    read_bytes: [AtomicU64; 3],
 }
 
 #[derive(Default)]
@@ -341,6 +349,7 @@ impl Mux {
             state: Mutex::new(MuxState::default()),
             keepalive,
             opened: AtomicU64::new(0),
+            read_bytes: Default::default(),
         }
     }
 }
@@ -650,9 +659,28 @@ impl PeerRpc {
                 {
                     retry = false;
                 }
-                result => return result,
+                result => {
+                    let counter = match method {
+                        READ => Some(0),
+                        READ_PARTIAL_RATE | READ_WINDOW_NODE => Some(1),
+                        VERIFY | VERIFY_BATCH => Some(2),
+                        _ => None,
+                    };
+                    if let (Some(index), Ok((reply, _))) = (counter, &result) {
+                        self.mux.read_bytes[index]
+                            .fetch_add((body.len() + reply.len()) as u64, Ordering::Relaxed);
+                    }
+                    return result;
+                }
             }
         }
+    }
+
+    pub(crate) fn read_body_bytes(&self) -> [u64; 3] {
+        self.mux
+            .read_bytes
+            .each_ref()
+            .map(|v| v.load(Ordering::Relaxed))
     }
 
     /// Opens a stream on the live connection of the method's lane.
@@ -1857,7 +1885,9 @@ impl Server {
             BACKFILL => Gate::Permit(try_permit(&self.backfills)?),
             REPLICATE => Gate::Permit(try_permit(&self.replicas)?),
             KNOWN_SERIES => Gate::Permit(try_permit(&self.known_series)?),
-            READ | READ_PARTIAL_RATE => match Arc::clone(&self.reads).try_acquire_owned() {
+            READ | READ_PARTIAL_RATE | READ_WINDOW_NODE => match Arc::clone(&self.reads)
+                .try_acquire_owned()
+            {
                 Ok(permit) => Gate::Permit(permit),
                 // A few reads may wait for a read slot; any more are busy.
                 Err(TryAcquireError::NoPermits) => Gate::Waiter(try_permit(&self.read_waiters)?),
@@ -2013,7 +2043,10 @@ impl StreamTask {
                 _held: [credit, None],
             };
             let call = (server.handle)(sender, method, body);
-            if matches!(method, REPLICATE | READ | READ_PARTIAL_RATE | BACKFILL) {
+            if matches!(
+                method,
+                REPLICATE | READ | READ_PARTIAL_RATE | READ_WINDOW_NODE | BACKFILL
+            ) {
                 // A deadline must not release the slots while blocking work runs.
                 let task = tokio::spawn(async move {
                     let result = call.await;
@@ -2114,6 +2147,7 @@ fn body_limit(method: u8) -> usize {
         KNOWN_SERIES => 4 << 20,
         // Each lists at most every tablet of the cluster.
         ENROLL | BACKFILL | DEPART | COVERAGE => 1 << 20,
+        READ_WINDOW_NODE => 128 << 10,
         READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
         // A Raft snapshot travels whole, so it shares the largest data limit.
         SNAPSHOT | PRIMARY_WRITE | REPLICATE | READ => MAX_BODY,
@@ -2124,7 +2158,7 @@ fn body_limit(method: u8) -> usize {
 pub(crate) fn reply_limit(method: u8) -> usize {
     match method {
         KNOWN_SERIES => 4096,
-        READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
+        READ_PARTIAL_RATE | READ_WINDOW_NODE => MAX_RATE_RPC_BODY,
         _ => MAX_BODY,
     }
 }
@@ -2868,6 +2902,7 @@ mod tests {
             PRIMARY_WRITE,
             READ,
             READ_PARTIAL_RATE,
+            READ_WINDOW_NODE,
             VERIFY,
             VERIFY_BATCH,
             METADATA_WRITE,

@@ -143,6 +143,12 @@ impl SymbolResolver for SymbolDictionary {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InternedGroupKey(pub Vec<(SymbolId, SymbolId)>);
 
+impl std::borrow::Borrow<[(SymbolId, SymbolId)]> for InternedGroupKey {
+    fn borrow(&self) -> &[(SymbolId, SymbolId)] {
+        &self.0
+    }
+}
+
 impl InternedGroupKey {
     pub const fn empty() -> Self {
         Self(Vec::new())

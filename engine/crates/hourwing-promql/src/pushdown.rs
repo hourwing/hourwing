@@ -28,7 +28,9 @@ pub use budget::{PushdownError, QueryMemoryBudget};
 pub use codec::{
     ExportedGroupPartial, ExportedRankedCandidate, PartialStepState, TabletPartialBatch,
 };
-pub use merge::{merge_tablet_partials, try_merge_tablet_partials};
+pub use merge::{
+    merge_extrema_frames, merge_tablet_partials, try_merge_tablet_partials, CompactExtrema,
+};
 pub use plan::{
     analyze_pushdown, FallbackReason, HistogramSplit, PartialAggOp, PushdownPlan, PushdownSpec,
     QueryGrid, ResolvedSelector, SeriesLocalOperand, SeriesLocalRangeFn, StepWindow,
@@ -38,4 +40,4 @@ pub use symbols::{
     InternedGroupKey, InternedSeries, InternedSeriesCursor, OwnedInternedSeries, SliceSeriesCursor,
     SymbolDictionary, SymbolId, SymbolResolver, TabletSymbolTable,
 };
-pub use tablet::execute_tablet_partial;
+pub use tablet::{execute_tablet_partial, FloatExtremum, InstantWindow, ProjectedExtrema};

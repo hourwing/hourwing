@@ -36,6 +36,58 @@ impl Hasher for Xxh64Hasher {
 
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<Xxh64Hasher>>;
 
+/// Reuse the regular step evaluator for a storage cursor which has already
+/// applied the matchers. No group state or prior series survives a call.
+pub struct InstantWindow<'a> {
+    spec: &'a PushdownSpec,
+    samples: Vec<Sample>,
+    floats: Vec<f64>,
+}
+
+impl<'a> InstantWindow<'a> {
+    pub fn new(spec: &'a PushdownSpec) -> Option<Self> {
+        (spec.grid.is_instant()
+            && spec.effective_steps.len() == 1
+            && !spec.step_invariant
+            && spec.matchers().is_empty()
+            && matches!(spec.operand, SeriesLocalOperand::RangeFunction { .. })
+            && matches!(spec.agg_op, PartialAggOp::Min | PartialAggOp::Max))
+        .then(|| Self {
+            spec,
+            samples: Vec::new(),
+            floats: Vec::new(),
+        })
+    }
+
+    pub fn evaluate(&mut self, samples: &[Sample]) -> Result<Option<f64>, PushdownError> {
+        let step = &self.spec.effective_steps[0];
+        let lower = samples.partition_point(|s| s.timestamp <= step.bounds_start);
+        let result = eval_series_at_step(
+            &self.spec.operand,
+            samples,
+            lower,
+            step,
+            self.spec.grid.lookback,
+            self.spec.grid.use_start_timestamps,
+            &mut RangeCursor::default(),
+            &mut self.samples,
+            &mut self.floats,
+        )?;
+        Ok(result.as_ref().and_then(float))
+    }
+
+    pub fn scratch_bytes(&self) -> usize {
+        self.samples.capacity() * std::mem::size_of::<Sample>()
+            + self.floats.capacity() * std::mem::size_of::<f64>()
+    }
+
+    /// On a float-only scan, extrema need neither a Sample matrix nor a
+    /// separate non-stale copy. Other functions still use the step evaluator.
+    pub fn float_extremum(&self) -> Option<FloatExtremum> {
+        FloatExtremum::new(self.spec)
+    }
+}
+
 /// Execute a `PushdownSpec` against a single tablet's streaming `InternedSeriesCursor` and
 /// `SymbolResolver`, enforcing `budget` at every state growth point.
 pub fn execute_tablet_partial(
@@ -294,6 +346,132 @@ fn slice_non_stale<'a>(
     scratch.as_slice()
 }
 
+/// One shifted, left-open min/max window over visible float winners.
+pub struct FloatExtremum {
+    minimum: bool,
+    step: StepWindow,
+}
+
+impl FloatExtremum {
+    fn new(spec: &PushdownSpec) -> Option<Self> {
+        let [step] = spec.effective_steps.as_slice() else {
+            return None;
+        };
+        let SeriesLocalOperand::RangeFunction { func, selector } = &spec.operand else {
+            return None;
+        };
+        if !spec.grid.is_instant()
+            || spec.step_invariant
+            || spec.grouping.without
+            || selector.range_modifier.is_some()
+            || !spec.matchers().is_empty()
+            || !matches!(spec.agg_op, PartialAggOp::Min | PartialAggOp::Max)
+        {
+            return None;
+        }
+        let minimum = match func {
+            super::SeriesLocalRangeFn::MinOverTime => true,
+            super::SeriesLocalRangeFn::MaxOverTime => false,
+            _ => return None,
+        };
+        Some(Self {
+            minimum,
+            step: *step,
+        })
+    }
+
+    /// Preserve the first signed zero on ties. The cursor supplies each
+    /// series in timestamp order after resolving duplicate origins.
+    pub fn evaluate(&self, points: &[(i64, f64)]) -> Option<f64> {
+        points
+            .iter()
+            .filter_map(|&(ts, v)| {
+                (ts > self.step.bounds_start
+                    && ts <= self.step.bounds_end
+                    && v.to_bits() != crate::STALE_NAN)
+                    .then_some(v)
+            })
+            .reduce(|v, x| {
+                if better_extremum(v, x, self.minimum) {
+                    x
+                } else {
+                    v
+                }
+            })
+    }
+}
+
+/// Instant float extrema for a cursor that has already checked matchers and
+/// projected the canonical, nonempty grouping labels. Reuse the normal group
+/// accounting and exporter without building a second matrix for every series.
+pub struct ProjectedExtrema<'a> {
+    op: PartialAggOp,
+    window: FloatExtremum,
+    index: FastMap<InternedGroupKey, usize>,
+    groups: Vec<TabletGroupEntry>,
+    budget: &'a QueryMemoryBudget,
+    working: usize,
+}
+
+impl<'a> ProjectedExtrema<'a> {
+    pub fn new(spec: &PushdownSpec, budget: &'a QueryMemoryBudget) -> Option<Self> {
+        Some(Self {
+            op: spec.agg_op,
+            window: FloatExtremum::new(spec)?,
+            index: FastMap::default(),
+            groups: Vec::new(),
+            budget,
+            working: 0,
+        })
+    }
+
+    pub fn push(
+        &mut self,
+        key: &[(SymbolId, SymbolId)],
+        points: &[(i64, f64)],
+    ) -> Result<(), PushdownError> {
+        let Some(value) = self.window.evaluate(points) else {
+            return Ok(());
+        };
+        let idx = get_or_insert_group(
+            &mut self.index,
+            &mut self.groups,
+            key,
+            1,
+            self.budget,
+            &mut self.working,
+        )?;
+        self.groups[idx].steps[0].extremum(self.op, value);
+        Ok(())
+    }
+
+    pub fn finish(
+        mut self,
+        resolver: &dyn SymbolResolver,
+    ) -> Result<TabletPartialBatch, PushdownError> {
+        let batch = export_batch(self.op, 1, false, &mut self.groups, resolver)?;
+        let budget = self.budget;
+        drop(self);
+        budget.charge(batch.heap_bytes())?;
+        Ok(batch)
+    }
+}
+
+impl Drop for ProjectedExtrema<'_> {
+    fn drop(&mut self) {
+        self.budget.release(self.working);
+    }
+}
+
+fn better_extremum(current: f64, next: f64, minimum: bool) -> bool {
+    current.is_nan()
+        || if minimum {
+            next < current
+        } else {
+            next > current
+        }
+}
+
 struct TabletGroupEntry {
     key: InternedGroupKey,
     steps: Vec<TabletStepAcc>,
@@ -313,6 +491,14 @@ enum TabletStepAcc {
 }
 
 impl TabletStepAcc {
+    fn extremum(&mut self, op: PartialAggOp, v: f64) {
+        match self {
+            Self::Empty => *self = Self::Extrema(v),
+            Self::Extrema(cur) if better_extremum(*cur, v, op == PartialAggOp::Min) => *cur = v,
+            _ => {}
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn update(
         &mut self,
@@ -338,16 +524,7 @@ impl TabletStepAcc {
                 let Some(v) = float(&value) else {
                     return Ok(());
                 };
-                let is_min = agg_op == PartialAggOp::Min;
-                match self {
-                    Self::Empty => *self = Self::Extrema(v),
-                    Self::Extrema(cur) => {
-                        if cur.is_nan() || (if is_min { v < *cur } else { v > *cur }) {
-                            *cur = v;
-                        }
-                    }
-                    _ => {}
-                }
+                self.extremum(agg_op, v);
             }
             PartialAggOp::Sum | PartialAggOp::Avg => match (self, value) {
                 (Self::Conflict, _) => {}
@@ -418,10 +595,10 @@ fn get_or_insert_group(
     budget: &QueryMemoryBudget,
     working_bytes: &mut usize,
 ) -> Result<usize, PushdownError> {
-    let probe = InternedGroupKey(key_slice.to_vec());
-    if let Some(&idx) = group_index.get(&probe) {
+    if let Some(&idx) = group_index.get(key_slice) {
         return Ok(idx);
     }
+    let probe = InternedGroupKey(key_slice.to_vec());
     let entry_bytes = GROUP_TABLE_ENTRY_OVERHEAD
         + std::mem::size_of::<TabletGroupEntry>()
         + probe.heap_bytes() * 2

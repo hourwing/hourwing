@@ -1,6 +1,6 @@
 # PromQL range execution under bounded resources
 
-**M1 proposal, 2026-12-15.** The [first P0 tasks](../../ROADMAP.md#p0--promql-range-queries-and-aggregation) cover local aggregation inside larger expressions and overlapping range windows in both single-node and cluster mode. Extending remote execution, caching and automating the external comparison follow at P1. The [Prometheus 3.16.0 replay](../../engine/bench/promql/README.md) remains the semantic requirement.
+**M1 proposal, updated 2026-12-16.** The [PromQL P0 tasks](../../ROADMAP.md#p0--promql-range-queries-and-aggregation) cover local aggregation inside larger expressions and overlapping windows. The [distributed execution P0](distributed-query-execution.md) covers where to evaluate each operator, starting with storage-side windows and extending to selectors, counters and classic buckets. Caching and automated differential testing follow at P1. The [Prometheus 3.16.0 replay](../../engine/bench/promql/README.md) remains the semantic requirement.
 
 ## Implementation status
 
@@ -10,7 +10,7 @@ The [range planner](../../engine/crates/hourwing-promql/src/pushdown/plan.rs) ca
 
 The [window evaluator](../../engine/crates/hourwing-promql/src/eval/windows.rs) borrows slices from ordered, immutable series that the source has already admitted. The tablet and coordinator paths share the check for ordered float windows without counter resets. A stale marker or a start time that must be suppressed requires a normalized copy. Native or mixed inputs use the existing kernels. The coordinator rechecks coverage on each selector read. It retains aligned subquery steps only within the current window and scope, charges for revisiting their rows and releases its reservations when evaluation finishes or fails. Set `Evaluator::reuse_windows` to false in [differential tests](../../engine/crates/hourwing-promql/tests/window_reuse.rs) to force materialization.
 
-This change leaves source buffering, remote execution, wire formats and query limits in place. Streaming the full input from storage in smaller blocks and measuring contention across independent hosts remain open.
+Those evaluator changes left the peer path intact. The [first storage windows](#p0--aggregate-windows-on-the-owning-primaries) reuse the existing partial request without changing its format. Streaming ordinary reads in smaller blocks and measuring contention across independent hosts remain open.
 
 ## Execution paths at the baseline
 
@@ -66,9 +66,42 @@ Keep the current configured limits for before-and-after tests. The [current runt
 
 Enforce node and tenant limits inside the [storage scheduler](availability-and-workload-isolation.md#contention-inside-storage). Make sample, work, label, pushdown-memory, node-memory and deadline failures distinguishable. Record the selected plan and fallback reason with bounded labels. Keep raw expressions and tenant IDs out of metric labels.
 
-## P1 — Remote execution and repeated dashboards
+## P0 — Aggregate windows on the owning primaries
+
+The pinned-view path can aggregate by tablet after the coordinator has fetched labels and samples. A storage-side plan instead computes the local window and its group state on the selected primary. The [local RF=2 comparison](../evidence/2026-12-16-storage-windows.md) records both paths separately. This synthetic example exercises a common alert shape without depending on a private dashboard.
+
+```promql
+max by (cloud, host, device) (
+  max_over_time(probe_gauge{env="prod",host=~"h[0-7]",missing!="skip"}[1m] offset -59s999ms)
+)
+```
+
+At evaluation time T the sampled interval is (T − 1 ms, T + 59,999 ms]. Output remains at T. Selection, routing, coverage checks and the read ticket all refer to the shifted input. An absent filter label compares as the empty string. Missing grouping labels are omitted. A filter-only value is never interned in the grouping dictionary.
+
+1. **Plan a single scope.** Accept one exact metric name and ordinary label matchers. Use a global reduction or up to eight explicit grouping labels. Keep `without`, metadata grouping, `@`, subqueries, time modifiers and ambiguous metric names on the existing path. The original counter path remains limited to its five-minute sum of rates.
+2. **Read locally.** Use the same stable primary, scope, epoch, committed coverage and deadline checks as the [rate reader](../../engine/crates/hourwing-cluster/src/runtime/product/partial_rate.rs). Do not split a moving series across owners. Deduplicate rows before evaluating the window. Accept signed finite floats and stale markers. Decline unsupported types, incompatible metadata, aliases and unsafe start timestamps. No new result cache is enabled for these windows.
+3. **Merge by timestamp and label set.** The first operators are `sum`, `avg`, `min` and `max` over the `sum`, `avg`, `min`, `max`, `count`, `present`, `first` and `last` variants of `*_over_time`. Use the existing compensated float and count state for an average. Averaging per-tablet averages would weight unequal groups incorrectly. Validate operator, keys, step indexes and state types before merging. Preserve missing steps. Recheck all tickets before returning.
+4. **Discard incomplete plans.** An older reader that does not recognize the optional [node method](distributed-query-execution.md#co-located-extrema) can still serve per-tablet windows. A peer declining the computation invalidates the whole attempt. Restart with ordinary reads under the original deadline. A failed lease, changed ownership or invalid reply cannot contribute a result. Preserve the existing 1 MiB per-tablet partial bound and the request's memory and work limits.
+
+Each primary divides the existing series, raw row and label byte limits by the number of tablets assigned to the scope. Charge every label on a matching input, including labels absent from the output. A skewed tablet can fall back to the pooled limits.
+
+**Avoid work on narrow reads.** A required equality such as `id="129"` can identify a small set before the [storage scan](../../engine/crates/hourwing-tablet-store/src/store_pool/rate_read.rs). Look for a complete posting of at most 128 IDs without scanning a cold directory. A miss or an oversized result uses the previous metric or time index. An empty string also matches absent labels, so it cannot drive this shortcut. The cursor still validates the metric, scope, watermark and all matchers. Compact index collisions and queued IDs can only add candidates.
+
+**Compare bytes when many groups survive.** A tablet with more than 32 groups and more than half as many groups as selected series normally declines. For a single grouping label the ordinary partial path can also decline early when the first 128 keys are distinct and eight sampled postings are singletons. For instant minima and maxima on the [compact node path](distributed-query-execution.md#co-located-extrema), even one output per series can replace many samples. Skip the prefix veto and retain a wide batch only when twice its encoded size plus twice the 128-byte dispatch estimate fits the input estimate of 16 bytes per series, all selected label bytes and eight bytes per point. With one grouping label, [pages of 256 winners](distributed-query-execution.md#bounded-pages-for-a-single-grouping-label) share the 1 MiB allowance with their index and encoded frame. A decline discards the entire attempt and never truncates the answer.
+
+`hourwing_storage_window_queries_total` counts completed storage-side window queries. `hourwing_storage_rate_queries_total` still counts only the old counter shape. The coordinator exposes `hourwing_peer_read_body_bytes_total` with `kind` set to `raw`, `partial` or `verify`. Sum the deltas for a complete isolated read, including discarded replies. These are completed synchronous peer request and response bodies. They exclude local reads, abandoned exchanges, transport headers, encryption and replication. Verification calls from concurrent writers can also increment the counters. Confirm physical network traffic separately.
+
+Test both strong reductions and near-unique output. A 50,000-series input producing a few groups and an alert **returning** 50,000 groups put different pressure on the network. Measure read CPU, pending work, query p99, write acknowledgements, timeouts and rejected requests. Test fixed-rate writers alone and with the same number of successful queries. For a later three-host comparison, investigate at least 80% less inter-node traffic than the previous Hourwing path for strong reductions, query p99 at most half of VM's and at most 5% less sustained write throughput under mixed load. These are experimental goals. They do not change [release criteria](../gates.json).
+
+## P0 — Extend storage execution
 
 **Storage execution.** Extend the [storage-side plan](../../engine/crates/hourwing-cluster/src/runtime/product/partial_rate.rs) one capability at a time. Compare classic bucket selection, label filters, additional grouping labels and different windows. Require a complete series history, matching scope, authorized route, valid lease and epoch, coverage and read-ticket checks. Reject duplicate or missing contributions. Use the existing compatible path when a peer lacks an optimization. Any new wire state follows the [upgrade policy](../compatibility.md). Measure bytes transferred per query, storage CPU, query latency, write acknowledgements and repair progress.
+
+Follow the [operator contracts](distributed-query-execution.md#operator-contracts) for lookback, reset handling, numeric state and finalization order. Compare raw and partial paths with the cache disabled. Include a case where the planner must decline because the output is nearly as large as the input.
+
+## P1 — Cache repeated dashboards
+
+**Instant float extrema.** After selecting visible origin winners and checking all matchers, the compact reader can consume the projected labels and float pairs directly for `min` or `max` over `min_over_time` or `max_over_time`. Reduce each series separately over the shifted, left-open window, skip stale values, then update the group in scan order. This preserves mixed inner and outer operations and the first signed zero on ties. An empty series creates no group. A new group owns its key. A repeated group borrows the lookup key. The [tail experiment](../evidence/2026-12-16-window-tail.md) distinguishes this from reusing a previous response.
 
 **Time-slice cache.** Start with mergeable partial states at aligned evaluation steps. A slice owns each output point exactly once. Include all input dependencies, even samples before the slice needed for lookback or counter resets. Key entries by authorized scope, expression semantics, grid alignment, relevant options and source visibility. Extend the existing [rate-window proof](../../engine/crates/hourwing-tablet-store/src/store_pool/rate_window.rs) only when every contributing tablet can prove unchanged input. Validate against the current read before reuse, including warnings. Recompute uncovered steps.
 
@@ -82,7 +115,8 @@ A late write inside the dependency window, retention cut, repair, promotion, cha
 | P0 windows | Recheck the one-hour sum at 10 s and 30 s steps, and rerun all 33 Compliance budget cases, including the nine histogram queries without a sum | Both step sizes must produce the expected complete answer for the sum. Explain remaining refusals. Verify deliberately excessive scans, output, labels and work still stop |
 | P0 correctness | Compare optimized and forced full execution within their common budget. Use reference results when the original path refuses. Replay random chunk boundaries, resets, stale samples, missing buckets, infinities, mixed inputs, interrupted reads and cancellations | Preserve the 2,434 directives with zero differences or blocked cases. Check result equality, explicit errors and release of reservations |
 | P0 interference | Run matched short and multi-hour queries during ingestion, compaction, backfill and failover. Include vector matching and native histograms even when they use the full path | Report correct completions, latency, RSS, CPU, scanned samples, peak reservations, write p99 and backlog recovery under fixed resources. Follow the [isolation experiments](availability-and-workload-isolation.md#experiments-and-decision-rules) |
-| P1 deployment | Compare local vs remote, cold vs warm, and cached vs uncached after mutations. Disable each optimization independently | Report remote bytes, cache bytes, invalidations, memory pressure, fallback reasons and any result differences |
+| P0 distributed execution | Compare ordinary reads and remote partials through the [acceptance sequence](distributed-query-execution.md#acceptance-sequence) | Report output groups, remote bytes, fallback work, storage CPU, tail latency and sustainable write throughput |
+| P1 cache | Compare cold vs warm and cached vs uncached after mutations. Disable each optimization independently | Report cache bytes, invalidations, memory pressure and any result differences |
 
 Run the pinned [external comparison](../evidence/2026-12-15-promql-compat.md) after each P0 change. At P1, automate both modes, record tool and reference revisions, adapter, seeds, exclusions, per-suite denominators and all failed case IDs. Reduce new differences to fixtures. Keep version-specific expectations separate from resource refusals. The external suite does not replace [G6-1](../gates.json).
 
