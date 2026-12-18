@@ -327,7 +327,8 @@ def run_verify(loadgen: Path, base_url: str, dataset: Path, series: int, result:
 def create_hourwing(work: Path, binary: Path, *, tablets: int, memory_mib: int, threads: int,
                     quota_series: int, retention: str = "30d", jemalloc_stats: bool = False):
     work.mkdir(parents=True, exist_ok=True)
-    ql.Cluster.create(work, tablets=tablets, route_key_shared_k={"large": tablets})
+    shared_k = min(tablets, 32)
+    ql.Cluster.create(work, tablets=tablets, route_key_shared_k={"large": shared_k})
     cfg_path = work / "cluster.json"
     cfg = json.loads(cfg_path.read_text())
     cap_val = max(2_000_000, quota_series)
@@ -497,6 +498,33 @@ class VmCluster:
 
 # --- Full point-by-point export verification for W1a ---
 
+def export_match_batches(mname: str, cycle: int, targets: int, spm: int,
+                         max_series: int = 10_000) -> list[list[str]]:
+    """Split a chunk's metric export into disjoint exact-equality selector batches under 16 MiB."""
+    if targets * spm <= max_series:
+        return [[f'{mname}{{cycle_id="{cycle}"}}']]
+    step = max(1, max_series // spm)
+    return [
+        [f'{mname}{{cycle_id="{cycle}",instance="avalanche-{t}:9001"}}'
+         for t in range(t0, min(targets, t0 + step))]
+        for t0 in range(0, targets, step)
+    ]
+
+
+def w1_representative_queries(gauges: int, last_cycle: int) -> list[tuple[str, str]]:
+    """Scoped representative queries that stay below Hourwing's 16 MiB PROMQL_MAX_LABEL_BYTES cap."""
+    g0 = metric_name(0, gauges)
+    c0 = metric_name(gauges, gauges)
+    qs = [
+        ("count_g0_last_inst0", f'count({g0}{{cycle_id="{last_cycle}",instance="avalanche-0:9001"}})'),
+        ("max_g0_last_t0_9", f'max by (instance) (max_over_time({g0}{{cycle_id="{last_cycle}",instance=~"avalanche-[0-9]:9001"}}[30m]))'),
+        ("sum_c0_last_inst0", f'sum({c0}{{cycle_id="{last_cycle}",instance="avalanche-0:9001"}})'),
+    ]
+    if last_cycle > 0:
+        qs.append(("count_g0_first_inst0", f'count(last_over_time({g0}{{cycle_id="0",instance="avalanche-0:9001"}}[30m]))'))
+    return qs
+
+
 def verify_chunk_export(port: int, manifest: dict) -> int:
     """Verify every point of one single-cycle chunk via per-metric /api/v1/export slices."""
     targets = manifest["targets"]
@@ -518,33 +546,34 @@ def verify_chunk_export(port: int, manifest: dict) -> int:
     total_points = 0
     for m in range(gauges + counters):
         mname = metric_name(m, gauges)
-        q = urlencode({
-            "match[]": f'{mname}{{cycle_id="{cycle}"}}',
-            "start": f"{(start_ms - 1) / 1000.0:.3f}",
-            "end": f"{(end_ms + 1) / 1000.0:.3f}",
-        })
-        code, body = ql.get(port, f"{HW_API}/export?{q}", timeout=300)
-        if code != 200:
-            raise RuntimeError(f"export {mname} cycle={cycle} returned {code}: {body[:200]!r}")
         seen: dict[tuple[int, int], list[tuple[int, float]]] = {}
-        for raw_line in body.splitlines():
-            if not raw_line.strip():
-                continue
-            row = json.loads(raw_line)
-            labels = row["metric"]
-            if labels.get("__name__") != mname or labels.get("cycle_id") != str(cycle):
-                raise RuntimeError(f"unexpected series labels: {labels}")
-            for lk, lv in static_labels.items():
-                if labels.get(lk) != lv:
-                    raise RuntimeError(f"label mismatch {lk}: {labels.get(lk)!r} != {lv!r}")
-            inst = labels["instance"]
-            if not (inst.startswith("avalanche-") and inst.endswith(":9001")):
-                raise RuntimeError(f"bad instance label: {inst!r}")
-            t = int(inst[len("avalanche-"):-len(":9001")])
-            s = int(labels["series_id"])
-            pts = seen.setdefault((t, s), [])
-            for ts, val in zip(row["timestamps"], row["values"]):
-                pts.append((int(ts), float(val)))
+        for batch_sels in export_match_batches(mname, cycle, targets, spm):
+            q = urlencode({
+                "match[]": batch_sels,
+                "start": f"{(start_ms - 1) / 1000.0:.3f}",
+                "end": f"{(end_ms + 1) / 1000.0:.3f}",
+            }, doseq=True)
+            code, body = ql.get(port, f"{HW_API}/export?{q}", timeout=300)
+            if code != 200:
+                raise RuntimeError(f"export {mname} cycle={cycle} returned {code}: {body[:200]!r}")
+            for raw_line in body.splitlines():
+                if not raw_line.strip():
+                    continue
+                row = json.loads(raw_line)
+                labels = row["metric"]
+                if labels.get("__name__") != mname or labels.get("cycle_id") != str(cycle):
+                    raise RuntimeError(f"unexpected series labels: {labels}")
+                for lk, lv in static_labels.items():
+                    if labels.get(lk) != lv:
+                        raise RuntimeError(f"label mismatch {lk}: {labels.get(lk)!r} != {lv!r}")
+                inst = labels["instance"]
+                if not (inst.startswith("avalanche-") and inst.endswith(":9001")):
+                    raise RuntimeError(f"bad instance label: {inst!r}")
+                t = int(inst[len("avalanche-"):-len(":9001")])
+                s = int(labels["series_id"])
+                pts = seen.setdefault((t, s), [])
+                for ts, val in zip(row["timestamps"], row["values"]):
+                    pts.append((int(ts), float(val)))
         if len(seen) != expected_series:
             raise RuntimeError(
                 f"{mname} cycle={cycle}: got {len(seen)} series, expected {expected_series}"
@@ -678,22 +707,25 @@ def cmd_w1(args):
             if active["sum"] != rung * chunk_series:
                 raise RuntimeError(f"active_series {active['sum']} != expected {rung * chunk_series}")
 
-        # Representative query + point verification on final rung
+        # Representative query + point verification on final rung (scoped under 16 MiB label cap)
         last_m = manifests[-1][1]
         end_s = (last_m["end_ms"] + 1) / 1000.0
-        g0 = metric_name(0, args.gauges)
-        c0 = metric_name(args.gauges, args.gauges)
-        q_checks = {}
-        for qname, expr in [
-            ("count_g0", f"count({g0})"),
-            ("max_g0_by_inst", f"max by (instance) (max_over_time({g0}[30m]))"),
-            ("sum_c0", f"sum({c0})"),
-        ]:
-            code, body = ql.get(cluster.http[1], f"{HW_API}/query?{urlencode({'query': expr, 'time': f'{end_s:.3f}'})}", timeout=120)
-            if code != 200:
-                raise RuntimeError(f"query {qname} failed: {code} {body[:200]!r}")
-            q_checks[qname] = hashlib.sha256(body).hexdigest()
-        report["queries_live"] = q_checks
+        last_cycle = max_chunks - 1
+
+        def run_rep_queries() -> dict[str, str]:
+            q_checks = {}
+            for qname, expr in w1_representative_queries(args.gauges, last_cycle):
+                code, body = ql.get(
+                    cluster.http[1],
+                    f"{HW_API}/query?{urlencode({'query': expr, 'time': f'{end_s:.3f}'})}",
+                    timeout=120,
+                )
+                if code != 200:
+                    raise RuntimeError(f"query {qname} failed: {code} {body[:200]!r}")
+                q_checks[qname] = hashlib.sha256(body).hexdigest()
+            return q_checks
+
+        report["queries_live"] = run_rep_queries()
 
         def do_verify(label: str):
             t0 = time.monotonic()
@@ -721,6 +753,7 @@ def cmd_w1(args):
             cluster.start(False, "restart")
             report["restart_ready_s"] = round(time.monotonic() - t_rs, 2)
             report["rss_after_restart"] = sample_pids({str(n): p.pid for n, p in cluster.procs.items()}, with_footprint=True)
+            report["queries_restart"] = run_rep_queries()
             report["verify_restart"] = do_verify("restart")
             report["peak_rss_restart_bytes"] = cluster.stop()
         report["passed"] = True
@@ -731,6 +764,15 @@ def cmd_w1(args):
                 report["peak_rss_on_error_bytes"] = cluster.stop()
             except Exception as stop_err:
                 report["stop_error"] = str(stop_err)
+        tails = {}
+        cdir = work / "cluster"
+        if cdir.is_dir():
+            for lp in sorted(cdir.glob("node-*.log")):
+                lines = lp.read_text(errors="replace").splitlines()
+                if lines:
+                    tails[lp.name] = "\n".join(lines[-40:])[-4000:]
+        if tails:
+            report["node_logs_tail"] = tails
         raise
     finally:
         out_path.parent.mkdir(parents=True, exist_ok=True)

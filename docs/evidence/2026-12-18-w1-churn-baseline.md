@@ -1,0 +1,135 @@
+# Single-host W1a and W1d churn baseline (2026-12-18)
+
+**All 66 frozen W1d runs (`A/A`, `B1a+B2`, `B1b+B2`, `B3`) completed with zero errors and `0 MiB` swap growth on one 48 GiB Apple Silicon host; `W1a` ingested and settled 10,000,000 exact active series at `2,149.5 MiB` summed steady RSS (`4,363.1 MiB` summed lifetime peak `ru_maxrss`), while its final point-by-point export and restart pass remains pending after an unscoped representative query hit the `16 MiB` `cost_limit` guard.**
+
+> **Contract asymmetry (applies to every Hourwing vs VictoriaMetrics table below).** Hourwing synchronously `fsync`s both replicas' WALs before returning HTTP 204. VictoriaMetrics `v1.158.0-cluster` acknowledges asynchronously in memory/OS buffers. macOS has no Linux `cgroup v2` hard memory cap or `/proc` `RssAnon`/`RssFile` split; both `--memory-budget-mib` and `-memory.allowedBytes` are soft targets. The default release build compiles `tikv-jemallocator` with `config.stats: false`, so per-bin allocator counters are unavailable here; `footprint` returned empty without root, so RSS uses `ps` and process-exit `ru_maxrss`.
+
+## Scorecard against the frozen v0.1 specification
+
+See the [frozen single-host churn specification](../design-proposals/high-cardinality.md#frozen-single-host-churn-benchmarks-2026-12-17), the [harness](../../bench/product-path/churn-bench.py), and the [compact receipt JSON](2026-12-18-w1-churn-baseline.json).
+
+| Benchmark | Bar | Observed result (Hourwing vs VM) | Status |
+| --- | --- | --- | --- |
+| **W1a** (10M ladder) | Ingest, query, point-by-point live & restart verify, publish per-node RSS | `10,000,000` active series (`20,000,000` RF=2 indexed, `300,000,000` label entries) settled in `324 s`; steady `2,149.5 MiB`, peak `4,363.1 MiB`; stopped before live/restart export by 422 `16 MiB` label budget on unscoped `count(g0)` | **Partial** (ingest/settle done; verify re-run pending) |
+| **B1a** (same-day 10× RSS) | HW `≤ +10%` and `≤ VM` | Steady `+12.36%` (`2,108 → 2,380 B/act`) vs VM `+150.88%` (`9,248 → 22,975 B/act`); peak `+33.16%` | **Fail self-bar** (beats VM >10×; 2.4 pp over `≤10%`) |
+| **B1b** (multi-day 10× RSS) | HW `≤ +10%` and `≤ VM` | Steady `+14.54%` (`2,139 → 2,422 B/act`) vs VM `+144.96%` (`9,062 → 22,129 B/act`); peak `+33.19%` | **Fail self-bar** (beats VM ~10×; 4.5 pp over `≤10%`) |
+| **B2** (fixed-window P99, 10×) | HW `≤ +10%` and `≤ VM` | Same-day cold `Q1 +14.9%`, `Q2 +53.7%`, `Q3 +67.9%` (VM `+74.8% / +15.8% / +23.9%`); multi-day cold `Q1 +11.1%`, `Q2 +19.3%`, `Q3 +16.9%` (VM `-60.4% / -10.2% / -13.9%`). Absolute `Q2/Q3` remains faster than VM | **Fail** (primary optimization target for `W1c`) |
+| **B3** (new-series rate) | Highest `3/3` rung `≥ VM` | Both cleared `3/3` through `T=48` (`80,000 new series/s`, `12,025,000` unique); HW peak `2,912.1 MiB` (`max_wave 9.57 s < 15 s`), VM storage peak `20,903.1 MiB` (`all 22,234.5 MiB`, `max_wave 2.29 s`) | **Pass** (tied at top of frozen ladder; both >80k/s) |
+
+## Environment and binary hashes
+
+- Host: `Mac16,7` (Apple Silicon, 14 CPUs, 48 GiB RAM, `51,539,607,552` B), `macOS 26.6.2 (25G83)`, `ulimit -n 1048575`, `398 GiB` free disk at start (`396 GiB` at end), fresh reboot with background apps and local VM stopped (`34.7 GiB` non-cache available at W1d start, `31.3 GiB` at W1a start; `0.00 MiB` swap throughout).
+- Repository commit for all 66 W1d runs: `33d3d0796eb1fd2e07a693d4901857348eb16258` (W1a used the exact same release binaries plus the `route_key_shared_k = min(tablets, 32)` harness fix matching `capacity.py`).
+- `hourwing` SHA-256: `ba1efce256ae9cf9cf8ee6ec27cd6636f569acb412ec0dfa87700bbfdf106293`
+- `hourwing-loadgen` SHA-256: `1eaf9b3511bbe6f8755525c36eb315ff84d867d698702b2967e62082486ff509`
+- VictoriaMetrics `v1.158.0-cluster` (`darwin-arm64`) tarball SHA-256: `9a1750c9353acdf0e4a24bd39f1b2647de1f290045ba80b96ae14da8e962d58d` (`vmstorage-prod` `cb889254…`, `vminsert-prod` `184cb822…`, `vmselect-prod` `91132443…`).
+
+## A/A noise floor (Hourwing `1×`, `n = 3`)
+
+Each `1×` case ran 3 consecutive times on a shared deterministic corpus with `--cold-b2`. Spread is `(max − min) / median`. All three runs (warm and cold) produced identical query SHA-256 digests (`0` errors).
+
+| Case | Metric | Median | Runs | Spread |
+| --- | --- | ---: | --- | ---: |
+| `B1a 1×` | RSS steady (B/active) | `2,285.65` | `2,213.48, 2,285.65, 2,299.00` | `3.74%` |
+| `B1a 1×` | RSS net steady (B/active) | `1,906.20` | `1,830.99, 1,906.20, 1,917.67` | `4.55%` |
+| `B1a 1×` | RSS peak (B/active) | `2,539.60` | `2,496.10, 2,581.22, 2,539.60` | `3.35%` |
+| `B1a 1×` | Warm `Q1 / Q2 / Q3` P99 (ms) | `6.43 / 34.22 / 34.80` | see JSON | `15.62% / 4.01% / 4.50%` |
+| `B1a 1×` | Cold `Q1 / Q2 / Q3` P99 (ms) | `6.22 / 34.01 / 34.74` | see JSON | `0.64% / 0.65% / 1.08%` |
+| `B1b 1×` | RSS steady (B/active) | `2,150.15` | `2,127.22, 2,150.15, 2,230.19` | `4.79%` |
+| `B1b 1×` | RSS net steady (B/active) | `1,768.41` | `1,747.44, 1,768.41, 1,846.80` | `5.62%` |
+| `B1b 1×` | RSS peak (B/active) | `2,564.92` | `2,564.92, 2,459.89, 2,601.78` | `5.53%` |
+| `B1b 1×` | Warm `Q1 / Q2 / Q3` P99 (ms) | `6.35 / 33.86 / 34.69` | see JSON | `2.21% / 2.06% / 0.51%` |
+| `B1b 1×` | Cold `Q1 / Q2 / Q3` P99 (ms) | `6.21 / 33.83 / 34.59` | see JSON | `1.42% / 0.88% / 0.71%` |
+
+## W1a: 10M ascending active-series ladder (ingest and settle)
+
+Topology: 3 processes, 64 tablets, RF=2, `route_key_shared_k = {"large": 32}`, `--memory-budget-mib 8192`, `--rate 200000`, empty-cluster RSS `78.8 MiB`. Every rung matched exact `active_series` and reported `swap_delta_mib = 0.0`, `pressure_level = 1`.
+
+| Active series | Steady RSS sum (MiB) | Per-node RSS 1 / 2 / 3 (MiB) | Accounted (MiB) | Unaccounted (MiB) | Disk alloc (MiB) | Step time (s) |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| `1,000,000` | `703.2` | `280.9 / 224.2 / 198.1` | `95.3` | `607.9` | `63.1` | `38.7` |
+| `2,000,000` | `854.5` | `273.6 / 303.0 / 277.9` | `162.6` | `691.9` | `153.3` | `44.7` |
+| `4,000,000` | `1,502.7` | `419.9 / 451.5 / 631.3` | `426.9` | `1,075.8` | `407.8` | `58.2` |
+| `6,000,000` | `1,381.1` | `472.0 / 421.1 / 487.9` | `490.4` | `890.7` | `653.2` | `61.2` |
+| `8,000,000` | `2,502.0` | `861.9 / 885.9 / 754.2` | `2,314.7` | `187.3` | `892.1` | `55.2` |
+| `10,000,000` | `2,149.5` | `602.7 / 725.2 / 821.5` | `1,350.4` | `799.0` | `1,128.6` | `58.2` |
+
+- Lifetime peak `ru_maxrss` across all 3 nodes through rung 10 settle (`324 s` total): **`4,363.1 MiB`** (`1,599.4 / 1,441.7 / 1,322.0 MiB`, `457.5 B/active`); steady `2,149.5 MiB` (`225.4 B/active`).
+- At `10M`: `hourwing_label_index_series = 20,000,000` (exact RF=2), `hourwing_label_index_entries = 300,000,000` (15 labels), `hourwing_identity_directory_paged_series = 18,727,935` (`93.6%` paged), `hourwing_identity_allocator_paged_series = 9,339,019` (`93.4%` paged), `hourwing_label_index_paged_series = 16,995,325` (`85.0%` paged), `l0_parts = 0`, `compact_staging_rows = 0`, `l1_parts = 192`.
+- Accounted heap breakdown at `10M` (`1,350.4 MiB`): `identity_heap_buffer` `499.4 MiB`, `identity_unpaged` `398.8 MiB`, `series_bounds_heap` `247.0 MiB`, `retry_ledger` `97.7 MiB` (`1,280,000` entries), `label_index_heap` `66.1 MiB`, `identity_filter` `30.8 MiB`, `identity_shared_filter` `8.4 MiB`, `identity_overlay_payload` `2.1 MiB`. The drop from rung 8 (`2,502.0 MiB`) to rung 10 (`2,149.5 MiB`) came from identity sealing flushing `identity_heap_buffer + identity_unpaged` from `1,947.9 MiB` down to `898.2 MiB` and compacting `l1_parts` from `260` to `192`.
+- Disk at `10M`: `1,128.6 MiB` (`catalog 1,059.0 MiB`, `parts 69.2 MiB`, `control_plane 0.4 MiB`, `wal 0.0 MiB`). Cumulative `hourwing_identity_seal_written_bytes_total` reached **`10,586.7 MiB`** (`~10×` write amplification relative to final `catalog` bytes).
+- **Why W1a is marked partial:** after rung 10 settled, the initial harness ran unscoped `count(avalanche_gauge_metric_mmmmm_0_0)` across `500,000` series (all 10 cycles), which Hourwing correctly rejected with HTTP 422 `query selected labels exceed 16 MiB` (`cost_limit`), exiting before `verify_live` and `verify_restart`. The harness has been updated to scope representative queries under `16 MiB` and batch `/api/v1/export` by `≤10,000` series per slice; a single re-run is required to close the live/restart point-by-point audit.
+
+## B1a and B1b: 10× retired history RSS and disk (`H, V, V, H, H, V`)
+
+Fixed active set `A = 200,000`. Each pair generated a fresh deterministic `1×` and `10×` corpus sharing exact `active_tip_ms` (`--anchor-from`) so `active` stayed inside Hourwing's 2 h window. All 24 runs passed `verify_active` (`1,000/1,000`); all 12 Hourwing runs reported exact `active_series = 200,000`.
+
+| Mode & Engine | Metric | `1×` median `[p1, p2, p3]` | `10×` median `[p1, p2, p3]` | Paired delta median `[p1, p2, p3]` |
+| --- | --- | --- | --- | --- |
+| **B1a Hourwing** | RSS steady (B/act) | `2,108.3` `[2,108.3, 2,246.5, 2,100.3]` | `2,380.4` `[2,368.9, 2,380.4, 2,645.1]` | **`+12.36%`** `[+12.36, +5.96, +25.94]` |
+| **B1a Hourwing** | RSS net steady (B/act) | `1,725.7` `[1,725.7, 1,864.1, 1,720.2]` | `1,996.7` `[1,988.4, 1,996.7, 2,263.6]` | `+15.22%` `[+15.22, +7.11, +31.59]` |
+| **B1a Hourwing** | RSS peak (B/act) | `2,574.4` `[2,574.4, 2,551.3, 2,636.8]` | `3,511.3` `[3,396.4, 3,567.9, 3,511.3]` | `+33.16%` `[+31.93, +39.85, +33.16]` |
+| **B1a Hourwing** | Disk alloc (MiB) | `57.0` (`catalog 41.1, parts 15.8`) | `334.8` (`catalog 301.6, parts 33.1`) | `+487.3%` |
+| **B1a VM** | RSS steady (B/act) | `9,247.7` `[9,247.7, 9,449.9, 9,113.6]` | `22,975.3` `[23,309.0, 22,975.3, 22,864.0]` | `+150.88%` `[+152.05, +143.13, +150.88]` |
+| **B1a VM** | RSS net steady (B/act) | `8,920.7` `[8,920.7, 9,120.8, 8,785.6]` | `22,650.2` `[22,983.0, 22,650.2, 22,535.1]` | `+156.50%` `[+157.64, +148.34, +156.50]` |
+| **B1a VM** | All-PIDs RSS (MiB) | `2,022.1` | `4,677.3` | — |
+| **B1a VM** | Disk alloc (MiB) | `81.2` (`index 47.5, data 33.2`) | `388.1` (`index 322.5, data 65.3`) | `+378.1%` |
+| **B1b Hourwing** | RSS steady (B/act) | `2,139.0` `[2,227.2, 2,114.4, 2,139.0]` | `2,421.8` `[2,384.6, 2,421.8, 2,613.1]` | **`+14.54%`** `[+7.07, +14.54, +22.16]` |
+| **B1b Hourwing** | RSS net steady (B/act) | `1,756.1` `[1,846.0, 1,736.5, 1,756.1]` | `2,043.0` `[2,000.0, 2,043.0, 2,232.9]` | `+17.65%` `[+8.34, +17.65, +27.15]` |
+| **B1b Hourwing** | RSS peak (B/act) | `2,596.9` `[2,596.9, 2,472.4, 2,667.2]` | `3,522.6` `[3,384.8, 3,522.6, 3,552.3]` | `+33.19%` `[+30.34, +42.47, +33.19]` |
+| **B1b Hourwing** | Disk alloc (MiB) | `52.2` (`catalog 36.1, parts 15.8`) | `334.2` (`catalog 299.7, parts 34.5`) | `+540.9%` |
+| **B1b VM** | RSS steady (B/act) | `9,062.1` `[9,033.8, 9,064.5, 9,062.1]` | `22,129.2` `[22,129.2, 22,087.0, 22,548.2]` | `+144.96%` `[+144.96, +143.67, +148.82]` |
+| **B1b VM** | RSS net steady (B/act) | `8,733.6` `[8,706.0, 8,736.9, 8,733.6]` | `21,802.3` `[21,802.3, 21,762.4, 22,221.6]` | `+150.43%` `[+150.43, +149.09, +154.44]` |
+| **B1b VM** | All-PIDs RSS (MiB) | `1,979.3` | `4,507.1` | — |
+| **B1b VM** | Disk alloc (MiB) | `81.3` (`index 48.8, data 33.4`) | `367.5` (`index 303.0, data 64.5`) | `+352.2%` |
+
+- **VM attribution caveat:** Under `-memory.allowedBytes=4096MiB` (`12 GiB` across 3 storage nodes), VM's `go_memstats_heap_alloc_bytes` grew modestly (`536.9 → 775.1 MiB` B1a, `591.0 → 669.2 MiB` B1b). Most of VM's `+2.2–2.6 GiB` RSS growth came from off-heap `vm_cache_size_bytes{type="storage/tsid"}` expanding from `499.8 MB` to `2,706.8 MB` (B1a) / `2,722.2 MB` (B1b) inside its configured `4 GiB/node` cache ceiling.
+- **Hourwing attribution (`p1` before B2):** Both engines recorded the exact same RF=2 series counts (`800,000` at `1×`, `4,400,000` at `10×`). In Hourwing, `B1a` steady RSS rose `+49.7 MiB` (`402.1 → 451.8 MiB`) and `B1b` rose `+30.0 MiB` (`424.8 → 454.8 MiB`). The largest single contributor was **`hourwing_storage_retry_ledger_charge_bytes`: `21.5 → 39.1 MiB` (`+17.6 MiB`)**—35% of `B1a` and 59% of `B1b` steady growth—retaining idempotency records from retired write batches. Remaining growth: `identity_filter + shared_filter` `+10.3 MiB`, `identity_heap_buffer + overlay` `+6.5 MiB`, `series_bounds_heap` `+2.5 MiB`, `label_index_heap` `+0.5 MiB` (essentially flat). `hourwing_identity_seal_written_bytes_total` reached `2,426 MiB` (`B1a 10×`) / `2,491 MiB` (`B1b 10×`) for `~300 MiB` final catalog (`~8×` write amplification).
+
+## B2: Fixed-window and moving-window query latency (`20 QPS`)
+
+All 24 runs recorded `0` errors. Hourwing `1×` vs `10×` (warm and cold) had **byte-identical SHA-256 digests** on all 6 pairs (`digest_mismatches = []`). `Q1` and `Q2` were byte-identical between Hourwing and VM on all 6 pairs. VM `1×` vs `10×` on `Q3` differed by `2.78e-16` to `5.48e-16` relative error (parallel float summation order). Cross-engine `Q3` differed by exactly `0.0559` (`5.59%`) on all 12 checks due to MetricsQL's prior-sample `rate()` boundary semantics on a 5-minute window.
+
+| Mode & Pass | Query | Hourwing P99 `1× → 10×` (ms) | HW paired delta `[p1, p2, p3]` | VM P99 `1× → 10×` (ms) | VM paired delta `[p1, p2, p3]` |
+| --- | --- | ---: | --- | ---: | --- |
+| `B1a` warm | `Q1` | `6.48 → 7.29` | `+11.36%` `[+11.4, +12.4, +8.8]` | `11.42 → 19.03` | `+73.40%` `[+76.6, +44.0, +73.4]` |
+| `B1a` warm | `Q2` | `34.20 → 52.78` | **`+53.34%`** `[+61.0, +53.3, +37.2]` | `56.57 → 65.95` | `+18.53%` `[+18.5, +13.8, +24.2]` |
+| `B1a` warm | `Q3` | `35.04 → 58.68` | **`+67.54%`** `[+67.5, +53.4, +68.6]` | `67.61 → 78.22` | `+12.71%` `[+9.9, +27.2, +12.7]` |
+| `B1a` cold | `Q1` | `6.16 → 7.12` | `+14.86%` `[+17.1, +14.9, +14.8]` | `11.38 → 19.05` | `+74.83%` `[+86.2, +67.4, +74.8]` |
+| `B1a` cold | `Q2` | `34.26 → 52.78` | **`+53.74%`** `[+62.6, +53.7, +37.7]` | `53.38 → 65.59` | `+15.82%` `[+11.7, +33.6, +15.8]` |
+| `B1a` cold | `Q3` | `34.74 → 58.22` | **`+67.94%`** `[+67.9, +64.1, +69.3]` | `64.73 → 80.21` | `+23.91%` `[+12.4, +24.8, +23.9]` |
+| `B1b` warm | `Q1` | `6.50 → 7.02` | `+7.38%` `[+7.3, +7.4, +9.3]` | `8.91 → 4.28` | `-59.34%` `[-59.3, -11.6, -65.6]` |
+| `B1b` warm | `Q2` | `33.82 → 40.99` | **`+21.21%`** `[+21.4, +14.2, +21.2]` | `52.41 → 48.62` | `-7.23%` `[-7.2, -0.2, -11.5]` |
+| `B1b` warm | `Q3` | `34.92 → 40.92` | **`+17.17%`** `[+17.2, +13.3, +18.5]` | `62.42 → 55.53` | `-16.07%` `[-19.8, +7.6, -16.1]` |
+| `B1b` cold | `Q1` | `6.23 → 6.92` | `+11.13%` `[+8.6, +14.1, +11.1]` | `8.76 → 4.29` | `-60.40%` `[-60.4, -6.9, -61.8]` |
+| `B1b` cold | `Q2` | `34.00 → 40.65` | **`+19.31%`** `[+19.3, +14.4, +19.8]` | `53.96 → 48.45` | `-10.20%` `[-10.2, -6.9, -12.5]` |
+| `B1b` cold | `Q3` | `34.54 → 40.54` | **`+16.93%`** `[+16.9, +13.7, +19.6]` | `66.31 → 55.59` | `-13.90%` `[-22.8, -10.8, -13.9]` |
+
+Moving-window worst-of-4 P99 followed the same pattern (cold: `B1a` `Q2 +78.3%`, `Q3 +79.0%`; `B1b` `Q2 +24.3%`, `Q3 +19.9%`; full values in JSON).
+
+**Why `B1a` degraded `+53–68%` while `B1b` degraded `+17–21%`:**
+- Cross-peer read traffic (`hourwing_peer_read_body_bytes_total`: `179.3 MB` partial, `59.7 MB` raw) and `hourwing_window_plans_total{placement="storage"}` (`868`) were **exact `1.00×`** between `1×` and `10×` (`0` declines). `hourwing_part_pages_cache_hits_total` was `1.01×` (`B1a`) / `0.86×` (`B1b`).
+- In `B1a`, retired same-day waves compacted into the same L1 part buckets as active data (`l1_parts` `119 → 131` vs `119 → 204` in `B1b`).
+- During the 90 s read-only `B2` warm pass, `hourwing_identity_released_bytes_total` (logical `PageFile` image lengths retired via `unpin()`, which on macOS re-maps the private descriptor in [`pages.rs`](../../engine/crates/hourwing-faultfs/src/pages.rs#L170-L220)) jumped **`26.6 GB → 123.5 GB` (`4.64×`)** in `B1a` vs **`25.6 GB → 67.2 GB` (`2.63×`)** in `B1b`. Combined with the unbucketed paged label index (`19.8 → 158.1 MiB`) and packed `series_bounds` (`13.5 → 67.3 MiB`), per-query mapping retire/re-fault and retired-series filtering dominate the `+18–23 ms` jump.
+
+## B3: Sustainable new-series rate (`8 × 15 s` measured + `2` warm-up, `+25k` anchor)
+
+Medians across `3/3` alternating runs (`--verify-samples 1000` on both anchor and churn; all 36 runs passed with `0` late periods and `1,000/1,000` verified series on both).
+
+| `T` | New series/s | Total unique | HW max wave (s) | HW drain (s) | HW peak RSS (MiB) | VM max wave (s) | VM drain (s) | VM storage peak (MiB) | VM all peak (MiB) | Pass |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `3` | `5,000` | `775,000` | `0.65` | `17.22` | `917.0` | `0.15` | `6.48` | `3,558.2` | `4,518.0` | `3/3` both |
+| `6` | `10,000` | `1,525,000` | `1.27` | `16.23` | `990.5` | `0.19` | `7.24` | `6,350.6` | `7,540.6` | `3/3` both |
+| `12` | `20,000` | `3,025,000` | `2.47` | `17.18` | `1,334.8` | `0.45` | `7.36` | `12,076.4` | `13,290.6` | `3/3` both |
+| `24` | `40,000` | `6,025,000` | `4.80` | `17.21` | `1,932.0` | `1.48` | `8.27` | `14,673.7` | `16,091.1` | `3/3` both |
+| `36` | `60,000` | `9,025,000` | `7.24` | `15.17` | `2,501.1` | `1.75` | `9.68` | `20,131.8` | `21,526.0` | `3/3` both |
+| `48` | `80,000` | `12,025,000` | `9.57` | `16.19` | `2,912.1` | `2.29` | `15.59` | `20,903.1` | `22,234.5` | `3/3` both |
+
+- At `T=48` (`r1`), Hourwing's per-wave RSS stayed on a flat plateau across all 10 waves (`1,464 → 2,227 → 2,713 → 2,658 → 2,427 → 2,416 → 2,508 → 2,634 → 2,709 → 2,744 MiB`) and per-wave write duration stayed flat (`9.19–9.52 s`, leaving `5.4 s` slack under the `15 s` deadline, with synchronous dual-replica WAL `fsync`). VM's storage RSS rose to `20,073 MiB` (`20.4 GiB` lifetime peak across 3 `vmstorage` nodes, `1.7×` its `3 × 4 GiB` soft `-memory.allowedBytes` target), with one `T=48` trial taking `32.64 s` to drain.
+
+## Follow-up priorities (evidence-backed)
+
+1. **Close `W1a` verification:** re-run `churn-bench.py w1 --verify-all --verify-restart` once (~6–8 min, `~4.3 GiB` peak RSS) with the scoped queries and `≤10k`-series export batching.
+2. **`W1c` / `B2` (`+53–68%` same-day, `+17–21%` multi-day):** profile `Q2/Q3` on `B1a 10×` to separate (a) `PageFile::unpin()` whole-image retire/re-fault overhead (`123.5 GB` logical retire in 90 s vs `copy_at` positional reads) from (b) unbucketed label-index posting scans and same-part retired `series_bounds` filtering.
+3. **`B1a/B1b` RSS (`+12.4% / +14.5%` vs `≤10%`):** inspect `retry_ledger` retention/eviction (`+17.6 MiB` after 30 s settle, alone accounting for 35% of `B1a` and 59% of `B1b` growth) and `identity_filter` sizing (`+10.3 MiB`).
+4. **Catalog seal write amplification (`8–10×`):** `2,426 MiB` written for `301.6 MiB` catalog (`B1a 10×`) and `10,586.7 MiB` (`10.3 GiB`) for `1,059.0 MiB` (`W1a 10M`); revisit multi-level identity/label compaction when tuning `W1b/W1c`.

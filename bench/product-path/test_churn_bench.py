@@ -123,6 +123,29 @@ class ChurnBenchTests(unittest.TestCase):
         self.assertAlmostEqual(cmp["queries"]["b2_warm"]["Q1"]["p99_growth"], 0.5)
         self.assertLess(cmp["queries"]["b2_warm"]["Q1"]["max_rel_diff"], 1e-12)
 
+    def test_create_hourwing_clamps_shared_k_to_32(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "cluster"
+            cb.create_hourwing(work, Path("/bin/true"), tablets=64, memory_mib=8192, threads=4, quota_series=12_000_000)
+            cfg = json.loads((work / "cluster.json").read_text())
+            self.assertEqual(cfg["tablets"], 64)
+            self.assertEqual(cfg["route_key_shared_k"], {"large": 32})
+
+    def test_export_match_batches_and_w1_queries_stay_scoped(self):
+        small = cb.export_match_batches("m", 0, targets=2, spm=50)
+        self.assertEqual(small, [['m{cycle_id="0"}']])
+        large = cb.export_match_batches("m", 9, targets=50, spm=1000)
+        self.assertEqual(len(large), 5)
+        self.assertEqual(sum(len(b) for b in large), 50)
+        self.assertIn('instance="avalanche-0:9001"', large[0][0])
+        self.assertIn('instance="avalanche-49:9001"', large[-1][-1])
+        qs = dict(cb.w1_representative_queries(16, 9))
+        self.assertEqual(set(qs), {"count_g0_last_inst0", "max_g0_last_t0_9", "sum_c0_last_inst0", "count_g0_first_inst0"})
+        for expr in qs.values():
+            self.assertIn("cycle_id=", expr)
+            self.assertIn("instance", expr)
+
 
 if __name__ == "__main__":
     unittest.main()
