@@ -8084,5 +8084,404 @@
         }
       ]
     }
+  },
+  "w1a_verified": {
+    "passed": true,
+    "elapsed_s": 841,
+    "git_head_w1a": "ae02a545",
+    "binary_sha256": "ba1efce256ae9cf9cf8ee6ec27cd6636f569acb412ec0dfa87700bbfdf106293",
+    "tablets": 64,
+    "shared_k": 32,
+    "memory_budget_mib": 8192,
+    "empty_rss_bytes": 82984960,
+    "queries_live": {
+      "count_g0_last_inst0": "a312c454cfc768613c758c77746ac85c0fdd44ec89e6c12864036c26730f9e28",
+      "max_g0_last_t0_9": "1accdede2662e44ff8b5ee5d43ea9ff8b4746cbffbf0fa2f63944e5b2d884458",
+      "sum_c0_last_inst0": "41a14736faa238ca9a044c92e7b0b1f33dfdfd25e0837b143c1007246c4a0b07",
+      "count_g0_first_inst0": "a312c454cfc768613c758c77746ac85c0fdd44ec89e6c12864036c26730f9e28"
+    },
+    "queries_restart": {
+      "count_g0_last_inst0": "a312c454cfc768613c758c77746ac85c0fdd44ec89e6c12864036c26730f9e28",
+      "max_g0_last_t0_9": "1accdede2662e44ff8b5ee5d43ea9ff8b4746cbffbf0fa2f63944e5b2d884458",
+      "sum_c0_last_inst0": "41a14736faa238ca9a044c92e7b0b1f33dfdfd25e0837b143c1007246c4a0b07",
+      "count_g0_first_inst0": "a312c454cfc768613c758c77746ac85c0fdd44ec89e6c12864036c26730f9e28"
+    },
+    "queries_match": true,
+    "verify_live": {
+      "mode": "all",
+      "verified_points": 20000000,
+      "elapsed_s": 230.48
+    },
+    "peak_rss_fresh_bytes": {
+      "1": 1676378112,
+      "2": 1565556736,
+      "3": 1276477440
+    },
+    "restart_ready_s": 27.24,
+    "rss_after_restart_bytes": 1378697216,
+    "rss_after_restart_nodes_bytes": {
+      "1": 465698816,
+      "2": 459407360,
+      "3": 453591040
+    },
+    "verify_restart": {
+      "mode": "all",
+      "verified_points": 20000000,
+      "elapsed_s": 255.41
+    },
+    "peak_rss_restart_bytes": {
+      "1": 719847424,
+      "2": 690356224,
+      "3": 716144640
+    },
+    "jemalloc_stats_fresh": {
+      "1": "config.stats: false (rebuild with tikv-jemallocator stats feature for allocation counters)",
+      "2": "config.stats: false (rebuild with tikv-jemallocator stats feature for allocation counters)",
+      "3": "config.stats: false (rebuild with tikv-jemallocator stats feature for allocation counters)"
+    },
+    "steps": [
+      {
+        "rung": 1,
+        "expected_active_series": 1000000,
+        "observed_active_series": {
+          "sum": 1000000,
+          "nodes": {
+            "1": 344297,
+            "2": 327983,
+            "3": 327720
+          }
+        },
+        "elapsed_s": 44.76,
+        "sum_rss_bytes": 678559744,
+        "nodes_rss_bytes": {
+          "1": 232816640,
+          "2": 243826688,
+          "3": 201916416
+        },
+        "accounted_sum_bytes": 86965284.0,
+        "unaccounted_rss_bytes": 591594460.0,
+        "disk_allocated_bytes": 47071232,
+        "disk_categories_bytes": {
+          "catalog": 38035456,
+          "control_plane": 442368,
+          "other": 24576,
+          "parts": 8556544,
+          "wal": 12288
+        },
+        "guard": {
+          "free_disk_mib": 402215,
+          "swap_delta_mib": 0.0,
+          "pressure_level": 1
+        },
+        "key_counters_sum": {
+          "hourwing_label_index_series": 2000000.0,
+          "hourwing_label_index_entries": 30000000.0,
+          "hourwing_label_index_heap_bytes": 37281184.0,
+          "hourwing_label_index_page_bytes": 41676192.0,
+          "hourwing_label_index_paged_series": 1056552.0,
+          "hourwing_identity_allocator_paged_series": 1000000.0,
+          "hourwing_identity_directory_paged_series": 2000000.0,
+          "hourwing_identity_heap_buffer_bytes": 9255336.0,
+          "hourwing_identity_unpaged_bytes": 0.0,
+          "hourwing_identity_filter_bytes": 4124976.0,
+          "hourwing_identity_shared_filter_bytes": 1875776.0,
+          "hourwing_identity_mapped_bytes": 663647858.0,
+          "hourwing_identity_touched_bytes": 113134343.0,
+          "hourwing_identity_seal_written_bytes_total": 621971666.0,
+          "hourwing_series_bounds_heap_bytes": 24188012.0,
+          "hourwing_series_bounds_packed_bytes": 24188012.0,
+          "hourwing_storage_retry_ledger_charge_bytes": 10240000.0,
+          "hourwing_storage_retry_ledger_entries": 128000.0,
+          "hourwing_storage_l0_parts": 0.0,
+          "hourwing_storage_l1_parts": 184.0,
+          "hourwing_storage_compact_staging_rows": 0.0
+        }
+      },
+      {
+        "rung": 2,
+        "expected_active_series": 2000000,
+        "observed_active_series": {
+          "sum": 2000000,
+          "nodes": {
+            "1": 688031,
+            "2": 656210,
+            "3": 655759
+          }
+        },
+        "elapsed_s": 45.72,
+        "sum_rss_bytes": 994279424,
+        "nodes_rss_bytes": {
+          "1": 292552704,
+          "2": 367493120,
+          "3": 334233600
+        },
+        "accounted_sum_bytes": 188395551.0,
+        "unaccounted_rss_bytes": 805883873.0,
+        "disk_allocated_bytes": 152535040,
+        "disk_categories_bytes": {
+          "catalog": 136085504,
+          "control_plane": 442368,
+          "other": 24576,
+          "parts": 15970304,
+          "wal": 12288
+        },
+        "guard": {
+          "free_disk_mib": 401357,
+          "swap_delta_mib": 0.0,
+          "pressure_level": 1
+        },
+        "key_counters_sum": {
+          "hourwing_label_index_series": 4000000.0,
+          "hourwing_label_index_entries": 60000000.0,
+          "hourwing_label_index_heap_bytes": 36138920.0,
+          "hourwing_label_index_page_bytes": 126857932.0,
+          "hourwing_label_index_paged_series": 3212486.0,
+          "hourwing_identity_allocator_paged_series": 1958408.0,
+          "hourwing_identity_directory_paged_series": 3908565.0,
+          "hourwing_identity_heap_buffer_bytes": 46918888.0,
+          "hourwing_identity_unpaged_bytes": 26940366.0,
+          "hourwing_identity_filter_bytes": 8096968.0,
+          "hourwing_identity_shared_filter_bytes": 3638160.0,
+          "hourwing_identity_mapped_bytes": 1345764814.0,
+          "hourwing_identity_touched_bytes": 214695049.0,
+          "hourwing_identity_seal_written_bytes_total": 1353213792.0,
+          "hourwing_series_bounds_heap_bytes": 46182089.0,
+          "hourwing_series_bounds_packed_bytes": 46182089.0,
+          "hourwing_storage_retry_ledger_charge_bytes": 20480000.0,
+          "hourwing_storage_retry_ledger_entries": 256000.0,
+          "hourwing_storage_l0_parts": 0.0,
+          "hourwing_storage_l1_parts": 206.0,
+          "hourwing_storage_compact_staging_rows": 0.0
+        }
+      },
+      {
+        "rung": 4,
+        "expected_active_series": 4000000,
+        "observed_active_series": {
+          "sum": 4000000,
+          "nodes": {
+            "1": 1375637,
+            "2": 1312506,
+            "3": 1311857
+          }
+        },
+        "elapsed_s": 55.13,
+        "sum_rss_bytes": 1536753664,
+        "nodes_rss_bytes": {
+          "1": 494092288,
+          "2": 552124416,
+          "3": 490536960
+        },
+        "accounted_sum_bytes": 551106879.0,
+        "unaccounted_rss_bytes": 985646785.0,
+        "disk_allocated_bytes": 412090368,
+        "disk_categories_bytes": {
+          "catalog": 379531264,
+          "control_plane": 442368,
+          "other": 24576,
+          "parts": 32079872,
+          "wal": 12288
+        },
+        "guard": {
+          "free_disk_mib": 399706,
+          "swap_delta_mib": 0.0,
+          "pressure_level": 1
+        },
+        "key_counters_sum": {
+          "hourwing_label_index_series": 8000000.0,
+          "hourwing_label_index_entries": 120000000.0,
+          "hourwing_label_index_heap_bytes": 38581320.0,
+          "hourwing_label_index_page_bytes": 275730256.0,
+          "hourwing_label_index_paged_series": 6997190.0,
+          "hourwing_identity_allocator_paged_series": 3773963.0,
+          "hourwing_identity_directory_paged_series": 7519976.0,
+          "hourwing_identity_heap_buffer_bytes": 192441624.0,
+          "hourwing_identity_unpaged_bytes": 145976716.0,
+          "hourwing_identity_filter_bytes": 15602000.0,
+          "hourwing_identity_shared_filter_bytes": 6987064.0,
+          "hourwing_identity_mapped_bytes": 2625692555.0,
+          "hourwing_identity_touched_bytes": 388714446.0,
+          "hourwing_identity_seal_written_bytes_total": 3203497537.0,
+          "hourwing_series_bounds_heap_bytes": 110519435.0,
+          "hourwing_series_bounds_packed_bytes": 110519435.0,
+          "hourwing_storage_retry_ledger_charge_bytes": 40960000.0,
+          "hourwing_storage_retry_ledger_entries": 512000.0,
+          "hourwing_storage_l0_parts": 0.0,
+          "hourwing_storage_l1_parts": 266.0,
+          "hourwing_storage_compact_staging_rows": 0.0
+        }
+      },
+      {
+        "rung": 6,
+        "expected_active_series": 6000000,
+        "observed_active_series": {
+          "sum": 6000000,
+          "nodes": {
+            "1": 2063911,
+            "2": 1969444,
+            "3": 1966645
+          }
+        },
+        "elapsed_s": 59.18,
+        "sum_rss_bytes": 1518485504,
+        "nodes_rss_bytes": {
+          "1": 547848192,
+          "2": 520912896,
+          "3": 449724416
+        },
+        "accounted_sum_bytes": 610202430.0,
+        "unaccounted_rss_bytes": 908283074.0,
+        "disk_allocated_bytes": 663494656,
+        "disk_categories_bytes": {
+          "catalog": 617959424,
+          "control_plane": 442368,
+          "other": 24576,
+          "parts": 45056000,
+          "wal": 12288
+        },
+        "guard": {
+          "free_disk_mib": 398019,
+          "swap_delta_mib": 0.0,
+          "pressure_level": 1
+        },
+        "key_counters_sum": {
+          "hourwing_label_index_series": 12000000.0,
+          "hourwing_label_index_entries": 180000000.0,
+          "hourwing_label_index_heap_bytes": 59204628.0,
+          "hourwing_label_index_page_bytes": 381237864.0,
+          "hourwing_label_index_paged_series": 9716934.0,
+          "hourwing_identity_allocator_paged_series": 5811956.0,
+          "hourwing_identity_directory_paged_series": 11606961.0,
+          "hourwing_identity_heap_buffer_bytes": 176347080.0,
+          "hourwing_identity_unpaged_bytes": 121001526.0,
+          "hourwing_identity_filter_bytes": 24658824.0,
+          "hourwing_identity_shared_filter_bytes": 10180224.0,
+          "hourwing_identity_mapped_bytes": 4008138605.0,
+          "hourwing_identity_touched_bytes": 586601914.0,
+          "hourwing_identity_seal_written_bytes_total": 6330436151.0,
+          "hourwing_series_bounds_heap_bytes": 157355068.0,
+          "hourwing_series_bounds_packed_bytes": 157355068.0,
+          "hourwing_storage_retry_ledger_charge_bytes": 61440000.0,
+          "hourwing_storage_retry_ledger_entries": 768000.0,
+          "hourwing_storage_l0_parts": 0.0,
+          "hourwing_storage_l1_parts": 145.0,
+          "hourwing_storage_compact_staging_rows": 0.0
+        }
+      },
+      {
+        "rung": 8,
+        "expected_active_series": 8000000,
+        "observed_active_series": {
+          "sum": 8000000,
+          "nodes": {
+            "1": 2751842,
+            "2": 2625435,
+            "3": 2622723
+          }
+        },
+        "elapsed_s": 54.21,
+        "sum_rss_bytes": 2570305536,
+        "nodes_rss_bytes": {
+          "1": 939311104,
+          "2": 966164480,
+          "3": 664829952
+        },
+        "accounted_sum_bytes": 2273984751.0,
+        "unaccounted_rss_bytes": 296320785.0,
+        "disk_allocated_bytes": 916946944,
+        "disk_categories_bytes": {
+          "catalog": 855572480,
+          "control_plane": 442368,
+          "other": 24576,
+          "parts": 60895232,
+          "wal": 12288
+        },
+        "guard": {
+          "free_disk_mib": 396971,
+          "swap_delta_mib": 0.0,
+          "pressure_level": 1
+        },
+        "key_counters_sum": {
+          "hourwing_label_index_series": 16000000.0,
+          "hourwing_label_index_entries": 240000000.0,
+          "hourwing_label_index_heap_bytes": 56592972.0,
+          "hourwing_label_index_page_bytes": 542286536.0,
+          "hourwing_label_index_paged_series": 13911238.0,
+          "hourwing_identity_allocator_paged_series": 6731810.0,
+          "hourwing_identity_directory_paged_series": 13084391.0,
+          "hourwing_identity_heap_buffer_bytes": 1038673057.0,
+          "hourwing_identity_unpaged_bytes": 844579937.0,
+          "hourwing_identity_filter_bytes": 28825424.0,
+          "hourwing_identity_shared_filter_bytes": 10482064.0,
+          "hourwing_identity_mapped_bytes": 4712584490.0,
+          "hourwing_identity_touched_bytes": 789662448.0,
+          "hourwing_identity_seal_written_bytes_total": 6983390273.0,
+          "hourwing_series_bounds_heap_bytes": 205630967.0,
+          "hourwing_series_bounds_packed_bytes": 205630967.0,
+          "hourwing_storage_retry_ledger_charge_bytes": 81920000.0,
+          "hourwing_storage_retry_ledger_entries": 1024000.0,
+          "hourwing_storage_l0_parts": 0.0,
+          "hourwing_storage_l1_parts": 291.0,
+          "hourwing_storage_compact_staging_rows": 0.0
+        }
+      },
+      {
+        "rung": 10,
+        "expected_active_series": 10000000,
+        "observed_active_series": {
+          "sum": 10000000,
+          "nodes": {
+            "1": 3439064,
+            "2": 3280476,
+            "3": 3280460
+          }
+        },
+        "elapsed_s": 59.23,
+        "sum_rss_bytes": 2260025344,
+        "nodes_rss_bytes": {
+          "1": 622526464,
+          "2": 758218752,
+          "3": 879280128
+        },
+        "accounted_sum_bytes": 1571799569.0,
+        "unaccounted_rss_bytes": 688225775.0,
+        "disk_allocated_bytes": 1166598144,
+        "disk_categories_bytes": {
+          "catalog": 1092358144,
+          "control_plane": 442368,
+          "other": 24576,
+          "parts": 73760768,
+          "wal": 12288
+        },
+        "guard": {
+          "free_disk_mib": 394955,
+          "swap_delta_mib": 0.0,
+          "pressure_level": 1
+        },
+        "key_counters_sum": {
+          "hourwing_label_index_series": 20000000.0,
+          "hourwing_label_index_entries": 300000000.0,
+          "hourwing_label_index_heap_bytes": 64471141.0,
+          "hourwing_label_index_page_bytes": 671880396.0,
+          "hourwing_label_index_paged_series": 17286342.0,
+          "hourwing_identity_allocator_paged_series": 9198767.0,
+          "hourwing_identity_directory_paged_series": 18632394.0,
+          "hourwing_identity_heap_buffer_bytes": 602533081.0,
+          "hourwing_identity_unpaged_bytes": 494065881.0,
+          "hourwing_identity_filter_bytes": 30245040.0,
+          "hourwing_identity_shared_filter_bytes": 11142248.0,
+          "hourwing_identity_mapped_bytes": 6440064793.0,
+          "hourwing_identity_touched_bytes": 491527759.0,
+          "hourwing_identity_seal_written_bytes_total": 10784480520.0,
+          "hourwing_series_bounds_heap_bytes": 260855393.0,
+          "hourwing_series_bounds_packed_bytes": 260855393.0,
+          "hourwing_storage_retry_ledger_charge_bytes": 102400000.0,
+          "hourwing_storage_retry_ledger_entries": 1280000.0,
+          "hourwing_storage_l0_parts": 0.0,
+          "hourwing_storage_l1_parts": 173.0,
+          "hourwing_storage_compact_staging_rows": 0.0
+        }
+      }
+    ]
   }
 }
