@@ -177,3 +177,33 @@ Two isolated candidate changes were tested on the same frozen `B1a`/`B1b` + `B2`
 - \*Daytime host-activity disclosure: these single-pair validation runs executed while the workstation was in normal daytime use. `B1b` `s2-10x` cold fixed hit one host scheduling stall (`max_schedule_lag_ms = 14.5 ms`; `p90` remained `Q1 5.71 / Q2 32.29 / Q3 35.43 ms`, and the immediately following `cold moving` pass at `lag = 3.0 ms` ran `Q2_m0 p99 = 28.55 ms`, `Q3_m0 p99 = 31.64 ms` vs `base` `41.78 / 48.11 ms`); similar daytime spikes occurred on `B1b` `base-10x` warm moving (`190 / 144 ms`), `B1b` `s2-1x` cold moving (`106 / 71 ms`), and `B1a` `s2-10x` moving (`Q3_m0 p50 = 34.92 / p90 = 35.68 / p99 = 122.23 ms` at `lag = 9.2 ms` vs `base p50 = 58.46 / p90 = 60.29 ms`). `B1a` `s2-10x` warm fixed and cold fixed both ran cleanly at `lag = 3.0 ms`, putting all six `Q1/Q2/Q3` fixed P99 growths inside `1.1%–9.7%` (below both the `≤ 10%` bar and VM's baseline `+74.8% / +15.8% / +23.9%`).
 - **Why `trim_clean_pages_while` (`residency()`) was not added in this round:** In `B1b` `s2` `1×→10×` (`+45.5 MiB` total), `+17.58 MiB` is contractual 10 min `retry_ledger` TTL, `+8.11 MiB` is identity filters, `+7.29 MiB` is identity heap buffers, and `+1.69 MiB` is bounds/label heap — leaving only `~10.8 MiB` (`~2.6%`, smaller than the `4.8%` A/A noise floor) in page-cache/mmap residency, where aggressively trimming `158 MiB` of `LabelIndex::Pages` risks hurting warm `B2` latency for a sub-noise RSS gain.
 - **Status:** **Kept** as a local commit (`w1c-opt`). Formal quiet-window 3-pair alternating `H/V` re-baseline of `B1a`/`B1b` remains the gate before marking `W1d` passed.
+
+## 2026-12-19: Formal 3-pair alternating H/V `B1a`/`B1b` re-baseline on `8d8dd6b8`
+
+- **Candidate snapshot (`snapshot.py`):** `head = 8d8dd6b89c524a838fb96d1cc6b9d4b81873ab0a`, `tracked_changes = 0`, `untracked_present = false`, `hourwing` SHA-256 `0529b928…`, `hourwing-loadgen` SHA-256 `1eaf9b35…`, VictoriaMetrics `v1.158.0-cluster` (same verified `darwin-arm64` binaries).
+- **Execution:** `24/24` runs passed (`3h34m08s`, `0` errors, `0 MiB` swap throughout, `3` alternating pairs `H,V / V,H / H,V` each for `B1a` `same-day` and `B1b` `multi-day`, all `--cold-b2` + `compare`). All 12 Hourwing `B2` passes ran cleanly with `max_schedule_lag_ms = 3.1–4.5 ms` (`0` scheduler stalls; note `B1b` pair 3 VM cold hit transient host load `19.1` / `lag = 39.2 ms`, while 3-pair medians remained stable). Compact summary appended under `"rebaseline_8d8dd6b8"` in [`2026-12-18-w1-churn-baseline.json`](2026-12-18-w1-churn-baseline.json).
+- **Durability note:** Hourwing synchronously `fsync`s both replicas' WAL before HTTP 204; VictoriaMetrics acks asynchronously in memory/OS buffers.
+- **Parity (`6/6` pairs):** Hourwing `1×` vs `10×` `max_rel_diff = 0.0` (byte-identical SHA-256 on all warm/cold queries); VM `1×` vs `10×` `Q3` `4.15e-16..5.55e-16`; cross-engine `Q1`/`Q2` exact, `Q3` exact `0.0559` (MetricsQL prior-sample `rate()`).
+
+### `B1a` (`same-day`) & `B1b` (`multi-day`) 3-pair medians (`8d8dd6b8` vs baseline `33d3d079` vs VM `v1.158.0`)
+
+| Metric (`1× → 10×`, 3-pair median) | `B1a` HW `33d3d079` | **`B1a` HW `8d8dd6b8`** | `B1a` VM `v1.158.0` | `B1b` HW `33d3d079` | **`B1b` HW `8d8dd6b8`** | `B1b` VM `v1.158.0` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Steady RSS (`B/act`, growth) | `2,108→2,380` (`+12.36%`) | `2,263→2,419` (`+12.10%` `[+3.6, +15.5, +12.1]`) | `9,173→23,510` (`+156.28%`) | `2,139→2,422` (`+14.54%`) | `2,104→2,365` (`+14.46%` `[+6.3, +14.5, +18.6]`) | `8,876→22,389` (`+152.05%`) |
+| Steady RSS ex `retry_ledger` | `+8.44%` | **`+8.45%`** (`[-0.4, +11.7, +8.5]`) | — | `+10.76%` | `+10.58%` (`[+2.1, +10.6, +15.0]`) | — |
+| Net steady RSS (minus empty) | `+15.22%` | `+14.47%` | `+162.04%` | `+17.65%` | `+17.76%` | `+157.86%` |
+| Disk (`MiB`, `1× → 10×`) | `57.0 → 334.8` | `52.1 → 323.9` | `80.8 → 387.5` | `52.2 → 334.2` | `52.0 → 339.3` | `81.0 → 370.1` |
+| `l1_parts` (`1×→10×→cold`) | `119 → 131` | `112 → 254 → 254` (med) | — | `119 → 204` | `116 → 364 → 364` (med) | — |
+| `released_bytes` warm `B2` (`10×`) | `117.8 GiB` (`p1`) | **`48.7 GiB`** (`-58.6%`) | — | `64.1 GiB` (`p1`) | **`34.3 GiB`** (`-46.5%`) | — |
+| Warm fixed `Q1` P99 (`ms`) | `+11.4%` | **`8.70→8.98` (`+3.4%`)** | `17.59→16.79` (`+4.7%`) | `+7.4%` | **`8.97→9.12` (`-2.8%`)** | `14.89→7.85` (`-47.3%`) |
+| Warm fixed `Q2` P99 (`ms`) | `+53.3%` | **`33.26→36.05` (`+8.4%`)** | `60.41→70.52` (`+14.9%`) | `+21.2%` | **`33.28→33.20` (`-0.3%`)** | `61.46→50.43` (`-14.7%`) |
+| Warm fixed `Q3` P99 (`ms`) | `+67.5%` | **`35.49→38.82` (`+9.4%`)** | `74.51→84.00` (`+10.4%`) | `+17.2%` | **`36.33→35.76` (`-0.3%`)** | `72.50→62.84` (`-13.3%`) |
+| Cold fixed `Q1` P99 (`ms`) | `+14.9%` | **`8.79→8.93` (`+0.1%`)** | `16.13→18.21` (`+12.5%`) | `+11.1%` | **`8.86→8.94` (`+0.3%`)** | `12.36→5.55` (`-55.1%`) |
+| Cold fixed `Q2` P99 (`ms`) | `+53.7%` | **`33.33→35.84` (`+7.8%`)** | `59.77→68.66` (`+14.9%`) | `+19.3%` | **`33.44→33.23` (`-0.6%`)** | `59.33→52.33` (`-11.8%`) |
+| Cold fixed `Q3` P99 (`ms`) | `+67.9%` | **`35.55→38.83` (`+9.0%`)** | `74.25→85.67` (`+11.0%`) | `+16.9%` | **`35.80→35.77` (`-0.2%`)** | `71.68→59.89` (`-16.4%`) |
+| Cold moving `Q2_m / Q3_m` P99 | `+78.3% / +79.0%` | **`+9.7% / +10.0%`** (`32.3/39.1 ms`) | `-0.0% / +5.7%` (`75.1/85.2 ms`) | `+24.3% / +19.9%` | **`+7.1% / +0.2%`** (`31.7/35.2 ms`) | `-9.0% / -0.2%` (`56.6/65.4 ms`) |
+
+- **Gate readout (pending independent verification session per workspace rules):**
+  - **`B2` (`same-day` & `multi-day`, warm & cold):** **All six fixed P99 medians `≤ 10%`** (`B1a` cold `+0.1% / +7.8% / +9.0%`, `B1b` cold `+0.3% / -0.6% / -0.2%`) and `~1.6×–2.2×` lower absolute P99 than VM at `10×`.
+  - **`B3`:** Passed `3/3` at `T=48` (`80k/s`) in the `33d3d079` baseline (not re-run; no write-path or WAL change in `8d8dd6b8`).
+  - **`B1` steady RSS (`≤ 10%` self-bar):** Raw medians remain **`+12.10%` (`B1a`)** and **`+14.46%` (`B1b`)** — `10×–13×` lower relative growth and `9.5×–9.7×` lower absolute `B/act` than VM (`+156.3% / +152.1%`), but `2.1–4.5 pp` above the strict `≤ 10%` raw self-bar (`+8.45%` / `+10.58%` excluding the `+17.58 MiB` contractual 10-minute `RetryLedger` TTL retained during the 160 s accelerated prefill). Closing the remaining `B1` raw RSS gap belongs to `W1b` (directory/filter footprint and clean-page residency).
