@@ -47,6 +47,8 @@ query   open-loop HTTP query load at a fixed rate with per-query latency percent
         FILE: one JSON object per line: {\"name\": ..., \"path\": \"/api/v1/query\", \"params\": {...}}.
         Latency counts from each request's scheduled send time. The first 200 response of
         each query is canonicalized and hashed so runs over the same data can be compared.
+        [--check-results exact|vm] verifies every measured response on fixed data.
+        vm permits 1e-12 numeric drift for B2 Q3 matrices only.
 ";
 
 fn main() {

@@ -34,6 +34,9 @@ struct QueryStats {
     response_bytes: u64,
     first: Option<Value>,
     errors: Vec<String>,
+    reference: Option<Value>,
+    checked: u64,
+    max_rel_diff: f64,
 }
 
 fn parse_queries(text: &str) -> Result<Vec<QuerySpec>, String> {
@@ -90,7 +93,7 @@ fn parse_queries(text: &str) -> Result<Vec<QuerySpec>, String> {
 }
 
 /// Result entries sorted by label set; the hash covers status, result type and every value.
-fn canonical_result(body: &[u8]) -> Result<Value, String> {
+fn canonical_result(body: &[u8]) -> Result<(Value, Value), String> {
     let v: Value = serde_json::from_slice(body).map_err(|e| format!("response JSON: {e}"))?;
     if v["status"] != "success" {
         return Err(format!("response status {}", v["status"]));
@@ -101,6 +104,7 @@ fn canonical_result(body: &[u8]) -> Result<Value, String> {
         _ => (
             data["resultType"].as_str().unwrap_or("").to_owned(),
             match &data["result"] {
+                _ if data["result"].is_null() => return Err("missing query result".into()),
                 Value::Array(items) => items.clone(),
                 other => vec![other.clone()],
             },
@@ -109,11 +113,73 @@ fn canonical_result(body: &[u8]) -> Result<Value, String> {
     entries.sort_by_cached_key(|e| serde_json::to_string(&e["metric"]).unwrap_or_default());
     let canonical =
         serde_json::to_vec(&json!({"type": kind, "result": entries})).map_err(|e| e.to_string())?;
-    Ok(json!({
-        "result_type": kind,
-        "entries": entries.len(),
-        "sha256": util::hex(&Sha256::digest(&canonical)),
-    }))
+    Ok((
+        json!({
+            "result_type": kind,
+            "entries": entries.len(),
+            "sha256": util::hex(&Sha256::digest(&canonical)),
+        }),
+        json!({"resultType": kind, "result": entries}),
+    ))
+}
+
+// VM parallel sums can differ in the last few bits. Only compare matrix values
+// approximately. Labels, timestamps, point counts and all other fields stay exact.
+fn matrix_diff(reference: &Value, actual: &Value) -> Result<f64, String> {
+    let mut normalized = actual.clone();
+    let rows = normalized["result"]
+        .as_array_mut()
+        .ok_or("missing results")?;
+    let mut worst = 0.0_f64;
+    for (i, row) in rows.iter_mut().enumerate() {
+        let points = row["values"]
+            .as_array_mut()
+            .ok_or("missing matrix values")?;
+        for (j, pair) in points.iter_mut().enumerate() {
+            let expected = &reference["result"][i]["values"][j][1];
+            let number = |x: &Value| {
+                x.as_str()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .ok_or("invalid matrix value")
+            };
+            let (a, b) = (number(expected)?, number(&pair[1])?);
+            worst = worst.max((a - b).abs() / a.abs().max(b.abs()).max(1.0));
+            pair[1] = expected.clone();
+        }
+    }
+    if &normalized != reference || worst > 1e-12 {
+        return Err(format!(
+            "matrix results differ (max relative delta {worst})"
+        ));
+    }
+    Ok(worst)
+}
+
+impl QueryStats {
+    fn record_result(&mut self, body: &[u8], check: bool, vm_q3: bool) -> Result<(), String> {
+        let (digest, data) = canonical_result(body)?;
+        if check {
+            if !matches!(data["resultType"].as_str(), Some("vector" | "matrix"))
+                || data["result"].as_array().is_none_or(Vec::is_empty)
+            {
+                return Err("expected a non-empty vector or matrix".into());
+            }
+            if let Some(reference) = &self.reference {
+                if self.first.as_ref() != Some(&digest) {
+                    if !vm_q3 || data["resultType"] != "matrix" {
+                        return Err("measured result changed".into());
+                    }
+                    self.max_rel_diff = self.max_rel_diff.max(matrix_diff(reference, &data)?);
+                }
+            } else {
+                self.reference = Some(data);
+            }
+            self.checked += 1;
+        }
+        self.first.get_or_insert(digest);
+        Ok(())
+    }
 }
 
 async fn send(
@@ -168,6 +234,9 @@ fn summary(stats: &QueryStats, seconds: f64) -> Value {
         "service_ms": {"p50": ms(&svc, 0.50), "p99": ms(&svc, 0.99)},
         "response_bytes_mean": if lat.is_empty() { 0 } else { stats.response_bytes / lat.len() as u64 },
         "first_result": stats.first,
+        "results_checked": stats.checked,
+        "max_rel_diff": stats.max_rel_diff,
+        "reference": stats.reference,
         "errors": stats.errors,
     })
 }
@@ -183,6 +252,13 @@ pub fn run(raw: &[String]) -> Result<(), String> {
     let timeout = Duration::from_secs_f64(a.get_or("timeout", 30.0)?);
     let threads: usize = a.get_or("threads", 2)?;
     let result_path = a.str("result");
+    let mode = a.str("check-results");
+    let check = mode.is_some();
+    let vm = match mode.as_deref() {
+        None | Some("exact") => false,
+        Some("vm") => true,
+        _ => return Err("--check-results expects exact or vm".into()),
+    };
     a.finish()?;
     if !(qps > 0.0 && duration > 0.0 && warmup >= 0.0 && concurrency > 0) {
         return Err("--qps, --duration and --concurrency must be > 0, --warmup >= 0".into());
@@ -241,10 +317,14 @@ pub fn run(raw: &[String]) -> Result<(), String> {
                     Ok((status, body)) => {
                         *s.statuses.entry(status.to_string()).or_default() += 1;
                         s.response_bytes += body.len() as u64;
-                        if status == 200 && s.first.is_none() {
-                            match canonical_result(&body) {
-                                Ok(v) => s.first = Some(v),
-                                Err(e) => s.errors.push(e),
+                        if status == 200 && (check || s.first.is_none()) {
+                            let name = queries[q].name.as_str();
+                            let vm_q3 =
+                                vm && matches!(name, "Q3" | "Q3_m0" | "Q3_m1" | "Q3_m2" | "Q3_m3");
+                            if let Err(e) = s.record_result(&body, check, vm_q3) {
+                                if s.errors.len() < 5 {
+                                    s.errors.push(e);
+                                }
                             }
                         } else if status != 200 && s.errors.len() < 5 {
                             s.errors
@@ -261,10 +341,10 @@ pub fn run(raw: &[String]) -> Result<(), String> {
             }));
         }
         for task in tasks {
-            let _ = task.await;
+            task.await.map_err(|e| format!("query task: {e}"))?;
         }
-        (lag_max_us, t0.elapsed().as_secs_f64())
-    });
+        Ok::<_, String>((lag_max_us, t0.elapsed().as_secs_f64()))
+    })?;
 
     let measured = (wall - warmup).max(1e-9);
     let mut all = QueryStats::default();
@@ -276,6 +356,18 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         all.response_bytes += s.response_bytes;
         for (k, v) in &s.statuses {
             *all.statuses.entry(k.clone()).or_default() += v;
+        }
+        all.checked += s.checked;
+        if check
+            && (s.checked == 0 || s.checked != s.latencies_us.len() as u64 || !s.errors.is_empty())
+        {
+            all.errors.push(format!(
+                "{} checked {}/{}: {:?}",
+                q.name,
+                s.checked,
+                s.latencies_us.len(),
+                s.errors
+            ));
         }
         per_query.insert(q.name.clone(), summary(&s, measured));
     }
@@ -291,6 +383,7 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         "queries_file": queries_path,
         "started_unix_ms": started_unix_ms,
         "qps_target": qps,
+        "check_results": mode,
         "warmup_s": warmup,
         "duration_s": duration,
         "concurrency": concurrency,
@@ -300,7 +393,14 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         "queries": per_query,
         "client": {"user_s": r3(user), "sys_s": r3(sys), "max_rss_bytes": maxrss},
     });
-    util::write_json_line(result_path.as_deref(), &out)
+    util::write_json_line(result_path.as_deref(), &out)?;
+    if check && (!all.errors.is_empty() || all.checked != total - warm) {
+        return Err(format!(
+            "incomplete or inconsistent measured results: {:?}",
+            all.errors
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -328,12 +428,42 @@ mod tests {
         let b = br#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"a":"2"},"value":[1,"3"]},{"metric":{"a":"1"},"value":[1,"2"]}]}}"#;
         let c = br#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"a":"2"},"value":[1,"4"]},{"metric":{"a":"1"},"value":[1,"2"]}]}}"#;
         let (a, b, c) = (
-            canonical_result(a).unwrap(),
-            canonical_result(b).unwrap(),
-            canonical_result(c).unwrap(),
+            canonical_result(a).unwrap().0,
+            canonical_result(b).unwrap().0,
+            canonical_result(c).unwrap().0,
         );
         assert_eq!(a, b);
         assert_eq!(a["entries"], 2);
         assert_ne!(a["sha256"], c["sha256"]);
+    }
+
+    #[test]
+    fn checks_later_results_and_limits_vm_roundoff_to_values() {
+        let result = |ts: i64, value: &str| {
+            serde_json::to_vec(&json!({
+                "status": "success", "data": {"resultType":"matrix", "result":[
+                    {"metric":{"instance":"x"}, "values":[[ts, value]]}
+                ]}
+            }))
+            .unwrap()
+        };
+        let mut stats = QueryStats::default();
+        stats.record_result(&result(1, "20"), true, false).unwrap();
+        assert!(stats
+            .record_result(&result(1, "20.000000000000004"), true, false)
+            .is_err());
+        stats
+            .record_result(&result(1, "20.000000000000004"), true, true)
+            .unwrap();
+        assert!(stats.max_rel_diff > 0.0 && stats.max_rel_diff < 1e-12);
+        for bad in [
+            result(1, "21"),
+            result(2, "20"),
+            result(1, "NaN"),
+            b"{}".to_vec(),
+        ] {
+            assert!(stats.record_result(&bad, true, true).is_err());
+        }
+        assert_eq!(stats.checked, 2);
     }
 }

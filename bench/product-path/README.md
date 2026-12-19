@@ -243,12 +243,16 @@ python3 -B bench/product-path/churn-bench.py b3 \
 
 Pass `--anchor-from <1x-corpus>` when generating a `10x` corpus so `1x` and `10x` share the exact `active_tip_ms` and canonical digests. Note that `vmselect-prod` is started with `-search.latencyOffset=1ms` and `VmCluster.settle()` waits until `sum(vm_rows_added_to_storage_total)` reaches `2 × written_samples` before calling `POST /internal/force_flush`. The default `hourwing` release build compiles `tikv-jemallocator` with `config.stats: false`; enable its `stats` feature only when collecting allocation counters via `--jemalloc-stats`.
 
+Use a fresh corpus directory when switching from the original harness. Reuse requires matching metadata, manifest, payload checksum and request index. B3 stores both write receipts for each period, checks the observed RF=2 storage counts and defaults to 1,000 sampled series per stream. A late measured period or drain timeout returns a nonzero exit code.
+
+Rebuild the load generator before running B2. The harness uses `query --check-results exact` for Hourwing and `--check-results vm` for VictoriaMetrics. Both check every measured response. VM Q3 alone permits relative numeric drift up to 1e-12 with identical labels and timestamps. The comparison lists these differences separately and reports cross-engine Q3 differences. Earlier receipts lack this coverage and fail strict comparison. See the [offline evidence review](../../docs/evidence/2026-12-18-w1-churn-baseline.md#2026-12-20-portal-evidence-review) for their limits.
+
 ### Reading the published measurements
 
 The [report](../../docs/evidence/2026-12-18-w1-churn-baseline.md) and [compact JSON](../../docs/evidence/2026-12-18-w1-churn-baseline.json) separate the three workloads. The examples above run individual cases. To check the figures on the portal:
 
 - `w1a_verified` contains the 10M rung, the two point counts and the query digests. Divide the final `sum_rss_bytes` by 2³⁰ for steady GiB. Sum the three `peak_rss_fresh_bytes` values separately. The process peaks can occur at different times.
-- `rebaseline_8d8dd6b8.compare` contains the paired same-day (`b1a`) and multi-day (`b1b`) results. For each engine, take the median of the three `*_rss_growth.steady` ratios and multiply by 100. Each ratio uses one matched pair. A successful `compare` exit checks Hourwing result parity and leaves performance thresholds to the reviewer.
+- `rebaseline_8d8dd6b8.compare` contains the paired same-day (`b1a`) and multi-day (`b1b`) results. For each engine, take the median of the three `*_rss_growth.steady` ratios and multiply by 100. Each ratio uses one matched pair. A successful `compare` exit checks both scales and all supplied engines, including fixed and moving queries. Performance thresholds require separate review.
 - `b3["48"]` contains the highest tested rate. Each engine cleared three runs of eight 15-second periods at 80,000 new series/s. For that case use `--targets 48` and a separate corpus directory. Hourwing synced both WALs before acknowledgement. VictoriaMetrics could acknowledge before disk sync.
 
 ### Sustained churn with fixed and rotating IDs

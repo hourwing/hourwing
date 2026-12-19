@@ -12,6 +12,14 @@ See the [reproduction guide](../../bench/product-path/README.md#reading-the-publ
 
 > **Contract asymmetry (applies to every Hourwing vs VictoriaMetrics table below).** Hourwing synchronously `fsync`s both replicas' WALs before returning HTTP 204. VictoriaMetrics `v1.158.0-cluster` acknowledges asynchronously in memory/OS buffers. macOS has no Linux `cgroup v2` hard memory cap or `/proc` `RssAnon`/`RssFile` split; both `--memory-budget-mib` and `-memory.allowedBytes` are soft targets. The default release build compiles `tikv-jemallocator` with `config.stats: false`, so per-bin allocator counters are unavailable here; `footprint` returned empty without root, so RSS uses `ps` and process-exit `ru_maxrss`.
 
+## 2026-12-20 portal evidence review
+
+This offline review checked 31 original receipts against the portal and the compact JSON. It preserves the measurements from December 18–19. The stricter harness has only had small functional tests.
+
+- **W1a.** Summing the three nodes gives 2.1048 GiB at the last rung. Summing each process's lifetime peak gives 4.2081 GiB. All four query digests agree across restart. The receipts report 20M points checked on each pass. The original export rows were unavailable for another check of identities and array lengths.
+- **B1 and B2.** All 12 paired growth percentages match the storage RSS byte totals in the 24 receipts. Each active replay acknowledged 8M samples. All 86,400 measured HTTP responses succeeded. Hourwing matched 132 of 132 pairs of first-result digests across both temperatures and window types. The old tool retained only the first digest per query. VM's 60 Q3 digest pairs differed. Its fixed-window snapshots agreed within 1e-12 between scales. The maximum cross-engine Q3 difference was 5.59%. The moving Q3 snapshots and subsequent response bodies were unavailable.
+- **B3.** Six receipts record the 80,000/s offered load. Hourwing's slowest measured batches took 9.494, 9.697 and 9.566 seconds. All three runs met eight 15-second deadlines. Each run sampled 1,000 anchor and 1,000 churn series. The old receipts lack per-batch acknowledgement counters and observed replica totals. The 12,025,000 distinct series count comes from the configured workload. Treat the historical scorecard below as a record of the original checks.
+
 ## Scorecard against the frozen v0.1 specification
 
 This table describes the **December 18 baseline**. The December 19 rerun below updates B1 and B2 only.
