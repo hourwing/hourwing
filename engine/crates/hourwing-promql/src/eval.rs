@@ -70,6 +70,8 @@ pub struct Evaluator<'a, S: SeriesSource> {
     /// Optional absolute, monotonic deadline. Checks are cooperative. A source
     /// should enforce its own deadline while producing a selection.
     pub deadline: Option<Instant>,
+    /// Optional cooperative cancellation flag set when the caller disconnects.
+    pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     annotation_positions: HashMap<usize, &'a NodePosition>,
     stats_selectors: HashSet<usize>,
     info_grids: HashMap<usize, info::InfoGrid>,
@@ -100,6 +102,7 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
             max_steps: 10_000,
             max_eval_steps: 10_000_000,
             deadline: None,
+            cancel: None,
             annotation_positions: HashMap::new(),
             stats_selectors: HashSet::new(),
             info_grids: HashMap::new(),
@@ -143,6 +146,35 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
     }
     pub fn range(&mut self, expr: &Expr, start: i64, end: i64, step: i64) -> Result<Value> {
         self.range_with_timing(expr, QueryRange::from_millis(start, end, step)?)
+    }
+
+    /// Evaluate an instant histogram suffix against the same AST, without
+    /// reading the input a second time.
+    pub fn instant_with_histogram_sum(
+        &mut self,
+        split: crate::pushdown::HistogramSplit<'_>,
+        timestamp: i64,
+        merged: Value,
+    ) -> Result<Value> {
+        let series: Vec<RangeSeries> = merged
+            .vector()?
+            .into_iter()
+            .map(|sample| RangeSeries {
+                drop_name: sample.drop_name,
+                labels: sample.labels,
+                samples: vec![Sample {
+                    timestamp,
+                    start_timestamp: 0,
+                    value: sample.value,
+                }],
+                window_start: timestamp,
+                window_end: timestamp,
+            })
+            .collect();
+        self.merged_sum = Some((expr_key(split.sum), Arc::new(series)));
+        let result = self.instant(split.root, timestamp);
+        self.merged_sum = None;
+        result
     }
 
     /// Evaluate the suffix against the same AST, without reading the input a
@@ -255,6 +287,13 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
         Ok(())
     }
     fn check_deadline(&self) -> Result<()> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(Error::new("query cancelled"));
+        }
         if self
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)

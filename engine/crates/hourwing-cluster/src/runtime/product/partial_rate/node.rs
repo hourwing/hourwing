@@ -187,7 +187,7 @@ impl ClusterRuntime {
                 remaining_ns,
                 ..plan.clone()
             };
-            match self.window_partial(read, true)? {
+            match self.window_partial(read, true, None)? {
                 RateReply::Partial {
                     lease,
                     batch,

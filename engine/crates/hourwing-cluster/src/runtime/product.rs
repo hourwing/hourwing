@@ -1765,7 +1765,11 @@ impl ClusterRuntime {
         min_ts: i64,
         max_ts: i64,
         selection: &ReadSelection,
+        cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<PinnedClusterRead, ClusterHttpError> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(ClusterHttpError::cancelled());
+        }
         let fanout = hourwing_router::plan_query_fanout(
             auth,
             min_ts,
@@ -1867,6 +1871,9 @@ impl ClusterRuntime {
         > {
             let mut out = Vec::with_capacity(items.len());
             for (idx, planned, request) in items {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Err(ClusterHttpError::cancelled());
+                }
                 let sent = Instant::now();
                 let reply: ReadReply = if target.0 == product.rpc.id {
                     self.receive_read_with_budget(request, inspection_budget.as_deref())?
@@ -1905,9 +1912,13 @@ impl ClusterRuntime {
                     let rpc = product.rpc.clone();
                     let memory = self.query_memory.clone();
                     let inspection_budget = inspection_budget.clone();
+                    let cancel = cancel.cloned();
                     move || -> Result<Vec<(usize, PlannedTabletRead, Instant, ReadReply)>, ClusterHttpError> {
                         let mut out = Vec::with_capacity(items.len());
                         for (idx, planned, request) in items {
+                            if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                                return Err(ClusterHttpError::cancelled());
+                            }
                             let sent = Instant::now();
                             let reply = call_peer_read(&rpc, &memory, target, &request, inspection_budget.as_deref())?;
                             out.push((idx, planned, sent, reply));

@@ -19,6 +19,7 @@ use serde_json::json;
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -26,7 +27,7 @@ use tokio::sync::Semaphore;
 
 mod otlp;
 mod query_slots;
-use query_slots::QuerySlots;
+use query_slots::{QuerySlots, SlotTicket, TenantLimitExceeded};
 
 /// Maximum compressed Remote Write request body (`32 MiB`).
 pub const MAX_WRITE_BODY_BYTES: usize = 32 << 20;
@@ -414,6 +415,8 @@ impl ClusterHttpApp {
         self.runtime.config().memory.append_metrics(&mut out);
         self.runtime.query_memory.append_metrics(&mut out);
         self.query_slots.append_metrics(&mut out);
+        let _ = writeln!(out, "# TYPE hourwing_promql_cancelled_total counter");
+        let _ = writeln!(out, "hourwing_promql_cancelled_total {}", m.query_cancelled);
         self.runtime.append_exemplar_metrics(&mut out);
         crate::peer_tls::append_metrics(&mut out);
         self.runtime.append_product_maintenance_metrics(&mut out);
@@ -666,14 +669,38 @@ impl ClusterHttpApp {
         let started = Instant::now();
         let deadline = started + timeout;
         // Smaller machines queue a bounded number of queries under the caller's deadline.
-        // A cancelled worker keeps its execution permit until it really stops.
+        // A cancelled worker signals cancellation cooperatively and keeps its permit until exit.
         let slots = self.query_slots.clone();
         let key = slots.key(&raw_uri, &raw_headers, &params, is_range);
-        let Ok(permit) = tokio::time::timeout_at(deadline.into(), slots.acquire(key)).await else {
-            self.runtime.record_query_error();
-            return json_error_response(&ClusterHttpError::timeout());
+        let tenant = {
+            let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            let ns = extract_http_route(&raw_uri, borrowed_hdrs)
+                .ok()
+                .and_then(|ext| ext.route_key.map(|k| k.namespace().to_owned()));
+            slots.tenant_id(ns.as_deref())
+        };
+        let permit = match slots.try_acquire_or_enqueue(tenant, key) {
+            Ok(SlotTicket::Ready(permit)) => permit,
+            Ok(SlotTicket::Queued(rx)) => {
+                let Ok(Ok(permit)) = tokio::time::timeout_at(deadline.into(), rx).await else {
+                    self.runtime.record_query_error();
+                    return json_error_response(&ClusterHttpError::timeout());
+                };
+                permit
+            }
+            Err(TenantLimitExceeded) => {
+                return json_error_response(&ClusterHttpError::too_many_requests(
+                    "too many concurrent PromQL queries for tenant",
+                ));
+            }
         };
         let rt = Arc::clone(&self.runtime);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel), Arc::clone(&self.runtime));
+        let worker_cancel = Arc::clone(&cancel);
 
         let worker = tokio::task::spawn_blocking(move || {
             let _admission = admission;
@@ -682,8 +709,8 @@ impl ClusterHttpApp {
                 .iter()
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
-            rt.retry_during_handoff(Some(deadline), || {
-                rt.promql_response(
+            rt.retry_during_handoff_with_cancel(Some(deadline), Some(&worker_cancel), || {
+                rt.promql_response_with_cancel(
                     &raw_uri,
                     &borrowed_hdrs,
                     &params,
@@ -691,6 +718,7 @@ impl ClusterHttpApp {
                     use_start_timestamps,
                     started,
                     deadline,
+                    &worker_cancel,
                 )
             })
             .map(|(bytes, _)| {
@@ -699,7 +727,14 @@ impl ClusterHttpApp {
             })
         });
 
-        match tokio::time::timeout_at(deadline.into(), worker).await {
+        let result = tokio::time::timeout_at(deadline.into(), worker).await;
+        if result.is_ok() {
+            cancel_guard.disarm();
+        } else {
+            drop(cancel_guard);
+        }
+
+        match result {
             Ok(Ok(Ok(bytes))) => json_bytes_response(StatusCode::OK, bytes),
             Ok(Ok(Err(err))) => {
                 if !err.is_client_rejection {
@@ -1440,6 +1475,35 @@ fn method_not_allowed(allow: &'static str) -> Response<Full<Bytes>> {
     r
 }
 
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    runtime: Arc<ClusterRuntime>,
+    completed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(flag: Arc<AtomicBool>, runtime: Arc<ClusterRuntime>) -> Self {
+        Self {
+            flag,
+            runtime,
+            completed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.flag.store(true, Ordering::Relaxed);
+            self.runtime.record_query_cancelled();
+        }
+    }
+}
+
 #[cfg(test)]
 mod memory_tests {
     use super::*;
@@ -1518,6 +1582,110 @@ mod memory_tests {
         assert_eq!(app.query_slots.available_permits(), 0);
         drop(reply);
         assert_eq!(app.query_slots.available_permits(), 1);
+        runtime.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn per_tenant_query_cap_returns_429_without_blocking_other_tenants() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = ClusterRuntimeConfig::new(root.path());
+        config.memory = MemoryBudget::detect(60, Some(128)).unwrap();
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+        let noisy_id = app.query_slots.tenant_id(Some("noisy"));
+        let held = app
+            .query_slots
+            .acquire_for_tenant(noisy_id, None)
+            .await
+            .unwrap();
+
+        let noisy_req = || {
+            Request::get("/api/v1/query?query=1&timeout=10s")
+                .header("X-Scope-OrgID", "noisy")
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        };
+        let mut queued = Vec::new();
+        for _ in 1..query_slots::MAX_TENANT_OUTSTANDING {
+            let fut = Box::pin(app.clone().handle(noisy_req()));
+            queued.push(fut);
+            assert!(futures_util::poll!(queued.last_mut().unwrap()).is_pending());
+        }
+
+        // Next request from noisy tenant hits the per-tenant cap with HTTP 429 immediately.
+        let rejected = app.clone().handle(noisy_req()).await;
+        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Quiet tenant is NOT rejected; it queues fairly and runs as soon as the slot frees.
+        let quiet_req = Request::get("/api/v1/query?query=1&timeout=10s")
+            .header("X-Scope-OrgID", "quiet")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let mut quiet_fut = Box::pin(app.clone().handle(quiet_req));
+        assert!(futures_util::poll!(&mut quiet_fut).is_pending());
+
+        drop(held);
+        let quiet_resp = quiet_fut.await;
+        assert_eq!(quiet_resp.status(), StatusCode::OK);
+        drop(quiet_resp);
+        drop(queued);
+
+        let metrics_resp = app
+            .clone()
+            .handle(
+                Request::get("/metrics")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await;
+        let metrics_body = String::from_utf8(
+            metrics_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(metrics_body.contains("hourwing_promql_tenant_rejections_total 1"));
+        assert!(!metrics_body.contains("noisy"));
+        assert!(!metrics_body.contains("quiet"));
+        runtime.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_cancels_inflight_promql_and_releases_slots() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = ClusterRuntimeConfig::new(root.path());
+        config.memory = MemoryBudget::detect(60, Some(128)).unwrap();
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+
+        // Start a heavy range query with many evaluation steps and drop the future
+        // right after spawning to simulate an immediate HTTP client disconnect.
+        let req = Request::get(
+            "/api/v1/query_range?query=vector(1)%2Bvector(2)&start=0&end=10000&step=1&timeout=10s",
+        )
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+        {
+            let mut fut = Box::pin(app.clone().handle(req));
+            let _ = futures_util::poll!(&mut fut);
+            // Dropping `fut` triggers `CancelOnDrop`.
+        }
+
+        // Wait briefly for the blocking worker to observe `cancel` and release permits.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.query_slots.available_permits() == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(app.query_slots.available_permits(), 1);
+        assert_eq!(
+            app.query_admission.available_permits(),
+            MAX_INFLIGHT_QUERIES
+        );
+        assert!(runtime.metrics_snapshot().query_cancelled >= 1);
         runtime.close().unwrap();
     }
 }

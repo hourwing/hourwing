@@ -290,11 +290,30 @@ fn split_only_a_single_safe_histogram_input_on_the_same_grid() {
     let h = "histogram_quantile(0.9, sum by(le,job) (rate(http_bucket{code!=\"500\"}[5m])))";
     for expr in [
         h.to_owned(),
+        h.replace("rate(", "increase("),
         format!("round(abs({h}) * 2, 0.5)"),
         format!("1 / ({h})"),
     ] {
         let query = parse_query(&expr).unwrap();
-        assert!(HistogramSplit::find(query.expr()).is_some(), "{expr}");
+        let split = HistogramSplit::find(query.expr()).unwrap();
+        let grid = hourwing_promql::pushdown::QueryGrid::instant(300_000, 300_000, 60_000);
+        let rendered = split.format_aggregate(grid).unwrap();
+        let reparsed = parse_query(&rendered).unwrap();
+        let orig_plan =
+            hourwing_promql::pushdown::analyze_pushdown(split.aggregate(), grid, false).unwrap();
+        let re_plan =
+            hourwing_promql::pushdown::analyze_pushdown(reparsed.expr(), grid, false).unwrap();
+        let (
+            hourwing_promql::pushdown::PushdownPlan::PartialAgg(orig),
+            hourwing_promql::pushdown::PushdownPlan::PartialAgg(re),
+        ) = (orig_plan, re_plan)
+        else {
+            panic!("expected PartialAgg for {rendered}");
+        };
+        assert_eq!(orig.agg_op, re.agg_op);
+        assert_eq!(orig.grouping.labels, re.grouping.labels);
+        assert_eq!(orig.read_window, re.read_window);
+        assert_eq!(orig.matchers().len(), re.matchers().len());
     }
     for expr in [
         h.replace("0.9", "time()"),
@@ -309,4 +328,71 @@ fn split_only_a_single_safe_histogram_input_on_the_same_grid() {
         let query = parse_query(&expr).unwrap();
         assert!(HistogramSplit::find(query.expr()).is_none(), "{expr}");
     }
+}
+
+#[test]
+fn instant_histogram_split_and_cancel_match_raw_evaluator() {
+    let mut source = MemorySource::default();
+    for (svc, mult) in [("api", 1.0), ("web", 2.0)] {
+        for (le, count) in [("0.1", 10.0), ("0.5", 40.0), ("1.0", 90.0), ("+Inf", 100.0)] {
+            source.series.push(Series {
+                labels: [
+                    ("__name__".into(), "http_latency_bucket".into()),
+                    ("service".into(), svc.into()),
+                    ("env".into(), "prod".into()),
+                    ("le".into(), le.into()),
+                ]
+                .into(),
+                samples: vec![
+                    Sample {
+                        timestamp: 60_000,
+                        start_timestamp: 0,
+                        value: SampleValue::Float(count * mult),
+                    },
+                    Sample {
+                        timestamp: 360_000,
+                        start_timestamp: 0,
+                        value: SampleValue::Float(count * mult * 3.0),
+                    },
+                ],
+            });
+        }
+    }
+    let ts = 360_000;
+    let grid = hourwing_promql::pushdown::QueryGrid::instant(ts, 300_000, 60_000);
+    for expr in [
+        r#"histogram_quantile(0.95, sum by (le, service) (rate(http_latency_bucket{env="prod"}[5m])))"#,
+        r#"round(histogram_quantile(0.99, sum by (le, service) (increase(http_latency_bucket{env="prod"}[5m]))) * 1000, 1)"#,
+        r#"histogram_quantile(1.5, sum by (le) (rate(http_latency_bucket[5m])))"#,
+        r#"histogram_quantile(0.5, sum by (le, service) (rate(http_latency_bucket{env="prod"}[5m] offset -1s)))"#,
+    ] {
+        let query = parse_query(expr).unwrap();
+        let split = HistogramSplit::find(query.expr()).unwrap();
+        let rendered = split.format_aggregate(grid).unwrap();
+        let inner_query = parse_query(&rendered).unwrap();
+
+        let mut raw_eval = Evaluator::new(&source).with_query_positions(&query);
+        let expected = raw_eval.instant(query.expr(), ts).unwrap();
+        let expected_ann = raw_eval.annotations(expr);
+
+        let mut inner_eval = Evaluator::new(&source);
+        let merged = inner_eval.instant(inner_query.expr(), ts).unwrap();
+
+        let empty = MemorySource::default();
+        let mut suffix_eval = Evaluator::new(&empty).with_query_positions(&query);
+        let actual = suffix_eval
+            .instant_with_histogram_sum(split, ts, merged)
+            .unwrap();
+        let actual_ann = suffix_eval.annotations(expr);
+
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{expr}");
+        assert_eq!(actual_ann, expected_ann, "{expr}");
+    }
+
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let query = parse_query("sum(rate(http_latency_bucket[5m]))").unwrap();
+    let mut cancelled = Evaluator::new(&source);
+    cancelled.cancel = Some(cancel);
+    let err = cancelled.instant(query.expr(), ts).unwrap_err();
+    assert_eq!(err.message, "query cancelled");
 }

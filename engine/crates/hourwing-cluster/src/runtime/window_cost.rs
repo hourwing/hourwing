@@ -292,7 +292,7 @@ impl Plan {
         // dispatch and framing to the partial path. These are estimates, not
         // hardware timings. Sparse states use their actual entry counts.
         let step_bytes = match batch.agg_op {
-            PartialAggOp::Min | PartialAggOp::Max => 13,
+            PartialAggOp::Min | PartialAggOp::Max | PartialAggOp::Count | PartialAggOp::Group => 13,
             _ => 46,
         };
         let keys_and_steps = batch

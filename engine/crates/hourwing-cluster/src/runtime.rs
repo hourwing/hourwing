@@ -199,6 +199,9 @@ impl ClusterHttpError {
         if error.invalid_query {
             return Self::parameter("query", error.message);
         }
+        if error.message == "query cancelled" {
+            return Self::cancelled();
+        }
         if error.message.ends_with("budget exceeded") {
             return Self::cost_limit(error.message);
         }
@@ -207,6 +210,14 @@ impl ClusterHttpError {
 
     pub fn timeout() -> Self {
         Self::new(503, "timeout", "query timed out", false)
+    }
+
+    pub fn cancelled() -> Self {
+        Self::new(503, "cancelled", "query cancelled", true)
+    }
+
+    pub fn too_many_requests(message: impl Into<String>) -> Self {
+        Self::new(429, "unavailable", message, true)
     }
 
     pub fn unavailable(message: impl Into<String>) -> Self {
@@ -921,6 +932,7 @@ pub struct ClusterMetricsSnapshot {
     pub samples_ingested: u64,
     pub query_requests: u64,
     pub query_errors: u64,
+    pub query_cancelled: u64,
     pub pushdown_queries_executed: u64,
     pub storage_rate_queries: u64,
     pub storage_window_queries: u64,
@@ -935,6 +947,7 @@ struct ClusterAtomicMetrics {
     samples_ingested: AtomicU64,
     query_requests: AtomicU64,
     query_errors: AtomicU64,
+    query_cancelled: AtomicU64,
     pushdown_queries_executed: AtomicU64,
     storage_rate_queries: AtomicU64,
     storage_window_queries: AtomicU64,
@@ -1748,6 +1761,10 @@ impl ClusterRuntime {
         self.metrics.query_errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_query_cancelled(&self) {
+        self.metrics.query_cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn metrics_snapshot(&self) -> ClusterMetricsSnapshot {
         ClusterMetricsSnapshot {
             write_requests: self.metrics.write_requests.load(Ordering::Relaxed),
@@ -1756,6 +1773,7 @@ impl ClusterRuntime {
             samples_ingested: self.metrics.samples_ingested.load(Ordering::Relaxed),
             query_requests: self.metrics.query_requests.load(Ordering::Relaxed),
             query_errors: self.metrics.query_errors.load(Ordering::Relaxed),
+            query_cancelled: self.metrics.query_cancelled.load(Ordering::Relaxed),
             pushdown_queries_executed: self
                 .metrics
                 .pushdown_queries_executed
@@ -2714,6 +2732,15 @@ impl ClusterRuntime {
     pub(crate) fn retry_during_handoff<T>(
         &self,
         deadline: Option<Instant>,
+        attempt: impl FnMut() -> Result<T, ClusterHttpError>,
+    ) -> Result<T, ClusterHttpError> {
+        self.retry_during_handoff_with_cancel(deadline, None, attempt)
+    }
+
+    pub(crate) fn retry_during_handoff_with_cancel<T>(
+        &self,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
         mut attempt: impl FnMut() -> Result<T, ClusterHttpError>,
     ) -> Result<T, ClusterHttpError> {
         let limit = Instant::now() + Duration::from_secs(4);
@@ -2728,10 +2755,14 @@ impl ClusterRuntime {
         let transitioning = || product.rpc.moving_tablets() || product.rpc.recent_reconfiguration();
         let mut moving = transitioning();
         loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(ClusterHttpError::cancelled());
+            }
             match attempt() {
                 Err(error)
                     if error.status_code == 503
                         && error.error_type == "unavailable"
+                        && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
                         && Instant::now() + pause < until =>
                 {
                     moving |= transitioning();
@@ -4139,6 +4170,21 @@ impl ClusterRuntime {
         max_ts: i64,
         selection: &ReadSelection,
     ) -> Result<PinnedClusterRead, ClusterHttpError> {
+        self.pin_scope_read_views_with_cancel(auth, snapshot, min_ts, max_ts, selection, None)
+    }
+
+    fn pin_scope_read_views_with_cancel(
+        &self,
+        auth: &AuthorizedReadContext,
+        snapshot: &RoutingTableSnapshot,
+        min_ts: i64,
+        max_ts: i64,
+        selection: &ReadSelection,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<PinnedClusterRead, ClusterHttpError> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(ClusterHttpError::cancelled());
+        }
         if auth.authorized_scopes.is_empty() {
             return Ok(PinnedClusterRead {
                 spans_promotion_switch: false,
@@ -4148,7 +4194,7 @@ impl ClusterRuntime {
         }
         if self.product.is_some() {
             return self
-                .pin_product_read_views(auth, snapshot, min_ts, max_ts, selection)
+                .pin_product_read_views(auth, snapshot, min_ts, max_ts, selection, cancel)
                 .map_err(|err| self.after_storage_failure(err));
         }
         let viewer = auth.viewer_privilege();
@@ -4170,6 +4216,9 @@ impl ClusterRuntime {
         let mut merge_by_origin = false;
 
         for planned in &fanout.tablet_reads {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(ClusterHttpError::cancelled());
+            }
             let node = self
                 .nodes
                 .get(&planned.target_node)
@@ -4406,7 +4455,32 @@ impl ClusterRuntime {
         started: Instant,
         deadline: Instant,
     ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
-        check_deadline(deadline)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.promql_response_with_cancel(
+            raw_uri,
+            headers,
+            params,
+            is_range,
+            use_start_timestamps,
+            started,
+            deadline,
+            &cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn promql_response_with_cancel(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        params: &[(String, String)],
+        is_range: bool,
+        use_start_timestamps: bool,
+        started: Instant,
+        deadline: Instant,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
+        check_deadline_or_cancel(deadline, cancel)?;
         let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
 
         let limit =
@@ -4437,53 +4511,98 @@ impl ClusterRuntime {
         let grid = QueryGrid::new(start, end, step, lookback, subquery_step)
             .with_start_timestamps(use_start_timestamps)
             .with_max_steps(PROMQL_MAX_STEPS);
+        let split = HistogramSplit::find(expr);
+        let split_expr = split.and_then(|plan| plan.format_aggregate(grid));
+        let (partial_expr_str, partial_expr_ast, partial_split) =
+            match (split, split_expr.as_deref()) {
+                (Some(plan), Some(inner)) => (inner, plan.aggregate(), Some(plan)),
+                _ => (expression, expr, None),
+            };
         let partial_started = Instant::now();
         let mut ordinary_window = None;
-        let force_raw_evaluator =
-            match self.try_product_partials(&auth, &snapshot, expression, expr, grid, deadline)? {
-                product::ProductPartialOutcome::Complete {
-                    value,
-                    tickets,
-                    rate,
-                    sample_next,
-                } => {
-                    check_deadline(deadline)?;
-                    let stats = first_param(params, "stats").map(|mode| WireStats {
-                        mode,
-                        execution: started.elapsed(),
-                        evaluation: partial_started.elapsed(),
-                    });
-                    let bytes = encode_promql_success(
-                        &SeriesMemory::new(self.query_memory.reservation()),
-                        value,
-                        start,
-                        limit,
-                        stats,
-                        (Vec::new(), Vec::new()),
-                        deadline,
-                    )?;
-                    self.verify_tickets_before_return(&tickets)?;
-                    if let Some(plan) = sample_next {
-                        plan.sample_next(&self.window_planner);
-                    }
-                    let completed = if rate {
-                        &self.metrics.storage_rate_queries
-                    } else {
-                        &self.metrics.storage_window_queries
+        let force_raw_evaluator = match self.try_product_partials(
+            &auth,
+            &snapshot,
+            partial_expr_str,
+            partial_expr_ast,
+            grid,
+            deadline,
+            cancel,
+        )? {
+            product::ProductPartialOutcome::Complete {
+                value,
+                tickets,
+                rate,
+                sample_next,
+            } => {
+                check_deadline_or_cancel(deadline, cancel)?;
+                let memory = SeriesMemory::new(self.query_memory.reservation());
+                let (result, annotations) = if let Some(plan) = partial_split {
+                    let PromResult::General(pushdown_val) = value else {
+                        return Err(ClusterHttpError::internal(
+                            "unexpected histogram partial result type",
+                        ));
                     };
-                    completed.fetch_add(1, Ordering::Relaxed);
-                    self.metrics
-                        .pushdown_queries_executed
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Ok((bytes, auth.passthrough_scope_org_id));
+                    let _held = memory.reserve_result(&pushdown_val)?;
+                    let empty = MemorySource::default();
+                    let mut evaluator = Evaluator::new(&empty).with_query_positions(&query);
+                    evaluator.max_points = PROMQL_MAX_POINTS;
+                    evaluator.max_steps = PROMQL_MAX_STEPS;
+                    evaluator.max_eval_steps = PROMQL_MAX_EVAL_WORK;
+                    evaluator.deadline = Some(deadline);
+                    evaluator.cancel = Some(Arc::clone(cancel));
+                    let evaluated = match bounds {
+                        PromBounds::Instant(ts) => {
+                            evaluator.instant_with_histogram_sum(plan, ts, pushdown_val)
+                        }
+                        PromBounds::Range(timing) => {
+                            evaluator.range_with_histogram_sum(plan, timing, pushdown_val)
+                        }
+                    }
+                    .map_err(ClusterHttpError::execution)?;
+                    (
+                        PromResult::General(evaluated),
+                        evaluator.annotations(expression),
+                    )
+                } else {
+                    (value, (Vec::new(), Vec::new()))
+                };
+                let stats = first_param(params, "stats").map(|mode| WireStats {
+                    mode,
+                    execution: started.elapsed(),
+                    evaluation: partial_started.elapsed(),
+                });
+                let bytes = encode_promql_success(
+                    &memory,
+                    result,
+                    start,
+                    limit,
+                    stats,
+                    annotations,
+                    deadline,
+                )?;
+                self.verify_tickets_before_return(&tickets)?;
+                if let Some(plan) = sample_next {
+                    plan.sample_next(&self.window_planner);
                 }
-                product::ProductPartialOutcome::UseRawEvaluator => true,
-                product::ProductPartialOutcome::Ordinary(plan) => {
-                    ordinary_window = Some(plan);
-                    false
-                }
-                product::ProductPartialOutcome::Ineligible => false,
-            };
+                let completed = if rate {
+                    &self.metrics.storage_rate_queries
+                } else {
+                    &self.metrics.storage_window_queries
+                };
+                completed.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .pushdown_queries_executed
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok((bytes, auth.passthrough_scope_org_id));
+            }
+            product::ProductPartialOutcome::UseRawEvaluator => true,
+            product::ProductPartialOutcome::Ordinary(plan) => {
+                ordinary_window = Some(plan);
+                false
+            }
+            product::ProductPartialOutcome::Ineligible => false,
+        };
 
         let pinned = if storage_plan.selectors.is_empty() && storage_plan.info.is_empty() {
             PinnedClusterRead {
@@ -4506,27 +4625,24 @@ impl ClusterRuntime {
                 min_ts = start.saturating_sub(lookback);
                 max_ts = end;
             }
-            self.pin_scope_read_views(
+            self.pin_scope_read_views_with_cancel(
                 &auth,
                 &snapshot,
                 min_ts,
                 max_ts,
                 &ReadSelection::promql(&storage_plan),
+                Some(cancel),
             )?
         };
 
-        check_deadline(deadline)?;
+        check_deadline_or_cancel(deadline, cancel)?;
 
         // Attempt Track-2 `u32` `SymbolId` streaming tablet partial-aggregation pushdown first!
         let eval_started = Instant::now();
-        let split = match bounds {
-            PromBounds::Range(timing) => HistogramSplit::find(expr).map(|plan| (plan, timing)),
-            PromBounds::Instant(_) => None,
-        };
         let pinned_pushdown = if force_raw_evaluator {
             None
         } else {
-            let inner = split.map_or(expr, |(plan, _)| plan.aggregate());
+            let inner = split.map_or(expr, |plan| plan.aggregate());
             analyze_pushdown(inner, grid, pinned.spans_promotion_switch).ok()
         };
         if let Some(AstPushdownPlan::PartialAgg(spec)) = pinned_pushdown {
@@ -4537,11 +4653,12 @@ impl ClusterRuntime {
                     &spec,
                     &pinned.views,
                     deadline,
+                    cancel,
                     ordinary_window.as_mut(),
                 )? {
-                    check_deadline(deadline)?;
+                    check_deadline_or_cancel(deadline, cancel)?;
                     let memory = SeriesMemory::new(self.query_memory.reservation());
-                    let (result, annotations) = if let Some((plan, timing)) = split {
+                    let (result, annotations) = if let Some(plan) = split {
                         let _held = memory.reserve_result(&pushdown_val)?;
                         // The only storage input has already been read. Evaluate
                         // the original suffix on exact grid points, preserving
@@ -4552,9 +4669,16 @@ impl ClusterRuntime {
                         evaluator.max_steps = PROMQL_MAX_STEPS;
                         evaluator.max_eval_steps = PROMQL_MAX_EVAL_WORK;
                         evaluator.deadline = Some(deadline);
-                        let value = evaluator
-                            .range_with_histogram_sum(plan, timing, pushdown_val)
-                            .map_err(ClusterHttpError::execution)?;
+                        evaluator.cancel = Some(Arc::clone(cancel));
+                        let value = match bounds {
+                            PromBounds::Instant(ts) => {
+                                evaluator.instant_with_histogram_sum(plan, ts, pushdown_val)
+                            }
+                            PromBounds::Range(timing) => {
+                                evaluator.range_with_histogram_sum(plan, timing, pushdown_val)
+                            }
+                        }
+                        .map_err(ClusterHttpError::execution)?;
                         (value, evaluator.annotations(expression))
                     } else {
                         (pushdown_val, (Vec::new(), Vec::new()))
@@ -4592,6 +4716,7 @@ impl ClusterRuntime {
             &pinned.views,
             pinned.spans_promotion_switch,
             deadline,
+            cancel,
         )?;
         let mut evaluator = Evaluator::new(&source).with_query_positions(&query);
         evaluator.use_start_timestamps = use_start_timestamps;
@@ -4600,13 +4725,14 @@ impl ClusterRuntime {
         evaluator.max_steps = PROMQL_MAX_STEPS;
         evaluator.max_eval_steps = PROMQL_MAX_EVAL_WORK;
         evaluator.deadline = Some(deadline);
+        evaluator.cancel = Some(Arc::clone(cancel));
 
         let fallback_eval_started = Instant::now();
         let raw_val = match bounds {
             PromBounds::Instant(t) => evaluator.instant(expr, t),
             PromBounds::Range(timing) => evaluator.range_with_timing(expr, timing),
         };
-        check_deadline(deadline)?;
+        check_deadline_or_cancel(deadline, cancel)?;
         let value = source.check_result(raw_val)?;
         self.metrics
             .fallback_queries_executed
@@ -4639,6 +4765,7 @@ impl ClusterRuntime {
         spec: &PushdownSpec,
         views: &[PinnedTabletView],
         deadline: Instant,
+        cancel: &AtomicBool,
         mut ordinary_window: Option<&mut window_cost::Plan>,
     ) -> Result<Option<Value>, ClusterHttpError> {
         let engine_matchers = compile_prom_matchers_for_storage(spec.matchers())?;
@@ -4651,7 +4778,7 @@ impl ClusterRuntime {
         let mut partials: Vec<TabletPartialBatch> = Vec::with_capacity(views.len());
 
         for pv in views {
-            check_deadline(deadline)?;
+            check_deadline_or_cancel(deadline, cancel)?;
             let mut definitions = self.query_memory.reservation();
             let mut dict = SymbolDictionary::new();
             let mut matched_defs: Vec<(SeriesDef, Vec<(SymbolId, SymbolId)>)> = Vec::new();
@@ -4690,6 +4817,7 @@ impl ClusterRuntime {
                 spec,
                 &mut read_budget,
                 deadline,
+                cancel,
             );
             let partial = match execute_tablet_partial(spec, &dict, &mut cursor, &budget) {
                 Ok(batch) => batch,
@@ -7313,6 +7441,7 @@ struct TabletViewPushdownCursor<'a> {
     check_nonzero_start_ts: bool,
     read_budget: &'a mut StreamReadBudget,
     deadline: Instant,
+    cancel: &'a AtomicBool,
     samples_buf: Vec<PromSample>,
     buffer_held: QueryReservation,
     needs_annotation_fallback: bool,
@@ -7320,6 +7449,7 @@ struct TabletViewPushdownCursor<'a> {
 }
 
 impl<'a> TabletViewPushdownCursor<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         buffer_held: QueryReservation,
         view: &'a dyn CommittedReadView,
@@ -7328,6 +7458,7 @@ impl<'a> TabletViewPushdownCursor<'a> {
         spec: &PushdownSpec,
         read_budget: &'a mut StreamReadBudget,
         deadline: Instant,
+        cancel: &'a AtomicBool,
     ) -> Self {
         let check_counter_metric_suffix = matches!(
             spec.operand,
@@ -7355,6 +7486,7 @@ impl<'a> TabletViewPushdownCursor<'a> {
             check_nonzero_start_ts,
             read_budget,
             deadline,
+            cancel,
             samples_buf: Vec::new(),
             buffer_held,
             needs_annotation_fallback: false,
@@ -7366,6 +7498,10 @@ impl<'a> TabletViewPushdownCursor<'a> {
 impl InternedSeriesCursor for TabletViewPushdownCursor<'_> {
     fn next_series(&mut self) -> Result<Option<InternedSeries<'_>>, PushdownError> {
         while self.cursor_idx < self.matched_defs.len() {
+            if self.cancel.load(Ordering::Relaxed) {
+                self.aborted_error = Some(ClusterHttpError::cancelled());
+                return Err(PushdownError::Eval(EvalError::new("query cancelled")));
+            }
             if Instant::now() >= self.deadline {
                 self.aborted_error = Some(ClusterHttpError::timeout());
                 return Err(PushdownError::Eval(EvalError::new("query timed out")));
@@ -7497,13 +7633,14 @@ fn load_cluster_series_source<'a>(
     views: &[PinnedTabletView],
     spans_promotion_switch: bool,
     deadline: Instant,
+    cancel: &AtomicBool,
 ) -> Result<ClusterSeriesSource<'a>, ClusterHttpError> {
     let mut windows = plan.selectors;
     windows.sort_unstable_by_key(|(_, r)| *r.start());
     let mut selections: Vec<ClusterSelection<'a>> = Vec::new();
 
     for (matchers, range) in windows {
-        check_deadline(deadline)?;
+        check_deadline_or_cancel(deadline, cancel)?;
         if let Some(prev) = selections
             .iter_mut()
             .rev()
@@ -7831,6 +7968,16 @@ fn check_deadline(deadline: Instant) -> Result<(), ClusterHttpError> {
         return Err(ClusterHttpError::timeout());
     }
     Ok(())
+}
+
+fn check_deadline_or_cancel(
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<(), ClusterHttpError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ClusterHttpError::cancelled());
+    }
+    check_deadline(deadline)
 }
 
 pub(crate) fn first_param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {

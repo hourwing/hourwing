@@ -701,11 +701,15 @@ fn storage_rate_matches_full_selection_with_resets_and_missing_groups() {
             let before = storage_rate_count(node);
             let partial = result("pressure_total");
             assert_eq!(storage_rate_count(node), before + 1);
-            let reference = result(r#"pressure_total{id=~".+"}"#);
-            assert_eq!(storage_rate_count(node), before + 1);
+            let filtered = result(r#"pressure_total{id=~".+"}"#);
+            assert_eq!(storage_rate_count(node), before + 2);
+            let reference = result(r#"{__name__=~"pressure_total"}"#);
+            assert_eq!(storage_rate_count(node), before + 2);
             assert_eq!(partial.len(), expected_groups);
+            assert_eq!(filtered.len(), expected_groups);
             for (metric, value) in reference {
                 assert!((partial[&metric] - value).abs() < 1e-9);
+                assert!((filtered[&metric] - value).abs() < 1e-9);
             }
             let matrix = |selector: &str| {
                 let params = form_urlencoded::Serializer::new(String::new())
@@ -733,9 +737,9 @@ fn storage_rate_matches_full_selection_with_resets_and_missing_groups() {
                 points
             };
             let actual = matrix("pressure_total");
-            assert_eq!(storage_rate_count(node), before + 2);
-            let expected = matrix(r#"pressure_total{id=~".+"}"#);
-            assert_eq!(storage_rate_count(node), before + 2);
+            assert_eq!(storage_rate_count(node), before + 3);
+            let expected = matrix(r#"{__name__=~"pressure_total"}"#);
+            assert_eq!(storage_rate_count(node), before + 3);
             assert_eq!(actual.len(), 11 * expected_groups);
             assert_eq!(actual.len(), expected.len());
             for (key, value) in expected {
@@ -743,4 +747,329 @@ fn storage_rate_matches_full_selection_with_resets_and_missing_groups() {
             }
         }
     }
+}
+
+#[test]
+fn storage_pushdown_covers_alerting_counters_histograms_and_instant_selectors() {
+    let root = tempfile::tempdir().unwrap();
+    let (nodes, _, _) = start_nodes(
+        root.path(),
+        json!({
+            "cluster": "w3-alerts",
+            "route_key_shared_k": {"large": 16}
+        }),
+    );
+    wait_for_ready_ingresses(&nodes);
+
+    let mut raw = Vec::new();
+    let services = ["api", "billing", "checkout", "search"];
+    let statuses = ["200", "500"];
+    let buckets = [
+        ("0.1", 10.0_f64),
+        ("0.5", 45.0_f64),
+        ("1.0", 90.0_f64),
+        ("+Inf", 100.0_f64),
+    ];
+
+    for idx in 0..192_usize {
+        let svc = services[idx % services.len()];
+        let status = statuses[(idx / services.len()) % statuses.len()];
+        let env = if idx % 6 == 0 { "staging" } else { "prod" };
+        let pod = format!("pod-{idx}");
+
+        // Counter metric with resets across scrapes.
+        encode_series(
+            &mut raw,
+            &[
+                ("__name__", "http_requests_total"),
+                ("env", env),
+                ("service", svc),
+                ("status", status),
+                ("pod", &pod),
+            ],
+            &[
+                Sample {
+                    timestamp: TIME_MS - 240_000,
+                    value: (idx as f64) * 5.0 + 10.0,
+                },
+                Sample {
+                    timestamp: TIME_MS - 120_000,
+                    value: if idx % 5 == 0 {
+                        2.0
+                    } else {
+                        (idx as f64) * 5.0 + 40.0
+                    },
+                },
+                Sample {
+                    timestamp: TIME_MS - 60_000,
+                    value: (idx as f64) * 5.0 + 70.0,
+                },
+                Sample {
+                    timestamp: TIME_MS,
+                    value: (idx as f64) * 5.0 + 110.0,
+                },
+            ],
+        );
+
+        // Gauge metric with negative values and changes.
+        encode_series(
+            &mut raw,
+            &[
+                ("__name__", "node_temp"),
+                ("env", env),
+                ("service", svc),
+                ("pod", &pod),
+            ],
+            &[
+                Sample {
+                    timestamp: TIME_MS - 180_000,
+                    value: -10.0 + (idx % 7) as f64,
+                },
+                Sample {
+                    timestamp: TIME_MS - 60_000,
+                    value: -4.0 + (idx % 11) as f64,
+                },
+                Sample {
+                    timestamp: TIME_MS,
+                    value: 3.5 + (idx % 13) as f64,
+                },
+            ],
+        );
+
+        // Classic histogram buckets (`_bucket`) for `histogram_quantile`.
+        if idx < 64 {
+            for (le, base) in buckets {
+                let scale = 1.0 + (idx % 4) as f64;
+                encode_series(
+                    &mut raw,
+                    &[
+                        ("__name__", "http_duration_bucket"),
+                        ("env", env),
+                        ("service", svc),
+                        ("pod", &pod),
+                        ("le", le),
+                    ],
+                    &[
+                        Sample {
+                            timestamp: TIME_MS - 240_000,
+                            value: base * scale,
+                        },
+                        Sample {
+                            timestamp: TIME_MS - 120_000,
+                            value: base * scale * 2.0,
+                        },
+                        Sample {
+                            timestamp: TIME_MS,
+                            value: base * scale * 4.0,
+                        },
+                    ],
+                );
+            }
+        }
+    }
+
+    let (code, body) = nodes[0]
+        .http("POST", "/r/large/api/v1/write", &snappy_compress(&raw))
+        .unwrap();
+    assert_eq!(code, 204, "{}", String::from_utf8_lossy(&body));
+
+    let node = &nodes[0];
+    let time = TIME_MS / 1000;
+    let instant_map = |expr: &str| -> (BTreeMap<String, f64>, Value) {
+        let (status, body) = query(node, ROUTE, expr, time).unwrap();
+        assert_eq!(status, 200, "{expr}: {}", String::from_utf8_lossy(&body));
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        let rows = parsed["data"]["result"].as_array().unwrap();
+        assert!(!rows.is_empty(), "empty instant result for {expr}");
+        let map = rows
+            .iter()
+            .map(|row| {
+                (
+                    row["metric"].to_string(),
+                    row["value"][1].as_str().unwrap().parse::<f64>().unwrap(),
+                )
+            })
+            .collect();
+        (map, parsed)
+    };
+    let range_map = |expr: &str| -> BTreeMap<(String, String), f64> {
+        let params = form_urlencoded::Serializer::new(String::new())
+            .append_pair("query", expr)
+            .append_pair("start", &(time - 60).to_string())
+            .append_pair("end", &time.to_string())
+            .append_pair("step", "30")
+            .finish();
+        let (status, body) = node
+            .http("GET", &format!("{ROUTE}/api/v1/query_range?{params}"), &[])
+            .unwrap();
+        assert_eq!(status, 200, "{expr}: {}", String::from_utf8_lossy(&body));
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        let rows = parsed["data"]["result"].as_array().unwrap();
+        assert!(!rows.is_empty(), "empty range result for {expr}");
+        let mut out = BTreeMap::new();
+        for row in rows {
+            for pair in row["values"].as_array().unwrap() {
+                out.insert(
+                    (row["metric"].to_string(), pair[0].to_string()),
+                    pair[1].as_str().unwrap().parse::<f64>().unwrap(),
+                );
+            }
+        }
+        out
+    };
+
+    let bytes = |kind: &str| {
+        metric_count(
+            node,
+            &format!("hourwing_peer_read_body_bytes_total{{kind=\"{kind}\"}}"),
+        )
+    };
+
+    // 1. Multi-label counter/gauge/instant/count/group pushdown + exact parity vs raw evaluator.
+    let cases = [
+        (
+            r#"sum by (service, status) (rate(http_requests_total{env="prod"}[5m]))"#,
+            r#"sum by (service, status) (rate({__name__=~"http_requests_total",env="prod"}[5m]))"#,
+            "hourwing_storage_rate_queries_total",
+        ),
+        (
+            r#"sum by (service, status) (increase(http_requests_total{env="prod"}[5m]))"#,
+            r#"sum by (service, status) (increase({__name__=~"http_requests_total",env="prod"}[5m]))"#,
+            "hourwing_storage_window_queries_total",
+        ),
+        (
+            r#"sum by (service) (irate(http_requests_total{env="prod"}[5m]))"#,
+            r#"sum by (service) (irate({__name__=~"http_requests_total",env="prod"}[5m]))"#,
+            "hourwing_storage_window_queries_total",
+        ),
+        (
+            r#"avg by (service) (delta(node_temp{env="prod"}[5m]))"#,
+            r#"avg by (service) (delta({__name__=~"node_temp",env="prod"}[5m]))"#,
+            "hourwing_storage_window_queries_total",
+        ),
+        (
+            r#"max by (service) (idelta(node_temp{env="prod"}[5m]))"#,
+            r#"max by (service) (idelta({__name__=~"node_temp",env="prod"}[5m]))"#,
+            "hourwing_storage_window_queries_total",
+        ),
+        (
+            r#"sum by (service) (changes(node_temp{env="prod"}[5m]))"#,
+            r#"sum by (service) (changes({__name__=~"node_temp",env="prod"}[5m]))"#,
+            "hourwing_storage_window_queries_total",
+        ),
+        (
+            r#"sum by (service) (resets(http_requests_total{env="prod"}[5m]))"#,
+            r#"sum by (service) (resets({__name__=~"http_requests_total",env="prod"}[5m]))"#,
+            "hourwing_storage_window_queries_total",
+        ),
+        (
+            r#"count by (service, status) (http_requests_total{env="prod"})"#,
+            r#"count by (service, status) ({__name__=~"http_requests_total",env="prod"})"#,
+            "hourwing_storage_window_queries_total",
+        ),
+        (
+            r#"group by (service, status) (http_requests_total{env="prod"})"#,
+            r#"group by (service, status) ({__name__=~"http_requests_total",env="prod"})"#,
+            "hourwing_storage_window_queries_total",
+        ),
+        (
+            r#"avg by (service) (node_temp{env="prod"})"#,
+            r#"avg by (service) ({__name__=~"node_temp",env="prod"})"#,
+            "hourwing_storage_window_queries_total",
+        ),
+        (
+            r#"histogram_quantile(0.95, sum by (le, service) (rate(http_duration_bucket{env="prod"}[5m])))"#,
+            r#"histogram_quantile(0.95, sum by (le, service) (rate({__name__=~"http_duration_bucket",env="prod"}[5m])))"#,
+            "hourwing_storage_rate_queries_total",
+        ),
+        (
+            r#"round(histogram_quantile(0.99, sum by (le, service) (increase(http_duration_bucket{env="prod"}[5m]))) * 1000, 1)"#,
+            r#"round(histogram_quantile(0.99, sum by (le, service) (increase({__name__=~"http_duration_bucket",env="prod"}[5m]))) * 1000, 1)"#,
+            "hourwing_storage_window_queries_total",
+        ),
+    ];
+
+    let mut total_partial_bytes = 0usize;
+    let mut total_raw_bytes = 0usize;
+    for (pushed, raw_ref, counter_metric) in cases {
+        let count_before = metric_count(node, counter_metric);
+        let p_before = bytes("partial");
+        let r_before = bytes("raw");
+        let (actual, actual_json) = instant_map(pushed);
+        assert_eq!(
+            metric_count(node, counter_metric),
+            count_before + 1,
+            "instant did not use storage pushdown: {pushed}"
+        );
+        assert_eq!(bytes("raw"), r_before, "instant leaked raw bytes: {pushed}");
+        let p_delta = bytes("partial") - p_before;
+        assert!(p_delta > 0, "expected partial bytes for {pushed}");
+        total_partial_bytes += p_delta;
+
+        let r_before = bytes("raw");
+        let (expected, expected_json) = instant_map(raw_ref);
+        assert_eq!(metric_count(node, counter_metric), count_before + 1);
+        let r_delta = bytes("raw") - r_before;
+        assert!(r_delta > 0, "expected raw bytes for {raw_ref}");
+        total_raw_bytes += r_delta;
+
+        assert_eq!(actual.len(), expected.len(), "{pushed}");
+        for (k, v) in &expected {
+            assert!(
+                (actual[k] - v).abs() < 1e-9,
+                "instant mismatch on {pushed} {k}: got {} expected {v}",
+                actual[k]
+            );
+        }
+        assert_eq!(
+            actual_json.get("warnings"),
+            expected_json.get("warnings"),
+            "warnings mismatch on {pushed}"
+        );
+        assert_eq!(
+            actual_json.get("infos"),
+            expected_json.get("infos"),
+            "infos mismatch on {pushed}"
+        );
+
+        // Verify range query parity too.
+        let range_before = metric_count(node, counter_metric);
+        let actual_r = range_map(pushed);
+        assert_eq!(
+            metric_count(node, counter_metric),
+            range_before + 1,
+            "range did not use storage pushdown: {pushed}"
+        );
+        let expected_r = range_map(raw_ref);
+        assert_eq!(actual_r.len(), expected_r.len(), "range {pushed}");
+        for (k, v) in &expected_r {
+            assert!(
+                (actual_r[k] - v).abs() < 1e-9,
+                "range mismatch on {pushed} {k:?}: got {} expected {v}",
+                actual_r[k]
+            );
+        }
+    }
+
+    // Binary RPC 33 node batching ran and partial wire bytes are significantly lower than raw.
+    assert!(metric_count(node, "hourwing_window_node_batches_total") > 0);
+    assert!(
+        total_partial_bytes < total_raw_bytes,
+        "expected partial bytes ({total_partial_bytes}) < raw bytes ({total_raw_bytes})"
+    );
+
+    // 2. Non-counter metric with `rate()` falls back cleanly and preserves Prometheus 3.16 info annotation.
+    let rate_before = storage_rate_count(node);
+    let (_, non_counter_json) =
+        instant_map(r#"sum by (service) (rate(node_temp{env="prod"}[5m]))"#);
+    assert_eq!(storage_rate_count(node), rate_before);
+    let infos = non_counter_json["infos"]
+        .as_array()
+        .expect("expected non-counter info annotation");
+    assert!(
+        infos.iter().any(|m| m
+            .as_str()
+            .is_some_and(|s| s.contains("might not be a counter"))),
+        "missing Prometheus 3.16 non-counter info: {infos:?}"
+    );
 }

@@ -399,7 +399,7 @@ impl<'a> HistogramSplit<'a> {
         else {
             return None;
         };
-        if name != "rate"
+        if !matches!(name.as_str(), "rate" | "increase")
             || timing.at.is_some()
             || timing.range_modifier.is_some()
             || !matchers.iter().any(|m| {
@@ -414,6 +414,81 @@ impl<'a> HistogramSplit<'a> {
     /// This subtree must still pass all ordinary pushdown checks.
     pub fn aggregate(&self) -> &'a Expr {
         self.sum
+    }
+
+    /// Render the inner `sum by (...) (rate|increase(...))` subtree into a
+    /// canonical PromQL string with durations resolved for `grid`.
+    pub fn format_aggregate(&self, grid: QueryGrid) -> Option<String> {
+        use std::fmt::Write;
+
+        let Expr::Aggregate {
+            op, grouping, expr, ..
+        } = self.sum
+        else {
+            return None;
+        };
+        let Expr::Call { name, args } = expr.without_parens() else {
+            return None;
+        };
+        let [input] = args.as_slice() else {
+            return None;
+        };
+        let Expr::Selector { timing, .. } = input.without_parens() else {
+            return None;
+        };
+        if timing.offset_submillis_nanos != 0 {
+            return None;
+        }
+        let PushdownPlan::PartialAgg(spec) = analyze_pushdown(self.sum, grid, false).ok()? else {
+            return None;
+        };
+        let SeriesLocalOperand::RangeFunction { selector, .. } = &spec.operand else {
+            return None;
+        };
+        let range_ms = selector.range?;
+        if range_ms <= 0 {
+            return None;
+        }
+
+        let mut out = String::new();
+        out.push_str(op);
+        out.push_str(" by (");
+        for (i, label) in grouping.labels.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            if crate::parser::valid_unquoted_label(label) {
+                out.push_str(label);
+            } else {
+                out.push_str(&crate::parser::quote_string(label.as_bytes()));
+            }
+        }
+        out.push_str(") (");
+        out.push_str(name);
+        out.push_str("({");
+        for (i, matcher) in selector.matchers.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            if crate::parser::valid_unquoted_label(&matcher.name) {
+                out.push_str(&matcher.name);
+            } else {
+                out.push_str(&crate::parser::quote_string(matcher.name.as_bytes()));
+            }
+            out.push_str(match matcher.op {
+                crate::MatchOp::Eq => "=",
+                crate::MatchOp::Ne => "!=",
+                crate::MatchOp::Re => "=~",
+                crate::MatchOp::Nre => "!~",
+            });
+            out.push_str(&crate::parser::quote_string(matcher.value.as_bytes()));
+        }
+        let _ = write!(out, "}}[{range_ms}ms]");
+        if selector.offset != 0 {
+            let _ = write!(out, " offset {}ms", selector.offset);
+        }
+        out.push_str("))");
+        Some(out)
     }
 }
 

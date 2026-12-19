@@ -93,12 +93,101 @@ fn is_rate(spec: &PushdownSpec) -> bool {
     )
 }
 
+fn is_counter_extrap(spec: &PushdownSpec) -> bool {
+    matches!(
+        spec.operand,
+        SeriesLocalOperand::RangeFunction {
+            func: SeriesLocalRangeFn::Rate | SeriesLocalRangeFn::Increase,
+            ..
+        }
+    )
+}
+
+fn is_counter_nonneg(spec: &PushdownSpec) -> bool {
+    matches!(
+        spec.operand,
+        SeriesLocalOperand::RangeFunction {
+            func: SeriesLocalRangeFn::Rate
+                | SeriesLocalRangeFn::Increase
+                | SeriesLocalRangeFn::Irate
+                | SeriesLocalRangeFn::Resets,
+            ..
+        }
+    )
+}
+
+fn is_counter_metric_name(name: &str) -> bool {
+    ["_total", "_sum", "_count", "_bucket"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
+fn is_legacy_rate(spec: &PushdownSpec) -> bool {
+    let SeriesLocalOperand::RangeFunction {
+        func: SeriesLocalRangeFn::Rate,
+        selector,
+    } = &spec.operand
+    else {
+        return false;
+    };
+    spec.agg_op == PartialAggOp::Sum
+        && spec.grouping.labels.len() <= 1
+        && selector.range == Some(RATE_WINDOW_MS)
+        && selector.offset == 0
+        && spec.matchers().len() == 1
+        && spec
+            .matchers()
+            .iter()
+            .any(|m| m.name == "__name__" && m.op == MatchOp::Eq && m.value.ends_with("_total"))
+}
+
 fn classify(expr: &parser::Expr, grid: QueryGrid) -> Option<(Box<PushdownSpec>, String)> {
     let Ok(AstPushdownPlan::PartialAgg(spec)) = analyze_pushdown(expr, grid, false) else {
         return None;
     };
-    let SeriesLocalOperand::RangeFunction { func, selector } = &spec.operand else {
+    if !matches!(
+        spec.agg_op,
+        PartialAggOp::Sum
+            | PartialAggOp::Count
+            | PartialAggOp::Min
+            | PartialAggOp::Max
+            | PartialAggOp::Avg
+            | PartialAggOp::Group
+    ) {
         return None;
+    }
+    let selector = match &spec.operand {
+        SeriesLocalOperand::InstantSelector(selector) => {
+            if grid.lookback <= 0 {
+                return None;
+            }
+            selector
+        }
+        SeriesLocalOperand::RangeFunction { func, selector } => {
+            if selector.range.is_none_or(|r| r <= 0)
+                || !matches!(
+                    func,
+                    SeriesLocalRangeFn::Rate
+                        | SeriesLocalRangeFn::Irate
+                        | SeriesLocalRangeFn::Increase
+                        | SeriesLocalRangeFn::Delta
+                        | SeriesLocalRangeFn::Idelta
+                        | SeriesLocalRangeFn::Changes
+                        | SeriesLocalRangeFn::Resets
+                        | SeriesLocalRangeFn::MaxOverTime
+                        | SeriesLocalRangeFn::MinOverTime
+                        | SeriesLocalRangeFn::AvgOverTime
+                        | SeriesLocalRangeFn::SumOverTime
+                        | SeriesLocalRangeFn::CountOverTime
+                        | SeriesLocalRangeFn::PresentOverTime
+                        | SeriesLocalRangeFn::FirstOverTime
+                        | SeriesLocalRangeFn::LastOverTime
+                )
+            {
+                return None;
+            }
+            selector
+        }
     };
     if spec.grouping.without
         || spec.matchers().len() > PROMQL_MAX_MATCHERS
@@ -127,31 +216,10 @@ fn classify(expr: &parser::Expr, grid: QueryGrid) -> Option<(Box<PushdownSpec>, 
     {
         return None;
     }
-    if is_rate(&spec) {
-        // Keep the counter path and its diagnostic rules unchanged.
-        if spec.agg_op != PartialAggOp::Sum
-            || spec.grouping.labels.len() > 1
-            || selector.range != Some(RATE_WINDOW_MS)
-            || selector.offset != 0
-            || spec.matchers().len() != 1
-            || !name.value.ends_with("_total")
-        {
-            return None;
-        }
-    } else if !matches!(
-        spec.agg_op,
-        PartialAggOp::Sum | PartialAggOp::Min | PartialAggOp::Max | PartialAggOp::Avg
-    ) || !matches!(
-        func,
-        SeriesLocalRangeFn::MaxOverTime
-            | SeriesLocalRangeFn::MinOverTime
-            | SeriesLocalRangeFn::AvgOverTime
-            | SeriesLocalRangeFn::SumOverTime
-            | SeriesLocalRangeFn::CountOverTime
-            | SeriesLocalRangeFn::PresentOverTime
-            | SeriesLocalRangeFn::FirstOverTime
-            | SeriesLocalRangeFn::LastOverTime
-    ) {
+    // Prometheus 3.16 emits a non-counter info annotation for `rate`/`increase`
+    // when the metric name lacks a counter suffix; route those through the raw
+    // evaluator so diagnostic annotations stay identical.
+    if is_counter_extrap(&spec) && !is_counter_metric_name(&name.value) {
         return None;
     }
     let metric = name.value.clone();
@@ -220,7 +288,8 @@ fn check_group_payload(
                         ) | (
                             PartialAggOp::Min | PartialAggOp::Max,
                             PartialStepState::Extrema(_)
-                        )
+                        ) | (PartialAggOp::Count, PartialStepState::Count(_))
+                            | (PartialAggOp::Group, PartialStepState::GroupPresent)
                     )
             })
             && group.steps.windows(2).all(|pair| pair[0].0 < pair[1].0)
@@ -254,6 +323,7 @@ struct PartialFanout {
     scope: ScopeId,
     range: TimeRange,
     deadline: Instant,
+    cancel: Arc<AtomicBool>,
     compact: bool,
     borrow_keys: bool,
     budget: QueryMemoryBudget,
@@ -279,11 +349,17 @@ impl PartialFanout {
             ..
         } = *self;
         let mut results = Vec::new();
-        let mut use_node = compact && node.target_node.0 != self.rpc.id;
+        // Pack co-located remote tablets into binary HWNW frames for all
+        // eligible partial ops (RPC 33), avoiding per-tablet JSON byte arrays.
+        // Older peers without RPC 33 return unknown-method and fall back cleanly.
+        let mut use_node = node.target_node.0 != self.rpc.id;
         let mut pending = Vec::new().into_iter();
         let mut batch_sent = Instant::now();
         for (index, planned) in node.tablet_reads.iter().enumerate() {
-            check_deadline(deadline)?;
+            if let Err(err) = check_deadline_or_cancel(deadline, &self.cancel) {
+                let _ = self.restart.set(err.clone());
+                return Err(err);
+            }
             // Once any worker requires a new snapshot, no partial
             // result from this fanout can contribute to the answer.
             if let Some(error) = self.restart.get() {
@@ -335,7 +411,7 @@ impl PartialFanout {
             } else if planned.target_node.0 == self.rpc.id {
                 local
                     .ok_or_else(|| ClusterHttpError::internal("local partial on remote worker"))?
-                    .window_partial(request, compact)
+                    .window_partial(request, compact, Some(&self.cancel))
             } else {
                 match self
                     .rpc
@@ -417,6 +493,7 @@ impl PartialFanout {
 }
 
 impl ClusterRuntime {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn try_product_partials(
         &self,
         auth: &AuthorizedReadContext,
@@ -425,7 +502,9 @@ impl ClusterRuntime {
         expr: &parser::Expr,
         grid: QueryGrid,
         deadline: Instant,
+        cancel: &Arc<AtomicBool>,
     ) -> Result<ProductPartialOutcome, ClusterHttpError> {
+        check_deadline_or_cancel(deadline, cancel)?;
         if self.product.is_none() || expression.len() > MAX_PLAN_BYTES {
             return Ok(ProductPartialOutcome::Ineligible);
         }
@@ -439,7 +518,7 @@ impl ClusterRuntime {
         let Some((spec, _)) = classify(expr, grid) else {
             return Ok(ProductPartialOutcome::Ineligible);
         };
-        let window = if is_rate(&spec) {
+        let window = if is_legacy_rate(&spec) {
             None
         } else {
             let plan =
@@ -515,6 +594,7 @@ impl ClusterRuntime {
             scope,
             range,
             deadline,
+            cancel: Arc::clone(cancel),
             compact,
             borrow_keys,
             budget: QueryMemoryBudget::new(PROMQL_PUSHDOWN_BUDGET_BYTES),
@@ -572,9 +652,14 @@ impl ClusterRuntime {
         if exceeds_partial_budget {
             // A small selection can still fit the existing read path when a
             // tablet's broader physical scan would exceed the partial budget.
-            return Ok(ProductPartialOutcome::Ineligible);
+            return Ok(if let Some(plan) = window {
+                plan.declined(&self.window_planner);
+                ProductPartialOutcome::Ordinary(plan)
+            } else {
+                ProductPartialOutcome::Ineligible
+            });
         }
-        check_deadline(deadline)?;
+        check_deadline_or_cancel(deadline, cancel)?;
         results.sort_unstable_by_key(|(group, tablet, _, _)| (*group, *tablet));
         let mut tickets = Vec::with_capacity(results.len());
         let mut batches = Vec::new();
@@ -675,13 +760,14 @@ impl ClusterRuntime {
     }
 
     fn rate_partial(&self, request: RateRequest) -> Result<RateReply, ClusterHttpError> {
-        self.window_partial(request, false)
+        self.window_partial(request, false, None)
     }
 
     fn window_partial(
         &self,
         request: RateRequest,
         compact: bool,
+        cancel: Option<&AtomicBool>,
     ) -> Result<RateReply, ClusterHttpError> {
         if request.expression.len() > MAX_PLAN_BYTES {
             return Ok(RateReply::UseRawEvaluator);
@@ -712,7 +798,11 @@ impl ClusterRuntime {
         }
         let deadline =
             Instant::now() + Duration::from_nanos(request.remaining_ns.min(PEER_RATE_NS));
-        check_deadline(deadline)?;
+        if let Some(flag) = cancel {
+            check_deadline_or_cancel(deadline, flag)?;
+        } else {
+            check_deadline(deadline)?;
+        }
         let (id, node) = self.product_node()?;
         let snapshot = self.refresh_snapshot()?;
         if !plain_scope(&snapshot, request.scope) {
@@ -790,7 +880,7 @@ impl ClusterRuntime {
                             self.clock.as_ref(),
                         )
                         .map_err(rate_storage_error)?;
-                    let pinned = if request.grid.is_none() && is_rate(&spec) {
+                    let pinned = if request.grid.is_none() && is_legacy_rate(&spec) {
                         pool.pin_instant_rate_read(
                             request.tablet,
                             request.scope,
@@ -834,7 +924,11 @@ impl ClusterRuntime {
             let mut lease = self.ticket_lease(request.group, ticket, self.product()?);
             lease.ticket.rate_scope = Some((request.scope, range));
             self.receive_verify(&lease.ticket)?;
-            check_deadline(deadline)?;
+            if let Some(flag) = cancel {
+                check_deadline_or_cancel(deadline, flag)?;
+            } else {
+                check_deadline(deadline)?;
+            }
             Ok(RateReply::Partial {
                 lease,
                 batch,
@@ -848,7 +942,9 @@ impl ClusterRuntime {
                 return finish(batch, held);
             }
         }
-        let expired = || Instant::now() >= deadline || self.clock.now() >= ticket.deadline;
+        let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+        let expired =
+            || Instant::now() >= deadline || self.clock.now() >= ticket.deadline || is_cancelled();
         let directory = disk.directory();
         let required: Vec<_> = spec
             .matchers()
@@ -864,21 +960,27 @@ impl ClusterRuntime {
         ) {
             Ok(scan) => scan,
             Err(RateReadError::Ineligible) => return Ok(RateReply::UseRawEvaluator),
+            Err(RateReadError::Timeout) if is_cancelled() => {
+                return Err(ClusterHttpError::cancelled())
+            }
             Err(error) => return Err(map_rate_read_error(error)),
         };
 
         // The scan checks the exact name. Evaluate other matchers before
         // interning just the grouping keys passed to the streaming evaluator.
-        let counter = is_rate(&spec);
-        let SeriesLocalOperand::RangeFunction { selector, .. } = &mut spec.operand else {
-            return Ok(RateReply::UseRawEvaluator);
+        let legacy_rate = is_legacy_rate(&spec);
+        let unbounded_counter = is_counter_extrap(&spec);
+        let reject_negative = is_counter_nonneg(&spec);
+        let selector = match &mut spec.operand {
+            SeriesLocalOperand::RangeFunction { selector, .. }
+            | SeriesLocalOperand::InstantSelector(selector) => selector,
         };
         let mut filters = std::mem::take(&mut selector.matchers);
         filters.retain(|m| m.name != "__name__");
         filters.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         let budget = QueryMemoryBudget::new(PROMQL_PUSHDOWN_BUDGET_BYTES);
         let symbols = GroupSymbols::new(&budget, &spec.grouping.labels, &filters);
-        let read_budget = if counter {
+        let read_budget = if unbounded_counter {
             None
         } else {
             let tablets = snapshot
@@ -909,6 +1011,7 @@ impl ClusterRuntime {
             samples: Vec::new(),
             labels: Vec::with_capacity(symbols.labels.len()),
             read_budget,
+            reject_negative,
             compare_bytes,
             selected: 0,
             refusal: None,
@@ -921,6 +1024,9 @@ impl ClusterRuntime {
                 hourwing_promql::pushdown::InstantWindow::new(&spec).filter(|_| compare_bytes)
             {
                 let result = extrema::scan(&mut cursor, eval, spec.agg_op, label, &mut held);
+                if is_cancelled() {
+                    return Err(ClusterHttpError::cancelled());
+                }
                 if let Some(reply) = cursor.check_refusal()? {
                     return Ok(reply);
                 }
@@ -945,6 +1051,9 @@ impl ClusterRuntime {
             })(),
             _ => execute_tablet_partial(&spec, &symbols, &mut cursor, &budget),
         };
+        if is_cancelled() {
+            return Err(ClusterHttpError::cancelled());
+        }
         if let Some(reply) = cursor.check_refusal()? {
             return Ok(reply);
         }
@@ -954,7 +1063,7 @@ impl ClusterRuntime {
         let partial = result.map_err(map_pushdown_error)?;
         // Do not ship a large near-identity state table. Keep tiny tablets
         // eligible so one sparse partition cannot veto a useful reduction.
-        let wide = !counter && partial.groups.len() > 32 && partial.groups.len() > selected / 2;
+        let wide = !legacy_rate && partial.groups.len() > 32 && partial.groups.len() > selected / 2;
         if wide && (!compare_bytes || partial.heap_bytes() > MAX_PARTIAL_BYTES) {
             return Ok(RateReply::UseRawEvaluator);
         }
@@ -1172,6 +1281,7 @@ struct RateCursor<'a, T> {
     series_left: usize,
     selected: usize,
     compare_bytes: bool,
+    reject_negative: bool,
     read_budget: Option<StreamReadBudget>,
     directory: &'a ReplicaSeriesDirectory,
     symbols: &'a GroupSymbols<'a>,
@@ -1307,7 +1417,7 @@ impl<'a, T: Fn() -> bool> RateCursor<'a, T> {
             self.refusal = Some(RateReadError::Ineligible);
             return Err(PushdownError::Eval(EvalError::new("low window reduction")));
         }
-        if !validate_and_reuse(&self.points, &mut self.samples, self.read_budget.is_none()) {
+        if !validate_and_reuse(&self.points, &mut self.samples, self.reject_negative) {
             self.refusal = Some(RateReadError::Ineligible);
             return Err(PushdownError::Eval(EvalError::new(
                 "float requires raw evaluation",
@@ -1607,12 +1717,13 @@ mod tests {
     }
 
     #[test]
-    fn accepts_only_plain_rate_summed_globally_or_by_one_business_label() {
+    fn accepts_alerting_counters_histograms_and_instant_selectors_while_preserving_diagnostics() {
         let instant = QueryGrid::new(600_000, 600_000, 0, 300_000, 60_000);
         let expression = parser::parse("sum by (namespace) (rate(requests_total[5m]))").unwrap();
         let (spec, metric) = classify(&expression, instant).unwrap();
         assert_eq!(metric, "requests_total");
         assert_eq!(spec.read_window, 300_000..=600_000);
+        assert!(is_legacy_rate(&spec));
         assert!(classify(&expression, instant.with_start_timestamps(true)).is_some());
         let range = QueryGrid::new(600_000, 660_000, 60_000, 300_000, 60_000);
         let (range_spec, _) = classify(&expression, range).unwrap();
@@ -1623,28 +1734,55 @@ mod tests {
             "sum(rate(requests_total[5m]))",
             "sum by(instance)(rate(requests_total[5m]))",
             "sum by(job)(rate(requests_total[5m]))",
+            "sum by (instance, job) (rate(requests_total[5m]))",
+            "sum by (instance) (rate(requests_total{job=\"api\"}[1m]))",
+            "sum by (namespace) (rate(requests_total[5m] offset 1m))",
+            "sum by (le, service, env) (rate(http_duration_bucket{env=\"prod\"}[5m]))",
+            "sum by (service, status) (increase(requests_total[15m]))",
+            "sum by (service) (irate(requests_total[2m]))",
+            "avg by (service) (delta(temperature[5m]))",
+            "max by (service) (idelta(temperature[2m]))",
+            "sum by (service) (changes(state[10m]))",
+            "sum by (service) (resets(requests_total[10m]))",
+            "count by (namespace) (rate(requests_total[5m]))",
+            "group by (service, zone) (up{env=\"prod\"})",
+            "count by (service) (up)",
+            "sum by (service, status) (requests_total{env=\"prod\"})",
+            "avg(load)",
         ] {
-            assert!(classify(&parser::parse(supported).unwrap(), instant).is_some());
+            assert!(
+                classify(&parser::parse(supported).unwrap(), instant).is_some(),
+                "{supported}"
+            );
         }
+
+        // Non-legacy counter queries must not bypass window_planner.
+        let (multi_spec, _) = classify(
+            &parser::parse("sum by (instance, job) (rate(requests_total[5m]))").unwrap(),
+            instant,
+        )
+        .unwrap();
+        assert!(!is_legacy_rate(&multi_spec));
 
         for raw in [
             "sum by (namespace) (rate(requests[5m]))",
-            "sum by (namespace) (rate(requests_total[5m] offset 1m))",
+            "sum by (namespace) (increase(requests[5m]))",
             "sum by (namespace) (rate(requests_total[5m] @ 500))",
             "sum by (namespace) (rate({__name__=~\"requests_total|errors_total\"}[5m]))",
             "sum without (namespace) (rate(requests_total[5m]))",
             "sum by (__name__) (rate(requests_total[5m]))",
             "sum by (__type__) (rate(requests_total[5m]))",
             "sum by (__unit__) (rate(requests_total[5m]))",
-            "sum by (instance, job) (rate(requests_total[5m]))",
-            "sum by (instance) (rate(requests_total{job=\"api\"}[5m]))",
-            "count by (namespace) (rate(requests_total[5m]))",
+            "topk(5, rate(requests_total[5m]))",
         ] {
             assert!(
                 classify(&parser::parse(raw).unwrap(), instant).is_none(),
                 "{raw}"
             );
         }
+        // InstantSelector requires positive lookback for open-left storage scan parity.
+        let zero_lookback = QueryGrid::new(600_000, 600_000, 0, 0, 60_000);
+        assert!(classify(&parser::parse("avg(load)").unwrap(), zero_lookback).is_none());
     }
 
     #[test]
@@ -1665,6 +1803,8 @@ mod tests {
             "min(first_over_time(load[1m]))",
             "sum(count_over_time(load[1m]))",
             "max(last_over_time(load[1m]))",
+            "count by (zone) (max_over_time(load[1m]))",
+            "group by (zone, host) (last_over_time(load[1m]))",
         ] {
             assert!(
                 classify(&parser::parse(expr).unwrap(), grid).is_some(),
@@ -1680,7 +1820,6 @@ mod tests {
             "sum(max_over_time(load[1m] @ 100))",
             "sum(max_over_time(load[1m:10s]))",
             "sum(increase(load[1m]))",
-            "avg(load)",
         ] {
             assert!(
                 classify(&parser::parse(expr).unwrap(), grid).is_none(),
@@ -1744,5 +1883,15 @@ mod tests {
         let decoded =
             TabletPartialBatch::decode_bytes_bounded(&batch.encode_bytes(), &budget).unwrap();
         assert!(check_group_payload(&decoded, PartialAggOp::Sum, &["instance".into()], 1).is_err());
+        check_group_payload(&decoded, PartialAggOp::Count, &["instance".into()], 1).unwrap();
+
+        batch.agg_op = PartialAggOp::Group;
+        batch.groups[0].steps[0].1 = PartialStepState::GroupPresent;
+        let decoded =
+            TabletPartialBatch::decode_bytes_bounded(&batch.encode_bytes(), &budget).unwrap();
+        assert!(
+            check_group_payload(&decoded, PartialAggOp::Count, &["instance".into()], 1).is_err()
+        );
+        check_group_payload(&decoded, PartialAggOp::Group, &["instance".into()], 1).unwrap();
     }
 }
