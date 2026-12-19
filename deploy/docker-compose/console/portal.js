@@ -1,6 +1,9 @@
 "use strict";
 
 const byId = id => document.getElementById(id);
+if (["hourwing.com", "www.hourwing.com"].includes(location.hostname)) {
+  byId("site-filings").hidden = false;
+}
 const languageKey = "hourwing_lang_pref";
 let lang = new URLSearchParams(location.search).get("lang");
 if (lang !== "en" && lang !== "zh") {
@@ -28,6 +31,7 @@ function translate(persist = false) {
   }
   render();
   renderMemory();
+  renderGrowth();
 }
 
 document.querySelector(".lang-btn").addEventListener("click", () => {
@@ -163,6 +167,36 @@ function renderMemory() {
     }
   }
 }
+// Median of paired relative increases, not the ratio of two RSS medians.
+const growthRuns = {
+  day: [[3.61, 15.48, 12.10], [130.02, 165.64, 156.28]],
+  days: [[6.28, 14.46, 18.55], [152.65, 146.19, 152.05]]
+};
+const periods = document.querySelectorAll("[data-period]");
+let period = "day";
+function renderGrowth() {
+  for (const choice of periods) {
+    choice.setAttribute("aria-pressed", String(choice.dataset.period === period));
+  }
+  document.querySelectorAll(".growth-series").forEach((row, i) => {
+    const runs = growthRuns[period][i];
+    const run = byId("growth-run").value;
+    const percent = run === "median" ? [...runs].sort((a, b) => a - b)[1] : runs[run];
+    row.querySelector("strong").textContent = "+" + percent.toFixed(2) + "%";
+    row.querySelector("rect").setAttribute("width", percent / 200 * 100 + "%");
+  });
+  byId("period-note").textContent = period === "day"
+    ? (lang === "zh" ? "历史序列与活跃序列在同一个 UTC 日内。" : "Retired and active series share one UTC day.")
+    : (lang === "zh" ? "历史序列从前一天扩展到此前 10 天。" : "Retired series span one previous day, then ten.");
+}
+byId("growth-run").addEventListener("change", renderGrowth);
+for (const choice of periods) {
+  choice.addEventListener("click", () => {
+    period = choice.dataset.period;
+    renderGrowth();
+  });
+}
+
 const comparisonChoices = document.querySelectorAll("[data-comparison]");
 for (const choice of comparisonChoices) {
   choice.addEventListener("click", () => {
@@ -196,3 +230,79 @@ async function loadResults() {
   }
 }
 loadResults();
+
+// A decorative landscape of stacked signals. Draw once per size, with no
+// continuous animation loop or dependency on the benchmark data.
+function drawLandscape(canvas) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const scale = canvas.clientWidth < 1600 ? 2 : 1;
+  canvas.width = canvas.clientWidth * scale;
+  canvas.height = canvas.clientHeight * scale;
+  ctx.scale(canvas.width / 920, canvas.height / 500);
+
+  const { sin, cos, exp } = Math;
+  const peak = (x, center, width) => exp(-(((x - center) / width) ** 2));
+  function height(x, z) {
+    const u = x + 52 * sin(6 * z) - 35 * cos(x / 70 + 4 * z);
+    const ripple = sin(u / 24 + z * 7) + .44 * sin(u / 11 - z * 4) + .2 * cos(u / 5 + z * 5);
+    const hills = 239 * peak(u, 593, 112) * peak(z, .32, .23)
+      + 144 * peak(u, 850, 112) * peak(z, .08, .19)
+      + 133 * peak(u, 365, 97) * peak(z, .49, .24)
+      + 175 * peak(u, 795, 118) * peak(z, .62, .25)
+      + 79 * peak(u, 592, 120) * peak(z, .8, .2);
+    return 240 + 306 * z + 32 * sin(u / 105 + z * 7) - hills * (1 + .04 * ripple) + 4 * ripple;
+  }
+  ctx.fillStyle = "#518f7840";
+  for (let x = 0; x < 920; x += 18) {
+    for (let y = 12; y < 500; y += 18) ctx.fillRect(x, y, 1.25, 1.25);
+  }
+  const rows = Math.min(96, Math.round(canvas.clientHeight / 4.8));
+  for (let i = 0; i <= rows; i++) {
+    const z = i / rows;
+    const path = new Path2D();
+    for (let x = -2; x <= 922; x += 2) path.lineTo(x, height(x, z));
+    const shade = ctx.createLinearGradient(0, 80 + 250 * z, 0, 490);
+    shade.addColorStop(0, "#ebfae8");
+    shade.addColorStop(1, "#daf1dc");
+    ctx.fillStyle = shade;
+    const body = new Path2D(path);
+    body.lineTo(922, 550);
+    body.lineTo(-2, 550);
+    ctx.fill(body);
+    ctx.lineWidth = (1 + z * .7) * 96 / rows;
+    ctx.strokeStyle = 'hsla(' + (157 + z * 9) + ', 88%, ' + (43 - z * 27) + '%, ' + Math.min(.98, .2 + z * 1.4) + ')';
+    ctx.stroke(path);
+  }
+  for (const [x, z] of [[345, .41], [523, .24], [702, .57], [849, .09]]) {
+    const y = height(x, z);
+    ctx.beginPath();
+    ctx.moveTo(x, 40);
+    ctx.lineTo(x, y);
+    ctx.strokeStyle = "#12624f65";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 5]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.save();
+    ctx.translate(x, y);
+    const size = 5 + 2000 / canvas.clientWidth;
+    ctx.scale(size / 6, size / 6 * canvas.clientWidth / canvas.clientHeight * 500 / 920);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = "#f6ac22";
+    ctx.strokeStyle = "#fffef6";
+    ctx.lineWidth = 2;
+    ctx.fillRect(-6, -6, 12, 12);
+    ctx.strokeRect(-6, -6, 12, 12);
+    ctx.restore();
+  }
+  const fade = ctx.createLinearGradient(0, 0, 920, 0);
+  fade.addColorStop(0, "transparent");
+  fade.addColorStop(.24, "#0002");
+  fade.addColorStop(.47, "#000");
+  ctx.globalCompositeOperation = "destination-in";
+  ctx.fillStyle = fade;
+  ctx.fillRect(0, 0, 920, 500);
+}
+const landscape = byId("landscape");
+new ResizeObserver(() => drawLandscape(landscape)).observe(landscape);
