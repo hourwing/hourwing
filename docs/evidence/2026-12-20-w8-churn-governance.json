@@ -1,0 +1,130 @@
+{
+  "date": "2026-12-20",
+  "host_profile": "single_host_apple_m4_pro_14cpu_48gib_loopback_rf2",
+  "durability_mode": "rf2_sync_wal_fsync (dual-replica WAL fsync before HTTP 204 ACK)",
+  "binaries": {
+    "hourwing_w8_sha256": "70b54c5e86b88b5e6e84f275af5249fca825112df40d0a7a07f0f86052300535",
+    "hourwing_loadgen_sha256": "3659ffba7ba56ee491ae6c9a6a078e4334f1547589e4e75088c2e7036c630de6"
+  },
+  "w8_truth": {
+    "tablets": 16,
+    "passed": true,
+    "truth_errors": [],
+    "isolation_ok": true,
+    "active_429_ok": true,
+    "active_429_message": "quota exceeded for active_series (max_active_series=50) on product \"acme:limited-active\": observed 64 > limit 50; top_metrics=[quota_active_metric(23)]; top_changing_labels=[pod(23 vals, 100.0% churn)]",
+    "rate_429_ok": true,
+    "rate_429_message": "quota exceeded for new_series_rate (new_series_burst=40, max_new_series_per_hour=0) on product \"acme:limited-rate\": observed 45 > limit 40; top_metrics=[quota_rate_metric(20)]; top_changing_labels=[instance(20 vals, 100.0% churn)]",
+    "healthy_tenant_204_ok": true,
+    "metrics_ok": true,
+    "expected_totals": {
+      "total_series": 2500,
+      "by_tenant": {
+        "acme": 2200,
+        "beta": 300
+      },
+      "by_product": {
+        "acme:payments": 1500,
+        "acme:orders": 700,
+        "beta:search": 300
+      },
+      "changing_labels": [
+        "error_code",
+        "instance",
+        "pod",
+        "shard"
+      ],
+      "static_labels": [
+        "cluster",
+        "env",
+        "region",
+        "service"
+      ]
+    },
+    "api_totals": {
+      "active_series": 2500,
+      "attributed_new_series": 2500,
+      "new_series_in_window": 2500,
+      "new_series_per_sec": 2.778,
+      "overflow_active_series": 0,
+      "sketch_bytes": 15840,
+      "tracked_schemas": 12
+    },
+    "api_churn_by_label": [
+      {
+        "label": "pod",
+        "attributed_new_series": 1804,
+        "churn_share_pct": 72.16,
+        "distinct_new_values": 2206,
+        "new_series_with_label": 2100,
+        "top_products": ["acme:payments", "acme:orders"],
+        "top_metrics": ["http_requests_total", "order_latency_seconds"]
+      },
+      {
+        "label": "shard",
+        "attributed_new_series": 300,
+        "churn_share_pct": 12.0,
+        "distinct_new_values": 282,
+        "new_series_with_label": 300,
+        "top_products": ["beta:search"],
+        "top_metrics": ["search_qps"]
+      },
+      {
+        "label": "instance",
+        "attributed_new_series": 296,
+        "churn_share_pct": 11.84,
+        "distinct_new_values": 644,
+        "new_series_with_label": 600,
+        "top_products": ["acme:orders"],
+        "top_metrics": ["order_latency_seconds"]
+      },
+      {
+        "label": "error_code",
+        "attributed_new_series": 100,
+        "churn_share_pct": 4.0,
+        "distinct_new_values": 94,
+        "new_series_with_label": 100,
+        "top_products": ["acme:orders"],
+        "top_metrics": ["order_errors_total"]
+      }
+    ]
+  },
+  "w8_overhead": {
+    "pairs": 3,
+    "tablets": 16,
+    "concurrency": 16,
+    "passed": true,
+    "steady_20k": {
+      "samples_per_run": 800000,
+      "active_series": 20000,
+      "off_sps_per_pair": [265329.0, 250584.0, 258903.0],
+      "on_sps_per_pair": [243965.0, 254887.0, 258564.0],
+      "off_sps_median": 258903.0,
+      "on_sps_median": 254887.0,
+      "drop_pct_per_pair": [8.052, -1.717, 0.131],
+      "drop_pct_median": 0.131,
+      "off_aa_spread_pct": 5.695,
+      "off_write_p50_ms_median": 72.008,
+      "on_write_p50_ms_median": 72.968,
+      "tracked_schemas": 30,
+      "max_sketch_bytes": 48624,
+      "pass_3pct": true
+    },
+    "churn_20pct_20k": {
+      "samples_per_run": 480000,
+      "cumulative_unique_series": 120000,
+      "off_sps_per_pair": [156774.0, 160737.0, 172855.0],
+      "on_sps_per_pair": [157485.0, 165723.0, 166993.0],
+      "off_sps_median": 160737.0,
+      "on_sps_median": 165723.0,
+      "drop_pct_per_pair": [-0.454, -3.102, 3.391],
+      "drop_pct_median": -0.454,
+      "off_aa_spread_pct": 10.005,
+      "off_write_p50_ms_median": 109.886,
+      "on_write_p50_ms_median": 115.935,
+      "tracked_schemas": 30,
+      "max_sketch_bytes": 56016,
+      "pass_3pct": true
+    }
+  }
+}
