@@ -41,7 +41,7 @@ server {
     location ^~ /brand/ { try_files $uri =404; }
     location = /LICENSE { default_type text/plain; }
 
-    location ~ ^/(?:-/ready|api/v1/status/(?:cluster|tsdb)|(?:r/[^/]+/)?api/v1/query)$ {
+    location ~ ^/(?:-/ready|api/v1/status/(?:cluster|tsdb|cardinality)|(?:r/[^/]+/)?api/v1/(?:query|status/cardinality))$ {
         limit_except GET { deny all; }
         proxy_pass http://hourwing-gateway:9200;
     }

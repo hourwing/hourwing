@@ -1948,3 +1948,6 @@ mod single;
 
 #[path = "tablet_product/otlp.rs"]
 mod otlp;
+
+#[path = "tablet_product/governance.rs"]
+mod governance;

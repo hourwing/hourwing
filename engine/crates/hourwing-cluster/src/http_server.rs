@@ -243,6 +243,7 @@ impl ClusterHttpApp {
         }
 
         if method == Method::GET
+            && !has_route_prefix
             && matches!(
                 dispatch_path.as_str(),
                 "/metrics" | "/api/v1/status/cluster"
@@ -266,6 +267,7 @@ impl ClusterHttpApp {
                     | "/-/ready"
                     | "/metrics"
                     | "/api/v1/status/cluster"
+                    | "/api/v1/status/cardinality"
                     | "/api/v1/status/tsdb"
                     | "/api/v1/notifications"
                     | "/api/v1/notifications/live"
@@ -313,6 +315,11 @@ impl ClusterHttpApp {
             (_, "/api/v1/metadata") => method_not_allowed("GET"),
             (Method::POST, "/api/v1/read") => self.handle_remote_read(req, raw_uri).await,
             (_, "/api/v1/read") => method_not_allowed("POST"),
+            (Method::GET, "/api/v1/status/cardinality") => {
+                self.handle_cardinality_status(req, raw_uri, has_route_prefix)
+                    .await
+            }
+            (_, "/api/v1/status/cardinality") => method_not_allowed("GET"),
             (Method::GET, "/api/v1/status/tsdb") => self.handle_tsdb_status(req, raw_uri).await,
             (_, "/api/v1/status/tsdb") => method_not_allowed("GET"),
             (Method::GET, "/api/v1/series/count") => self.handle_series_count(req, raw_uri).await,
@@ -935,6 +942,52 @@ impl ClusterHttpApp {
             Err(join_err) => plain_text_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("remote read task: {join_err}"),
+            ),
+        }
+    }
+
+    async fn handle_cardinality_status<B: ClusterRequestBody>(
+        &self,
+        req: Request<B>,
+        raw_uri: String,
+        is_scoped: bool,
+    ) -> Response<Full<Bytes>> {
+        if !is_scoped {
+            if let Err(error) = self.runtime.authorize_diagnostics(req.headers()) {
+                return json_error_response(&error);
+            }
+        }
+        let Ok(permit) = Arc::clone(&self.inspection_slots).try_acquire_owned() else {
+            return api_error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many concurrent inspection requests",
+            );
+        };
+        let raw_headers = collect_raw_headers(req.headers());
+        let params: Vec<(String, String)> = req
+            .uri()
+            .query()
+            .map(|q| form_urlencoded::parse(q.as_bytes()).into_owned().collect())
+            .unwrap_or_default();
+        let rt = Arc::clone(&self.runtime);
+        let res = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            rt.execute_cardinality_status(&raw_uri, &borrowed_hdrs, &params, is_scoped)
+        })
+        .await;
+
+        match res {
+            Ok(Ok(bytes)) => json_ok_response(bytes),
+            Ok(Err(err)) => json_error_response(&err),
+            Err(join_err) => api_error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                &format!("cardinality status task: {join_err}"),
             ),
         }
     }

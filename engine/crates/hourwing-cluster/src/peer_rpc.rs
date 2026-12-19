@@ -86,6 +86,8 @@ pub(crate) const EXEMPLAR_READ: u8 = 31;
 pub(crate) const KNOWN_SERIES: u8 = 32;
 /// Query-only extension. Up to four co-located tablets share a window plan.
 pub(crate) const READ_WINDOW_NODE: u8 = 33;
+/// Read-only churn governance & cardinality snapshot (W8).
+pub(crate) const CARDINALITY_STATUS: u8 = 34;
 
 /// Sender ID of stateless gateways (`--role=gateway`). Gateways prove the shared gateway
 /// certificate and may call only client-coordinator and status RPCs (never Raft or replication).
@@ -217,6 +219,7 @@ fn is_known_method(method: u8) -> bool {
             | EXEMPLAR_READ
             | KNOWN_SERIES
             | READ_WINDOW_NODE
+            | CARDINALITY_STATUS
     )
 }
 
@@ -234,6 +237,7 @@ fn is_control_method(method: u8) -> bool {
             | ENSURE_ROUTE
             | HEARTBEAT
             | STATUS
+            | CARDINALITY_STATUS
             | ENROLL
             | DEPART
             | COVERAGE
@@ -257,6 +261,7 @@ pub(crate) fn is_gateway_method(method: u8) -> bool {
             | METADATA_WRITE
             | EXEMPLAR_READ
             | STATUS
+            | CARDINALITY_STATUS
     )
 }
 
@@ -272,6 +277,7 @@ fn is_retryable(method: u8) -> bool {
             | VERIFY
             | VERIFY_BATCH
             | STATUS
+            | CARDINALITY_STATUS
             | EXEMPLAR_READ
     )
 }
@@ -2148,6 +2154,7 @@ fn body_limit(method: u8) -> usize {
         // Each lists at most every tablet of the cluster.
         ENROLL | BACKFILL | DEPART | COVERAGE => 1 << 20,
         READ_WINDOW_NODE => 128 << 10,
+        CARDINALITY_STATUS => 64 << 10,
         READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
         // A Raft snapshot travels whole, so it shares the largest data limit.
         SNAPSHOT | PRIMARY_WRITE | REPLICATE | READ => MAX_BODY,
@@ -2158,7 +2165,7 @@ fn body_limit(method: u8) -> usize {
 pub(crate) fn reply_limit(method: u8) -> usize {
     match method {
         KNOWN_SERIES => 4096,
-        READ_PARTIAL_RATE | READ_WINDOW_NODE => MAX_RATE_RPC_BODY,
+        READ_PARTIAL_RATE | READ_WINDOW_NODE | CARDINALITY_STATUS => MAX_RATE_RPC_BODY,
         _ => MAX_BODY,
     }
 }
@@ -2909,6 +2916,7 @@ mod tests {
             METADATA_READ,
             EXEMPLAR_READ,
             STATUS,
+            CARDINALITY_STATUS,
         ] {
             let resp: u8 = gateway
                 .call_async(2, allowed, &(), TIMEOUT)

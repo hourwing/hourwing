@@ -48,7 +48,36 @@ const I18N = {
     "overview": "概览",
     "replicas": "副本",
     "tenants": "租户",
+    "governance": "Churn 治理",
     "query": "查询",
+    "gov_churn_title": "Churn 变化标签归因",
+    "gov_by_label": "按标签",
+    "gov_by_product_label": "按产品 × 标签",
+    "gov_window": "窗口",
+    "gov_churn_note": "将窗口内的新增序列归因到发生变化的标签键；未变化的静态标签归因占比为 0%。",
+    "gov_col_driver": "变化标签",
+    "gov_col_distinct": "新增唯一值",
+    "gov_col_attributed": "归因新序列",
+    "gov_col_share": "占比",
+    "gov_col_context": "主要指标",
+    "gov_sources_title": "基数来源 Top-N",
+    "gov_dim_tenants": "租户",
+    "gov_dim_products": "产品",
+    "gov_dim_metrics": "指标",
+    "gov_dim_labels": "标签",
+    "gov_col_source": "来源",
+    "gov_col_new": "窗口新增",
+    "gov_col_rate": "新增速率/秒",
+    "gov_col_quota": "配额使用",
+    "gov_col_distinct_short": "新增唯一值",
+    "gov_col_products_cnt": "产品数",
+    "gov_col_product": "所属产品",
+    "gov_kpi_new": "窗口新序列",
+    "gov_kpi_rate": "新序列速率",
+    "gov_kpi_driver": "首要变化标签",
+    "gov_unavailable": "当前后端未开启或不支持 /api/v1/status/cardinality。",
+    "gov_disabled": "已通过配置关闭 Churn 治理统计（governance_enabled=false），仅展示各租户活跃总数。",
+    "gov_no_churn": "当前窗口内无新增序列变化。",
     "docs": "文档",
     "load_title": "各节点活跃序列",
     "memory_title": "各节点内存",
@@ -124,7 +153,36 @@ const I18N = {
     "overview": "Overview",
     "replicas": "Replicas",
     "tenants": "Tenants",
+    "governance": "Governance",
     "query": "PromQL",
+    "gov_churn_title": "Churn attribution",
+    "gov_by_label": "By label",
+    "gov_by_product_label": "Product × label",
+    "gov_window": "Window",
+    "gov_churn_note": "Attributes new series in the selected window to changing label keys. Invariant labels receive 0%.",
+    "gov_col_driver": "Changing label",
+    "gov_col_distinct": "Distinct values",
+    "gov_col_attributed": "Attributed new",
+    "gov_col_share": "Share",
+    "gov_col_context": "Top metrics",
+    "gov_sources_title": "Cardinality sources",
+    "gov_dim_tenants": "Tenants",
+    "gov_dim_products": "Products",
+    "gov_dim_metrics": "Metrics",
+    "gov_dim_labels": "Labels",
+    "gov_col_source": "Source",
+    "gov_col_new": "New (window)",
+    "gov_col_rate": "New / s",
+    "gov_col_quota": "Quota",
+    "gov_col_distinct_short": "Distinct values",
+    "gov_col_products_cnt": "Products",
+    "gov_col_product": "Product",
+    "gov_kpi_new": "New in window",
+    "gov_kpi_rate": "New series rate",
+    "gov_kpi_driver": "Top changing label",
+    "gov_unavailable": "Cardinality governance endpoint (/api/v1/status/cardinality) is unavailable on this backend.",
+    "gov_disabled": "Churn governance tracking is disabled (governance_enabled=false); showing active totals only.",
+    "gov_no_churn": "No churning labels detected in the selected window.",
     "docs": "Docs",
     "load_title": "Active series by node",
     "memory_title": "Memory by node",
@@ -160,6 +218,11 @@ const I18N = {
 let activeLang = "zh";
 let lastClusterData = null;
 let lastTsdbData = null;
+let lastGovData = null;
+let govUnavailable = false;
+let govWindow = "15m";
+let govDim = "top_products";
+let govAttrMode = "by_label";
 let timerId = null;
 
 function el(tag, className, text) {
@@ -209,6 +272,7 @@ function applyLang(lang, persist = false) {
   }
   if (lastClusterData) renderCluster(lastClusterData);
   if (lastTsdbData) renderTsdb(lastTsdbData);
+  if (lastGovData || govUnavailable) renderGovernance(lastGovData);
   updateRefreshState();
 }
 
@@ -403,7 +467,7 @@ function setQueryScope(value) {
 }
 
 function showView() {
-  const view = ["query", "replicas", "tenants"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "overview";
+  const view = ["query", "replicas", "tenants", "governance"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "overview";
   document.querySelectorAll("[data-view]").forEach(block => { block.hidden = block.dataset.view !== view; });
   document.querySelectorAll(".views a").forEach(link => {
     if (link.hash === "#" + view) link.setAttribute("aria-current", "page");
@@ -411,6 +475,203 @@ function showView() {
   });
   if (view === "query" && queryId === 0) runPromql();
   if (view === "replicas" && lastClusterData) renderTablets(lastClusterData);
+  if (view === "governance") {
+    if (lastGovData || govUnavailable) renderGovernance(lastGovData);
+    else fetchGovernance();
+  }
+}
+
+function selectGovernanceRows(data, dim) {
+  if (!data || typeof data !== "object") return [];
+  const rows = Array.isArray(data[dim]) ? data[dim] : [];
+  return rows.map((row) => {
+    if (dim === "top_tenants") {
+      return {
+        name: row.tenant || "—",
+        active: Number(row.active_series || 0),
+        created: Number(row.new_series || 0),
+        rate: Number(row.new_series_per_sec || 0),
+        extra: String(row.products ?? "—"),
+      };
+    }
+    if (dim === "top_products") {
+      const q = row.quota || {};
+      const util = Number.isFinite(q.active_utilization_pct) ? `${q.active_utilization_pct.toFixed(1)}%` : "—";
+      const cap = Number.isFinite(q.max_active_series) ? fmtInt(q.max_active_series) : "—";
+      return {
+        name: row.product || "—",
+        active: Number(row.active_series || 0),
+        created: Number(row.new_series || 0),
+        rate: Number(row.new_series_per_sec || 0),
+        extra: `${util} / ${cap}`,
+      };
+    }
+    if (dim === "top_metrics") {
+      return {
+        name: row.metric || "—",
+        active: Number(row.active_series || 0),
+        created: Number(row.new_series || 0),
+        rate: Number(row.new_series_per_sec || 0),
+        extra: row.product || "—",
+      };
+    }
+    return {
+      name: row.label || "—",
+      active: Number(row.active_series || 0),
+      created: Number(row.new_series || 0),
+      rate: Number(row.new_series_per_sec || 0),
+      extra: fmtInt(Number(row.distinct_new_values || 0)),
+    };
+  });
+}
+
+function renderGovernance(data) {
+  const dict = I18N[activeLang];
+  const en = activeLang === "en";
+  const notice = $("gov-notice");
+  if (govUnavailable || !data) {
+    notice.hidden = false;
+    notice.textContent = dict.gov_unavailable;
+    $("gov-kpi-grid").replaceChildren();
+    $("gov-churn-tbody").replaceChildren();
+    $("gov-sources-tbody").replaceChildren();
+    return;
+  }
+  notice.hidden = data.enabled !== false;
+  if (data.enabled === false) notice.textContent = dict.gov_disabled;
+
+  const totals = data.totals || {};
+  const attr = data.churn_attribution || {};
+  const byLabel = Array.isArray(attr.by_label) ? attr.by_label : [];
+  const topDriver = byLabel[0];
+  const kpiGrid = $("gov-kpi-grid");
+  kpiGrid.replaceChildren();
+  const winLabel = `${Math.round((data.window_seconds || 900) / 60)}m`;
+  const kpis = [
+    {
+      label: dict.kpi_series,
+      val: fmtInt(Number(totals.active_series || 0)),
+      sub: en ? `${fmtInt(Number(totals.tracked_schemas || 0))} tracked schemas`
+        : `${fmtInt(Number(totals.tracked_schemas || 0))} 个已追踪结构`,
+    },
+    {
+      label: dict.gov_kpi_new,
+      val: fmtInt(Number(totals.new_series_in_window || 0)),
+      sub: en ? `Window ${winLabel} · ${fmtBytes(Number(totals.sketch_bytes || 0))} sketches`
+        : `窗口 ${winLabel} · 摘要内存 ${fmtBytes(Number(totals.sketch_bytes || 0))}`,
+    },
+    {
+      label: dict.gov_kpi_rate,
+      val: `${Number(totals.new_series_per_sec || 0).toFixed(2)}/s`,
+      sub: en ? `${fmtInt(Number(totals.attributed_new_series || 0))} attributed`
+        : `已归因 ${fmtInt(Number(totals.attributed_new_series || 0))} 条`,
+    },
+    {
+      label: dict.gov_kpi_driver,
+      val: topDriver ? topDriver.label : "—",
+      sub: topDriver
+        ? `${Number(topDriver.churn_share_pct || 0).toFixed(1)}% · ${fmtInt(Number(topDriver.distinct_new_values || 0))} ${en ? "vals" : "个值"}`
+        : (en ? "No active churn" : "暂无显著换代"),
+    },
+  ];
+  for (const k of kpis) {
+    const card = el("article", "kpi-card");
+    card.append(el("div", "kpi-label", k.label), el("div", "kpi-val", k.val), el("div", "kpi-sub", k.sub));
+    kpiGrid.append(card);
+  }
+
+  document.querySelectorAll("[data-gov-attr]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(btn.dataset.govAttr === govAttrMode));
+  });
+  const churnRows = Array.isArray(attr[govAttrMode]) ? attr[govAttrMode] : [];
+  const churnBody = $("gov-churn-tbody");
+  churnBody.replaceChildren();
+  if (churnRows.length === 0) {
+    const tr = el("tr");
+    const td = el("td", "", dict.gov_no_churn);
+    td.colSpan = 5;
+    tr.append(td);
+    churnBody.append(tr);
+  } else {
+    for (const row of churnRows) {
+      const tr = el("tr");
+      const driver = govAttrMode === "by_product_label" ? `${row.product} · ${row.label}` : row.label;
+      const share = Number(row.churn_share_pct || 0);
+      const tdShare = el("td");
+      const wrap = el("div", "share-cell");
+      const m = el("meter");
+      m.min = 0;
+      m.max = 100;
+      m.value = Math.min(100, Math.max(0, share));
+      m.setAttribute("aria-label", `${driver} ${share.toFixed(1)}%`);
+      wrap.append(m, el("span", "", `${share.toFixed(1)}%`));
+      tdShare.append(wrap);
+      const metrics = Array.isArray(row.top_metrics) && row.top_metrics.length ? row.top_metrics.join(", ") : "—";
+      tr.append(
+        el("td", "wrap-cell", driver),
+        el("td", "num", fmtInt(Number(row.distinct_new_values || 0))),
+        el("td", "num", fmtInt(Number(row.attributed_new_series || 0))),
+        tdShare,
+        el("td", "wrap-cell", metrics),
+      );
+      churnBody.append(tr);
+    }
+  }
+
+  document.querySelectorAll("[data-gov-dim]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(btn.dataset.govDim === govDim));
+  });
+  const extraKey = govDim === "top_products" ? "gov_col_quota"
+    : govDim === "top_tenants" ? "gov_col_products_cnt"
+    : govDim === "top_metrics" ? "gov_col_product" : "gov_col_distinct_short";
+  $("gov-src-col-extra").textContent = dict[extraKey];
+
+  const srcRows = selectGovernanceRows(data, govDim);
+  const srcBody = $("gov-sources-tbody");
+  srcBody.replaceChildren();
+  if (srcRows.length === 0) {
+    const tr = el("tr");
+    const td = el("td", "", dict.no_data);
+    td.colSpan = 5;
+    tr.append(td);
+    srcBody.append(tr);
+  } else {
+    for (const row of srcRows) {
+      const tr = el("tr");
+      tr.append(
+        el("td", "wrap-cell", row.name),
+        el("td", "num", fmtInt(row.active)),
+        el("td", "num", fmtInt(row.created)),
+        el("td", "num", row.rate.toFixed(2)),
+        el("td", "num", row.extra),
+      );
+      srcBody.append(tr);
+    }
+  }
+}
+
+async function fetchGovernance() {
+  try {
+    const resp = await fetch(`/api/v1/status/cardinality?window=${encodeURIComponent(govWindow)}&limit=15`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok) {
+      govUnavailable = true;
+      lastGovData = null;
+      if (location.hash === "#governance") renderGovernance(null);
+      return;
+    }
+    const json = await resp.json();
+    if (json.status === "success" && json.data) {
+      govUnavailable = false;
+      lastGovData = json.data;
+      if (location.hash === "#governance") renderGovernance(lastGovData);
+    }
+  } catch {
+    govUnavailable = true;
+    if (location.hash === "#governance") renderGovernance(lastGovData);
+  }
 }
 
 function renderTablets(data) {
@@ -777,6 +1038,9 @@ async function fetchStatus() {
         // The cluster view remains available if the optional metric table fails.
       }
     }
+    if (location.hash === "#governance") {
+      await fetchGovernance();
+    }
     lastRefreshError = "";
     lastUpdated = new Date();
   } catch (err) {
@@ -915,6 +1179,23 @@ document.addEventListener("DOMContentLoaded", () => {
   $("refresh-btn")?.addEventListener("click", () => {
     fetchStatus();
     if (location.hash === "#query") runPromql();
+    if (location.hash === "#governance") fetchGovernance();
+  });
+  $("gov-window-select")?.addEventListener("change", (e) => {
+    govWindow = e.target.value || "15m";
+    fetchGovernance();
+  });
+  document.querySelectorAll("[data-gov-dim]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      govDim = btn.dataset.govDim || "top_products";
+      if (lastGovData) renderGovernance(lastGovData);
+    });
+  });
+  document.querySelectorAll("[data-gov-attr]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      govAttrMode = btn.dataset.govAttr || "by_label";
+      if (lastGovData) renderGovernance(lastGovData);
+    });
   });
   $("auto-refresh")?.addEventListener("change", resetAutoRefresh);
   $("promql-form")?.addEventListener("submit", (e) => {

@@ -1065,6 +1065,22 @@ impl ClusterRuntime {
                 "hourwing_cardinality_buffer_bytes {}",
                 card.buffer_bytes()
             );
+            let (gov_enabled, gov_schemas, gov_sketch_bytes, gov_quota_rejects) =
+                card.governance_metrics();
+            let _ = writeln!(out, "# TYPE hourwing_governance_enabled gauge");
+            let _ = writeln!(out, "hourwing_governance_enabled {}", u8::from(gov_enabled));
+            let _ = writeln!(out, "# TYPE hourwing_governance_tracked_schemas gauge");
+            let _ = writeln!(out, "hourwing_governance_tracked_schemas {gov_schemas}");
+            let _ = writeln!(out, "# TYPE hourwing_governance_sketch_bytes gauge");
+            let _ = writeln!(out, "hourwing_governance_sketch_bytes {gov_sketch_bytes}");
+            let _ = writeln!(
+                out,
+                "# TYPE hourwing_governance_quota_rejections_total counter"
+            );
+            let _ = writeln!(
+                out,
+                "hourwing_governance_quota_rejections_total {gov_quota_rejects}"
+            );
         }
         let _ = writeln!(
             out,
@@ -1352,6 +1368,114 @@ impl ClusterRuntime {
                 micros as f64 / 1_000_000.0
             );
         }
+    }
+
+    pub(crate) fn local_cardinality_governance(
+        &self,
+        req: cardinality::governance::CardinalityStatusRpcRequest,
+    ) -> Result<cardinality::governance::NodeGovernanceSnapshot, String> {
+        let product = self.product().map_err(|e| e.message)?;
+        let filter: Option<BTreeSet<ScopeId>> =
+            req.scopes.map(|ids| ids.into_iter().map(ScopeId).collect());
+        let mut card = product.cardinality.write();
+        Ok(card.governance_snapshot(req.window_ms, filter.as_ref()))
+    }
+
+    pub(super) fn collect_cardinality_governance(
+        &self,
+        product: &ProductRuntime,
+        window_ms: i64,
+        scope_filter: Option<&BTreeSet<ScopeId>>,
+    ) -> (Vec<cardinality::governance::NodeGovernanceSnapshot>, bool) {
+        let peer_ids: Vec<u64> = product.rpc.addresses().into_keys().collect();
+        let timeout = Duration::from_millis(2500);
+        let req = cardinality::governance::CardinalityStatusRpcRequest {
+            window_ms,
+            scopes: scope_filter.map(|set| set.iter().map(|s| s.0).collect()),
+        };
+        let mut snapshots = Vec::with_capacity(peer_ids.len());
+        let mut partial = false;
+        let mut remote_ids = Vec::new();
+        for peer_id in peer_ids {
+            if self.node_role.has_storage() && peer_id == product.rpc.id {
+                let mut card = product.cardinality.write();
+                snapshots.push(card.governance_snapshot(window_ms, scope_filter));
+            } else {
+                remote_ids.push(peer_id);
+            }
+        }
+        if !remote_ids.is_empty() {
+            let fetched: Vec<Option<cardinality::governance::NodeGovernanceSnapshot>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(remote_ids.len());
+                    for peer_id in remote_ids {
+                        let rpc = product.rpc.clone();
+                        let req_clone = req.clone();
+                        let filter_clone = scope_filter.cloned();
+                        handles.push(scope.spawn(move || {
+                            match rpc.call_with_timeout::<
+                                _,
+                                cardinality::governance::NodeGovernanceSnapshot,
+                            >(
+                                peer_id,
+                                peer_rpc::CARDINALITY_STATUS,
+                                &req_clone,
+                                timeout,
+                            ) {
+                                Ok(snap) => Some(snap),
+                                Err(_) => {
+                                    // Mixed-version fallback: read active_series_by_scope from STATUS.
+                                    let status = rpc
+                                        .call_with_timeout::<_, serde_json::Value>(
+                                            peer_id,
+                                            peer_rpc::STATUS,
+                                            &(),
+                                            Duration::from_millis(1500),
+                                        )
+                                        .ok()?;
+                                    let mut active_by_scope_total = BTreeMap::new();
+                                    if let Some(map) = status
+                                        .get("storage")
+                                        .and_then(|s| s.get("active_series_by_scope"))
+                                        .and_then(serde_json::Value::as_object)
+                                    {
+                                        for (sid_str, val) in map {
+                                            if let (Ok(sid), Some(cnt)) =
+                                                (sid_str.parse::<u32>(), val.as_u64())
+                                            {
+                                                if filter_clone
+                                                    .as_ref()
+                                                    .is_none_or(|f| f.contains(&ScopeId(sid)))
+                                                {
+                                                    active_by_scope_total.insert(sid, cnt);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Some(cardinality::governance::NodeGovernanceSnapshot {
+                                        enabled: false,
+                                        active_by_scope_total,
+                                        ..Default::default()
+                                    })
+                                }
+                            }
+                        }));
+                    }
+                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                });
+            for snap in fetched {
+                match snap {
+                    Some(s) => {
+                        if !s.enabled {
+                            partial = true;
+                        }
+                        snapshots.push(s);
+                    }
+                    None => partial = true,
+                }
+            }
+        }
+        (snapshots, partial)
     }
 
     pub(super) fn collect_product_peer_statuses(

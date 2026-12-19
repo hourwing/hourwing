@@ -3498,7 +3498,7 @@ impl ClusterRuntime {
                         write,
                         Vec::new(),
                         None,
-                        (sub, committed, Vec::new(), Vec::new()),
+                        (sub, committed, Vec::new(), Vec::new(), Vec::new()),
                     )
                 };
                 // A compact RW2 symbol table can expand far beyond one frame.
@@ -3644,7 +3644,13 @@ impl ClusterRuntime {
                                 flat_samples.push((series_id, smp.timestamp_ms, smp.value));
                             });
                             if let Some(view) = &cardinality {
-                                if let Some(change) = view.change(series_id, false, latest) {
+                                if let Some(mut change) = view.change(series_id, false, latest) {
+                                    if view.governance_enabled()
+                                        && view.needs_schema_lookup(series_id)
+                                    {
+                                        change = change
+                                            .with_label_span(series.label_start, series.label_len);
+                                    }
                                     changes.push(change);
                                 }
                             }
@@ -3725,7 +3731,14 @@ impl ClusterRuntime {
                             flat_samples.push((series_id, smp.timestamp_ms, smp.value));
                         });
                         if let Some(view) = &cardinality {
-                            if let Some(change) = view.change(series_id, is_new, latest) {
+                            if let Some(mut change) = view.change(series_id, is_new, latest) {
+                                if is_new
+                                    || (view.governance_enabled()
+                                        && view.needs_schema_lookup(series_id))
+                                {
+                                    change = change
+                                        .with_label_span(series.label_start, series.label_len);
+                                }
                                 changes.push(change);
                             }
                         }
@@ -3802,10 +3815,22 @@ impl ClusterRuntime {
                     // before touching the enforcer. Active-window extensions still count.
                     if !changes.is_empty() {
                         group
-                            .reserve(state, snapshot, sub.scope_id, &changes, *now)
+                            .reserve_with_labels(
+                                state,
+                                snapshot,
+                                sub.scope_id,
+                                &changes,
+                                &label_arena,
+                                *now,
+                            )
                             .map_err(count_rejected)?;
                     }
                 }
+                let settled_arena = if changes.iter().any(|c| c.has_label_span()) {
+                    label_arena
+                } else {
+                    Vec::new()
+                };
                 let write = TabletWriteSubBatch {
                     tablet_id: sub.tablet_id,
                     epoch: sub.epoch,
@@ -3820,7 +3845,7 @@ impl ClusterRuntime {
                     write,
                     flat_starts,
                     preverified_floats,
-                    (sub, committed, known_defs, changes),
+                    (sub, committed, known_defs, changes, settled_arena),
                 ))
             };
             for (input, pre) in planned_subs.into_iter().zip(preresolved) {
@@ -3912,12 +3937,12 @@ impl ClusterRuntime {
             let needs_settle = !group.is_empty()
                 || sub_metas.iter().any(|meta| {
                     meta.as_ref()
-                        .is_ok_and(|(_, _, _, changes)| !changes.is_empty())
+                        .is_ok_and(|(_, _, _, changes, _)| !changes.is_empty())
                 });
             if needs_settle {
                 let mut state = product.cardinality.write();
                 let accepted = sub_metas.iter_mut().filter_map(|meta| meta.as_mut().ok());
-                for ((sub, _, _, changes), ack) in accepted.zip(&outcome.results) {
+                for ((sub, _, _, changes, settled_arena), ack) in accepted.zip(&outcome.results) {
                     // An empty settlement neither marks identities nor charges new series.
                     // Keep the zip aligned and always release group reservations below.
                     if !changes.is_empty()
@@ -3928,11 +3953,13 @@ impl ClusterRuntime {
                                 && f.fenced_epoch == sub.epoch
                         })
                     {
-                        group.settle(
+                        let arena = std::mem::take(settled_arena);
+                        group.settle_with_labels(
                             &mut state,
                             snapshot,
                             sub.scope_id,
                             std::mem::take(changes),
+                            &arena,
                             now,
                         );
                     }
@@ -3946,7 +3973,7 @@ impl ClusterRuntime {
 
         let mut results = outcome.results.into_iter().zip(replicate_payloads);
         for meta in sub_metas {
-            primary_durable.push(meta.and_then(|(sub, committed, known_defs, _)| {
+            primary_durable.push(meta.and_then(|(sub, committed, known_defs, _, _)| {
                 let (ack_res, extracted) = results
                     .next()
                     .ok_or_else(|| ClusterHttpError::internal("missing primary WAL receipt"))?;
@@ -5275,6 +5302,108 @@ impl ClusterRuntime {
             QueryOutput::new(bytes, output)?,
             auth.passthrough_scope_org_id,
         ))
+    }
+
+    /// Executes `GET /api/v1/status/cardinality` (global diagnostic or tenant-scoped under `/r/<route_key>/...`).
+    pub fn execute_cardinality_status(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        params: &[(String, String)],
+        is_scoped: bool,
+    ) -> Result<Vec<u8>, ClusterHttpError> {
+        use product::cardinality::governance::{
+            aggregate_cluster_governance, DEFAULT_GOVERNANCE_WINDOW_SECS, MAX_GOVERNANCE_LIMIT,
+            MAX_GOVERNANCE_WINDOW_SECS, MIN_GOVERNANCE_WINDOW_SECS,
+        };
+        let (scope_filter, snapshot) = if is_scoped {
+            let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
+            let filter: BTreeSet<ScopeId> = auth.authorized_scopes.into_iter().collect();
+            (Some(filter), snapshot)
+        } else {
+            let snapshot = self.refresh_snapshot()?;
+            (None, snapshot)
+        };
+
+        let limit = match first_param(params, "limit") {
+            None => 10usize,
+            Some(raw) => {
+                let parsed = raw
+                    .parse::<i64>()
+                    .map_err(|_| ClusterHttpError::bad_data("limit must be a positive number"))?;
+                if parsed < 1 {
+                    return Err(ClusterHttpError::bad_data(
+                        "limit must be a positive number",
+                    ));
+                }
+                if parsed > MAX_GOVERNANCE_LIMIT as i64 {
+                    return Err(ClusterHttpError::bad_data(format!(
+                        "limit must not exceed {MAX_GOVERNANCE_LIMIT}"
+                    )));
+                }
+                parsed as usize
+            }
+        };
+
+        let window_secs = match first_param(params, "window") {
+            None => DEFAULT_GOVERNANCE_WINDOW_SECS,
+            Some(raw) => {
+                let secs = if let Ok(v) = raw.parse::<u64>() {
+                    v
+                } else if let Ok(Some(ns)) =
+                    parse_duration_nanos_param(&[("window".to_owned(), raw.to_owned())], "window")
+                {
+                    if ns <= 0 {
+                        return Err(ClusterHttpError::bad_data("window must be positive"));
+                    }
+                    (ns as u64) / 1_000_000_000
+                } else {
+                    return Err(ClusterHttpError::bad_data(
+                        "window must be a positive duration (e.g. 5m, 15m, 60m, or seconds)",
+                    ));
+                };
+                secs.clamp(MIN_GOVERNANCE_WINDOW_SECS, MAX_GOVERNANCE_WINDOW_SECS)
+            }
+        };
+        let window_ms = (window_secs as i64).saturating_mul(1000);
+
+        let mut scope_names: BTreeMap<u32, String> =
+            BTreeMap::from([(0, "default".to_owned()), (1, "platform".to_owned())]);
+        for sid in snapshot.directory().all_user_scopes() {
+            if let Some(rk) = snapshot.resolve_route_key(sid) {
+                scope_names.insert(sid.0, rk.as_str().to_owned());
+            }
+        }
+
+        let value = if let Some(product) = &self.product {
+            let (snapshots, partial) =
+                self.collect_cardinality_governance(product, window_ms, scope_filter.as_ref());
+            let (quota_cfg, defaults) = {
+                let card = product.cardinality.read();
+                (card.config().clone(), card.defaults())
+            };
+            aggregate_cluster_governance(
+                &snapshots,
+                &scope_names,
+                &quota_cfg,
+                defaults,
+                limit,
+                window_secs,
+                partial,
+            )
+        } else {
+            aggregate_cluster_governance(
+                &[],
+                &scope_names,
+                &product::cardinality::CardinalityConfig::default(),
+                self.config.quota_limits,
+                limit,
+                window_secs,
+                false,
+            )
+        };
+        serde_json::to_vec(&value)
+            .map_err(|e| ClusterHttpError::internal(format!("encode cardinality status: {e}")))
     }
 
     /// Executes `GET /api/v1/status/tsdb` strictly isolated to the caller's authorized `ScopeId`s.

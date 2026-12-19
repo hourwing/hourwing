@@ -1,15 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Exact two-hour activity tracking. Adjacent IDs frequently share the
-//! same tenant and expiry. A bitmap holds up to 64 of them. All lookups
+//! same tenant, schema and expiry. A bitmap holds up to 64 of them. All lookups
 //! retain the full slot and scope and the original minute deadline.
 use super::{FastEntry, FastHashMap, FastHashSet, ScopeId, SeriesId};
 
-type Stamp = (ScopeId, i64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Stamp {
+    pub scope: ScopeId,
+    /// Interned `(scope, __name__, sorted_label_names)` schema ID (`0` = unknown / overflow).
+    /// Occupies the 4-byte alignment padding between `ScopeId(u32)` and `expiry(i64)`.
+    pub schema_id: u32,
+    pub expiry: i64,
+}
 
 struct Group {
     stamp: Stamp,
     mask: u64,
 }
+
+// Keep zero per-group memory overhead vs the original `(ScopeId, i64)` layout.
+const _: () = assert!(size_of::<Stamp>() == 16 && size_of::<Group>() == 24);
 
 fn split(id: SeriesId) -> (u64, u64) {
     (id.0 >> 6, 1 << (id.0 & 63))
@@ -24,8 +34,14 @@ pub(super) struct ActiveBlocks {
 
 pub(super) enum Update {
     Unchanged,
-    Added,
-    Extended { remove_deadline: Option<i64> },
+    Added {
+        schema_id: u32,
+    },
+    Extended {
+        remove_deadline: Option<i64>,
+        /// Set when an existing active entry with `schema_id == 0` was upgraded to a concrete schema.
+        upgraded_schema: Option<u32>,
+    },
 }
 
 impl ActiveBlocks {
@@ -53,30 +69,60 @@ impl ActiveBlocks {
 
     // Groups in a block have disjoint masks. Even adversarial scopes or
     // arbitrary future timestamps require at most 64 stamps per block.
-    pub(super) fn mark(&mut self, id: SeriesId, stamp: Stamp) -> (u64, Update) {
+    pub(super) fn mark(
+        &mut self,
+        id: SeriesId,
+        scope: ScopeId,
+        expiry: i64,
+        schema_id: Option<u32>,
+    ) -> (u64, Update) {
         let (key, bit) = split(id);
         let groups = self.blocks.entry(key).or_default();
         let previous = groups.iter().position(|g| g.mask & bit != 0);
-        let update = if let Some(i) = previous {
+        let (target_stamp, update) = if let Some(i) = previous {
             let old = groups[i].stamp;
-            debug_assert_eq!(old.0, stamp.0);
-            if old.1 >= stamp.1 {
+            debug_assert_eq!(old.scope, scope);
+            let upgraded = (old.schema_id == 0)
+                .then(|| schema_id.filter(|&s| s != 0))
+                .flatten();
+            let final_schema = upgraded.unwrap_or(old.schema_id);
+            let final_expiry = old.expiry.max(expiry);
+            if final_expiry == old.expiry && upgraded.is_none() {
                 return (key, Update::Unchanged);
             }
             groups[i].mask &= !bit;
             let remove_deadline = if groups[i].mask == 0 {
                 groups.swap_remove(i);
-                // Other scopes can share the same minute in this block.
-                (!groups.iter().any(|g| g.stamp.1 == old.1)).then_some(old.1)
+                // Other scopes or schemas can share the same minute in this block.
+                (final_expiry != old.expiry && !groups.iter().any(|g| g.stamp.expiry == old.expiry))
+                    .then_some(old.expiry)
             } else {
                 None
             };
-            Update::Extended { remove_deadline }
+            (
+                Stamp {
+                    scope,
+                    schema_id: final_schema,
+                    expiry: final_expiry,
+                },
+                Update::Extended {
+                    remove_deadline,
+                    upgraded_schema: upgraded,
+                },
+            )
         } else {
             self.len += 1;
-            Update::Added
+            let sid = schema_id.unwrap_or(0);
+            (
+                Stamp {
+                    scope,
+                    schema_id: sid,
+                    expiry,
+                },
+                Update::Added { schema_id: sid },
+            )
         };
-        if let Some(group) = groups.iter_mut().find(|g| g.stamp == stamp) {
+        if let Some(group) = groups.iter_mut().find(|g| g.stamp == target_stamp) {
             group.mask |= bit;
             // Refreshing staggered IDs can coalesce every old stamp without
             // running an expiry sweep. Do not pin that peak indefinitely.
@@ -90,13 +136,21 @@ impl ActiveBlocks {
             if old == 0 {
                 groups.reserve_exact(1);
             }
-            groups.push(Group { stamp, mask: bit });
+            groups.push(Group {
+                stamp: target_stamp,
+                mask: bit,
+            });
             self.group_bytes += (groups.capacity() - old) * size_of::<Group>();
         }
         (key, update)
     }
 
-    pub(super) fn expire(&mut self, key: u64, deadline: i64, mut remove: impl FnMut(ScopeId, u64)) {
+    pub(super) fn expire(
+        &mut self,
+        key: u64,
+        deadline: i64,
+        mut remove: impl FnMut(ScopeId, u32, u64),
+    ) {
         let FastEntry::Occupied(mut entry) = self.blocks.entry(key) else {
             debug_assert!(false, "expiry points to an absent block");
             return;
@@ -104,12 +158,12 @@ impl ActiveBlocks {
         let groups = entry.get_mut();
         let old = groups.capacity();
         groups.retain(|g| {
-            if g.stamp.1 != deadline {
+            if g.stamp.expiry != deadline {
                 return true;
             }
             let count = g.mask.count_ones();
             self.len -= count as usize;
-            remove(g.stamp.0, u64::from(count));
+            remove(g.stamp.scope, g.stamp.schema_id, u64::from(count));
             false
         });
         if groups.is_empty() {

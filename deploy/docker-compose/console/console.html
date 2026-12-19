@@ -50,6 +50,7 @@
     <a href="#query"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 5 7 7-7 7m9-1h7"/></svg><span data-i18n="query">PromQL</span></a>
     <a href="#replicas"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5m-9 5v10"/></svg><span data-i18n="replicas">Replicas</span><span id="alerts" hidden></span></a>
     <a href="#tenants"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h18M3 12h18M3 17h18"/></svg><span data-i18n="tenants">Tenants</span></a>
+    <a href="#governance"><svg class="icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 3 6v6q0 5 9 10 9-5 9-10V6zM8 12l3 3 5-6"/></svg><span data-i18n="governance">Governance</span></a>
   </nav>
   <p id="console-error" class="error-banner" role="alert" hidden></p>
   <p id="moving" class="notice" hidden></p>
@@ -153,6 +154,73 @@
         </table>
       </div>
     </article>
+  </section>
+
+  <section data-view="governance" hidden>
+    <p id="gov-notice" class="notice" role="status" hidden></p>
+    <section class="kpi-grid" id="gov-kpi-grid" aria-label="Churn governance summary"></section>
+    <div class="two-col gov-grid">
+      <article class="panel" aria-labelledby="gov-churn-title">
+        <div class="panel-head">
+          <h2 id="gov-churn-title" data-i18n="gov_churn_title">Churn attribution</h2>
+          <div class="gov-controls">
+            <div class="gov-tabs" role="group" aria-label="Attribution grouping">
+              <button type="button" data-gov-attr="by_label" aria-pressed="true" data-i18n="gov_by_label">By label</button>
+              <button type="button" data-gov-attr="by_product_label" aria-pressed="false" data-i18n="gov_by_product_label">Product × label</button>
+            </div>
+            <label class="gov-window">
+              <span data-i18n="gov_window">Window</span>
+              <select id="gov-window-select">
+                <option value="5m">5m</option>
+                <option value="15m" selected>15m</option>
+                <option value="60m">60m</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <p class="guide-text gov-note" data-i18n="gov_churn_note">Attributes new series in the selected window to changing label keys. Invariant labels receive 0%.</p>
+        <div class="table-wrap">
+          <table class="data-table compact-table" aria-label="Churn attribution by changing label">
+            <thead>
+              <tr>
+                <th scope="col" data-i18n="gov_col_driver">Changing label</th>
+                <th scope="col" class="num" data-i18n="gov_col_distinct">Distinct values</th>
+                <th scope="col" class="num" data-i18n="gov_col_attributed">Attributed new</th>
+                <th scope="col" data-i18n="gov_col_share">Share</th>
+                <th scope="col" data-i18n="gov_col_context">Top metrics</th>
+              </tr>
+            </thead>
+            <tbody id="gov-churn-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="panel" aria-labelledby="gov-sources-title">
+        <div class="panel-head">
+          <h2 id="gov-sources-title" data-i18n="gov_sources_title">Cardinality sources</h2>
+          <div class="gov-tabs" role="group" aria-label="Cardinality dimension">
+            <button type="button" data-gov-dim="top_tenants" aria-pressed="false" data-i18n="gov_dim_tenants">Tenants</button>
+            <button type="button" data-gov-dim="top_products" aria-pressed="true" data-i18n="gov_dim_products">Products</button>
+            <button type="button" data-gov-dim="top_metrics" aria-pressed="false" data-i18n="gov_dim_metrics">Metrics</button>
+            <button type="button" data-gov-dim="top_labels" aria-pressed="false" data-i18n="gov_dim_labels">Labels</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table compact-table" aria-label="Top cardinality sources">
+            <thead>
+              <tr>
+                <th scope="col" id="gov-src-col-name" data-i18n="gov_col_source">Source</th>
+                <th scope="col" class="num" data-i18n="col_series">Active Series</th>
+                <th scope="col" class="num" data-i18n="gov_col_new">New (window)</th>
+                <th scope="col" class="num" data-i18n="gov_col_rate">New / s</th>
+                <th scope="col" class="num" id="gov-src-col-extra" data-i18n="gov_col_quota">Quota</th>
+              </tr>
+            </thead>
+            <tbody id="gov-sources-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+    </div>
   </section>
 
   <section class="panel query-panel" data-view="query" hidden>

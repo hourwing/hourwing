@@ -12,6 +12,7 @@ const EXPIRY_BUCKET_MS: i64 = 60 * 1000;
 type Identity = (TabletId, SeriesId);
 
 mod blocks;
+pub(crate) mod governance;
 use blocks::{ActiveBlocks, DueBlocks, Update};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,9 +20,16 @@ use blocks::{ActiveBlocks, DueBlocks, Update};
 pub(crate) struct CardinalityConfig {
     pub scopes: BTreeMap<String, CardinalityLimits>,
     pub tenants: BTreeMap<String, CardinalityLimits>,
+    /// Enables W8 schema active-series and windowed churn attribution tracking (defaults to `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance_enabled: Option<bool>,
 }
 
 impl CardinalityConfig {
+    pub(crate) fn governance_enabled(&self) -> bool {
+        self.governance_enabled.unwrap_or(true)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         for scope in self.scopes.keys() {
             if scope != "default" && scope != "platform" {
@@ -71,6 +79,7 @@ struct ActiveTablet {
     expiry: BTreeMap<i64, DueBlocks>,
     expiry_buffers: usize,
     scopes: FastHashMap<ScopeId, u64>,
+    schemas: FastHashMap<(ScopeId, u32), u64>,
 }
 
 fn subtract(counts: &mut FastHashMap<ScopeId, u64>, scope: ScopeId, removed: u64) {
@@ -78,6 +87,21 @@ fn subtract(counts: &mut FastHashMap<ScopeId, u64>, scope: ScopeId, removed: u64
         *count.get_mut() -= removed;
         if *count.get() == 0 {
             count.remove();
+        }
+    }
+}
+
+fn subtract_schema(
+    counts: &mut FastHashMap<(ScopeId, u32), u64>,
+    key: (ScopeId, u32),
+    removed: u64,
+) {
+    if let FastEntry::Occupied(mut count) = counts.entry(key) {
+        let next = count.get().saturating_sub(removed);
+        if next == 0 {
+            count.remove();
+        } else {
+            *count.get_mut() = next;
         }
     }
 }
@@ -94,6 +118,7 @@ pub(crate) struct PrimaryCardinality {
     /// In-flight reservations across concurrent disjoint-tablet primary write groups so
     /// per-scope and per-tenant quotas remain strictly enforced while WAL flushes run in parallel.
     in_flight_by_scope: FastHashMap<ScopeId, Projected>,
+    governance: governance::GovernanceState,
     wall_ms: i64,
     generation: u64,
 }
@@ -104,6 +129,7 @@ impl PrimaryCardinality {
         config: CardinalityConfig,
         empty_at: Option<MonoMillis>,
     ) -> Self {
+        let governance_enabled = config.governance_enabled();
         Self {
             config,
             defaults,
@@ -114,9 +140,39 @@ impl PrimaryCardinality {
             total: 0,
             active_by_scope: FastHashMap::new(),
             in_flight_by_scope: FastHashMap::new(),
+            governance: governance::GovernanceState::new(governance_enabled),
             wall_ms: 0,
             generation: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn config(&self) -> &CardinalityConfig {
+        &self.config
+    }
+
+    #[inline]
+    pub(crate) fn defaults(&self) -> QuotaLimits {
+        self.defaults
+    }
+
+    pub(crate) fn governance_metrics(&self) -> (bool, usize, usize, u64) {
+        (
+            self.governance.enabled,
+            self.governance.registry.tracked_schemas(),
+            self.governance.churn.approx_bytes(),
+            self.governance.quota_rejections,
+        )
+    }
+
+    pub(crate) fn governance_snapshot(
+        &mut self,
+        window_ms: i64,
+        scope_filter: Option<&BTreeSet<ScopeId>>,
+    ) -> governance::NodeGovernanceSnapshot {
+        self.expire();
+        self.governance
+            .snapshot(self.wall_ms, window_ms, &self.active_by_scope, scope_filter)
     }
 
     pub(super) fn recover(&mut self, pool: &PersistentTabletPool<RealFs, SystemMonoClock>) {
@@ -128,14 +184,37 @@ impl PrimaryCardinality {
         pool: &PersistentTabletPool<RealFs, SystemMonoClock>,
         include: impl FnMut(TabletId) -> bool,
     ) {
+        const MAX_INMEM_RECOVERY_DIR_SERIES: usize = 200_000;
         self.expire();
+        let mut small_tablet: FastHashMap<TabletId, bool> = FastHashMap::new();
+        let gov_enabled = self.governance.enabled;
         pool.visit_selected_primary_series_since(
             self.wall_ms - ACTIVE_WINDOW_MS - EXPIRY_BUCKET_MS,
             include,
             |tablet, scope, id, ts| {
                 let expiry = expiry_of(ts);
                 if expiry > self.wall_ms {
-                    self.mark_active((tablet, id), scope, expiry);
+                    let schema_id = if gov_enabled {
+                        let is_small = *small_tablet.entry(tablet).or_insert_with(|| {
+                            pool.tablet_directory_with_gen(tablet)
+                                .is_ok_and(|(dir, _)| dir.len() <= MAX_INMEM_RECOVERY_DIR_SERIES)
+                        });
+                        if is_small {
+                            pool.tablet_directory_with_gen(tablet)
+                                .ok()
+                                .and_then(|(dir, _)| dir.get(id))
+                                .map(|def| {
+                                    self.governance
+                                        .registry
+                                        .intern_from_labels(scope, &def.canonical_labels)
+                                })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    self.mark_active_with_schema((tablet, id), scope, expiry, schema_id);
                 }
             },
         );
@@ -151,6 +230,11 @@ impl PrimaryCardinality {
                 self.total -= tablet.identities.len() as u64;
                 for (scope, count) in tablet.scopes {
                     subtract(&mut self.active_by_scope, scope, count);
+                }
+                if self.governance.enabled {
+                    for ((scope, schema_id), count) in tablet.schemas {
+                        self.governance.registry.sub_active(scope, schema_id, count);
+                    }
                 }
             }
         }
@@ -183,8 +267,12 @@ impl PrimaryCardinality {
             .collect()
     }
 
-    fn active_entry(&self, id: Identity) -> Option<&(ScopeId, i64)> {
-        self.tablets.get(&id.0)?.identities.get(&id.1)
+    fn active_entry(&self, id: Identity) -> Option<(ScopeId, i64)> {
+        self.tablets
+            .get(&id.0)?
+            .identities
+            .get(&id.1)
+            .map(|stamp| (stamp.scope, stamp.expiry))
     }
 
     pub(crate) fn active_series_by_scope(&self) -> BTreeMap<u32, u64> {
@@ -229,6 +317,7 @@ impl PrimaryCardinality {
             tablet,
             active: self.tablets.get(&tablet),
             wall_ms,
+            governance_enabled: self.governance.enabled,
         }
     }
 
@@ -248,12 +337,18 @@ impl PrimaryCardinality {
                 let (_, due) = tablet.expiry.pop_first().expect("front bucket");
                 tablet.expiry_buffers -= due.allocation_size();
                 for key in due.keys() {
-                    tablet.identities.expire(key, expiry, |scope, count| {
-                        evicted = true;
-                        subtract(&mut tablet.scopes, scope, count);
-                        subtract(&mut self.active_by_scope, scope, count);
-                        self.total -= count;
-                    });
+                    tablet
+                        .identities
+                        .expire(key, expiry, |scope, schema_id, count| {
+                            evicted = true;
+                            subtract(&mut tablet.scopes, scope, count);
+                            subtract(&mut self.active_by_scope, scope, count);
+                            if self.governance.enabled {
+                                subtract_schema(&mut tablet.schemas, (scope, schema_id), count);
+                                self.governance.registry.sub_active(scope, schema_id, count);
+                            }
+                            self.total -= count;
+                        });
                 }
             }
             tablet.identities.shrink();
@@ -264,31 +359,54 @@ impl PrimaryCardinality {
         }
     }
 
-    fn mark_active(&mut self, (tablet, id): Identity, scope: ScopeId, expiry: i64) {
+    #[cfg(test)]
+    fn mark_active(&mut self, id: Identity, scope: ScopeId, expiry: i64) {
+        self.mark_active_with_schema(id, scope, expiry, None);
+    }
+
+    fn mark_active_with_schema(
+        &mut self,
+        (tablet, id): Identity,
+        scope: ScopeId,
+        expiry: i64,
+        schema_id: Option<u32>,
+    ) {
         let shard = self.tablets.entry(tablet).or_default();
-        let (key, update) = shard.identities.mark(id, (scope, expiry));
+        let (key, update) = shard.identities.mark(id, scope, expiry, schema_id);
         match update {
             Update::Unchanged => return,
-            Update::Added => {
+            Update::Added { schema_id } => {
                 *shard.scopes.entry(scope).or_default() += 1;
                 *self.active_by_scope.entry(scope).or_default() += 1;
+                if self.governance.enabled {
+                    *shard.schemas.entry((scope, schema_id)).or_default() += 1;
+                    self.governance.registry.add_active(scope, schema_id, 1);
+                }
                 self.total += 1;
             }
             Update::Extended {
-                remove_deadline: Some(old),
+                remove_deadline,
+                upgraded_schema,
             } => {
-                if let Some(bucket) = shard.expiry.get_mut(&old) {
-                    shard.expiry_buffers -= bucket.allocation_size();
-                    let empty = bucket.remove(key);
-                    shard.expiry_buffers += bucket.allocation_size();
-                    if empty {
-                        shard.expiry.remove(&old);
+                if let Some(new_sid) = upgraded_schema {
+                    if self.governance.enabled {
+                        subtract_schema(&mut shard.schemas, (scope, 0), 1);
+                        *shard.schemas.entry((scope, new_sid)).or_default() += 1;
+                        self.governance.registry.sub_active(scope, 0, 1);
+                        self.governance.registry.add_active(scope, new_sid, 1);
+                    }
+                }
+                if let Some(old) = remove_deadline {
+                    if let Some(bucket) = shard.expiry.get_mut(&old) {
+                        shard.expiry_buffers -= bucket.allocation_size();
+                        let empty = bucket.remove(key);
+                        shard.expiry_buffers += bucket.allocation_size();
+                        if empty {
+                            shard.expiry.remove(&old);
+                        }
                     }
                 }
             }
-            Update::Extended {
-                remove_deadline: None,
-            } => {}
         }
         self.next_expiry = self.next_expiry.min(expiry);
         let due = shard.expiry.entry(expiry).or_default();
@@ -303,6 +421,7 @@ impl PrimaryCardinality {
             tablet,
             active: self.tablets.get(&tablet),
             wall_ms: self.wall_ms,
+            governance_enabled: self.governance.enabled,
         }
     }
 }
@@ -312,9 +431,26 @@ pub(in crate::runtime) struct TabletCardinality<'a> {
     tablet: TabletId,
     active: Option<&'a ActiveTablet>,
     wall_ms: i64,
+    governance_enabled: bool,
 }
 
 impl TabletCardinality<'_> {
+    #[inline]
+    pub(in crate::runtime) fn governance_enabled(&self) -> bool {
+        self.governance_enabled
+    }
+
+    /// Returns `true` when `id` is not currently active or has unknown (`0`) schema.
+    #[inline]
+    pub(in crate::runtime) fn needs_schema_lookup(&self, id: SeriesId) -> bool {
+        if !self.governance_enabled {
+            return false;
+        }
+        self.active
+            .and_then(|shard| shard.identities.get(&id))
+            .is_none_or(|stamp| stamp.schema_id == 0)
+    }
+
     /// O(1) fast check when every series registered in the tablet's directory is already tracked
     /// as active until at least `expiry_of(max_ts)` (or when `expiry_of(max_ts) <= wall_ms`),
     /// guaranteeing `change(id, false, ts)` is `None` for every known directory series with
@@ -353,12 +489,13 @@ impl TabletCardinality<'_> {
             && self
                 .active
                 .and_then(|shard| shard.identities.get(&id))
-                .is_none_or(|&(_, current)| expiry > current))
+                .is_none_or(|stamp| expiry > stamp.expiry))
         .then_some(expiry);
         (new || active_until.is_some()).then_some(SeriesChange {
             id: (self.tablet, id),
             new,
             active_until,
+            label_span: None,
         })
     }
 }
@@ -382,6 +519,20 @@ pub(in crate::runtime) struct SeriesChange {
     id: Identity,
     new: bool,
     active_until: Option<i64>,
+    label_span: Option<(u32, u32)>,
+}
+
+impl SeriesChange {
+    #[inline]
+    pub(in crate::runtime) fn with_label_span(mut self, start: u32, len: u32) -> Self {
+        self.label_span = Some((start, len));
+        self
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_label_span(&self) -> bool {
+        self.label_span.is_some()
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -406,12 +557,25 @@ impl CardinalityGroup {
         self.by_scope.is_empty() && self.new.is_empty() && self.active.is_empty()
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) fn reserve(
         &mut self,
         state: &mut PrimaryCardinality,
         snapshot: &RoutingTableSnapshot,
         scope: ScopeId,
         changes: &[SeriesChange],
+        now: MonoMillis,
+    ) -> Result<(), ClusterHttpError> {
+        self.reserve_with_labels(state, snapshot, scope, changes, &[], now)
+    }
+
+    pub(in crate::runtime) fn reserve_with_labels(
+        &mut self,
+        state: &mut PrimaryCardinality,
+        snapshot: &RoutingTableSnapshot,
+        scope: ScopeId,
+        changes: &[SeriesChange],
+        label_arena: &[u8],
         now: MonoMillis,
     ) -> Result<(), ClusterHttpError> {
         let mut delta = Projected::default();
@@ -489,11 +653,46 @@ impl CardinalityGroup {
                 now,
             )
             .map_err(|error| {
-                ClusterHttpError::from_client_error(error.to_client_response(
-                    ViewerPrivilege::Tenant {
-                        authorized_scopes: &[scope],
-                    },
-                ))
+                if let hourwing_router::RouterError::QuotaExceeded {
+                    tenant_namespace,
+                    dimension,
+                    limit,
+                    observed,
+                    ..
+                } = &error
+                {
+                    let tripped_limits = if tenant_namespace.is_some() {
+                        tenant_limits.map_or(scope_limits, |(_, lim)| lim)
+                    } else {
+                        scope_limits
+                    };
+                    let batch_labels: Vec<&[u8]> = changes
+                        .iter()
+                        .filter_map(|c| {
+                            let (start, len) = c.label_span?;
+                            label_arena.get(start as usize..start as usize + len as usize)
+                        })
+                        .collect();
+                    let wall_ms = state.current_wall_ms();
+                    let explained = state.governance.explain_quota_exceeded(
+                        scope,
+                        scope_key.unwrap_or("default"),
+                        tenant_namespace.as_deref(),
+                        *dimension,
+                        *limit,
+                        *observed,
+                        tripped_limits,
+                        &batch_labels,
+                        wall_ms,
+                    );
+                    ClusterHttpError::new(429, "quota_exceeded", explained, true)
+                } else {
+                    ClusterHttpError::from_client_error(error.to_client_response(
+                        ViewerPrivilege::Tenant {
+                            authorized_scopes: &[scope],
+                        },
+                    ))
+                }
             })?;
         let total = self.by_scope.entry(scope).or_default();
         total.new += delta.new;
@@ -525,6 +724,7 @@ impl CardinalityGroup {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) fn settle(
         &mut self,
         state: &mut PrimaryCardinality,
@@ -533,11 +733,50 @@ impl CardinalityGroup {
         changes: Vec<SeriesChange>,
         now: MonoMillis,
     ) {
+        self.settle_with_labels(state, snapshot, scope, changes, &[], now);
+    }
+
+    pub(in crate::runtime) fn settle_with_labels(
+        &mut self,
+        state: &mut PrimaryCardinality,
+        snapshot: &RoutingTableSnapshot,
+        scope: ScopeId,
+        changes: Vec<SeriesChange>,
+        label_arena: &[u8],
+        now: MonoMillis,
+    ) {
         let mut new = 0;
+        let gov_enabled = state.governance.enabled;
+        let wall_ms = if gov_enabled {
+            let w = state.current_wall_ms();
+            state.wall_ms = w;
+            w
+        } else {
+            state.wall_ms
+        };
         for change in changes {
-            new += u64::from(change.new && self.new.remove(&change.id));
+            let is_fresh_new = change.new && self.new.remove(&change.id);
+            new += u64::from(is_fresh_new);
+            let packed = change.label_span.and_then(|(start, len)| {
+                label_arena.get(start as usize..start as usize + len as usize)
+            });
+            let schema_id = if gov_enabled && change.active_until.is_some() {
+                packed.map(|bytes| state.governance.registry.intern_from_packed(scope, bytes))
+            } else {
+                None
+            };
+            if is_fresh_new && gov_enabled {
+                if let Some(bytes) = packed {
+                    state.governance.churn.record_new_series_packed(
+                        &mut state.governance.registry,
+                        wall_ms,
+                        scope,
+                        bytes,
+                    );
+                }
+            }
             if let Some(expiry) = change.active_until {
-                state.mark_active(change.id, scope, expiry);
+                state.mark_active_with_schema(change.id, scope, expiry, schema_id);
             }
         }
         if new != 0 {
@@ -589,7 +828,7 @@ mod tests {
             }
             let mut counts = BTreeMap::new();
             for (&key, value) in &reference {
-                assert_eq!(card.active_entry(key), Some(value));
+                assert_eq!(card.active_entry(key), Some(*value));
                 *counts.entry(value.0 .0).or_insert(0) += 1;
             }
             assert_eq!(card.active_series_total(), reference.len() as u64);
@@ -646,7 +885,7 @@ mod tests {
             let view = state.for_tablet(tablet);
             for id in [SeriesId(1), SeriesId(2), SeriesId(1)] {
                 let key = (tablet, id);
-                let current = state.active_entry(key).map_or(state.wall_ms, |&(_, e)| e);
+                let current = state.active_entry(key).map_or(state.wall_ms, |(_, e)| e);
                 for ts in [i64::MIN, 0, 1, minute, minute + 1, i64::MAX] {
                     let expiry = expiry_of(ts);
                     let until = (expiry > current).then_some(expiry);
@@ -778,7 +1017,7 @@ mod tests {
         let last = start + minutes * EXPIRY_BUCKET_MS;
         card.mark_active(first, scope(1), last);
         card.mark_active(first, scope(1), start);
-        assert_eq!(card.active_entry(first), Some(&(scope(1), last)));
+        assert_eq!(card.active_entry(first), Some((scope(1), last)));
         card.wall_ms = last - 1;
         card.expire();
         assert_eq!(card.active_series_total(), initial - minutes as u64 + 1);
@@ -848,5 +1087,62 @@ mod tests {
         let old_ts = card.wall_ms - ACTIVE_WINDOW_MS - EXPIRY_BUCKET_MS;
         assert!(view.all_directory_series_covered(99, old_ts));
         assert!(view.change(SeriesId(99), false, old_ts).is_none());
+    }
+
+    #[test]
+    fn governance_schema_counts_stay_exact_across_mark_expire_and_handoff() {
+        let mut card = PrimaryCardinality::new(QuotaLimits::default(), Default::default(), None);
+        card.expire();
+        let t1 = TabletId(1);
+        let t2 = TabletId(2);
+        let scope = ScopeId(5);
+        let exp1 = card.wall_ms + ACTIVE_WINDOW_MS;
+        let exp2 = exp1 + EXPIRY_BUCKET_MS;
+        let mut packed = Vec::new();
+        for (k, v) in [
+            ("__name__", "http_requests_total"),
+            ("env", "prod"),
+            ("pod", "api-1"),
+        ] {
+            packed.extend_from_slice(k.as_bytes());
+            packed.push(0xff);
+            packed.extend_from_slice(v.as_bytes());
+            packed.push(0xff);
+        }
+        let sid = card.governance.registry.intern_from_packed(scope, &packed);
+        assert_ne!(sid, 0);
+        for i in 1..=10 {
+            card.mark_active_with_schema((t1, SeriesId(i)), scope, exp1, Some(sid));
+        }
+        for i in 11..=15 {
+            card.mark_active_with_schema((t2, SeriesId(i)), scope, exp2, Some(sid));
+        }
+        // Extending an already active series must not double-count active schemas.
+        card.mark_active_with_schema((t1, SeriesId(1)), scope, exp2, None);
+
+        let snap = card.governance_snapshot(900_000, None);
+        assert_eq!(snap.active_by_scope_total.get(&5), Some(&15));
+        assert_eq!(snap.active_schemas.len(), 1);
+        assert_eq!(snap.active_schemas[0].active_series, 15);
+
+        // Expire exp1: 9 series on t1 expire (series 1 was extended to exp2).
+        card.wall_ms = exp1;
+        card.expire();
+        let snap = card.governance_snapshot(900_000, None);
+        assert_eq!(snap.active_by_scope_total.get(&5), Some(&6));
+        assert_eq!(snap.active_schemas[0].active_series, 6);
+
+        // Hand off tablet 2: remaining 5 series on t2 leave cleanly.
+        card.forget_tablets(&FastHashSet::from([t2]));
+        let snap = card.governance_snapshot(900_000, None);
+        assert_eq!(snap.active_by_scope_total.get(&5), Some(&1));
+        assert_eq!(snap.active_schemas[0].active_series, 1);
+
+        // Expire exp2: all gone, zero drift.
+        card.wall_ms = exp2;
+        card.expire();
+        let snap = card.governance_snapshot(900_000, None);
+        assert!(snap.active_by_scope_total.is_empty());
+        assert!(snap.active_schemas.is_empty());
     }
 }

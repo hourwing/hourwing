@@ -593,7 +593,11 @@ Each storage primary enforces cardinality limits per exact RouteKey (`scopes`) a
 - `max_new_series_per_hour`: `10,000,000`
 - `new_series_burst`: `2,000,000`
 
-Exceeding a cardinality limit returns HTTP `429 Too Many Requests`. Tablets commit independently. A batch spanning several tablets can be partially written. Remote Write 2.0 reports the confirmed sample and histogram counts in its written headers, including on a quota rejection. A zero count means no items of that type were accepted. A 5xx response can leave the outcome uncertain.
+Exceeding a cardinality limit returns HTTP `429 Too Many Requests` with the exact tripped quota (`max_active_series` or `new_series_burst` / `max_new_series_per_hour`), product/tenant target, observed vs limit counts, and tenant-scoped top contributing metrics and changing labels. Tablets commit independently. A batch spanning several tablets can be partially written. Remote Write 2.0 reports the confirmed sample and histogram counts in its written headers, including on a quota rejection. A zero count means no items of that type were accepted. A 5xx response can leave the outcome uncertain.
+
+**Churn Governance & Cardinality API (`/api/v1/status/cardinality`):**
+- Enabled by default (`cardinality_quotas.governance_enabled: true`; set `false` to disable schema and windowed churn sketch tracking while keeping active-series quotas intact).
+- Query `GET /api/v1/status/cardinality?window=15m&limit=10` (diagnostic auth) or `GET /r/<route_key>/api/v1/status/cardinality?window=15m&limit=10` (strictly tenant-isolated) for Top-N active series and new-series rates by tenant, product, metric, and label, plus changing-label churn attribution (`pod`, `instance`, etc., with `0%` for invariant labels).
 
 ---
 

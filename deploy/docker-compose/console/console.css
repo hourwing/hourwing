@@ -191,6 +191,16 @@ meter::-moz-meter-bar { background: #14946b; }
 .cli-panel summary { font-weight: 550; color: var(--green); }
 .cli-grid { margin-top: 12px; }
 .cli-card-title { font-size: 14px; margin-bottom: 7px; }
+.gov-grid { margin-top: 20px; }
+.gov-controls, .gov-tabs, .gov-window, .share-cell { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.gov-tabs { background: #eef3ef; padding: 3px; border-radius: 8px; gap: 2px; }
+.gov-tabs button { padding: 5px 10px; font-size: 12px; font-weight: 560; border-radius: 6px; color: var(--muted); }
+.gov-tabs button[aria-pressed="true"] { background: var(--green); color: #fff; }
+.gov-window { font-size: 12px; color: var(--muted); }
+.gov-window select { border: 1px solid #c5d4ce; border-radius: 6px; padding: 4px 8px; background: #fff; font-size: 12px; color: var(--ink); }
+.gov-note { margin: 0 0 14px; }
+.share-cell { gap: 8px; min-width: 110px; }
+.share-cell meter { width: 58px; height: 12px; flex: none; }
 pre { background: var(--ink); color: #ecfff7; padding: 17px; border-radius: 10px; font-size: 12px; line-height: 1.6; overflow-x: auto; }
 @media (max-width: 950px) {
   .hero-controls { gap: 12px; }

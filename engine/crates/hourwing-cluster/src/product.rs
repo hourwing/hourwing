@@ -463,6 +463,14 @@ impl ProductNode {
                                 "topology": expansion.status_topology(control.peer_rpc()),
                             })))
                             .map_err(|e| e.to_string()),
+                            peer_rpc::CARDINALITY_STATUS => {
+                                let parsed: Result<
+                                    crate::runtime::product::cardinality::governance::CardinalityStatusRpcRequest,
+                                    String,
+                                > = crate::control_plane::socket::parse(&body);
+                                let resp = parsed.and_then(|req| runtime.local_cardinality_governance(req));
+                                peer_rpc::reply(resp).map_err(|e| e.to_string())
+                            }
                             _ => return runtime.product_rpc_response(peer, method, &body),
                         };
                         reply.map(bytes::Bytes::from)
