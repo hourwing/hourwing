@@ -200,6 +200,8 @@ figcaption { position: relative; justify-content: center; flex-wrap: wrap; gap: 
 .split { grid-template-columns: 40fr 60fr; gap: 8%; }
 .split, .evidence { padding-block: clamp(48px,5.3vw,80px); }
 .backfill, .comparison { border-top: 1px solid var(--border); gap: 6%; }
+.alerting { border-top: 0; border-bottom: 1px solid var(--border); }
+.alerting .text-link { display: flex; width: fit-content; margin-top: 0; }
 .backfill h2 { text-wrap: balance; }
 .backfill h2:lang(zh) span { display: block; }
 :is(.memory-modes, .compare-modes) { display: inline-flex; padding: 4px; background: #e6eee8; border-radius: 10px; margin: 22px 0 16px; }

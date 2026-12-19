@@ -48,7 +48,7 @@
   <section class="wrap scale" id="scale" aria-labelledby="scale-title">
     <div class="scale-heading">
       <h2 class="eyebrow" id="scale-title" data-zh="千万序列实测 · 2026-12-18">Scale test · 2026-12-18</h2>
-      <a class="text-link" href="https://github.com/hourwing/hourwing/blob/ad0481dd79079b74ca73a4d6ff50a1452889e192/docs/evidence/2026-12-18-w1-churn-baseline.md#w1a-10m-ascending-active-series-ladder-verified-live-and-after-restart"><span data-zh="查看校验记录">Test report</span> ↗</a>
+      <a class="text-link" href="https://github.com/hourwing/hourwing/blob/badcc9531343f6cc1dedb498a32fda55f2cec94b/docs/evidence/2026-12-18-w1-churn-baseline.md#w1a-10m-ascending-active-series-ladder-verified-live-and-after-restart"><span data-zh="查看校验记录">Test report</span> ↗</a>
     </div>
     <dl class="scale-values">
       <div>
@@ -72,7 +72,7 @@
         <div class="eyebrow" data-zh="高基数实测 · 内存">High cardinality · Memory</div>
         <h2 id="history-title"><span data-zh="历史序列增至 10 倍，">10× the history.</span> <span data-zh="内存增加多少？">How much more memory?</span></h2>
         <p data-zh="固定 20 万条活跃序列，把历史序列从 20 万条增加到 200 万条。在同一台主机上，分别测量两个系统的常驻内存。">We held 200,000 active series steady and increased retired series from 200,000 to 2 million. Both systems ran on the same host.</p>
-        <a class="text-link" href="https://github.com/hourwing/hourwing/blob/ad0481dd79079b74ca73a4d6ff50a1452889e192/docs/evidence/2026-12-18-w1-churn-baseline.md#2026-12-19-formal-3-pair-alternating-hv-b1ab1b-re-baseline-on-8d8dd6b8"><span data-zh="查看三轮对照记录">See all three pairs</span> ↗</a>
+        <a class="text-link" href="https://github.com/hourwing/hourwing/blob/badcc9531343f6cc1dedb498a32fda55f2cec94b/docs/evidence/2026-12-18-w1-churn-baseline.md#2026-12-19-formal-3-pair-alternating-hv-b1ab1b-re-baseline-on-8d8dd6b8"><span data-zh="查看三轮对照记录">See all three pairs</span> ↗</a>
       </div>
       <div class="growth-chart">
         <div class="chart-head">
@@ -116,7 +116,49 @@
     </div>
     <div>
       <p data-zh="单机双副本写入测试的最高档为每秒 8 万条新序列。Hourwing 连续三轮达标，每轮 2 分钟，8 批写入均在 15 秒期限内完成。">In a separate two-replica test on one host, Hourwing cleared the highest rate tested three times. In each two-minute run, all eight batches met their 15-second deadlines.</p>
-      <a class="text-link" href="https://github.com/hourwing/hourwing/blob/ad0481dd79079b74ca73a4d6ff50a1452889e192/docs/evidence/2026-12-18-w1-churn-baseline.md#b3-sustainable-new-series-rate-8--15-s-measured--2-warm-up-25k-anchor"><span data-zh="查看各档写入记录">See all tested rates</span> ↗</a>
+      <a class="text-link" href="https://github.com/hourwing/hourwing/blob/badcc9531343f6cc1dedb498a32fda55f2cec94b/docs/evidence/2026-12-18-w1-churn-baseline.md#b3-sustainable-new-series-rate-8--15-s-measured--2-warm-up-25k-anchor"><span data-zh="查看各档写入记录">See all tested rates</span> ↗</a>
+    </div>
+  </section>
+  <section class="wrap split comparison alerting" id="alerting" aria-labelledby="alerting-title">
+    <div>
+      <div class="eyebrow" data-zh="告警查询 · 2026-12-20">Churn alerting · 2026-12-20</div>
+      <h2 id="alerting-title" data-zh="持续换代下，告警立即可查">Alerts stay fresh under churn</h2>
+      <p data-zh="每周期替换 20% 序列，写入确认后立即运行多标签计数器与直方图告警。存储端直接完成聚合下推，跨节点正文减少 99.07%。">With 20% of series rotating each cycle, multi-label counter and histogram alerts run as soon as writes acknowledge. Storage pushdown cuts cross-node response bytes by 99.07%.</p>
+      <div class="compare-modes" role="group" aria-labelledby="alerting-title">
+        <button type="button" data-alerting="freshness" aria-pressed="true" aria-controls="alert-freshness" data-zh="新鲜度">Freshness</button>
+        <button type="button" data-alerting="pushdown" aria-pressed="false" aria-controls="alert-pushdown" data-zh="聚合下推">Pushdown</button>
+      </div>
+      <a class="text-link" href="https://github.com/hourwing/hourwing/blob/badcc9531343f6cc1dedb498a32fda55f2cec94b/docs/evidence/2026-12-20-w3-churn-alerts.md"><span data-zh="查看三对实测记录">See all three pairs</span> ↗</a>
+    </div>
+    <div class="compare-results" aria-live="polite">
+      <div id="alert-freshness">
+        <table>
+          <caption data-zh="每轮 20% 序列更替 · 1 秒周期 · 三对中位数">20% churn per cycle · 1 s period · Median of three pairs</caption>
+          <thead><tr><th scope="col" data-zh="指标">Metric</th><th scope="col">Hourwing</th><th scope="col">VM v1.158</th></tr></thead>
+          <tbody>
+            <tr><th scope="row" data-zh="写入到可见 P50 · 毫秒">Write→visible P50 · ms</th><td>3.37</td><td>3,921.85</td></tr>
+            <tr><th scope="row" data-zh="写入到可见 P99 · 毫秒">Write→visible P99 · ms</th><td>6.07</td><td>7,650.89</td></tr>
+            <tr><th scope="row" data-zh="3 条告警求值 P50 · 毫秒">3-alert eval P50 · ms</th><td>9.97</td><td>3,950.17</td></tr>
+            <tr><th scope="row" data-zh="1 秒期限达标率">1 s deadline met</th><td>100.0%</td><td>0.0%</td></tr>
+            <tr><th scope="row" data-zh="首次读取滞后轮次">Stale first reads</th><td>0 / 60</td><td>60 / 60</td></tr>
+          </tbody>
+        </table>
+        <p class="compare-note" data-zh="2026-12-20 · Hourwing 72bd7033 与 VictoriaMetrics v1.158.0，同机双副本（20,000 条换代序列，独立账本零错）。Hourwing 等两份 WAL 落盘后返回 HTTP 204（写 P50 454.96 ms）且立即可查（普通读 P50 11.13 ms）；VictoriaMetrics 内存先行确认（32.61 ms），未调用 /internal/force_flush。">2026-12-20 · Hourwing 72bd7033 and VictoriaMetrics v1.158.0, RF=2 on one host (20,000 churned series, zero ledger errors). Hourwing syncs both WALs before HTTP 204 (write p50 454.96 ms) and reads immediately (ordinary p50 11.13 ms); VictoriaMetrics acknowledges from memory (32.61 ms) without /internal/force_flush.</p>
+      </div>
+      <div id="alert-pushdown" hidden>
+        <table>
+          <caption data-zh="分布式告警下推 · 三轮与三对中位数">Distributed alert pushdown · Three-round and three-pair medians</caption>
+          <thead><tr><th scope="col" data-zh="指标">Metric</th><th scope="col" data-zh="W3 下推">W3 pushdown</th><th scope="col" data-zh="普通读取">Ordinary</th></tr></thead>
+          <tbody>
+            <tr><th scope="row" data-zh="跨节点正文 · MiB">Cross-node body · MiB</th><td>0.46</td><td>49.71</td></tr>
+            <tr><th scope="row" data-zh="直方图 P99 · 毫秒">Histogram p99 · ms</th><td>2.67</td><td>13.99</td></tr>
+            <tr><th scope="row" data-zh="直方图区间查 · 毫秒">Histogram range · ms</th><td>2.82</td><td>27.57</td></tr>
+            <tr><th scope="row" data-zh="混跑查询 P50 · 毫秒">Mixed query p50 · ms</th><td>2.87</td><td>11.79</td></tr>
+            <tr><th scope="row" data-zh="545k/s 混跑写降">Write drop @ 545k/s</th><td>+0.78%</td><td>+1.03%</td></tr>
+          </tbody>
+        </table>
+        <p class="compare-note" data-zh="2026-12-20 · 16 分片 14,000 序列（3 轮 6 类告警跨节点正文减 99.07%）与 545k 样本/秒双副本同步写入叠跑 128 次告警查询（3 组交替对比，A/A 写波动 0.72%）。">2026-12-20 · 14,000 series across 16 tablets (3 rounds, -99.07% peer bytes across 6 alert queries) and 545k samples/s RF=2 sync writes with 128 concurrent alert queries (3 alternating pairs, 0.72% A/A write spread).</p>
+      </div>
     </div>
   </section>
   <section class="wrap deployments" aria-labelledby="deployment-title">

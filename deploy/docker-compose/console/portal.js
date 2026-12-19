@@ -197,6 +197,17 @@ for (const choice of periods) {
   });
 }
 
+const alertingChoices = document.querySelectorAll("[data-alerting]");
+for (const choice of alertingChoices) {
+  choice.addEventListener("click", () => {
+    for (const item of alertingChoices) {
+      const selected = item === choice;
+      item.setAttribute("aria-pressed", String(selected));
+      byId(item.getAttribute("aria-controls")).hidden = !selected;
+    }
+  });
+}
+
 const comparisonChoices = document.querySelectorAll("[data-comparison]");
 for (const choice of comparisonChoices) {
   choice.addEventListener("click", () => {
