@@ -10,7 +10,7 @@ English | [简体中文](README.zh-CN.md)
 [![PromQL 3.16.0](https://img.shields.io/badge/PromQL%203.16.0%20Eval-2%2C434%2F2%2C434%20(100%25)-0b6856.svg)](engine/bench/promql/README.md)
 [![Deployment](https://img.shields.io/badge/Deployment-Single%20node%20%7C%20Cluster-0b6856.svg)](docs/configuration.md)
 
-[**Try PromQL**](https://hourwing.com/console/#query) · [Run locally](#quickstart) · [Benchmarks](https://hourwing.com/bench/) · [Documentation](docs/README.md) · [Roadmap](ROADMAP.md)
+[**Try PromQL**](https://hourwing.com/console/#query) · [Run locally](#quickstart) · [10M-series test](docs/evidence/2026-12-18-w1-churn-baseline.md) · [Scale-out benchmark](https://hourwing.com/bench/) · [Documentation](docs/README.md) · [Roadmap](ROADMAP.md)
 
 ---
 
@@ -77,7 +77,21 @@ Every rollout brings new pods and label sets. Keeping a year of history should h
 
 Our [design goals for churn](docs/design-proposals/high-cardinality.md#four-design-goals) are to grow history on disk, size memory to the active working set, reuse local index numbers and keep query work tied to the requested range. The label index [reuses local numbers](docs/evidence/2026-12-15-index-generations.md) and can [move sealed generations out of the heap](docs/evidence/2026-12-15-label-pages.md). Narrow reads can skip large candidate lists. Sustained memory use still needs [longer churn runs](docs/evidence/2026-12-13-long-history.md).
 
-In a [continuous backfill test](docs/evidence/2026-12-16-replica-memory.md) with 2,048 active series, median RSS during writes fell from **194.61 to 156.81 MiB** across three RF=2 processes on one host. They retained 788,480 business series. On a single node with 3,147,776 series, the median fell from **83.86 to 76.09 MiB**. Sampled peaks fell 20.8% and 17.0% respectively. The cluster wrote more scratch data and the single node lost 1.3% of write throughput.
+### Single-host measurements
+
+[Three separate tests](docs/evidence/2026-12-18-w1-churn-baseline.md) ran on one 48 GiB host. Hourwing used three processes and two replicas. Each row describes a different workload.
+
+| Test | Workload | Result |
+| --- | --- | --- |
+| Series audit | 10 million active series, two points each | **2.10 GiB** steady RSS across the cluster. Individual process peaks summed to **4.21 GiB**. All 20 million points matched both before and after restart. |
+| Retained history | 200,000 active series, retired series from 200,000 to 2 million | Steady RSS grew **12.10%** for same-day history and **14.46%** across days. Both exceeded the 10% target. |
+| New series | **80,000 new series/s** at the highest rate tested, two minutes per run | All eight batches met their 15-second deadlines in each of three runs. |
+
+On the same history workloads, VictoriaMetrics `v1.158.0-cluster` recorded 156.28% and 152.05% growth, respectively. These percentages are medians of three paired changes in storage-process RSS. Both systems kept two copies. Hourwing waited for both WALs to sync to disk. VictoriaMetrics could acknowledge before disk sync.
+
+An earlier [backfill test](docs/evidence/2026-12-16-replica-memory.md) compared write-time memory, scratch writes and throughput across two Hourwing builds.
+
+### Using Hourwing
 
 - **Keep your dashboards.** Use Prometheus Remote Write or [OTLP metrics](docs/configuration.md#8-otlp-metrics--exemplars). Check [PromQL conformance](engine/bench/promql/README.md) and [range queries during ingestion](docs/evidence/2026-12-15-promql-p0.md) separately.
 - **Share a cluster across products.** Use [tenant and product scopes](docs/configuration.md#routekey-extraction-precedence) and cardinality limits. Start with three storage nodes and [add one at a time](docs/configuration.md#online-storage-expansion). Active series move with their history.
@@ -99,7 +113,7 @@ Hourwing is a **developer preview**. Each report covers a specific build and wor
 - **Failures and operations**. On one Linux host, [power cuts, network partitions and a slow disk](docs/evidence/2026-12-13-single-host-failure-gate.md) lost no acknowledged writes. Operators can [revoke a node or gateway certificate](docs/evidence/2026-12-13-certificate-revocation.md) without restarting the cluster.
 - **Metrics and traces**. An [OTLP comparison](docs/evidence/2026-12-13-otlp-and-exemplars.md) checked the same inputs against Prometheus 3.17. The current engine persists [accepted exemplars](docs/configuration.md#8-otlp-metrics--exemplars) alongside samples in the WAL and data files. The links survive restart. Full traces live in an external backend.
 - **Resource use**. The [latest shared WAL benchmark](docs/evidence/2026-12-15-engine-performance-and-catalog.md) passed 11 of 12 checks. With one writer, 32 tablets reached 94.8% of single-tablet throughput, below the 95% target. Both timed waves at two million series finished late. The earlier [four-hour disk comparison](docs/evidence/2026-12-13-product-path-disk-bytes.md) predates the catalog changes and needs a rerun.
-- **Open work.** The [roadmap](ROADMAP.md) closes bounded memory under churn, 10 million series on one host, sustained ingest and compression, distributed query execution, tenant and product isolation and recovery under load before `v0.1`. The [proposed choice of replica count](docs/design-proposals/ingestion-and-durability.md#proposed-local-wal-policy) is not available today. Independent-host tests for 10 million series (G7) and three-to-six-host expansion (G8) follow `v0.1` and remain open for `v1.0`.
+- **Open work.** The [roadmap](ROADMAP.md) tracks remaining work for `v0.1`, including bounded memory under churn, cardinality governance, sustained ingest and compression, distributed alert queries, tenant and product isolation and recovery under load. The [proposed choice of replica count](docs/design-proposals/ingestion-and-durability.md#proposed-local-wal-policy) is not available today. Independent-host tests for 10 million series (G7) and three-to-six-host expansion (G8) follow `v0.1` and remain open for `v1.0`.
 
 #### What clients see during cluster failures
 
@@ -130,7 +144,7 @@ Revision 0aa1d76 ran in release mode on one Apple M4 Pro with 48 GiB of memory. 
 
 Across the three joins, write p99 was **909.23 ms** and read p99 was **542.06 ms**. Of 26 scheduled cycles, 0 missed the deadline. No read or write requests failed. All 5,600,000 acknowledged samples matched on readback, including two warm-up cycles.
 
-Offered load was fixed at 40,000 samples/s. Each stage had fewer than 100 requests of each type, so each stage’s p99 is its maximum. Peak multi-host throughput and the 10M-series target remain open. [Reproduce the run](docs/evidence/2026-12-12-release-expansion.md) · [Raw measurements](docs/evidence/2026-12-12-release-expansion.json)
+Offered load was fixed at 40,000 samples/s. Each stage had fewer than 100 requests of each type, so each stage’s p99 is its maximum. Peak throughput and the 10M-series test on independent hosts remain open. [Reproduce the run](docs/evidence/2026-12-12-release-expansion.md) · [Raw measurements](docs/evidence/2026-12-12-release-expansion.json)
 
 ---
 

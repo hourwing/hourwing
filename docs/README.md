@@ -28,14 +28,15 @@
 
 | Topic | Latest report |
 | --- | --- |
-| Memory under churn and growing history | [replica memory](evidence/2026-12-16-replica-memory.md) · [write residency](evidence/2026-12-15-write-residency.md) · [long history baseline](evidence/2026-12-13-long-history.md) |
+| 10M active series, 10× history and new-series rate | [Product-engine audit and paired runs](evidence/2026-12-18-w1-churn-baseline.md) · [receipts](evidence/2026-12-18-w1-churn-baseline.json) · [reproduce](../bench/product-path/README.md#fixed-hot-set-and-changing-history) |
+| Backfill and sustained churn | [replica memory](evidence/2026-12-16-replica-memory.md) · [write residency](evidence/2026-12-15-write-residency.md) · [long history baseline](evidence/2026-12-13-long-history.md) |
 | Write path, catalog and 2M-series capacity | [engine performance and catalog](evidence/2026-12-15-engine-performance-and-catalog.md) |
 | Disk bytes per sample vs VictoriaMetrics | [product-path disk bytes](evidence/2026-12-13-product-path-disk-bytes.md) |
 | Distributed query execution | [storage windows](evidence/2026-12-16-storage-windows.md) · [node windows](evidence/2026-12-16-node-windows.md) · [paged extrema](evidence/2026-12-16-paged-extrema.md) |
 | PromQL compatibility | [PromQL P0](evidence/2026-12-15-promql-p0.md) |
 | Failures on one host | [single-host failure gate](evidence/2026-12-13-single-host-failure-gate.md) · [planned return](evidence/2026-12-13-planned-return.md) · [rolling upgrade](evidence/2026-12-13-rolling-upgrade.md) |
 | Online expansion | [online scale](evidence/2026-12-12-online-scale.md) · [Helm on kind](evidence/2026-12-12-helm-elasticity-on-kind.md) |
-| Comparison with VictoriaMetrics | [v8 ingest and isolation](evidence/2026-12-08-m1-g7-v8-compaction-throughput-and-cvm-readiness.md) · [v9 soak](evidence/2026-12-08-m1-g7-v9-retention-ttl-and-30m-soak.md) |
+| Earlier VictoriaMetrics comparisons | [v8 ingest and isolation](evidence/2026-12-08-m1-g7-v8-compaction-throughput-and-cvm-readiness.md) · [v9 soak](evidence/2026-12-08-m1-g7-v9-retention-ttl-and-30m-soak.md) |
 
 New results update the existing report for a topic. A new report is added only when a roadmap item closes or a gate is judged.
 

@@ -1,10 +1,20 @@
 # Single-host W1a and W1d churn baseline (2026-12-18)
 
-**All 66 frozen W1d runs (`A/A`, `B1a+B2`, `B1b+B2`, `B3`) and the full `W1a` 10,000,000-series ascending ladder (including live and post-restart point-by-point verification of all 20,000,000 points and 4/4 matching representative queries) passed with zero errors and `0 MiB` swap growth on one 48 GiB Apple Silicon host.**
+The December 18 baseline completed 66 W1d runs and the separate 10M-series audit on a single 48 GiB Apple Silicon host with zero errors and no swap growth. The [December 19 rerun](#2026-12-19-formal-3-pair-alternating-hv-b1ab1b-re-baseline-on-8d8dd6b8) repeated B1 and B2 on `8d8dd6b8`. All 24 rerun receipts completed. **W1d remains open.**
+
+| Portal measurement | Workload and result | Receipt in the [JSON](2026-12-18-w1-churn-baseline.json) |
+| --- | --- | --- |
+| 10M active series | Three RF=2 cluster processes, two points per series. Steady RSS totalled 2.10 GiB. Process peaks summed to 4.21 GiB. All 20M points matched before and after restart. | `w1a_verified` |
+| 10× retired history | 200k active series, 200k → 2M retired. Hourwing steady storage RSS grew 12.10% on the same day and 14.46% across days, above the 10% limit. VictoriaMetrics grew 156.28% and 152.05%. | `rebaseline_8d8dd6b8.compare` |
+| New series/s | Both engines met all eight 15-second deadlines in each of three runs at 80,000 new series/s. This was the highest rate tested. | `b3["48"]` |
+
+See the [reproduction guide](../../bench/product-path/README.md#reading-the-published-measurements) for the commands and aggregation method. The audit measured a short, two-point series workload. [Sustained churn](../../bench/product-path/churn.md) and independent-host testing require separate runs.
 
 > **Contract asymmetry (applies to every Hourwing vs VictoriaMetrics table below).** Hourwing synchronously `fsync`s both replicas' WALs before returning HTTP 204. VictoriaMetrics `v1.158.0-cluster` acknowledges asynchronously in memory/OS buffers. macOS has no Linux `cgroup v2` hard memory cap or `/proc` `RssAnon`/`RssFile` split; both `--memory-budget-mib` and `-memory.allowedBytes` are soft targets. The default release build compiles `tikv-jemallocator` with `config.stats: false`, so per-bin allocator counters are unavailable here; `footprint` returned empty without root, so RSS uses `ps` and process-exit `ru_maxrss`.
 
 ## Scorecard against the frozen v0.1 specification
+
+This table describes the **December 18 baseline**. The December 19 rerun below updates B1 and B2 only.
 
 See the [frozen single-host churn specification](../design-proposals/high-cardinality.md#frozen-single-host-churn-benchmarks-2026-12-17), the [harness](../../bench/product-path/churn-bench.py), and the [compact receipt JSON](2026-12-18-w1-churn-baseline.json).
 
@@ -14,7 +24,7 @@ See the [frozen single-host churn specification](../design-proposals/high-cardin
 | **B1a** (same-day 10× RSS) | HW `≤ +10%` and `≤ VM` | Steady `+12.36%` (`2,108 → 2,380 B/act`) vs VM `+150.88%` (`9,248 → 22,975 B/act`); peak `+33.16%` | **Fail self-bar** (beats VM >10×; 2.4 pp over `≤10%`) |
 | **B1b** (multi-day 10× RSS) | HW `≤ +10%` and `≤ VM` | Steady `+14.54%` (`2,139 → 2,422 B/act`) vs VM `+144.96%` (`9,062 → 22,129 B/act`); peak `+33.19%` | **Fail self-bar** (beats VM ~10×; 4.5 pp over `≤10%`) |
 | **B2** (fixed-window P99, 10×) | HW `≤ +10%` and `≤ VM` | Same-day cold `Q1 +14.9%`, `Q2 +53.7%`, `Q3 +67.9%` (VM `+74.8% / +15.8% / +23.9%`); multi-day cold `Q1 +11.1%`, `Q2 +19.3%`, `Q3 +16.9%` (VM `-60.4% / -10.2% / -13.9%`). Absolute `Q2/Q3` remains faster than VM | **Fail** (primary optimization target for `W1c`) |
-| **B3** (new-series rate) | Highest `3/3` rung `≥ VM` | Both cleared `3/3` through `T=48` (`80,000 new series/s`, `12,025,000` unique); HW peak `2,912.1 MiB` (`max_wave 9.57 s < 15 s`), VM storage peak `20,903.1 MiB` (`all 22,234.5 MiB`, `max_wave 2.29 s`) | **Pass** (tied at top of frozen ladder; both >80k/s) |
+| **B3** (new-series rate) | Highest `3/3` rung `≥ VM` | Both cleared `3/3` through `T=48` (`80,000 new series/s`, `12,025,000` unique); HW peak `2,912.1 MiB` (`max_wave 9.57 s < 15 s`), VM storage peak `20,903.1 MiB` (`all 22,234.5 MiB`, `max_wave 2.29 s`) | **Pass** (tied at the highest tested rate of 80k/s) |
 
 ## Environment and binary hashes
 
@@ -176,16 +186,18 @@ Two isolated candidate changes were tested on the same frozen `B1a`/`B1b` + `B2`
 
 - \*Daytime host-activity disclosure: these single-pair validation runs executed while the workstation was in normal daytime use. `B1b` `s2-10x` cold fixed hit one host scheduling stall (`max_schedule_lag_ms = 14.5 ms`; `p90` remained `Q1 5.71 / Q2 32.29 / Q3 35.43 ms`, and the immediately following `cold moving` pass at `lag = 3.0 ms` ran `Q2_m0 p99 = 28.55 ms`, `Q3_m0 p99 = 31.64 ms` vs `base` `41.78 / 48.11 ms`); similar daytime spikes occurred on `B1b` `base-10x` warm moving (`190 / 144 ms`), `B1b` `s2-1x` cold moving (`106 / 71 ms`), and `B1a` `s2-10x` moving (`Q3_m0 p50 = 34.92 / p90 = 35.68 / p99 = 122.23 ms` at `lag = 9.2 ms` vs `base p50 = 58.46 / p90 = 60.29 ms`). `B1a` `s2-10x` warm fixed and cold fixed both ran cleanly at `lag = 3.0 ms`, putting all six `Q1/Q2/Q3` fixed P99 growths inside `1.1%–9.7%` (below both the `≤ 10%` bar and VM's baseline `+74.8% / +15.8% / +23.9%`).
 - **Why `trim_clean_pages_while` (`residency()`) was not added in this round:** In `B1b` `s2` `1×→10×` (`+45.5 MiB` total), `+17.58 MiB` is contractual 10 min `retry_ledger` TTL, `+8.11 MiB` is identity filters, `+7.29 MiB` is identity heap buffers, and `+1.69 MiB` is bounds/label heap — leaving only `~10.8 MiB` (`~2.6%`, smaller than the `4.8%` A/A noise floor) in page-cache/mmap residency, where aggressively trimming `158 MiB` of `LabelIndex::Pages` risks hurting warm `B2` latency for a sub-noise RSS gain.
-- **Status:** **Kept** as a local commit (`w1c-opt`). Formal quiet-window 3-pair alternating `H/V` re-baseline of `B1a`/`B1b` remains the gate before marking `W1d` passed.
+- **Status:** Kept in `8d8dd6b8` and tested in the three-pair rerun below.
 
 ## 2026-12-19: Formal 3-pair alternating H/V `B1a`/`B1b` re-baseline on `8d8dd6b8`
 
 - **Candidate snapshot (`snapshot.py`):** `head = 8d8dd6b89c524a838fb96d1cc6b9d4b81873ab0a`, `tracked_changes = 0`, `untracked_present = false`, `hourwing` SHA-256 `0529b928…`, `hourwing-loadgen` SHA-256 `1eaf9b35…`, VictoriaMetrics `v1.158.0-cluster` (same verified `darwin-arm64` binaries).
-- **Execution:** `24/24` runs passed (`3h34m08s`, `0` errors, `0 MiB` swap throughout, `3` alternating pairs `H,V / V,H / H,V` each for `B1a` `same-day` and `B1b` `multi-day`, all `--cold-b2` + `compare`). All 12 Hourwing `B2` passes ran cleanly with `max_schedule_lag_ms = 3.1–4.5 ms` (`0` scheduler stalls; note `B1b` pair 3 VM cold hit transient host load `19.1` / `lag = 39.2 ms`, while 3-pair medians remained stable). Compact summary appended under `"rebaseline_8d8dd6b8"` in [`2026-12-18-w1-churn-baseline.json`](2026-12-18-w1-churn-baseline.json).
+- **Execution:** `24/24` runs completed (`3h34m08s`, `0` errors, `0 MiB` swap throughout, `3` alternating pairs `H,V / V,H / H,V` each for `B1a` `same-day` and `B1b` `multi-day`, all `--cold-b2` + `compare`). All 12 Hourwing `B2` passes ran cleanly with `max_schedule_lag_ms = 3.1–4.5 ms` (`0` scheduler stalls; note `B1b` pair 3 VM cold hit transient host load `19.1` / `lag = 39.2 ms`, while 3-pair medians remained stable). Compact summary appended under `"rebaseline_8d8dd6b8"` in [`2026-12-18-w1-churn-baseline.json`](2026-12-18-w1-churn-baseline.json).
 - **Durability note:** Hourwing synchronously `fsync`s both replicas' WAL before HTTP 204; VictoriaMetrics acks asynchronously in memory/OS buffers.
-- **Parity (`6/6` pairs):** Hourwing `1×` vs `10×` `max_rel_diff = 0.0` (byte-identical SHA-256 on all warm/cold queries); VM `1×` vs `10×` `Q3` `4.15e-16..5.55e-16`; cross-engine `Q1`/`Q2` exact, `Q3` exact `0.0559` (MetricsQL prior-sample `rate()`).
+- **Parity within Hourwing (`6/6` pairs):** Hourwing `1×` vs `10×` `max_rel_diff = 0.0` (byte-identical SHA-256 on all warm/cold queries); VM `1×` vs `10×` `Q3` `4.15e-16..5.55e-16`; cross-engine `Q1` and `Q2` matched. The maximum relative difference in `Q3` was about 5.59% because MetricsQL includes a prior sample in `rate()`.
 
 ### `B1a` (`same-day`) & `B1b` (`multi-day`) 3-pair medians (`8d8dd6b8` vs baseline `33d3d079` vs VM `v1.158.0`)
+
+Each percentage is the median of three within-pair changes, `100 × (10× value / 1× value − 1)`. The displayed endpoints are separate medians, so dividing them can give a different percentage. The portal uses the full steady RSS, including the retry ledger.
 
 | Metric (`1× → 10×`, 3-pair median) | `B1a` HW `33d3d079` | **`B1a` HW `8d8dd6b8`** | `B1a` VM `v1.158.0` | `B1b` HW `33d3d079` | **`B1b` HW `8d8dd6b8`** | `B1b` VM `v1.158.0` |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -204,6 +216,6 @@ Two isolated candidate changes were tested on the same frozen `B1a`/`B1b` + `B2`
 | Cold moving `Q2_m / Q3_m` P99 | `+78.3% / +79.0%` | **`+9.7% / +10.0%`** (`32.3/39.1 ms`) | `-0.0% / +5.7%` (`75.1/85.2 ms`) | `+24.3% / +19.9%` | **`+7.1% / +0.2%`** (`31.7/35.2 ms`) | `-9.0% / -0.2%` (`56.6/65.4 ms`) |
 
 - **Gate readout (pending independent verification session per workspace rules):**
-  - **`B2` (`same-day` & `multi-day`, warm & cold):** **All six fixed P99 medians `≤ 10%`** (`B1a` cold `+0.1% / +7.8% / +9.0%`, `B1b` cold `+0.3% / -0.6% / -0.2%`) and `~1.6×–2.2×` lower absolute P99 than VM at `10×`.
+  - **`B2` fixed-window queries:** The largest median increase in Hourwing P99 was 9.4% (same-day warm Q3). Cross-day Q1 at 10× was slower than VM, both warm (9.12 vs 7.85 ms) and cold (8.94 vs 5.55 ms). The receipts lack per-query candidate counts and index/part page reads. The 10% latency bound alone cannot establish the full B2 result.
   - **`B3`:** Passed `3/3` at `T=48` (`80k/s`) in the `33d3d079` baseline (not re-run; no write-path or WAL change in `8d8dd6b8`).
-  - **`B1` steady RSS (`≤ 10%` self-bar):** Raw medians remain **`+12.10%` (`B1a`)** and **`+14.46%` (`B1b`)** — `10×–13×` lower relative growth and `9.5×–9.7×` lower absolute `B/act` than VM (`+156.3% / +152.1%`), but `2.1–4.5 pp` above the strict `≤ 10%` raw self-bar (`+8.45%` / `+10.58%` excluding the `+17.58 MiB` contractual 10-minute `RetryLedger` TTL retained during the 160 s accelerated prefill). Closing the remaining `B1` raw RSS gap belongs to `W1b` (directory/filter footprint and clean-page residency).
+  - **`B1` steady RSS:** Median increases of 12.10% and 14.46% exceed the 10% limit by 2.10 and 4.46 percentage points. Subtracting the retry ledger gives 8.45% and 10.58% for diagnosis only. The comparison includes the full ten-minute retention cost.

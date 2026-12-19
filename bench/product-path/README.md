@@ -220,7 +220,7 @@ Use `--rotate-archive --targets 256:4` to give each historical batch fresh IDs w
 
 ## Fixed hot set and changing history
 
-For the frozen `v0.1` single-host 10M ascending ladder and the three churn benchmarks (`B1a`/`B1b`, `B2`, `B3`) against VictoriaMetrics `v1.158.0-cluster`, use `churn-bench.py` with the Rust `hourwing` and `hourwing-loadgen` release binaries (see [the frozen specification](../../docs/design-proposals/high-cardinality.md#frozen-single-host-churn-benchmarks-2026-12-17)). It runs offline checks via `python3 -B -m unittest discover -s bench/product-path -p test_churn_bench.py`.
+For the frozen `v0.1` single-host 10M ascending ladder and the three churn benchmarks (`B1a`/`B1b`, `B2`, `B3`) against VictoriaMetrics `v1.158.0-cluster`, use `churn-bench.py` with the Rust `hourwing` and `hourwing-loadgen` release binaries (see [the frozen specification](../../docs/design-proposals/high-cardinality.md#frozen-single-host-churn-benchmarks-2026-12-17)). From the repository root, run offline checks with `python3 -B -m unittest discover -s bench/product-path -p test_churn_bench.py`.
 
 ```sh
 python3 -B bench/product-path/churn-bench.py w1 \
@@ -234,6 +234,8 @@ python3 -B bench/product-path/churn-bench.py b1b2 \
   --engine hourwing --mode same-day --scale 10 --cold-b2 --anchor-from .cache/b1a-1x \
   --binary engine/target/release/hourwing --loadgen engine/target/release/hourwing-loadgen \
   --corpus-dir .cache/b1a-10x --out hw-b1a-10x.json
+python3 -B bench/product-path/churn-bench.py compare \
+  --hw1 hw-b1a-1x.json --hw10 hw-b1a-10x.json
 python3 -B bench/product-path/churn-bench.py b3 \
   --engine vm --targets 3 --vm-bin .cache/vm-v1.158.0 \
   --loadgen engine/target/release/hourwing-loadgen --corpus-dir .cache/b3-5k --out vm-b3-5k.json
@@ -241,7 +243,17 @@ python3 -B bench/product-path/churn-bench.py b3 \
 
 Pass `--anchor-from <1x-corpus>` when generating a `10x` corpus so `1x` and `10x` share the exact `active_tip_ms` and canonical digests. Note that `vmselect-prod` is started with `-search.latencyOffset=1ms` and `VmCluster.settle()` waits until `sum(vm_rows_added_to_storage_total)` reaches `2 × written_samples` before calling `POST /internal/force_flush`. The default `hourwing` release build compiles `tikv-jemallocator` with `config.stats: false`; enable its `stats` feature only when collecting allocation counters via `--jemalloc-stats`.
 
-Run the same command twice on an idle host using a different output name and
+### Reading the published measurements
+
+The [report](../../docs/evidence/2026-12-18-w1-churn-baseline.md) and [compact JSON](../../docs/evidence/2026-12-18-w1-churn-baseline.json) separate the three workloads. The examples above run individual cases. To check the figures on the portal:
+
+- `w1a_verified` contains the 10M rung, the two point counts and the query digests. Divide the final `sum_rss_bytes` by 2³⁰ for steady GiB. Sum the three `peak_rss_fresh_bytes` values separately. The process peaks can occur at different times.
+- `rebaseline_8d8dd6b8.compare` contains the paired same-day (`b1a`) and multi-day (`b1b`) results. For each engine, take the median of the three `*_rss_growth.steady` ratios and multiply by 100. Each ratio uses one matched pair. A successful `compare` exit checks Hourwing result parity and leaves performance thresholds to the reviewer.
+- `b3["48"]` contains the highest tested rate. Each engine cleared three runs of eight 15-second periods at 80,000 new series/s. For that case use `--targets 48` and a separate corpus directory. Hourwing synced both WALs before acknowledgement. VictoriaMetrics could acknowledge before disk sync.
+
+### Sustained churn with fixed and rotating IDs
+
+Run the following `churn.py` command twice on an idle host using a different output name and
 add `--reuse-cold-ids` on the second run. Both runs write the same number of
 samples on the same schedule. Only the first introduces 10,000 historical
 identities per period. A round lasts five seconds of wall time. Historical

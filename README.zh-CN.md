@@ -10,7 +10,7 @@
 [![PromQL 3.16.0](https://img.shields.io/badge/PromQL%203.16.0%20Eval-2%2C434%2F2%2C434%20(100%25)-0b6856.svg)](engine/bench/promql/README.md)
 [![Deployment](https://img.shields.io/badge/Deployment-Single%20node%20%7C%20Cluster-0b6856.svg)](docs/configuration.md)
 
-[**试用 PromQL**](https://hourwing.com/console/?lang=zh#query) · [本地启动](#快速开始) · [压测报告](https://hourwing.com/bench/?lang=zh) · [文档](docs/README.md) · [路线图](ROADMAP.md)
+[**试用 PromQL**](https://hourwing.com/console/?lang=zh#query) · [本地启动](#快速开始) · [千万序列实测](docs/evidence/2026-12-18-w1-churn-baseline.md) · [扩容压测](https://hourwing.com/bench/?lang=zh) · [文档](docs/README.md) · [路线图](ROADMAP.md)
 
 ---
 
@@ -77,7 +77,21 @@ hourwing start --single-node --dir ./hourwing-single
 
 我们的[高基数与 Churn 设计目标](docs/product-design.md#高基数和-churn-的核心目标)是让历史序列持续增长，内存主要取决于活跃工作集，局部编号空间可以循环使用，查询成本主要取决于查询范围。标签索引已支持[分代复用编号](docs/evidence/2026-12-15-index-generations.md)，后台可以[逐代释放堆内存](docs/evidence/2026-12-15-label-pages.md)。窄窗口查询可以跳过过大的候选列表。进程内存能否长期稳定仍需[持续更替测试](docs/evidence/2026-12-13-long-history.md)验证。
 
-在[连续回填实测](docs/evidence/2026-12-16-replica-memory.md)中，活跃业务序列固定为 2,048 条。同机三进程双副本集群累计保留 788,480 条业务序列，写入时总 RSS 中位数从 **194.61 降至 156.81 MiB**，采样峰值下降 20.8%。单机累计保留 3,147,776 条，中位数从 **83.86 降至 76.09 MiB**，采样峰值下降 17.0%。集群写入临时文件的数据量增加，单机写入吞吐下降 1.3%。
+### 单机实测
+
+[三组独立测试](docs/evidence/2026-12-18-w1-churn-baseline.md)均在一台 48 GiB 主机上运行，Hourwing 使用三个进程、双副本。各组负载不同。
+
+| 测试 | 负载 | 结果 |
+| --- | --- | --- |
+| 千万序列校验 | 1,000 万条活跃序列，每条 2 个点 | 稳态总 RSS **2.10 GiB**，三个进程的峰值之和 **4.21 GiB**。重启前后各核对 2,000 万个点，全部一致 |
+| 历史序列增长 | 固定 20 万条活跃序列，历史序列从 20 万增至 200 万 | 同日和跨日的稳态 RSS 分别增加 **12.10%** 和 **14.46%**，均超过 10% 目标 |
+| 新序列写入 | 最高测试档为每秒新增 **8 万条**，每轮 2 分钟 | 连续 3 轮，每轮 8 批写入均在各自的 15 秒期限内完成 |
+
+同一历史负载下，VictoriaMetrics `v1.158.0-cluster` 的稳态 RSS 分别增加 156.28% 和 152.05%。这些增幅取三轮配对结果的中位数，仅统计存储进程。两边均保留两份数据。Hourwing 等待两份日志同步落盘后确认写入，VictoriaMetrics 可在落盘前确认。
+
+[早期回填测试](docs/evidence/2026-12-16-replica-memory.md)单独比较了两版 Hourwing 的写入内存、临时文件开销和吞吐。
+
+### 接入与使用
 
 - **沿用现有看板。** 通过 Prometheus Remote Write 或 [OTLP 指标](docs/configuration.md#8-otlp-metrics--exemplars)接入。分别查看 [PromQL 语义验证](engine/bench/promql/README.md)和[持续写入时的范围查询实测](docs/evidence/2026-12-15-promql-p0.md)。
 - **多个产品共用集群。** 通过 [RouteKey](docs/configuration.md#routekey-extraction-precedence) 区分租户和产品，设置基数限额。集群版从三个存储节点起步，可[逐台加入新节点](docs/configuration.md#online-storage-expansion)，活跃序列和历史数据一起迁移。
@@ -99,7 +113,7 @@ Hourwing 目前是**开发预览版**。以下结果来自不同测试，适用�
 - **故障与运维**。单台 Linux 主机上的[断电、分区和慢盘测试](docs/evidence/2026-12-13-single-host-failure-gate.md)未丢失已确认写入。支持不停机[吊销节点或网关证书](docs/evidence/2026-12-13-certificate-revocation.md)。
 - **指标与链路**。[OTLP 对照测试](docs/evidence/2026-12-13-otlp-and-exemplars.md)在相同输入下对比了 Hourwing 与 Prometheus 3.17 的结果。当前版本把[有效的 exemplar](docs/configuration.md#8-otlp-metrics--exemplars)随样本写入 WAL 和数据文件，重启后仍可查询。完整链路由外部系统保存。
 - **资源与性能**。[最新共享 WAL 微基准](docs/evidence/2026-12-15-engine-performance-and-catalog.md)通过 12 项中的 11 项。单并发写 32 个分片的吞吐为单分片的 94.8%，低于 95% 的目标。200 万序列的两轮定时写入均超时。此前的[四小时磁盘对比](docs/evidence/2026-12-13-product-path-disk-bytes.md)早于目录优化，仍需重测。
-- **近期重点。** [路线图](ROADMAP.md)在 `v0.1` 前于单机完成：序列频繁更替下的内存、千万序列、持续写入与压缩、分布式计算、租户与产品隔离、持续负载下的故障恢复。[集群副本数可选](docs/product-design.md#集群副本数如何选择)还在设计阶段。独立主机上的千万序列（G7）和从 3 台扩至 6 台（G8）在 `v0.1` 之后进行，是 `v1.0` 的条件。
+- **近期重点。** [路线图](ROADMAP.md)列出了 `v0.1` 前仍需完成的工作，包括持续更替下的内存稳定性、基数治理、持续写入与压缩、分布式告警查询、租户与产品隔离，以及负载下的故障恢复。[集群副本数可选](docs/product-design.md#集群副本数如何选择)还在设计阶段。独立主机上的千万序列（G7）和从 3 台扩至 6 台（G8）在 `v0.1` 之后进行，是 `v1.0` 的条件。
 
 #### 集群故障时客户端会看到什么
 
@@ -130,7 +144,7 @@ Hourwing 目前是**开发预览版**。以下结果来自不同测试，适用�
 
 三次扩容合计写入 P99 为 **909.23 ms**，读取 P99 为 **542.06 ms**。共 26 轮定时采集，0 轮逾期。没有读写请求失败。全部 5,600,000 个已确认样本逐点对账一致，含两轮预写。
 
-本次负载固定为每秒 4 万个样本。各阶段样本较少，P99 等于该阶段最大值。跨主机吞吐上限与千万级规模仍待验证。[复现实验](docs/evidence/2026-12-12-release-expansion.md) · [原始数据](docs/evidence/2026-12-12-release-expansion.json)
+本次负载固定为每秒 4 万个样本。各阶段样本较少，P99 等于该阶段最大值。跨主机吞吐上限和独立主机上的千万序列测试仍待验证。[复现实验](docs/evidence/2026-12-12-release-expansion.md) · [原始数据](docs/evidence/2026-12-12-release-expansion.json)
 
 ---
 
