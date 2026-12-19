@@ -1077,6 +1077,31 @@ pub(crate) fn plan_compaction_from_refs(
     max_part_span_ms: Option<i64>,
     request: MergeRequest,
 ) -> Result<Option<CompactionTask>> {
+    plan_compaction_with_windows(
+        l0_parts,
+        l1_parts,
+        classifier,
+        policy_override,
+        planner_cfg,
+        max_part_span_ms,
+        request,
+        false,
+        |_| None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_compaction_with_windows(
+    l0_parts: &[&L0PartMeta],
+    l1_parts: &[&SingleScopePartMeta],
+    classifier: &ScopeTierClassifier,
+    policy_override: Option<CompactionPolicy>,
+    planner_cfg: CompactionPlannerConfig,
+    max_part_span_ms: Option<i64>,
+    request: MergeRequest,
+    per_tablet_only: bool,
+    tablet_w: impl Fn(ScopeId) -> Option<u64>,
+) -> Result<Option<CompactionTask>> {
     let policy_for = |scope_id: ScopeId| -> CompactionPolicy {
         let mut policy = policy_override.unwrap_or_else(|| classifier.policy_for_scope(scope_id));
         if let Some(cap) = max_part_span_ms {
@@ -1110,7 +1135,7 @@ pub(crate) fn plan_compaction_from_refs(
         return Ok(Some(CompactionTask::SplitL0ToL1 { l0_part_ids: ids }));
     }
 
-    plan_l1_merge_from_refs(
+    plan_l1_merge_with_windows(
         l1_parts,
         classifier,
         policy_override,
@@ -1118,6 +1143,8 @@ pub(crate) fn plan_compaction_from_refs(
         max_part_span_ms,
         request.after_scope,
         request.turn,
+        per_tablet_only,
+        tablet_w,
     )
 }
 
@@ -1231,6 +1258,48 @@ impl MergeTurn {
     }
 }
 
+/// Resolves the `(W, policy)` pair shared by L1 merge planning and execution.
+/// When `per_tablet_only` is true (online maintenance on a shared multi-tablet
+/// node), `classifier`'s node-level window history is ignored for `W` so a
+/// single tablet's union `U` is always compared against its own base window.
+/// Before a tablet observes a base-window part (for example immediately after
+/// restart), restrict `a_max_bps` to `1.0x` of the largest input part so
+/// overlapping steady parts still merge while disjoint merged parts stay split.
+pub(crate) fn resolve_merge_budget(
+    classifier: &ScopeTierClassifier,
+    scope_id: ScopeId,
+    mut policy: CompactionPolicy,
+    scope_parts: &[&SingleScopePartMeta],
+    tablet_w: Option<u64>,
+    per_tablet_only: bool,
+) -> (u64, CompactionPolicy) {
+    if let Some(w) = tablet_w {
+        return (w.max(1), policy);
+    }
+    if per_tablet_only {
+        let max_series = scope_parts
+            .iter()
+            .map(|p| p.series_bitmap.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        policy.a_max_bps = policy.a_max_bps.min(10_000);
+        return (max_series, policy);
+    }
+    let avg_part_series = if scope_parts.is_empty() {
+        1
+    } else {
+        let total: u64 = scope_parts.iter().map(|p| p.series_bitmap.len()).sum();
+        (total / scope_parts.len() as u64).max(1)
+    };
+    let w = classifier
+        .mean_window_active_series_w(scope_id)
+        .unwrap_or(avg_part_series)
+        .max(1);
+    (w, policy)
+}
+
+#[allow(dead_code)]
 pub(crate) fn plan_l1_merge_from_refs(
     l1_parts: &[&SingleScopePartMeta],
     classifier: &ScopeTierClassifier,
@@ -1239,6 +1308,31 @@ pub(crate) fn plan_l1_merge_from_refs(
     max_part_span_ms: Option<i64>,
     after_scope: Option<ScopeId>,
     turn: MergeTurn,
+) -> Result<Option<CompactionTask>> {
+    plan_l1_merge_with_windows(
+        l1_parts,
+        classifier,
+        policy_override,
+        planner_cfg,
+        max_part_span_ms,
+        after_scope,
+        turn,
+        false,
+        |_| None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_l1_merge_with_windows(
+    l1_parts: &[&SingleScopePartMeta],
+    classifier: &ScopeTierClassifier,
+    policy_override: Option<CompactionPolicy>,
+    planner_cfg: CompactionPlannerConfig,
+    max_part_span_ms: Option<i64>,
+    after_scope: Option<ScopeId>,
+    turn: MergeTurn,
+    per_tablet_only: bool,
+    tablet_w: impl Fn(ScopeId) -> Option<u64>,
 ) -> Result<Option<CompactionTask>> {
     // Spare turns only combine balanced runs in pressured scopes.
     let spare = matches!(turn, MergeTurn::Spare(_));
@@ -1277,13 +1371,14 @@ pub(crate) fn plan_l1_merge_from_refs(
         if let Some(cap) = max_part_span_ms {
             policy.t_max_ms = policy.t_max_ms.min(cap.max(1));
         }
-        let avg_part_series = {
-            let total: u64 = parts.iter().map(|p| p.series_bitmap.len()).sum();
-            (total / parts.len() as u64).max(1)
-        };
-        let w = classifier
-            .mean_window_active_series_w(scope_id)
-            .unwrap_or(avg_part_series);
+        let (w, policy) = resolve_merge_budget(
+            classifier,
+            scope_id,
+            policy,
+            parts,
+            tablet_w(scope_id),
+            per_tablet_only,
+        );
 
         // Stop repeatedly rewriting a large historical part for a small
         // trailing batch. Preserve age order among balanced runs. If file

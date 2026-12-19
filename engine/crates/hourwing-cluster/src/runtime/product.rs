@@ -947,6 +947,12 @@ impl ClusterRuntime {
             } else {
                 worker.track_replica_activity(cardinality.active_series_total());
             }
+            let by_scope = if cardinality.active_series_total() > 0 {
+                cardinality.active_series_by_scope()
+            } else {
+                BTreeMap::new()
+            };
+            worker.observe_active_scopes(&by_scope);
         }
         let moving = product.rpc.moving_tablets();
         let mut hot_flushes = product

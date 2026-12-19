@@ -6525,14 +6525,19 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             } => {
                 let policy = policy_override
                     .unwrap_or_else(|| self.tier_classifier.policy_for_scope(*scope_id));
-                let fallback_w = state
+                let scope_parts: Vec<&SingleScopePartMeta> = state
                     .l1_parts
-                    .get(&candidate_part_ids[0])
-                    .map_or(1, |m| m.series_bitmap.len().max(1));
-                let w = self
-                    .tier_classifier
-                    .mean_window_active_series_w(*scope_id)
-                    .unwrap_or(fallback_w);
+                    .values()
+                    .filter(|m| m.scope_id == *scope_id)
+                    .collect();
+                let (w, policy) = crate::compaction::resolve_merge_budget(
+                    &self.tier_classifier,
+                    *scope_id,
+                    policy,
+                    &scope_parts,
+                    None,
+                    false,
+                );
                 self.compact_l1_parts(tablet_id, candidate_part_ids, w, policy)?;
             }
         }

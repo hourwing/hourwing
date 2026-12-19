@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::compaction::{
-    execute_l1_compaction_with_writer, split_l0_parts_to_l1_with_writer, MergeTurn,
+    execute_l1_compaction_with_writer, plan_compaction_with_windows, plan_l1_merge_with_windows,
+    resolve_merge_budget, split_l0_parts_to_l1_with_writer, MergeTurn,
 };
 use crate::l0_part::MAX_L0_SECTIONS;
 use crate::manifest::{
@@ -104,6 +105,112 @@ const SMALL_MERGE_ROWS: u64 = (CHECKPOINT_ROWS_PER_TABLET / 16) as u64;
 const L0_FAST_ZSTD_LEVEL: i32 = -3;
 const L1_MERGE_MIN_ZSTD_LEVEL: i32 = 3;
 const WAL_RECLAIMS_PER_STEP: usize = 32;
+// Base window for per-(tablet, scope) active series cardinality `W` (matching
+// `activity::PERIOD`). Parts within one base window measure steady series count
+// without snowballing across cross-window merges.
+const BASE_WINDOW_MS: i64 = 15 * 60 * 1000;
+// Base window for `ScopeTierClassifier` p95 history (Spec §5.2: 2 hours).
+const TIER_WINDOW_MS: i64 = 2 * 3_600_000;
+const MAX_TABLET_SCOPE_WINDOWS: usize = 8;
+const MAX_TRACKED_TABLET_SCOPES: usize = 4096;
+
+#[derive(Default)]
+struct TabletScopeWindows {
+    buckets: BTreeMap<i64, u64>,
+}
+
+impl TabletScopeWindows {
+    fn observe(&mut self, meta: &SingleScopePartMeta) {
+        let span = meta
+            .time_window
+            .max_ts
+            .saturating_sub(meta.time_window.min_ts);
+        if span >= BASE_WINDOW_MS {
+            return;
+        }
+        let series = meta.series_bitmap.len().max(1);
+        let bucket = meta.time_window.min_ts.div_euclid(BASE_WINDOW_MS);
+        if let Some(entry) = self.buckets.get_mut(&bucket) {
+            *entry = (*entry).max(series);
+            return;
+        }
+        if self.buckets.len() >= MAX_TABLET_SCOPE_WINDOWS {
+            if self
+                .buckets
+                .first_key_value()
+                .is_some_and(|(&oldest, _)| bucket < oldest)
+            {
+                return;
+            }
+            self.buckets.pop_first();
+        }
+        self.buckets.insert(bucket, series);
+    }
+
+    fn mean(&self) -> Option<u64> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let sum: u128 = self.buckets.values().map(|&v| u128::from(v)).sum();
+        Some(sum.div_ceil(self.buckets.len() as u128).max(1) as u64)
+    }
+}
+
+#[derive(Default)]
+struct ScopeTierTracker {
+    latest: BTreeMap<ScopeId, u64>,
+    bucket: Option<i64>,
+    peaks: BTreeMap<ScopeId, u64>,
+    tracked: BTreeSet<ScopeId>,
+}
+
+impl ScopeTierTracker {
+    fn record(&mut self, by_scope: &BTreeMap<u32, u64>) {
+        self.latest.clear();
+        for (&scope, &count) in by_scope {
+            if count > 0 {
+                self.latest.insert(ScopeId(scope), count);
+            }
+        }
+    }
+
+    fn flush(&mut self, now_unix_ms: i64, classifier: &mut ScopeTierClassifier) {
+        if self.latest.is_empty() && self.peaks.is_empty() && self.tracked.is_empty() {
+            return;
+        }
+        let bucket = now_unix_ms.div_euclid(TIER_WINDOW_MS);
+        if self.bucket.is_some_and(|prev| bucket > prev) {
+            let finished = std::mem::take(&mut self.peaks);
+            for (&scope, &peak) in &finished {
+                classifier.observe_window(scope, peak);
+            }
+            for &scope in &self.tracked {
+                if !finished.contains_key(&scope) {
+                    classifier.observe_window(scope, 0);
+                }
+            }
+            self.tracked.retain(|scope| {
+                finished.contains_key(scope)
+                    || classifier.tier_of(*scope) != ScopeTier::Small
+                    || classifier.p95_active_series(*scope).is_some_and(|p| p > 0)
+            });
+        }
+        self.bucket = Some(self.bucket.map_or(bucket, |prev| prev.max(bucket)));
+        for (&scope, &count) in &self.latest {
+            if self.tracked.len() < MAX_TRACKED_TABLET_SCOPES {
+                self.tracked.insert(scope);
+            }
+            let entry = self.peaks.entry(scope).or_insert(0);
+            if count > *entry {
+                *entry = count;
+                // In-progress windows may upgrade immediately, but downgrades
+                // wait for completed 2-hour windows so fresh buckets never flap.
+                let floor = classifier.p95_active_series(scope).unwrap_or(0);
+                classifier.update_from_p95(scope, count.max(floor));
+            }
+        }
+    }
+}
 
 #[inline]
 fn l1_merge_zstd_level(configured: i32) -> i32 {
@@ -150,6 +257,9 @@ pub struct OnlineMaintenance {
     last_wal_scan: Option<u64>,
     clean_catalogs: BTreeMap<TabletId, CatalogVersion>,
     merge_turns: BTreeMap<TabletId, MergeTurns>,
+    scope_windows: BTreeMap<(TabletId, ScopeId), TabletScopeWindows>,
+    seeded_tablets: BTreeSet<TabletId>,
+    scope_tiers: ScopeTierTracker,
 }
 
 // Prefer compacting smaller tails while each visit is still producing
@@ -400,6 +510,37 @@ impl OnlineMaintenance {
             .primary_floor = primary;
     }
 
+    /// Supply the node's current active series per scope for [`ScopeTierClassifier`]
+    /// updates on 2-hour window rollovers and live upgrades (Spec §5.2).
+    pub fn observe_active_scopes(&mut self, by_scope: &BTreeMap<u32, u64>) {
+        self.scope_tiers.record(by_scope);
+    }
+
+    fn seed_scope_windows(&mut self, tablet: TabletId, l1: &L1Catalog) {
+        if !self.seeded_tablets.insert(tablet) {
+            return;
+        }
+        for meta in l1.values() {
+            self.record_scope_window(tablet, meta);
+        }
+    }
+
+    fn record_scope_window(&mut self, tablet: TabletId, meta: &SingleScopePartMeta) {
+        let key = (tablet, meta.scope_id);
+        if !self.scope_windows.contains_key(&key)
+            && self.scope_windows.len() >= MAX_TRACKED_TABLET_SCOPES
+        {
+            return;
+        }
+        self.scope_windows.entry(key).or_default().observe(meta);
+    }
+
+    fn tablet_window_w(&self, tablet: TabletId, scope: ScopeId) -> Option<u64> {
+        self.scope_windows
+            .get(&(tablet, scope))
+            .and_then(TabletScopeWindows::mean)
+    }
+
     fn set_resident_limit(&mut self, active: u64) {
         let n = usize::try_from(active).unwrap_or(usize::MAX);
         self.resident_index_limit = Some(n.saturating_mul(128).max(16 << 20));
@@ -641,6 +782,14 @@ impl OnlineMaintenance {
             let root = pool.root.clone();
             let part_pins = Arc::clone(&pool.part_pins);
             let config = pool.config;
+            self.scope_tiers
+                .flush(now_unix_ms, pool.tier_classifier_mut());
+            if self.scope_windows.len() >= MAX_TRACKED_TABLET_SCOPES {
+                let tablets = &pool.tablets;
+                self.scope_windows
+                    .retain(|(id, _), _| tablets.contains_key(id));
+                self.seeded_tablets.retain(|id| tablets.contains_key(id));
+            }
             let classifier = pool.tier_classifier.clone();
             let next_part_id = pool.next_part_id;
             // A handoff or a retention cut can remove the backlog even
@@ -814,6 +963,7 @@ impl OnlineMaintenance {
                     work.l1 = update.l1.clone();
                 }
             }
+            self.seed_scope_windows(work.id, &work.l1);
             // Plan from the existing catalog before considering the incoming checkpoint.
             let mut fold_l0 = false;
             if let Some(kind) = self.compact(
@@ -864,13 +1014,18 @@ impl OnlineMaintenance {
                 update.cut = cut;
                 update.staged_rows = count;
                 update.staged_exemplars = exemplar_count;
+                let checkpoint_span = (by_scope.len() == 1)
+                    .then(|| *by_scope.keys().next().expect("one scope"))
+                    .filter(|&scope| self.tablet_window_w(work.id, scope).is_some())
+                    .map(|_| max_part_span_ms.map_or(BASE_WINDOW_MS, |cap| cap.min(BASE_WINDOW_MS)))
+                    .or(max_part_span_ms);
                 if fold_l0
                     || (split_windows
                         && prepare_single_l1(
                             &mut by_scope,
                             work.watermark,
                             &classifier,
-                            max_part_span_ms,
+                            checkpoint_span,
                             &update.l0,
                         ))
                 {
@@ -906,6 +1061,7 @@ impl OnlineMaintenance {
                         input.samples,
                         input.exemplars,
                     )?;
+                    self.record_scope_window(work.id, &meta);
                     Arc::make_mut(&mut update.l1).insert(part_id, meta);
                     stats.checkpoint_parts += 1;
                     stats.checkpoint_rows += count;
@@ -1125,12 +1281,19 @@ impl OnlineMaintenance {
         } else {
             &mut turns.after_scope
         };
+        let scope_windows = &self.scope_windows;
+        let tablet_id = work.id;
+        let tablet_w = |scope: ScopeId| {
+            scope_windows
+                .get(&(tablet_id, scope))
+                .and_then(TabletScopeWindows::mean)
+        };
         let merge = if regular || extra {
             if regular {
                 turns.new_files = turns.new_files.saturating_sub(L1_FILES_PER_TURN);
             }
             let plan = |parts: &[&SingleScopePartMeta]| {
-                crate::compaction::plan_l1_merge_from_refs(
+                plan_l1_merge_with_windows(
                     parts,
                     classifier,
                     None,
@@ -1142,6 +1305,8 @@ impl OnlineMaintenance {
                     } else {
                         turn
                     },
+                    true,
+                    tablet_w,
                 )
             };
             // Prioritize the affected scopes only. An unrelated tenant
@@ -1180,7 +1345,7 @@ impl OnlineMaintenance {
         };
         let task = match merge {
             Some(merge) => Some(merge),
-            None => crate::compaction::plan_compaction_from_refs(
+            None => plan_compaction_with_windows(
                 &l0,
                 &l1,
                 classifier,
@@ -1191,6 +1356,8 @@ impl OnlineMaintenance {
                     after_scope: *cursor,
                     turn,
                 },
+                true,
+                tablet_w,
             )?,
         };
         let Some(task) = task else {
@@ -1215,7 +1382,13 @@ impl OnlineMaintenance {
                 // declined higher-priority work. Count a fold as one split.
                 if split_windows && batching && l0.len() == work.l0.len() {
                     if l0.len() + 1 == config.planner_config.max_l0_batch
-                        && work.can_fold_small_l0(&l0, policy_for)
+                        && work.can_fold_small_l0(&l0, |scope| {
+                            let mut policy = policy_for(scope);
+                            if tablet_w(scope).is_some() {
+                                policy.t_max_ms = policy.t_max_ms.min(BASE_WINDOW_MS);
+                            }
+                            policy
+                        })
                     {
                         turns.new_files = turns.new_files.saturating_add(1);
                         self.clean_catalogs.remove(&work.id);
@@ -1235,7 +1408,25 @@ impl OnlineMaintenance {
                     work.id,
                     &paths,
                     next_part_id,
-                    |scope| split_windows.then(|| policy_for(scope).t_max_ms),
+                    |scope| {
+                        split_windows.then(|| {
+                            let span = policy_for(scope).t_max_ms;
+                            let multi_wave = tablet_w(scope).is_some_and(|w| {
+                                l0_part_ids.len() > 1
+                                    || l0.iter().any(|part| {
+                                        l0_part_ids.contains(&part.part_id)
+                                            && part
+                                                .section_for_scope(scope)
+                                                .is_some_and(|sec| sec.series_bitmap.len() > w)
+                                    })
+                            });
+                            if multi_wave {
+                                span.min(BASE_WINDOW_MS)
+                            } else {
+                                span
+                            }
+                        })
+                    },
                     config.zstd_level,
                     |path, params, rows, exemplars| {
                         outputs.write_l1_with_exemplars(path, params, rows, exemplars)
@@ -1284,17 +1475,19 @@ impl OnlineMaintenance {
                 candidate_part_ids,
             } => {
                 let policy = policy_for(scope_id);
-                let w = classifier
-                    .mean_window_active_series_w(scope_id)
-                    .unwrap_or_else(|| {
-                        let mut count = 0;
-                        let mut series = 0;
-                        for part in l1.iter().filter(|part| part.scope_id == scope_id) {
-                            count += 1;
-                            series += part.series_bitmap.len();
-                        }
-                        (series / count.max(1)).max(1)
-                    });
+                let scope_parts: Vec<&SingleScopePartMeta> = l1
+                    .iter()
+                    .copied()
+                    .filter(|part| part.scope_id == scope_id)
+                    .collect();
+                let (w, policy) = resolve_merge_budget(
+                    classifier,
+                    scope_id,
+                    policy,
+                    &scope_parts,
+                    tablet_w(scope_id),
+                    true,
+                );
                 // Yield before decoding and sorting the inputs too. The
                 // encoder and fsync share this step's existing wait budget.
                 outputs.yield_before_sync();
@@ -1328,6 +1521,7 @@ impl OnlineMaintenance {
             obsolete.push(path);
         }
         for (_, meta) in new_parts {
+            self.record_scope_window(work.id, &meta);
             Arc::make_mut(&mut update.l1).insert(meta.part_id, meta);
         }
         self.clean_catalogs.remove(&work.id);
@@ -3965,5 +4159,185 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(by_scope[&scope].samples[0].origin.tablet_seq, 3);
         assert_eq!(work.staging.back().unwrap().1.origin.tablet_seq, 4);
+    }
+
+    fn write_wave(
+        pool: &Mutex<PersistentTabletPool<CrashFs, SimClock>>,
+        scope: ScopeId,
+        seq: u64,
+        base_series: u64,
+        count: u64,
+        ts: i64,
+        define: bool,
+    ) {
+        let tablet_seq = TabletSeq(seq);
+        let mut defs = Vec::new();
+        let mut samples = Vec::new();
+        for i in 0..count {
+            let sid = SeriesId::encode(SlotId(0), base_series + i).unwrap();
+            let origin = OriginSeq::new(EPOCH, tablet_seq, i as u32);
+            if define {
+                defs.push(
+                    SeriesDef::new(
+                        scope,
+                        sid,
+                        vec![
+                            CanonicalLabel::new("__name__", "m").unwrap(),
+                            CanonicalLabel::new("id", format!("{}", base_series + i)).unwrap(),
+                        ],
+                        origin,
+                    )
+                    .unwrap(),
+                );
+            }
+            samples.push(TimedSample {
+                series_id: sid,
+                timestamp_ms: ts,
+                start_timestamp_ms: 0,
+                value: SampleValue::Float(seq as f64),
+                origin,
+            });
+        }
+        let frame = TabletReplicateFrame {
+            tablet_id: TABLET,
+            epoch: EPOCH,
+            tablet_seq,
+            scope_id: scope,
+            sub_batch_id: SubBatchId(seq.into()),
+            payload_sha256: [seq as u8; 32],
+            piggybacked_committed_seq: tablet_seq,
+            inline_series_defs: defs,
+            samples,
+            exemplars: Vec::new(),
+        };
+        let res = pool.lock().apply_node_replicate_batch(NodeReplicateBatch {
+            frames: vec![frame],
+        });
+        assert!(res.results[0].is_ok());
+    }
+
+    fn drain_online(
+        worker: &mut OnlineMaintenance,
+        pool: &Mutex<PersistentTabletPool<CrashFs, SimClock>>,
+    ) {
+        for _ in 0..64 {
+            let step = worker.step(pool).unwrap();
+            if step.checkpoint_parts == 0 && step.compactions == 0 {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn churn_waves_do_not_snowball_and_stay_split_across_restart() {
+        let fs = CrashFs::new();
+        let mut raw = open_pool(fs.clone());
+        raw.enable_catalog_v2();
+        let slots = SlotRange::new(0, 63).unwrap();
+        raw.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            TABLET,
+            slots,
+            EPOCH,
+            TabletRole::Secondary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, EPOCH),
+        ))
+        .unwrap();
+        let pool = Mutex::new(raw);
+        let mut worker = OnlineMaintenance::default();
+        let scope = ScopeId(42);
+        let wave_size = 20u64;
+        for w in 0..10u64 {
+            let ts = (w as i64) * BASE_WINDOW_MS + 1_000;
+            write_wave(&pool, scope, w + 1, 1 + w * wave_size, wave_size, ts, true);
+            drain_online(&mut worker, &pool);
+        }
+        let parts = pool.lock().l1_parts(TABLET).unwrap();
+        assert!(
+            parts.len() >= 4,
+            "expected split L1 parts, got {}",
+            parts.len()
+        );
+        let max_before = parts.iter().map(|p| p.series_bitmap.len()).max().unwrap();
+        // Small tier allows at most a_max = 3.0x per merged L1 part.
+        assert!(
+            max_before <= wave_size * 3,
+            "churn snowballed: max_series={max_before}, parts={}",
+            parts.len()
+        );
+        let count_before = parts.len();
+        drop(pool);
+
+        // Simulate restart: a fresh worker without in-memory window history must
+        // not merge disjoint already-compacted parts past the amplification cap.
+        let mut reopened = open_pool(fs.crash_image().recover());
+        reopened.enable_catalog_v2();
+        let reopened = Mutex::new(reopened);
+        let mut fresh = OnlineMaintenance::default();
+        drain_online(&mut fresh, &reopened);
+        assert_eq!(
+            reopened.lock().l1_parts(TABLET).unwrap().len(),
+            count_before
+        );
+    }
+
+    #[test]
+    fn steady_series_still_merge_across_windows() {
+        let fs = CrashFs::new();
+        let mut raw = open_pool(fs);
+        raw.enable_catalog_v2();
+        let slots = SlotRange::new(0, 63).unwrap();
+        raw.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            TABLET,
+            slots,
+            EPOCH,
+            TabletRole::Secondary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, EPOCH),
+        ))
+        .unwrap();
+        let pool = Mutex::new(raw);
+        let mut worker = OnlineMaintenance::default();
+        let scope = ScopeId(43);
+        // 5 equal waves: (20+20+20)=60, then (20+20)=40, and 60 <= 2*40 merges into 1.
+        for w in 0..5u64 {
+            let ts = (w as i64) * BASE_WINDOW_MS + 1_000;
+            write_wave(&pool, scope, w + 1, 1, 20, ts, w == 0);
+            drain_online(&mut worker, &pool);
+        }
+        let parts = pool.lock().l1_parts(TABLET).unwrap();
+        assert_eq!(parts.len(), 1, "steady series should coalesce into one L1");
+        assert_eq!(parts[0].series_bitmap.len(), 20);
+    }
+
+    #[test]
+    fn active_scope_tier_upgrades_live_and_downgrades_only_after_window_rollover() {
+        let mut tracker = ScopeTierTracker::default();
+        let mut clf = ScopeTierClassifier::new(ScopeTierConfig {
+            small_to_medium_series: 1_000,
+            medium_to_large_series: 10_000,
+            history_windows: 2,
+        })
+        .unwrap();
+        let scope = ScopeId(9);
+        tracker.record(&BTreeMap::from([(scope.0, 200)]));
+        tracker.flush(TIER_WINDOW_MS, &mut clf);
+        assert_eq!(clf.tier_of(scope), ScopeTier::Small);
+
+        // Exceeding 1.2x inside the same 2-hour window upgrades immediately.
+        tracker.record(&BTreeMap::from([(scope.0, 1_500)]));
+        tracker.flush(TIER_WINDOW_MS + 60_000, &mut clf);
+        assert_eq!(clf.tier_of(scope), ScopeTier::Medium);
+
+        // A low sample inside the next incomplete window does not flap down.
+        tracker.record(&BTreeMap::from([(scope.0, 100)]));
+        tracker.flush(2 * TIER_WINDOW_MS + 1_000, &mut clf);
+        assert_eq!(clf.tier_of(scope), ScopeTier::Medium);
+
+        // After enough low completed 2-hour windows to flush p95 below 0.5x, downgrade.
+        tracker.flush(3 * TIER_WINDOW_MS + 1_000, &mut clf);
+        assert_eq!(clf.tier_of(scope), ScopeTier::Medium);
+        tracker.flush(4 * TIER_WINDOW_MS + 1_000, &mut clf);
+        assert_eq!(clf.tier_of(scope), ScopeTier::Small);
     }
 }
