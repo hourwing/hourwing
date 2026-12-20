@@ -69,6 +69,12 @@ impl Histogram {
     pub fn sum_seconds(&self) -> f64 {
         self.sum_ns.load(Relaxed) as f64 / 1e9
     }
+    pub fn sum_us(&self) -> u64 {
+        self.sum_ns.load(Relaxed) / 1_000
+    }
+    pub fn count(&self) -> u64 {
+        self.buckets.iter().map(|n| n.load(Relaxed)).sum()
+    }
     pub fn max_seconds(&self) -> f64 {
         self.max_ns.load(Relaxed) as f64 / 1e9
     }

@@ -2112,6 +2112,13 @@ impl ClusterRuntime {
                     }
                 }
             }
+            let slow_disk = raft_leader
+                .and_then(|leader| peer_statuses.get(&leader).and_then(Option::as_ref))
+                .or_else(|| peer_statuses.values().flatten().next())
+                .and_then(|st| st.get("raft"))
+                .and_then(|raft| raft.get("slow_disk"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
 
             let addresses = product.rpc.addresses();
             let mut nodes = Vec::with_capacity(addresses.len());
@@ -2227,6 +2234,7 @@ impl ClusterRuntime {
                     "learners": raft_learners,
                     "storage_nodes": storage_nodes,
                     "expansion": expansion,
+                    "slow_disk": slow_disk,
                 }),
                 nodes,
                 summary,

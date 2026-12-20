@@ -19,13 +19,17 @@
 //!   - crashes that also cut the node's control-plane voter off;
 //!   - reboot and backfill as separate steps, so faults can land between them.
 //!
+//! - `v3` (W6) adds planned stop (graceful lease revocation + immediate failover without lease wait),
+//!   short-stop return (rejoin keeping local prefix and copying only missing tail), and long-stop
+//!   backfill (interim secondary completes full history while stopped node remains offline).
+//!
 //! Receipts count every op as selected, effective, no-op or rejected, and record the peak
 //! `CrashFs` usage of any node.
 //!
 //! Environment:
 //! - `HOURWING_G6_SEEDS` (default 16) and `HOURWING_G6_SEED_START` (default 0) pick the seeds.
 //! - `HOURWING_G6_STEPS` (default 20) sets the steps per seed.
-//! - `HOURWING_G6_PROFILE` is `v1` or `v2` (default).
+//! - `HOURWING_G6_PROFILE` is `v1`, `v2` (default), or `v3`.
 //! - `HOURWING_G6_RECEIPT` writes a JSON receipt to that path.
 //! - `HOURWING_G6_TRACE=1` prints every step of every seed.
 //! - `HOURWING_G6_STOP_ON_FAILURE=1` stops after the first failing seed and writes its receipt.
@@ -57,6 +61,7 @@ const RETRY_MAX_AGE_MS: i64 = 300_000;
 enum Profile {
     V1,
     V2,
+    V3,
 }
 
 impl Profile {
@@ -64,6 +69,7 @@ impl Profile {
         match std::env::var("HOURWING_G6_PROFILE").ok().as_deref() {
             Some("v1") => Profile::V1,
             None | Some("v2") => Profile::V2,
+            Some("v3") => Profile::V3,
             Some(other) => panic!("unknown HOURWING_G6_PROFILE {other:?}"),
         }
     }
@@ -72,7 +78,12 @@ impl Profile {
         match self {
             Profile::V1 => "v1",
             Profile::V2 => "v2",
+            Profile::V3 => "v3",
         }
+    }
+
+    fn is_modern(self) -> bool {
+        matches!(self, Profile::V2 | Profile::V3)
     }
 }
 
@@ -86,6 +97,9 @@ enum Op {
     Migrate,
     CrashFailover,
     CrashWithVoter,
+    PlannedStop,
+    ShortStopReturn,
+    LongStopBackfill,
     RebootBackfill,
     Reboot,
     Backfill,
@@ -107,6 +121,9 @@ impl Op {
             Op::Migrate => "migrate",
             Op::CrashFailover => "crash_failover",
             Op::CrashWithVoter => "crash_with_voter",
+            Op::PlannedStop => "planned_stop",
+            Op::ShortStopReturn => "short_stop_return",
+            Op::LongStopBackfill => "long_stop_backfill",
             Op::RebootBackfill => "reboot_backfill",
             Op::Reboot => "reboot",
             Op::Backfill => "backfill",
@@ -201,6 +218,7 @@ struct SentWrite {
     rk: usize,
     host: u64,
     ts: i64,
+    sent_mono_ms: u64,
     value: f64,
     receipt: Option<ClusterWriteReceipt>,
 }
@@ -248,8 +266,10 @@ struct SeedRun {
     next_tag: u64,
     ts: i64,
     crashed: Option<NodeId>,
+    planned_down: bool,
     partition: Partition,
     backfill_pending: bool,
+    prefixes_kept: usize,
     attempted: BTreeMap<(usize, u64), BTreeSet<(i64, u64)>>,
     acked: BTreeMap<(usize, u64), Vec<(i64, f64)>>,
     recent: VecDeque<SentWrite>,
@@ -331,8 +351,10 @@ impl SeedRun {
             next_tag: 1,
             ts: STEP_MS,
             crashed: None,
+            planned_down: false,
             partition: Partition::None,
             backfill_pending: false,
+            prefixes_kept: 0,
             attempted: BTreeMap::new(),
             acked: BTreeMap::new(),
             recent: VecDeque::new(),
@@ -409,16 +431,57 @@ impl SeedRun {
                     90..=92 => Op::CutLeaderLink,
                     _ => Op::Heal,
                 },
+                Profile::V3 => match self.rng.below(100) {
+                    0..=25 => Op::Write,
+                    26..=31 => Op::RetryWrite,
+                    32..=38 => Op::StrongRead,
+                    39..=41 => {
+                        if self.reclaimable_donors()?.is_empty() {
+                            Op::Compact
+                        } else {
+                            Op::ReclaimDonors
+                        }
+                    }
+                    42..=44 => Op::Compact,
+                    45..=47 => Op::Promote,
+                    48..=52 => Op::Migrate,
+                    53..=58 => Op::PlannedStop,
+                    59..=64 => Op::ShortStopReturn,
+                    65..=70 => Op::LongStopBackfill,
+                    71..=74 => Op::CrashFailover,
+                    75..=77 => Op::CrashWithVoter,
+                    78..=82 => Op::Reboot,
+                    83..=85 => Op::Backfill,
+                    86..=88 => {
+                        if self.reclaimable_donors()?.is_empty() {
+                            continue;
+                        }
+                        Op::ReclaimDonors
+                    }
+                    89..=92 => Op::IsolateLeader,
+                    93..=95 => Op::IsolateFollower,
+                    96..=97 => Op::CutLeaderLink,
+                    _ => Op::Heal,
+                },
             };
             let unpromoted = self.promoted.iter().any(|p| !p);
             let allowed = match op {
                 Op::Write | Op::Compact | Op::ReclaimDonors => true,
-                Op::RetryWrite | Op::StrongRead => self.profile == Profile::V2,
+                Op::RetryWrite | Op::StrongRead => self.profile.is_modern(),
                 Op::Promote => match self.profile {
                     Profile::V1 => self.crashed.is_none() && unpromoted,
-                    Profile::V2 => self.crashed.is_none() && !self.backfill_pending && unpromoted,
+                    Profile::V2 | Profile::V3 => {
+                        self.crashed.is_none() && !self.backfill_pending && unpromoted
+                    }
                 },
                 Op::Migrate | Op::CrashFailover => self.crashed.is_none(),
+                Op::PlannedStop => {
+                    self.profile == Profile::V3 && self.crashed.is_none() && !self.backfill_pending
+                }
+                Op::ShortStopReturn => {
+                    self.profile == Profile::V3 && self.crashed.is_some() && self.planned_down
+                }
+                Op::LongStopBackfill => self.profile == Profile::V3 && self.crashed.is_some(),
                 Op::CrashWithVoter => self.crashed.is_none() && self.partition == Partition::None,
                 Op::RebootBackfill => self.profile == Profile::V1 && self.crashed.is_some(),
                 Op::Reboot => self.crashed.is_some(),
@@ -466,7 +529,7 @@ impl SeedRun {
         let route_key = self.route_keys[rk].clone();
         let tag = match self.profile {
             Profile::V1 => None,
-            Profile::V2 => Some(self.alloc_tag()),
+            Profile::V2 | Profile::V3 => Some(self.alloc_tag()),
         };
         self.record_attempt(rk, host, ts, value);
         let receipt = self.harness.write_series_for_route_key(
@@ -482,6 +545,7 @@ impl SeedRun {
                 rk,
                 host,
                 ts,
+                sent_mono_ms: self.harness.clock().now().0 / 1_000_000,
                 value,
                 receipt: Some(receipt),
             });
@@ -493,11 +557,15 @@ impl SeedRun {
     /// back as the same receipts with every sub-batch marked as a retry hit, even after the tablet
     /// moved or failed over (`Inv6`).
     fn retry_write(&mut self) -> Result<Outcome, SimHarnessError> {
+        let now_mono_ms = self.harness.clock().now().0 / 1_000_000;
         let candidates: Vec<usize> = self
             .recent
             .iter()
             .enumerate()
-            .filter(|(_, w)| self.ts - w.ts < RETRY_MAX_AGE_MS)
+            .filter(|(_, w)| {
+                self.ts - w.ts < RETRY_MAX_AGE_MS
+                    && now_mono_ms.saturating_sub(w.sent_mono_ms) < RETRY_MAX_AGE_MS as u64
+            })
             .map(|(i, _)| i)
             .collect();
         if candidates.is_empty() {
@@ -589,6 +657,7 @@ impl SeedRun {
             rk,
             host,
             ts,
+            sent_mono_ms: self.harness.clock().now().0 / 1_000_000,
             value,
             receipt,
         });
@@ -701,7 +770,7 @@ impl SeedRun {
             .active_leader()?
             .store()
             .catalog_snapshot();
-        let strict = self.profile == Profile::V2;
+        let strict = self.profile.is_modern();
         let candidates: Vec<(u32, u64, u64, u64)> = cat
             .tablets
             .values()
@@ -737,9 +806,49 @@ impl SeedRun {
         let victim = NODES[self.rng.below(3) as usize];
         self.harness.crash_node_power_loss(victim)?;
         self.crashed = Some(victim);
+        self.planned_down = false;
         self.harness.advance_clock_ns(8 * STEP_NS);
         self.harness.failover_tablets_from_crashed_node(victim)?;
         Ok(Outcome::Effective)
+    }
+
+    fn planned_stop(&mut self) -> Result<Outcome, SimHarnessError> {
+        let victim = NODES[self.rng.below(3) as usize];
+        self.harness.planned_stop_node(victim)?;
+        self.crashed = Some(victim);
+        self.planned_down = true;
+        Ok(Outcome::Effective)
+    }
+
+    fn short_stop_return(&mut self) -> Result<Outcome, SimHarnessError> {
+        let Some(victim) = self.crashed.take() else {
+            return Ok(Outcome::Noop);
+        };
+        self.planned_down = false;
+        let stats = self.harness.short_stop_return_node(victim)?;
+        self.prefixes_kept += stats.prefixes_kept;
+        // Finish any remaining interim tablets that had no donor on `victim`.
+        let _ = self.harness.run_background_backfill(None)?;
+        self.backfill_pending = false;
+        Ok(if stats.tablets_returned > 0 {
+            Outcome::Effective
+        } else {
+            Outcome::Noop
+        })
+    }
+
+    fn long_stop_backfill(&mut self) -> Result<Outcome, SimHarnessError> {
+        let Some(victim) = self.crashed else {
+            return Ok(Outcome::Noop);
+        };
+        let completed = self.harness.long_stop_backfill_while_offline(victim)?;
+        self.planned_down = false;
+        self.backfill_pending = false;
+        Ok(if completed > 0 {
+            Outcome::Effective
+        } else {
+            Outcome::Noop
+        })
     }
 
     /// Power loss that also takes the node's control-plane voter off the network, so a crashed
@@ -749,6 +858,7 @@ impl SeedRun {
         self.isolate_node(victim)?;
         self.harness.crash_node_power_loss(victim)?;
         self.crashed = Some(victim);
+        self.planned_down = false;
         self.harness.advance_clock_ns(8 * STEP_NS);
         self.harness.failover_tablets_from_crashed_node(victim)?;
         Ok(Outcome::Effective)
@@ -758,6 +868,7 @@ impl SeedRun {
         let Some(victim) = self.crashed.take() else {
             return Ok(Outcome::Noop);
         };
+        self.planned_down = false;
         self.harness.reboot_crashed_node(victim)?;
         self.harness.run_background_backfill(None)?;
         Ok(Outcome::Effective)
@@ -767,6 +878,7 @@ impl SeedRun {
         let Some(victim) = self.crashed.take() else {
             return Ok(Outcome::Noop);
         };
+        self.planned_down = false;
         self.harness.reboot_crashed_node(victim)?;
         self.backfill_pending = true;
         Ok(Outcome::Effective)
@@ -886,8 +998,11 @@ impl SeedRun {
     }
 
     fn apply(&mut self, op: Op) -> Result<Outcome, SimHarnessError> {
-        let before = (self.profile == Profile::V2
-            && matches!(op, Op::Migrate | Op::CrashFailover | Op::CrashWithVoter))
+        let before = (self.profile.is_modern()
+            && matches!(
+                op,
+                Op::Migrate | Op::CrashFailover | Op::CrashWithVoter | Op::PlannedStop
+            ))
         .then(|| self.harness.router().clone());
         let outcome = match op {
             Op::Write => self.write(),
@@ -898,6 +1013,9 @@ impl SeedRun {
             Op::Migrate => self.migrate(),
             Op::CrashFailover => self.crash_failover(),
             Op::CrashWithVoter => self.crash_with_voter(),
+            Op::PlannedStop => self.planned_stop(),
+            Op::ShortStopReturn => self.short_stop_return(),
+            Op::LongStopBackfill => self.long_stop_backfill(),
             Op::RebootBackfill => self.reboot_backfill(),
             Op::Reboot => self.reboot(),
             Op::Backfill => self.backfill(),
@@ -1345,4 +1463,55 @@ fn n13_one_scheduled_step_has_one_outcome_per_operation() {
         }
         run.harness.shutdown().unwrap();
     }
+}
+
+/// W6 G6-3 v3 schedule exercising planned stop (graceful lease revocation), short-stop return
+/// (rejoin preserving local prefix and copying only missing tail), and long-stop backfill
+/// (interim secondary completes full history while the stopped node remains offline).
+#[test]
+fn g6_v3_planned_stop_short_return_long_backfill() {
+    let mut totals = OpCounts::default();
+    let mut prefixes_kept = 0usize;
+    let mut acked = 0usize;
+    for seed in 0..32u64 {
+        let mut run = SeedRun::new(seed, Profile::V3).expect("bootstrap v3");
+        let outcome = run.run(30);
+        totals.merge(&run.counts);
+        prefixes_kept += run.prefixes_kept;
+        acked += run.acked.values().map(Vec::len).sum::<usize>();
+        let _ = run.harness.shutdown();
+        if let Err(failure) = outcome {
+            panic!("v3 seed {seed}: {failure}");
+        }
+    }
+    assert!(
+        totals.effective.get("planned_stop").copied().unwrap_or(0) > 0,
+        "expected effective planned_stop ops: {:?}",
+        totals.effective
+    );
+    assert!(
+        totals
+            .effective
+            .get("short_stop_return")
+            .copied()
+            .unwrap_or(0)
+            > 0,
+        "expected effective short_stop_return ops: {:?}",
+        totals.effective
+    );
+    assert!(
+        totals
+            .effective
+            .get("long_stop_backfill")
+            .copied()
+            .unwrap_or(0)
+            > 0,
+        "expected effective long_stop_backfill ops: {:?}",
+        totals.effective
+    );
+    assert!(
+        prefixes_kept > 0,
+        "short_stop_return must preserve local prefixes on returning nodes"
+    );
+    assert!(acked > 0, "expected acknowledged samples verified in v3");
 }

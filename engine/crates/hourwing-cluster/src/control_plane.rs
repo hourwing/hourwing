@@ -28,7 +28,9 @@ pub(crate) mod election;
 mod expansion;
 mod rebalance;
 pub use expansion::StorageExpansion;
+pub(crate) use rebalance::RebalanceCandidate;
 pub(crate) mod repair;
+pub(crate) mod slow_disk;
 pub(crate) mod socket;
 mod upgrade;
 
@@ -2274,6 +2276,17 @@ impl RaftNetworkV2<CpTypeConfig> for InMemoryRaftConnection {
         Ok(resp)
     }
 
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<CpTypeConfig>,
+        _option: RPCOption,
+    ) -> Result<VoteResponse<CpTypeConfig>, RPCError<CpTypeConfig>> {
+        let peer = self.hub.lookup_reachable_peer(self.from, self.target)?;
+        let resp = peer.pre_vote(rpc).await.map_err(|e| Unreachable::new(&e))?;
+        self.hub.reply_path(self.from, self.target)?;
+        Ok(resp)
+    }
+
     async fn full_snapshot(
         &mut self,
         vote: CpVote,
@@ -2764,6 +2777,8 @@ pub struct OpenRaftVoterHandle {
     contacts: Arc<election::ContactLog>,
     /// When this voter last heard from each storage node.
     presence: election::Presence,
+    /// Relative slow-disk telemetry and suspicion state shared across leadership handoffs.
+    pub(crate) slow_disk: slow_disk::SlowDiskMonitor,
     /// Held while this leader raises the cluster version or adds a Raft learner, so that no
     /// raise lands between a join's check and its membership change (TLA+ `ProposeJoin`).
     version_gate: Arc<Mutex<()>>,
@@ -4014,6 +4029,7 @@ impl OpenRaftCluster {
             max_in_snapshot_log_to_keep: config.max_in_snapshot_log_to_keep,
             replication_lag_threshold: config.replication_lag_threshold,
             purge_batch_size: 1,
+            enable_pre_vote: Some(true),
             ..Config::default()
         };
         let validated_cfg = Arc::new(
@@ -4132,6 +4148,7 @@ impl OpenRaftCluster {
                     executor: Arc::clone(&executor),
                     contacts: Arc::clone(&contact_logs[&vid]),
                     presence: election::Presence::default(),
+                    slow_disk: slow_disk::SlowDiskMonitor::default(),
                     version_gate: Arc::default(),
                 },
             );
@@ -4735,5 +4752,63 @@ mod quorum_contact_tests {
         // Ordered calls can share a simulation clock tick.
         vol.observe_heartbeat(node, MonoInstant(2), &[report(3, 6)]);
         assert_eq!(vol.installed[&(TabletId(1), node)], Epoch(3));
+    }
+
+    #[test]
+    fn pre_vote_blocks_term_inflation_from_isolated_follower_and_allows_real_failover() {
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let cluster =
+            OpenRaftCluster::bootstrap_with_sim_clock(clock.clone(), &[], 1, &[]).unwrap();
+        let initial_leader = cluster.wait_for_leader(Duration::from_secs(4)).unwrap();
+        let leader_id = initial_leader.voter_id();
+        let initial_term = initial_leader.current_term();
+        cluster
+            .wait_for_log_convergence(Duration::from_secs(4))
+            .unwrap();
+
+        // Pick a follower and isolate it past multiple election timeouts (~3x election_timeout_max).
+        let follower_id = [NodeId(1), NodeId(2), NodeId(3)]
+            .into_iter()
+            .find(|&n| n != leader_id)
+            .unwrap();
+        cluster.network_hub().isolate_node(follower_id.0);
+        std::thread::sleep(Duration::from_millis(900));
+
+        let follower = cluster.voter(follower_id).unwrap();
+        assert_eq!(
+            follower.current_term(),
+            initial_term,
+            "isolated follower must not inflate its term when Pre-Vote cannot reach a quorum"
+        );
+
+        // Heal partition: original leader keeps leadership in the exact same term without disruption.
+        cluster.network_hub().heal_all();
+        cluster
+            .wait_for_log_convergence(Duration::from_secs(4))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        let after_heal = cluster.wait_for_leader(Duration::from_secs(4)).unwrap();
+        assert_eq!(after_heal.voter_id(), leader_id);
+        assert_eq!(after_heal.current_term(), initial_term);
+        assert_eq!(follower.current_term(), initial_term);
+
+        // Isolating the real leader still lets the 2-voter majority elect a successor automatically via Pre-Vote.
+        cluster.network_hub().isolate_node(leader_id.0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let new_leader = loop {
+            if let Some(cur) = cluster.current_leader_handle() {
+                if cur.voter_id() != leader_id && cur.current_term() > initial_term {
+                    break cur;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "2-voter majority did not elect a new leader under Pre-Vote"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_ne!(new_leader.voter_id(), leader_id);
+        assert!(new_leader.current_term() > initial_term);
+        cluster.shutdown().unwrap();
     }
 }

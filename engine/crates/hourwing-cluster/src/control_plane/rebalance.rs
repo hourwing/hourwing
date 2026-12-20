@@ -7,6 +7,18 @@ use super::*;
 // Cluster version 1 wire limit. A planner can choose a smaller batch without
 // changing what a follower accepts on replay.
 const MAX_REBALANCE_MOVES_V1: usize = 32;
+/// Bounded primary handoff batch per pass when evacuating a slow-disk primary.
+const MAX_SLOW_PRIMARY_MOVES: usize = 16;
+/// Bounded secondary copy batch per pass when evacuating a slow-disk secondary.
+const MAX_SLOW_SECONDARY_MOVES: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RebalanceCandidate {
+    pub(crate) term: u64,
+    pub(crate) catalog_version: u64,
+    pub(crate) storage_nodes: usize,
+    pub(crate) slow_evacuation: bool,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Transfer {
@@ -100,6 +112,112 @@ impl Transfer {
             });
         }
         None
+    }
+
+    /// Selects either a bounded slow-disk evacuation move (zero-copy primary handoff off the slow
+    /// node first, then bounded secondary moves onto a healthy spare) or ordinary placement
+    /// balancing when every storage disk is healthy.
+    fn choose_with_slow(
+        catalog: &CpReplicatedCatalog,
+        slow_nodes: &BTreeSet<u64>,
+    ) -> Option<(Self, bool)> {
+        if slow_nodes.is_empty() {
+            return Self::choose(catalog).map(|transfer| (transfer, false));
+        }
+        let healthy_nodes: Vec<u64> = catalog
+            .storage_nodes
+            .iter()
+            .filter_map(|(&id, &up)| (up && !slow_nodes.contains(&id)).then_some(id))
+            .collect();
+        if healthy_nodes.len() < 2 {
+            return None;
+        }
+        let mut primaries_per_node: BTreeMap<u64, usize> =
+            healthy_nodes.iter().map(|&id| (id, 0)).collect();
+        let mut secondaries_per_node = primaries_per_node.clone();
+        for tablet in catalog.tablets.values() {
+            if let Some(cnt) = primaries_per_node.get_mut(&tablet.primary) {
+                *cnt += 1;
+            }
+            if let Some(sec) = tablet.secondary {
+                if let Some(cnt) = secondaries_per_node.get_mut(&sec) {
+                    *cnt += 1;
+                }
+            }
+        }
+
+        // Priority 1: zero-copy primary handoff from a slow disk to an already caught-up healthy
+        // secondary, picking the healthy target with the fewest current primaries.
+        let mut primary_best: Option<(usize, usize, u64, u64)> = None;
+        for &slow in slow_nodes {
+            for &target in &healthy_nodes {
+                let paired = catalog
+                    .tablets
+                    .values()
+                    .filter(|t| {
+                        t.primary == slow && t.secondary == Some(target) && t.secondary_caught_up
+                    })
+                    .count();
+                if paired == 0 {
+                    continue;
+                }
+                let target_load = primaries_per_node[&target];
+                if primary_best.is_none_or(|(best_load, best_paired, _, _)| {
+                    target_load < best_load || (target_load == best_load && paired > best_paired)
+                }) {
+                    primary_best = Some((target_load, paired, slow, target));
+                }
+            }
+        }
+        if let Some((_, paired, from, to)) = primary_best {
+            return Some((
+                Self {
+                    from,
+                    to,
+                    primary: true,
+                    limit: paired.min(MAX_SLOW_PRIMARY_MOVES),
+                },
+                true,
+            ));
+        }
+
+        // Priority 2: once slow nodes hold zero primaries, evacuate their secondaries in bounded
+        // batches onto a healthy spare outside each tablet's pair so RF=2 writes bypass the slow
+        // disk while retaining the old copy as donor until verified.
+        let mut secondary_best: Option<(usize, usize, u64, u64)> = None;
+        for &slow in slow_nodes {
+            for &target in &healthy_nodes {
+                let movable = catalog
+                    .tablets
+                    .values()
+                    .filter(|t| {
+                        t.secondary == Some(slow)
+                            && !slow_nodes.contains(&t.primary)
+                            && t.primary != target
+                    })
+                    .count();
+                if movable == 0 {
+                    continue;
+                }
+                let target_load = secondaries_per_node[&target];
+                if secondary_best.is_none_or(|(best_load, best_movable, _, _)| {
+                    target_load < best_load || (target_load == best_load && movable > best_movable)
+                }) {
+                    secondary_best = Some((target_load, movable, slow, target));
+                }
+            }
+        }
+        secondary_best.map(|(_, movable, from, to)| {
+            (
+                Self {
+                    from,
+                    to,
+                    primary: false,
+                    limit: movable.min(MAX_SLOW_SECONDARY_MOVES),
+                },
+                true,
+            )
+        })
     }
 
     fn select(
@@ -242,7 +360,7 @@ impl CpReplicatedCatalog {
 impl socket::SocketControlPlane {
     /// The placement watch runs even when a failed peer cannot answer probes.
     /// Retire a stranded intent here, before asking any peer for load data.
-    pub(crate) fn rebalance_candidate(&self) -> Option<(u64, u64, usize)> {
+    pub(crate) fn rebalance_candidate(&self) -> Option<RebalanceCandidate> {
         if !self.voter.is_raft_leader() {
             return None;
         }
@@ -269,7 +387,7 @@ impl socket::SocketControlPlane {
 
     /// A probe is only advisory. Recheck the same version, term and installed
     /// epochs after collecting loads and before committing the plan.
-    fn ready_for_rebalance(&self) -> Option<(u64, u64, usize)> {
+    fn ready_for_rebalance(&self) -> Option<RebalanceCandidate> {
         let voter = &self.voter;
         if !voter.is_raft_leader() {
             return None;
@@ -278,6 +396,7 @@ impl socket::SocketControlPlane {
         let vol = voter.volatile.lock();
         let state = voter.store.inner.read();
         let catalog = &state.catalog;
+        let up = vol.up_nodes(catalog, now, voter.lease_timing.t_detect_ns);
         if catalog.expansion.is_some()
             || state
                 .last_membership
@@ -288,10 +407,7 @@ impl socket::SocketControlPlane {
             || vol.epoch_gate.is_none()
             || vol.silence_remaining_ns(now) > 0
             || !vol.departing.is_empty()
-            || catalog.storage_nodes.len()
-                != vol
-                    .up_nodes(catalog, now, voter.lease_timing.t_detect_ns)
-                    .len()
+            || catalog.storage_nodes.len() != up.len()
             || !catalog.tablets.values().all(|tablet| {
                 let tid = TabletId(tablet.tablet_id);
                 let installed =
@@ -307,54 +423,72 @@ impl socket::SocketControlPlane {
         {
             return None;
         }
-        Transfer::choose(catalog)?;
-        Some((
-            vol.observed_leader_term,
-            catalog.catalog_version,
-            catalog.storage_nodes.len(),
-        ))
+        let slow_nodes = voter.slow_disk.suspect_nodes(&up, now);
+        let (_, slow_evacuation) = Transfer::choose_with_slow(catalog, &slow_nodes)?;
+        Some(RebalanceCandidate {
+            term: vol.observed_leader_term,
+            catalog_version: catalog.catalog_version,
+            storage_nodes: catalog.storage_nodes.len(),
+            slow_evacuation,
+        })
     }
 
     pub(crate) fn begin_rebalance(
         &self,
-        expected: (u64, u64, usize),
+        expected: RebalanceCandidate,
         loads: &BTreeMap<u64, u64>,
     ) -> Result<(), String> {
         let _planning = self.planning.lock();
-        let (majority, term, silence) = self.voter.refresh_quorum_contact(self.voter.clock.now());
+        let now = self.voter.clock.now();
+        let (majority, term, silence) = self.voter.refresh_quorum_contact(now);
         if !majority
-            || term != expected.0
+            || term != expected.term
             || silence != 0
             || self.ready_for_rebalance() != Some(expected)
         {
             return Ok(());
         }
-        let plan = {
+        let (plan, slow_evacuation) = {
+            let vol = self.voter.volatile.lock();
             let state = self.voter.store.inner.read();
             let catalog = &state.catalog;
-            if catalog.catalog_version != expected.1 {
+            if catalog.catalog_version != expected.catalog_version {
                 return Ok(());
             }
-            let Some(transfer) = Transfer::choose(catalog) else {
+            let up = vol.up_nodes(catalog, now, self.voter.lease_timing.t_detect_ns);
+            let slow_nodes = self.voter.slow_disk.suspect_nodes(&up, now);
+            let Some((transfer, slow_evacuation)) =
+                Transfer::choose_with_slow(catalog, &slow_nodes)
+            else {
                 return Ok(());
             };
-            transfer.select(catalog, loads)
+            (transfer.select(catalog, loads), slow_evacuation)
         };
         let description = (plan.node, plan.primaries.len(), plan.secondaries.len());
         let reply = self
             .voter
             .propose(CpRequest::BeginRebalance {
-                version: expected.1,
+                version: expected.catalog_version,
                 plan,
             })
             .map_err(|error| error.to_string())?;
         if matches!(reply, CpResponse::CatalogVersion(_)) {
-            tracing::info!(
-                node = description.0,
-                primaries = description.1,
-                secondaries = description.2,
-                "redistributing tablets"
-            );
+            if slow_evacuation {
+                self.voter.slow_disk.note_migration();
+                tracing::warn!(
+                    target_node = description.0,
+                    primaries = description.1,
+                    secondaries = description.2,
+                    "evacuating tablets off slow-disk node"
+                );
+            } else {
+                tracing::info!(
+                    node = description.0,
+                    primaries = description.1,
+                    secondaries = description.2,
+                    "redistributing tablets"
+                );
+            }
         }
         Ok(())
     }
@@ -817,6 +951,124 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn slow_disk_evacuates_primaries_first_then_secondaries_and_rebalances_after_recovery() {
+        let mut state = initial(3, 16);
+        let slow = BTreeSet::from([1u64]);
+        let loads = BTreeMap::new();
+        let mut saw_primary_phase = false;
+        let mut saw_secondary_phase = false;
+
+        for _ in 0..32 {
+            let Some((transfer, is_slow)) = Transfer::choose_with_slow(&state, &slow) else {
+                break;
+            };
+            assert!(is_slow);
+            assert_eq!(transfer.from, 1);
+            assert_ne!(transfer.to, 1);
+            let plan = transfer.select(&state, &loads);
+            let version = state.catalog_version;
+            assert!(matches!(
+                state.apply_request(CpRequest::BeginRebalance {
+                    version,
+                    plan: plan.clone(),
+                }),
+                CpResponse::CatalogVersion(_)
+            ));
+            if !plan.primaries.is_empty() {
+                assert!(
+                    !saw_secondary_phase,
+                    "primaries must evacuate before secondaries"
+                );
+                saw_primary_phase = true;
+                for tid in &plan.primaries {
+                    let t = state.tablets.get_mut(&(0, *tid)).unwrap();
+                    assert_eq!(t.primary, 1);
+                    assert_eq!(
+                        t.secondary,
+                        Some(plan.node),
+                        "primary handoff must be zero-copy"
+                    );
+                    t.secondary = Some(t.primary);
+                    t.primary = plan.node;
+                }
+            } else {
+                assert!(
+                    state.tablets.values().all(|t| t.primary != 1),
+                    "slow node must hold zero primaries before secondary evacuation"
+                );
+                saw_secondary_phase = true;
+                assert!(plan.secondaries.len() <= MAX_SLOW_SECONDARY_MOVES);
+                for tid in &plan.secondaries {
+                    let t = state.tablets.get_mut(&(0, *tid)).unwrap();
+                    assert_eq!(t.secondary, Some(1));
+                    assert_ne!(t.primary, plan.node);
+                    t.secondary = Some(plan.node);
+                }
+            }
+            assert!(matches!(
+                state.finish_expansion(plan.node),
+                CpResponse::CatalogVersion(_)
+            ));
+        }
+
+        assert!(saw_primary_phase && saw_secondary_phase);
+        assert!(state
+            .tablets
+            .values()
+            .all(|t| t.primary != 1 && t.secondary != Some(1)));
+        // While node 1 remains suspect, planner does not move tablets back onto it.
+        assert!(Transfer::choose_with_slow(&state, &slow).is_none());
+
+        // Once node 1 recovers, ordinary rebalance restores balanced placement across all 3 nodes.
+        let healthy = BTreeSet::new();
+        for _ in 0..32 {
+            let Some((transfer, is_slow)) = Transfer::choose_with_slow(&state, &healthy) else {
+                break;
+            };
+            assert!(!is_slow);
+            let plan = transfer.select(&state, &loads);
+            let version = state.catalog_version;
+            assert!(matches!(
+                state.apply_request(CpRequest::BeginRebalance {
+                    version,
+                    plan: plan.clone(),
+                }),
+                CpResponse::CatalogVersion(_)
+            ));
+            for tablet in state.tablets.values_mut() {
+                if plan.primaries.contains(&tablet.tablet_id) {
+                    tablet.secondary = Some(tablet.primary);
+                    tablet.primary = plan.node;
+                } else if plan.secondaries.contains(&tablet.tablet_id) {
+                    tablet.secondary = Some(plan.node);
+                }
+            }
+            assert!(matches!(
+                state.finish_expansion(plan.node),
+                CpResponse::CatalogVersion(_)
+            ));
+        }
+        for primary in [true, false] {
+            let counts: Vec<usize> = (1..=3)
+                .map(|node| {
+                    state
+                        .tablets
+                        .values()
+                        .filter(|t| {
+                            if primary {
+                                t.primary == node
+                            } else {
+                                t.secondary == Some(node)
+                            }
+                        })
+                        .count()
+                })
+                .collect();
+            assert!(counts.iter().max().unwrap() - counts.iter().min().unwrap() <= 1);
         }
     }
 }

@@ -71,3 +71,60 @@ python3 -B bench/product-path/rolling-upgrade.py "$PREVIOUS" engine/target/relea
 ```
 
 Use an empty `WORK` for every run; it holds generated credentials. [`2026-12-13-rolling-upgrade.json`](2026-12-13-rolling-upgrade.json) holds each run's `rolling-upgrade.json`, including half-second buckets of acknowledged and attempted writes (the runs of Section 3 are the keys starting with `fixed-`), and the summaries of the two long leader stops under `failover_probe`.
+
+## 6. W6 Recovery Under Sustained Load (2026-12-20)
+
+- **Code**: W6 working build (release binary SHA-256 prefix `1d1f387d`, Rust `1.88.0`, `hourwing 0.1.0 (peer protocol 1, cluster versions 1)`). Zero disk, WAL, manifest, or Raft-command format changes.
+- **Environment**: Single Apple silicon (arm64) macOS host with 48 GiB memory, 3-process loopback RF=2 cluster (32 tablets) plus deterministic `SimCluster` harness. Single-host development evidence only; independent-host `M1-G7` formal acceptance remains deferred to Stage 2.
+- **Verdict**: All four W6 criteria passed on the post-edit release binary: G6 `v3` simulation (`1,000 × 30`) reported `0` invariant violations and `0` harness errors; Raft Pre-Vote blocked isolated-follower term inflation while preserving failover; relative slow-disk evacuation moved all primaries off a stalled node in `5.87 s` and all secondaries in `40.6 s` with `10.4×` throughput recovery and `-93.7%` write P99 while the fault remained active (`2,459 / 2,459` acked points verified); and sustained-write rolling restarts with `--down 1` and `--down 10` both refused `0` writes (`longest_burst_s = 0.0 s < 1 s`).
+
+### 6.1 G6 Simulation Matrix `v3`
+
+`hourwing-cluster/tests/g6_seed_matrix.rs` preserves `v1` and `v2` unchanged and adds `Profile::V3` (`HOURWING_G6_PROFILE=v3`), exercising three additional recovery operations in `sim_harness.rs`:
+
+- `planned_stop`: revokes primary leases via `confirm_lease_revoked` and promotes surviving replicas immediately (`dt = 0`, no 8 s timeout wait).
+- `short_stop_return`: reopens the preserved local disk, rejoins as secondary via `rejoin_secondary`, and strictly asserts `ReturnPrefixPreserved` (zero pre-stop sequences re-copied; only missing tail transferred).
+- `long_stop_backfill`: advances simulated time `305 s` past the dead-node delay while keeping surviving leases alive, completes full interim backfill while the stopped node stays offline, and asserts `LongStopInterimBackfillComplete`.
+
+| Profile | Matrix | Elapsed | Acked samples | Invariant violations / Harness errors | Key effective ops |
+| --- | --- | ---: | ---: | ---: | --- |
+| `v3` (full) | 1,000 seeds × 30 steps | 335.7 s | 13,447 | 0 / 0 | `planned_stop: 759`, `short_stop_return: 205`, `long_stop_backfill: 552`, `reclaim_donors: 230`, `retry_write: 2,410`, `strong_read: 3,098`, `stale_router_write: 1,497` (`497` rejected), `migrate: 1,076`, `crash_failover: 936`, `crash_with_voter: 247`, `isolate_leader: 553`, `isolate_follower: 414`, `cut_leader_link: 275` |
+| `v2` (regression) | 32 seeds × 20 steps | — | — | 0 / 0 | Unchanged baseline profile |
+| `v1` (regression) | 32 seeds × 20 steps | — | 338 | 0 / 0 | Unchanged baseline profile |
+
+In the `1,000 × 30` `v3` run, peak simulated disk stayed bounded (`max_disk_bytes = 42,227`, `max_disk_inodes = 63`). Default CI runs `g6_v3_planned_stop_short_return_long_backfill` (`32 × 30`).
+
+### 6.2 Raft Pre-Vote
+
+- Enabled `openraft` `enable_pre_vote: Some(true)` in both `SocketControlPlane` and `OpenRaftCluster`.
+- Added side-effect-free `peer_rpc::PRE_VOTE` (`35`), dispatched via `raft.pre_vote(req)` without touching `ContactLog`. For rolling-upgrade compatibility with older peers that do not implement method `35`, `SocketConnection::pre_vote` falls back to granting the pre-vote on `unknown peer RPC method` / `unknown Raft RPC`.
+- Unit test `pre_vote_blocks_term_inflation_from_isolated_follower_and_allows_real_failover` verifies that an isolated follower does not inflate cluster term or disrupt a healthy leader, and that real leader failure still completes failover cleanly.
+
+### 6.3 Relative Slow-Disk Detection and Bounded Evacuation
+
+- Storage heartbeats attach an optional `StoragePresence.sync_health` (`SyncHealthReport`, backward-compatible serde default) summarizing per-window `DATA_SYNC` / `FULL_SYNC` latency deltas from `hourwing-faultfs`.
+- `SlowDiskMonitor` on the control-plane leader marks a node suspect after `>= 3` consecutive windows with `avg_ms >= max(35 ms, 3× peer_median)` only while `>= 2` healthy peers remain (rejecting single spikes and cluster-wide slowdowns), with healthy-window hysteresis and exponential idle cooldown to suppress flapping.
+- `Transfer::choose_with_slow` reuses existing `CpRequest::BeginRebalance` (no new Raft commands): Priority 1 zero-copy primary handoff off suspect nodes (`<= 16` per pass), Priority 2 bounded secondary evacuation onto healthy spares (`<= 4` per pass, retaining donors until verified), Priority 3 normal rebalance once recovered. Live state is exposed at `raft.slow_disk` in `/api/v1/status/cluster`.
+
+Live 3-process release run (`1d1f387d`, 32 tablets, 4 writers × 8 series, `85 ms` injected sync delay on node 1 via test-only `HOURWING_TEST_SYNC_DELAY_FILE`):
+
+| Phase | Placement (primaries / secondaries) | Ack rate | Write p50 | Write p99 | Errors |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Healthy baseline | `11/11/10`, `10/11/11` | 39.36 req/s | 68.03 ms | 137.42 ms | 0 |
+| Node 1 stalled (`85 ms`), before evacuation | `11/11/10`, `10/11/11` | 5.14 req/s | 676.38 ms | 1,380.06 ms | 0 |
+| Evacuated (node 1 still stalled at `85 ms`) | `0/22/10`, `0/10/22` | **53.61 req/s (10.4×)** | **43.06 ms** | **86.40 ms (−93.7%)** | 0 |
+
+- **Time to zero primaries on node 1**: `5.87 s`.
+- **Time to full evacuation** (`suspect_nodes: [1]`, `migrations_triggered: 7`): `40.6 s`.
+- **Time to rebalance back to `11/11/10`, `10/11/11` after clearing fault**: `27.01 s`.
+- **Readback ledger**: `2,459 / 2,459` acknowledged points verified (`0` missing).
+- Automated regression test: `w6_slow_disk_evacuates_primaries_and_secondaries_under_writes_with_zero_acked_loss` in `engine/crates/hourwing/tests/tablet_product/recovery.rs`.
+
+### 6.4 Sustained-Write Rolling Restart (`rolling-upgrade.py`)
+
+| Run (`1d1f387d`) | Writes acked / refused | Longest refusal burst | Longest gap without ACK | Slowest write | Enrollments kept / fresh per step | Final placement | Pairs matched / Ledger |
+| --- | ---: | ---: | ---: | ---: | --- | --- | --- |
+| Rolling restart, `--down 1` | 7,176 / 0 | 0.0 s | 0.39 s | 0.61 s | 22/0, 22/0, 22/0 | `10/11/11`, `11/11/10` | 32/32, `7,176` verified (`0` unacked visible) |
+| Rolling restart, `--down 10` | 9,256 / 0 | 0.0 s | 0.36 s | 0.70 s | 22/0, 22/0, 22/0 | `10/11/11`, `11/11/10` | 32/32, `9,256` verified (`0` unacked visible) |
+
+All three steps in both runs copied only missed rejoin-tail rows (`0` covered or prior-prefix rows copied) and exited with `failures: []`.

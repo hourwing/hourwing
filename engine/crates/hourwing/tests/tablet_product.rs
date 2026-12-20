@@ -36,6 +36,16 @@ impl Node {
     }
 
     fn start_with_options(&mut self, config: &Path, bootstrap: bool, options: &[&str]) {
+        self.start_with_options_and_env(config, bootstrap, options, &[]);
+    }
+
+    fn start_with_options_and_env(
+        &mut self,
+        config: &Path,
+        bootstrap: bool,
+        options: &[&str],
+        envs: &[(&str, &str)],
+    ) {
         let log = File::create(self.dir.join(if bootstrap {
             "first.log"
         } else {
@@ -60,6 +70,9 @@ impl Node {
             cmd.arg("--tablet-bootstrap");
         }
         cmd.args(options);
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
         self.child = Some(spawn(&mut cmd));
     }
 
@@ -389,8 +402,7 @@ fn start_storage_cluster(
     start_storage_cluster_named(root, manifest, count, tablets, |peer| json!(peer))
 }
 
-/// Starts a cluster whose manifest names each node's peer socket with `name`.
-fn start_storage_cluster_named(
+fn prepare_storage_cluster_named(
     root: &Path,
     mut manifest: Value,
     count: u64,
@@ -407,7 +419,7 @@ fn start_storage_cluster_named(
     let sockets: Vec<_> = (0..2 * count)
         .map(|_| TcpListener::bind("127.0.0.1:0").expect("real loopback listen"))
         .collect();
-    let mut nodes: Vec<_> = (1..=count)
+    let nodes: Vec<_> = (1..=count)
         .map(|id| {
             let dir = root.join(format!("process-{id}"));
             fs::create_dir(&dir).unwrap();
@@ -428,6 +440,19 @@ fn start_storage_cluster_named(
     manifest["tablets"] = json!(tablets);
     fs::write(&config, serde_json::to_vec(&manifest).unwrap()).unwrap();
     drop(sockets);
+    (nodes, tls, config)
+}
+
+/// Starts a cluster whose manifest names each node's peer socket with `name`.
+fn start_storage_cluster_named(
+    root: &Path,
+    manifest: Value,
+    count: u64,
+    tablets: u16,
+    name: impl Fn(SocketAddr) -> Value,
+) -> (Vec<Node>, PathBuf, PathBuf) {
+    let (mut nodes, tls, config) =
+        prepare_storage_cluster_named(root, manifest, count, tablets, name);
     for node in &mut nodes {
         node.start(&config, true);
     }
@@ -1954,3 +1979,6 @@ mod governance;
 
 #[path = "tablet_product/isolation.rs"]
 mod isolation;
+
+#[path = "tablet_product/recovery.rs"]
+mod recovery;

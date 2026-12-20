@@ -6,9 +6,53 @@ use std::{
         fd::AsRawFd,
         unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
-    path::Path,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant},
 };
+
+/// Optional test-only dynamic sync-delay hook (`HOURWING_TEST_SYNC_DELAY_FILE`).
+/// When unset (default in all production deployments), evaluates a single cached `None`.
+/// When set to a file path, caches the parsed millisecond integer for 250 ms and sleeps
+/// inside [`primitive`] so `DATA_SYNC`/`FULL_SYNC` record realistic slow-disk sync latency.
+fn test_sync_delay() -> Duration {
+    struct DelayCache {
+        path: PathBuf,
+        origin: Instant,
+        last_check_ms: AtomicU64,
+        cached_ms: AtomicU64,
+    }
+    static CACHE: OnceLock<Option<DelayCache>> = OnceLock::new();
+    let Some(cache) = CACHE.get_or_init(|| {
+        let path = std::env::var_os("HOURWING_TEST_SYNC_DELAY_FILE")?;
+        if path.is_empty() {
+            return None;
+        }
+        Some(DelayCache {
+            path: PathBuf::from(path),
+            origin: Instant::now(),
+            last_check_ms: AtomicU64::new(u64::MAX),
+            cached_ms: AtomicU64::new(0),
+        })
+    }) else {
+        return Duration::ZERO;
+    };
+    let now_ms = cache.origin.elapsed().as_millis() as u64;
+    let last = cache.last_check_ms.load(Ordering::Relaxed);
+    if last == u64::MAX || now_ms.saturating_sub(last) >= 250 {
+        cache.last_check_ms.store(now_ms, Ordering::Relaxed);
+        let delay = fs::read_to_string(&cache.path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(5_000);
+        cache.cached_ms.store(delay, Ordering::Relaxed);
+    }
+    Duration::from_millis(cache.cached_ms.load(Ordering::Relaxed))
+}
 
 #[derive(Clone, Default)]
 pub struct RealFs {
@@ -50,6 +94,10 @@ fn primitive(file: &fs::File, data_only: bool) -> io::Result<()> {
     } else {
         crate::latency::FULL_SYNC.timer()
     };
+    let injected = test_sync_delay();
+    if !injected.is_zero() {
+        std::thread::sleep(injected);
+    }
     #[cfg(target_os = "macos")]
     let result = {
         let _ = data_only; // F_FULLFSYNC includes metadata and the device-cache flush.

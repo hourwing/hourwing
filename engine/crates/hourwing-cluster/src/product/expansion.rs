@@ -45,7 +45,7 @@ struct Ready {
     loads: BTreeMap<u64, u64>,
 }
 
-type StablePlacement = ((u64, u64, usize), std::time::Instant);
+type StablePlacement = (crate::control_plane::RebalanceCandidate, std::time::Instant);
 
 #[derive(Clone)]
 pub(super) struct PeerExpansion(Arc<Settings>);
@@ -242,10 +242,15 @@ impl PeerExpansion {
                 *stable = Some((expected, std::time::Instant::now()));
                 return Ok(());
             }
-            if stable.is_some_and(|(_, since)| since.elapsed() < Duration::from_secs(4)) {
+            let debounce = if expected.slow_evacuation {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(4)
+            };
+            if stable.is_some_and(|(_, since)| since.elapsed() < debounce) {
                 return Ok(());
             }
-            expected.2 as u64
+            expected.storage_nodes as u64
         };
         let proposal = self.proposal(rpc, target);
         let mut loads = runtime.expansion_loads()?;

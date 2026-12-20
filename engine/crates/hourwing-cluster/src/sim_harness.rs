@@ -34,7 +34,7 @@ use hourwing_tablet_contract::{
     TabletReplicateFrame, TabletRole, TabletSeq, TabletStorageEngine, TabletWriteSubBatch,
     TimeRange, TimedSample, L0_PART_MAGIC, MANIFEST_MAGIC, PART_MAGIC, SLOTS_PER_GROUP, WAL_MAGIC,
 };
-use hourwing_tablet_store::{PersistentTabletPool, TabletPoolConfig};
+use hourwing_tablet_store::{PersistentTabletPool, Rejoin, TabletPoolConfig};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
@@ -124,6 +124,14 @@ impl Default for SimClusterConfig {
             },
         }
     }
+}
+
+/// Summary of a short-stop return verifying prefix reuse and tail-only catchup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShortReturnStats {
+    pub tablets_returned: usize,
+    pub prefixes_kept: usize,
+    pub tail_ranges_copied: usize,
 }
 
 /// Summary of binary magic headers verified directly on a node's [`CrashFs`].
@@ -2346,6 +2354,333 @@ impl DiskClusterSimHarness {
         self.cp.set_node_membership(node_id, false)?;
         self.refresh_router()?;
         Ok(())
+    }
+
+    /// Simulates a graceful planned stop (`SIGTERM` departure): revokes every primary lease held
+    /// by `node_id` with the control-plane leader, snapshots its clean disk image, marks it DOWN,
+    /// and immediately reconfigures its tablets onto the surviving nodes WITHOUT waiting out the
+    /// unplanned 8-second lease timeout.
+    pub fn planned_stop_node(
+        &mut self,
+        node_id: NodeId,
+    ) -> Result<Vec<(TabletId, Epoch)>, SimHarnessError> {
+        let now = self.clock.now();
+        let cat = self.cp.active_leader()?.store().catalog_snapshot();
+        for t in cat.tablets.values() {
+            if t.primary == node_id.0 {
+                let tid = TabletId(t.tablet_id);
+                if let Some(rt) = self.storage_node_mut(node_id)?.tablets.get_mut(&tid) {
+                    let _ = rt.lease.revoke(Epoch(t.epoch));
+                }
+                self.cp
+                    .confirm_lease_revoked(node_id, tid, Epoch(t.epoch), now)?;
+            }
+        }
+        {
+            let node = self.storage_node_mut(node_id)?;
+            let durable_img = node.fs.crash_image();
+            node.crashed_image = Some(durable_img);
+            node.pool = None;
+            node.tablets.clear();
+        }
+        self.cp.set_node_membership(node_id, false)?;
+        self.refresh_router()?;
+        // Planned lease revocation allows immediate failover at the same clock instant.
+        self.failover_tablets_from_crashed_node(node_id)
+    }
+
+    /// Reopens a briefly stopped node and returns it as secondary on tablets where an interim
+    /// replica has not yet copied full history, keeping its local prefix via `rejoin_secondary`
+    /// and copying ONLY the missing tail (`Inv5`, `Inv7`, return-prefix contract).
+    pub fn short_stop_return_node(
+        &mut self,
+        node_id: NodeId,
+    ) -> Result<ShortReturnStats, SimHarnessError> {
+        self.reboot_crashed_node(node_id)?;
+        let mut stats = ShortReturnStats::default();
+        let cat = self.cp.active_leader()?.store().catalog_snapshot();
+
+        for t in cat.tablets.values() {
+            let Some(interim_raw) = t.secondary else {
+                continue;
+            };
+            if t.secondary_caught_up
+                || t.active_migration.is_some()
+                || !t.primary_is_verified_through_committed()
+                || t.primary == node_id.0
+                || interim_raw == node_id.0
+            {
+                continue;
+            }
+            let Some(donor) = t.retained_donors.get(&node_id.0) else {
+                continue;
+            };
+            if !donor.holds_history() || donor.is_migration_source {
+                continue;
+            }
+            let sg = ScopeGroupId(t.scope_group);
+            let tid = TabletId(t.tablet_id);
+            let sr = SlotRange::new(t.slot_start, t.slot_end_inclusive)?;
+            let primary = NodeId(t.primary);
+            let interim = NodeId(interim_raw);
+
+            // Capture returning node's pre-stop local committed prefix before rejoining.
+            let local_committed = self
+                .storage_node(node_id)?
+                .pool()?
+                .tablet_fence_state(tid)
+                .ok()
+                .map_or(TabletSeq::ZERO, |f| {
+                    f.donor_clamp
+                        .map_or(f.committed_seq, |c| c.committed_seq.min(f.committed_seq))
+                });
+
+            let (durable_cut, lineage, max_locals, ledger, hist_bounds) = {
+                let p_pool = self.storage_node(primary)?.pool()?;
+                let f = p_pool.tablet_fence_state(tid)?;
+                let c = p_pool.tablet_coverage(tid)?;
+                let ledger = p_pool.export_portable_retry_ledger(tid)?;
+                let bounds = c.covered_time_ranges().first().map(|first| {
+                    let lo = c
+                        .covered_time_ranges()
+                        .iter()
+                        .map(|r| r.min_ts)
+                        .min()
+                        .unwrap_or(first.min_ts);
+                    let hi = c
+                        .covered_time_ranges()
+                        .iter()
+                        .map(|r| r.max_ts)
+                        .max()
+                        .unwrap_or(first.max_ts);
+                    TimeRange {
+                        min_ts: lo,
+                        max_ts: hi,
+                    }
+                });
+                (
+                    f.durable_seq,
+                    f.lineage.clone(),
+                    f.max_local_by_slot.clone(),
+                    ledger,
+                    bounds,
+                )
+            };
+
+            let now = self.clock.now();
+            let interim_donor = (durable_cut > TabletSeq::ZERO).then_some(CpRetainedDonor {
+                node_id: interim.0,
+                max_donatable_seq: durable_cut.0,
+                covered_time_bounds: hist_bounds.map(|r| (r.min_ts, r.max_ts)),
+                is_migration_source: false,
+                from_seq: t.secondary_backfill_cut_seq.saturating_add(1),
+            });
+
+            let leader = self.cp.active_leader()?;
+            let (new_epoch, _) = leader.failover_tablet_unplanned(
+                sg,
+                tid,
+                primary,
+                Some(node_id),
+                durable_cut,
+                hist_bounds,
+                Some(primary),
+                interim_donor,
+                now,
+            )?;
+            self.primary_by_epoch.insert((tid, new_epoch), primary);
+
+            // Advance primary to new_epoch.
+            {
+                let p_node = self.storage_node_mut(primary)?;
+                p_node.pool_mut()?.advance_incumbent_epoch(tid, new_epoch)?;
+                if let Some(rt) = p_node.tablets.get_mut(&tid) {
+                    rt.secondary = Some(node_id);
+                    rt.secondary_is_backfilling = durable_cut > TabletSeq::ZERO;
+                    rt.learner = None;
+                    rt.paused_for_cutover = false;
+                }
+            }
+
+            // Fence the displaced interim replica on disk so Inv2 donor fencing holds.
+            if self.storage_node(interim).is_ok_and(|n| n.is_online()) {
+                let i_node = self.storage_node_mut(interim)?;
+                let i_pool = i_node.pool_mut()?;
+                if let Ok(i_fence) = i_pool.tablet_fence_state(tid).cloned() {
+                    if i_fence.installed_epoch < new_epoch {
+                        i_pool.fence_tablet(tid, new_epoch)?;
+                        let clamp = (i_fence.committed_seq > TabletSeq::ZERO).then_some(
+                            ReadWatermark::new(
+                                i_fence
+                                    .lineage
+                                    .epoch_of(i_fence.committed_seq)
+                                    .unwrap_or(i_fence.installed_epoch),
+                                i_fence.committed_seq,
+                            ),
+                        );
+                        i_pool.mark_retained_source(tid, i_fence.donor_clamp.or(clamp))?;
+                    }
+                }
+            }
+
+            let updated_cat = self.cp.active_leader()?.store().catalog_snapshot();
+            let updated_t = updated_cat
+                .tablets
+                .get(&(sg.0, tid.0))
+                .ok_or(ContractError::UnknownTablet(tid))?
+                .clone();
+
+            // Rejoin returning replica preserving its shared local prefix!
+            let rejoin = Rejoin {
+                epoch: new_epoch,
+                cut: durable_cut,
+                authoritative: lineage,
+                max_local_by_slot: max_locals.clone(),
+                retry_ledger: ledger.clone(),
+                source: primary,
+            };
+            let kept = {
+                let r_node = self.storage_node_mut(node_id)?;
+                let has_local = r_node.pool()?.tablet_fence_state(tid).is_ok();
+                if has_local {
+                    r_node.pool_mut()?.rejoin_secondary(tid, &rejoin)?
+                } else {
+                    false
+                }
+            };
+
+            if kept {
+                stats.prefixes_kept += 1;
+                let pending = self
+                    .storage_node(node_id)?
+                    .pool()?
+                    .tablet_coverage(tid)?
+                    .pending_seq_ranges()
+                    .to_vec();
+                if local_committed > TabletSeq::ZERO {
+                    if let Some(bad) = pending.iter().find(|r| r.start <= local_committed) {
+                        return Err(SimHarnessError::InvariantViolation {
+                            invariant: "ReturnPrefixPreserved",
+                            details: format!(
+                                "returning node {node_id:?} tablet {tid:?} requested {bad:?} overlapping kept prefix 1..={}",
+                                local_committed.0
+                            ),
+                        });
+                    }
+                }
+                stats.tail_ranges_copied += pending.len();
+                if !pending.is_empty() {
+                    self.repair_tablet_history(&updated_t, node_id, primary)?;
+                }
+            } else {
+                // Fresh enrollment fallback when returning node held no pre-stop committed prefix.
+                let cov = if durable_cut == TabletSeq::ZERO {
+                    CoverageManifest::new_full(sg, tid, sr, new_epoch)
+                } else {
+                    CoverageManifest::new_enrolling_with_backfill(
+                        sg,
+                        tid,
+                        sr,
+                        new_epoch,
+                        durable_cut,
+                        hist_bounds,
+                        primary,
+                    )?
+                };
+                let reg = TabletRegistration::backfilling_secondary(
+                    sg,
+                    tid,
+                    sr,
+                    new_epoch,
+                    durable_cut,
+                    max_locals,
+                    cov,
+                );
+                let snapshot = (durable_cut > TabletSeq::ZERO)
+                    .then(|| {
+                        self.export_repair_slice(
+                            &updated_t,
+                            primary,
+                            SeqRange::new(TabletSeq::FIRST, durable_cut)?,
+                        )
+                    })
+                    .transpose()?;
+                let r_node = self.storage_node_mut(node_id)?;
+                r_node.register_replica_with_snapshot(reg, None, false, snapshot.as_ref())?;
+                if snapshot.is_none() && !ledger.is_empty() {
+                    r_node
+                        .pool_mut()?
+                        .install_portable_retry_ledger(tid, &ledger)?;
+                }
+            }
+
+            // Ensure runtime metadata exists on returning node and certify full coverage.
+            {
+                let r_node = self.storage_node_mut(node_id)?;
+                let lease = MonotonicReadLease::new(tid, new_epoch, r_node.lease_timing)?;
+                r_node.tablets.insert(
+                    tid,
+                    TabletRuntimeMeta {
+                        scope_group: sg,
+                        lease,
+                        reorder_buffer: ReorderBuffer::new(64),
+                        secondary: None,
+                        secondary_is_backfilling: false,
+                        learner: None,
+                        learner_snapshot_cut: None,
+                        learner_durable_seq: TabletSeq::ZERO,
+                        paused_for_cutover: false,
+                        frame_journal: BTreeMap::new(),
+                    },
+                );
+            }
+
+            self.record_full_disk_coverage(&updated_t, node_id)?;
+            if !updated_t.primary_is_verified_through_committed() {
+                self.record_full_disk_coverage(&updated_t, primary)?;
+            }
+            stats.tablets_returned += 1;
+        }
+
+        self.send_all_heartbeats()?;
+        self.refresh_router()?;
+        Ok(stats)
+    }
+
+    /// Simulates a long outage exceeding `DEFAULT_DEAD_NODE_DELAY_NS`: advances the clock in
+    /// heartbeat steps while `offline_node` remains down, then runs full historical backfill onto
+    /// the surviving interim secondaries so two complete copies exist before `offline_node` ever
+    /// returns.
+    pub fn long_stop_backfill_while_offline(
+        &mut self,
+        offline_node: NodeId,
+    ) -> Result<usize, SimHarnessError> {
+        if self.storage_node(offline_node)?.is_online() {
+            return Err(ContractError::InvalidArgument(
+                "long_stop_backfill_while_offline requires an offline node",
+            )
+            .into());
+        }
+        // Advance past the 5-minute dead-node delay while keeping surviving leases alive.
+        for _ in 0..61 {
+            self.advance_clock_ns(5_000_000_000);
+            self.send_all_heartbeats()?;
+        }
+        let completed = self.run_background_backfill(None)?;
+        let cat = self.cp.active_leader()?.store().catalog_snapshot();
+        for t in cat.tablets.values() {
+            if t.active_migration.is_none() && !(t.primary_caught_up && t.secondary_caught_up) {
+                return Err(SimHarnessError::InvariantViolation {
+                    invariant: "LongStopInterimBackfillComplete",
+                    details: format!(
+                        "tablet {:?} remained incomplete after long-stop backfill (primary_caught_up={}, secondary_caught_up={})",
+                        t.tablet_id, t.primary_caught_up, t.secondary_caught_up
+                    ),
+                });
+            }
+        }
+        self.refresh_router()?;
+        Ok(completed)
     }
 
     /// Fails over all tablets affected by `crashed_node` onto the 2 surviving storage nodes:

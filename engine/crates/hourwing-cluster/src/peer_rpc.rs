@@ -88,6 +88,8 @@ pub(crate) const KNOWN_SERIES: u8 = 32;
 pub(crate) const READ_WINDOW_NODE: u8 = 33;
 /// Read-only churn governance & cardinality snapshot (W8).
 pub(crate) const CARDINALITY_STATUS: u8 = 34;
+/// Raft Pre-Vote probe (W6; older peers return `unknown peer RPC method` and fall back cleanly).
+pub(crate) const PRE_VOTE: u8 = 35;
 
 /// Sender ID of stateless gateways (`--role=gateway`). Gateways prove the shared gateway
 /// certificate and may call only client-coordinator and status RPCs (never Raft or replication).
@@ -222,11 +224,15 @@ fn is_known_method(method: u8) -> bool {
             | KNOWN_SERIES
             | READ_WINDOW_NODE
             | CARDINALITY_STATUS
+            | PRE_VOTE
     )
 }
 
 pub(crate) fn is_raft_method(method: u8) -> bool {
-    matches!(method, VOTE | APPEND | SNAPSHOT | TRANSFER_LEADER)
+    matches!(
+        method,
+        VOTE | APPEND | SNAPSHOT | TRANSFER_LEADER | PRE_VOTE
+    )
 }
 
 fn is_control_method(method: u8) -> bool {
@@ -235,6 +241,7 @@ fn is_control_method(method: u8) -> bool {
         VOTE | APPEND
             | SNAPSHOT
             | TRANSFER_LEADER
+            | PRE_VOTE
             | ROUTING
             | ENSURE_ROUTE
             | HEARTBEAT
@@ -2983,6 +2990,7 @@ mod tests {
             REPLICATE,
             KNOWN_SERIES,
             TRANSFER_LEADER,
+            PRE_VOTE,
             ENROLL,
             BACKFILL,
             DEPART,

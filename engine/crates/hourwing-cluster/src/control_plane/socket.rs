@@ -275,6 +275,43 @@ impl RaftNetworkV2<CpTypeConfig> for SocketConnection {
         Ok(response)
     }
 
+    async fn pre_vote(
+        &mut self,
+        req: VoteRequest<CpTypeConfig>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<CpTypeConfig>, RPCError<CpTypeConfig>> {
+        let vote = req.vote;
+        let frame = self
+            .network
+            .rpc
+            .encode_json(peer_rpc::PRE_VOTE, &req)
+            .map_err(|err| Unreachable::new(&err))?;
+        match self
+            .network
+            .rpc
+            .call_frame_async::<Result<VoteResponse<CpTypeConfig>, RaftError<CpTypeConfig>>>(
+                self.target,
+                frame,
+                option.soft_ttl(),
+            )
+            .await
+        {
+            Ok(reply) => Ok(reply.map_err(|err| Unreachable::new(&err))?),
+            // Rolling-upgrade fallback: an older voter without PRE_VOTE (RPC 35) rejects the
+            // unknown method before touching Raft; degrade to openraft's default unconditional
+            // pre-vote grant so mixed-version elections still proceed.
+            Err(err)
+                if matches!(
+                    err.to_string().as_str(),
+                    "unknown peer RPC method" | "unknown Raft RPC"
+                ) =>
+            {
+                Ok(VoteResponse::new(vote, None, true))
+            }
+            Err(err) => Err(Unreachable::new(&err).into()),
+        }
+    }
+
     async fn full_snapshot(
         &mut self,
         vote: CpVote,
@@ -706,6 +743,8 @@ struct StoragePresence {
     build: crate::version::BuildReport,
     #[serde(default)]
     placement: PlacementIntent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sync_health: Option<super::slow_disk::SyncHealthReport>,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -717,13 +756,19 @@ enum PlacementIntent {
 }
 
 impl StoragePresence {
-    fn new(build: crate::version::BuildReport, leader_term: Option<u64>, leaving: bool) -> Self {
+    fn new(
+        build: crate::version::BuildReport,
+        leader_term: Option<u64>,
+        leaving: bool,
+        sync_health: Option<super::slow_disk::SyncHealthReport>,
+    ) -> Self {
         Self {
             build,
             placement: match leader_term {
                 Some(term) if !leaving => PlacementIntent::Term(term),
                 _ => PlacementIntent::Unavailable,
             },
+            sync_health,
         }
     }
 }
@@ -785,6 +830,7 @@ impl SocketControlPlane {
                 max_in_snapshot_log_to_keep: 0,
                 replication_lag_threshold: 32,
                 purge_batch_size: 1,
+                enable_pre_vote: Some(true),
                 ..Config::default()
             }
             .validate()
@@ -821,6 +867,7 @@ impl SocketControlPlane {
                 executor,
                 contacts: reports,
                 presence: election::Presence::default(),
+                slow_disk: super::slow_disk::SlowDiskMonitor::default(),
                 version_gate: Arc::default(),
             },
             rpc,
@@ -950,6 +997,14 @@ impl SocketControlPlane {
                 }
                 peer_rpc::reply(Ok(raft.handle_transfer_leader(req).await))
             }
+            peer_rpc::PRE_VOTE => {
+                let req: VoteRequest<CpTypeConfig> = parse(body)?;
+                if req.vote.leader_id.node_id != from {
+                    return Err("pre-vote sender mismatch".into());
+                }
+                // Pre-vote is side-effect free: never mutates durable votes or contact logs.
+                peer_rpc::reply(Ok(raft.pre_vote(req).await))
+            }
             _ => return Err("unknown Raft RPC".into()),
         };
         bytes.map_err(|e| e.to_string())
@@ -995,6 +1050,9 @@ impl SocketControlPlane {
     fn storage_presence(&self, node: NodeId, presence: StoragePresence) {
         let now = self.voter.clock.now();
         self.voter.record_build(node, presence.build);
+        if let Some(health) = presence.sync_health {
+            self.voter.slow_disk.record(node, now, health);
+        }
         presence.placement.record(
             &mut self.voter.volatile.lock(),
             node,
@@ -1012,6 +1070,7 @@ impl SocketControlPlane {
             self.voter.build_report(),
             metrics.current_leader.map(|_| metrics.current_term),
             self.is_departing(),
+            Some(super::slow_disk::SyncHealthReport::capture_local()),
         );
         self.storage_presence(NodeId(self.rpc.id), presence.clone());
         let presence = &presence;
@@ -1184,12 +1243,20 @@ impl SocketControlPlane {
             })
             .collect();
         let state = self.voter.store.inner.read();
+        let live_nodes: BTreeSet<u64> = state
+            .catalog
+            .storage_nodes
+            .iter()
+            .filter_map(|(&id, &up)| up.then_some(id))
+            .collect();
+        let slow_disk = self.voter.slow_disk.status_json(&live_nodes, now);
         serde_json::json!({
             "leader": m.current_leader, "term": m.current_term, "applied": state.last_applied_log,
             "committed": state.committed, "vote": state.vote, "snapshot": state.current_snapshot.as_ref().map(|(m, _)| m),
             "snapshot_installs": state.snapshots_installed, "catalog_version": state.catalog.catalog_version,
             "cluster_version": state.catalog.cluster_version, "build": self.voter.build_report(),
             "builds": builds,
+            "slow_disk": slow_disk,
             "members": state.last_membership.membership().voter_ids().collect::<Vec<_>>(),
             "storage_nodes": state.catalog.storage_nodes.keys().collect::<Vec<_>>(),
             "expansion": state.catalog.expansion.as_ref().map(StorageExpansion::status),
@@ -1634,7 +1701,7 @@ mod tests {
             (Some(5), true, false),
             (None, false, false),
         ] {
-            let message = StoragePresence::new(build.clone(), term, leaving);
+            let message = StoragePresence::new(build.clone(), term, leaving, None);
             let bytes = serde_json::to_vec(&message).unwrap();
             assert_eq!(parse::<crate::version::BuildReport>(&bytes).unwrap(), build);
             let decoded: StoragePresence = parse(&bytes).unwrap();
