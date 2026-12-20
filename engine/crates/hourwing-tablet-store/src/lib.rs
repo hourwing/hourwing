@@ -40,6 +40,7 @@ pub use manifest::{
     PersistedRetryLedgerEntry, TabletManifestEntry, MANIFEST_FILENAME, MANIFEST_HEADER_LEN,
     MANIFEST_TEMP_FILENAME,
 };
+pub use part_pages::{query_work_stats, QueryWorkStats};
 pub use store_pool::{
     decode_logical_slice, encode_logical_slice, parse_retention_duration_ms, rejoin_keep,
     CatalogChange, CompactFloatSamples, DiskCommittedReadView, Enrollment, ExemplarReadView,

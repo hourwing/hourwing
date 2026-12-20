@@ -3282,9 +3282,19 @@ impl ReplicaSeriesDirectory {
         metric: &str,
         max_ids: usize,
     ) -> Option<Vec<SeriesId>> {
+        self.bounded_metric_candidates_for_bounds(scope, metric, max_ids, None)
+    }
+
+    pub fn bounded_metric_candidates_for_bounds(
+        &self,
+        scope: ScopeId,
+        metric: &str,
+        max_ids: usize,
+        bounds: Option<&crate::parts::SlotLocalBounds>,
+    ) -> Option<Vec<SeriesId>> {
         let max_ids = max_ids.min(8192);
         self.label_index
-            .bounded_metric_candidates(scope, metric.as_bytes(), max_ids, || {
+            .bounded_metric_candidates_for_bounds(scope, metric.as_bytes(), max_ids, bounds, || {
                 let terms = [vec![LabelTerm::Require {
                     name: b"__name__",
                     values: crate::label_index::ValueSelector::Exact(metric.as_bytes()),
@@ -3305,6 +3315,16 @@ impl ReplicaSeriesDirectory {
         name: &str,
         value: &str,
     ) -> Option<Vec<SeriesId>> {
+        self.narrow_exact_candidates_for_bounds(scope, name, value, None)
+    }
+
+    pub fn narrow_exact_candidates_for_bounds(
+        &self,
+        scope: ScopeId,
+        name: &str,
+        value: &str,
+        bounds: Option<&crate::parts::SlotLocalBounds>,
+    ) -> Option<Vec<SeriesId>> {
         const LIMIT: usize = 128;
         if value.is_empty() {
             return None; // An absent label also matches the empty string.
@@ -3314,7 +3334,7 @@ impl ReplicaSeriesDirectory {
             values: crate::label_index::ValueSelector::Exact(value.as_bytes()),
         }]];
         self.label_index
-            .candidates_if(scope, &terms, |count| count <= LIMIT)
+            .candidates_if_bounds(scope, &terms, bounds, |count| count <= LIMIT)
             .or_else(|| self.cached_candidates(scope, &terms, LIMIT, true, || false))
             .filter(|ids| ids.capacity() <= LIMIT)
     }
@@ -3352,16 +3372,28 @@ impl ReplicaSeriesDirectory {
         clauses: &[Vec<LabelTerm<'_>>],
         window_rows: impl FnOnce() -> usize,
     ) -> Option<Vec<SeriesId>> {
+        self.label_candidates_for_window_bounds(scope, clauses, None, window_rows)
+    }
+
+    pub fn label_candidates_for_window_bounds(
+        &self,
+        scope: ScopeId,
+        clauses: &[Vec<LabelTerm<'_>>],
+        bounds: Option<&crate::parts::SlotLocalBounds>,
+        window_rows: impl FnOnce() -> usize,
+    ) -> Option<Vec<SeriesId>> {
         // Keep small/selective hits cheap. Require a fourfold advantage
         // before trading a resident posting for a merge of time indexes.
         const FLOOR: usize = 128;
         let rows = std::cell::LazyCell::new(window_rows);
         let limit = || (*rows).saturating_mul(4).max(FLOOR);
         let mut oversized = false;
-        let hit = self.label_index.candidates_if(scope, clauses, |count| {
-            oversized = count > FLOOR && count > limit();
-            !oversized
-        });
+        let hit = self
+            .label_index
+            .candidates_if_bounds(scope, clauses, bounds, |count| {
+                oversized = count > FLOOR && count > limit();
+                !oversized
+            });
         if hit.is_some() || oversized {
             return hit;
         }

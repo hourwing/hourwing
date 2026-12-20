@@ -1,25 +1,56 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Optional, process-local pages for sealed label generations. A page is
-//! written once from a pinned source. Nothing here participates in recovery.
+//! written once from a pinned source (and optionally merged with older page
+//! runs to bound total run count). Nothing here participates in recovery.
 //!
-//! The first array translates u16 ordinals to stable IDs. Each column then
-//! stores sorted (value hash, cumulative end) pairs followed by packed u16
+//! Each image starts with a `SeriesId` array (`u64` per ordinal) followed by
+//! columns sorted by `(scope, name, compact)`. Each column stores sorted
+//! `(value hash, cumulative end)` pairs followed by packed `u16` (for runs up
+//! to 65,536 series) or `u32` (for merged multi-generation runs) ascending
 //! ordinals. Collisions widen the candidate set. We never use a fingerprint
 //! to exclude an ID. The directory still checks the original labels.
 
 use super::*;
+use crate::parts::SlotLocalBounds;
 use crate::series::FingerprintFilter;
 use hourwing_faultfs::{PageFile, PageWriter};
 use std::cell::OnceCell;
+use std::collections::BTreeSet;
 use std::io;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 const KEY: usize = 12;
 const ID: usize = 8;
-const ORDINAL: usize = 2;
 const ARC_HEADER: usize = 2 * size_of::<usize>();
 const CHUNK: usize = 32 << 10;
+const READ_WINDOW: usize = 4 << 10;
+/// Upper bound on paged label images per tablet; bounds both descriptor heap
+/// and per-query old-generation probes regardless of retained history depth.
+pub const MAX_LABEL_RUNS: usize = 6;
 const _: () = assert!(GENERATION_ROWS <= u16::MAX as usize + 1);
+
+static LABEL_PAGE_PROBES: AtomicU64 = AtomicU64::new(0);
+static LABEL_PAGE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static LABEL_PAGE_FAULTS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide counters for paged label-index lookups.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LabelPageQueryStats {
+    /// Sealed page images actually probed after `SlotLocalBounds` pruning.
+    pub probes: u64,
+    /// Sealed page images skipped in O(1) via disjoint `SlotLocalBounds`.
+    pub skipped_by_bounds: u64,
+    /// Page-file opens/reads after passing a run's `FingerprintFilter`.
+    pub faults: u64,
+}
+
+pub fn label_page_query_stats() -> LabelPageQueryStats {
+    LabelPageQueryStats {
+        probes: LABEL_PAGE_PROBES.load(Ordering::Relaxed),
+        skipped_by_bounds: LABEL_PAGE_SKIPPED.load(Ordering::Relaxed),
+        faults: LABEL_PAGE_FAULTS.load(Ordering::Relaxed),
+    }
+}
 
 pub struct LabelPagePlan {
     index: Arc<LabelIndex>,
@@ -32,7 +63,6 @@ pub(super) struct Pages {
     images: Vec<Arc<Image>>,
     trim_next: AtomicUsize,
     stats: LabelIndexStats,
-    filter_bytes: usize,
     _charge: IndexCharge,
 }
 
@@ -41,7 +71,21 @@ struct Image {
     columns: Vec<Column>,
     hasher: foldhash::fast::RandomState,
     filter: FingerprintFilter,
+    filter_bytes: usize,
+    slot_bounds: SlotLocalBounds,
+    series_count: usize,
+    ordinal_width: u8,
+    stats: LabelIndexStats,
     _charge: IndexCharge,
+}
+
+impl Image {
+    fn find_column(&self, scope: ScopeId, name: &[u8], compact: bool) -> Option<&Column> {
+        self.columns
+            .binary_search_by(|c| (c.scope, &*c.name, c.compact).cmp(&(scope, name, compact)))
+            .ok()
+            .map(|pos| &self.columns[pos])
+    }
 }
 
 struct Column {
@@ -79,6 +123,160 @@ fn reserve(cache: &Arc<LabelCache>, bytes: usize) -> io::Result<IndexCharge> {
         .ok_or_else(|| io::Error::other("insufficient shared label budget for paging"))
 }
 
+fn plan_kept_runs(old_images: &[Arc<Image>], source_rows: usize) -> usize {
+    if old_images.len() < MAX_LABEL_RUNS {
+        return old_images.len();
+    }
+    let mut kept = old_images.len();
+    let mut incoming = source_rows;
+    while kept > 0 {
+        let prev = old_images[kept - 1].series_count;
+        if kept < MAX_LABEL_RUNS && prev > incoming {
+            break;
+        }
+        let Some(combined) = incoming.checked_add(prev) else {
+            break;
+        };
+        if u32::try_from(combined).is_err() {
+            break;
+        }
+        incoming = combined;
+        kept -= 1;
+    }
+    kept
+}
+
+/// Sliding buffered reader over a `Column`'s sorted `(hash: u64, cum_end: u32)` table
+/// using positional `PageFile::copy_at` reads so merges avoid faulting entire mappings.
+struct ImageKeyCursor<'a> {
+    file: &'a PageFile,
+    table_start: usize,
+    keys: usize,
+    idx: usize,
+    prev_end: u32,
+    buf: [u8; READ_WINDOW],
+    buf_base_idx: usize,
+    buf_len_keys: usize,
+    current: Option<(u64, u32, u32)>, // (hash, ord_start, ord_count)
+}
+
+impl<'a> ImageKeyCursor<'a> {
+    const KEYS_PER_BUF: usize = READ_WINDOW / KEY;
+
+    fn new(file: &'a PageFile, col: &Column) -> Self {
+        let mut cursor = Self {
+            file,
+            table_start: col.start,
+            keys: col.keys,
+            idx: 0,
+            prev_end: 0,
+            buf: [0u8; READ_WINDOW],
+            buf_base_idx: 0,
+            buf_len_keys: 0,
+            current: None,
+        };
+        cursor.advance();
+        cursor
+    }
+
+    fn reset(&mut self) {
+        self.idx = 0;
+        self.prev_end = 0;
+        self.buf_base_idx = 0;
+        self.buf_len_keys = 0;
+        self.current = None;
+        self.advance();
+    }
+
+    fn peek(&self) -> Option<(u64, u32, u32)> {
+        self.current
+    }
+
+    fn advance(&mut self) {
+        if self.idx >= self.keys {
+            self.current = None;
+            return;
+        }
+        if self.idx < self.buf_base_idx || self.idx >= self.buf_base_idx + self.buf_len_keys {
+            let take = (self.keys - self.idx).min(Self::KEYS_PER_BUF);
+            let offset = self.table_start + self.idx * KEY;
+            self.file.copy_at(offset, &mut self.buf[..take * KEY]);
+            self.buf_base_idx = self.idx;
+            self.buf_len_keys = take;
+        }
+        let pos = (self.idx - self.buf_base_idx) * KEY;
+        let hash = u64::from_le_bytes(
+            self.buf[pos..pos + 8]
+                .try_into()
+                .expect("eight-byte value hash"),
+        );
+        let end = u32::from_le_bytes(
+            self.buf[pos + 8..pos + 12]
+                .try_into()
+                .expect("four-byte posting end"),
+        );
+        let start = self.prev_end;
+        let count = end.saturating_sub(start);
+        self.prev_end = end;
+        self.idx += 1;
+        self.current = Some((hash, start, count));
+    }
+}
+
+struct MergeImageInput<'a> {
+    file: &'a PageFile,
+    ord_table_start: usize,
+    ord_width: usize,
+    base_ordinal: u32,
+    cursor: ImageKeyCursor<'a>,
+}
+
+fn write_ordinal(
+    writer: &mut PageWriter,
+    buffer: &mut Vec<u8>,
+    ord: u32,
+    width: u8,
+) -> io::Result<()> {
+    if width == 2 {
+        buffer.extend_from_slice(&(ord as u16).to_le_bytes());
+    } else {
+        buffer.extend_from_slice(&ord.to_le_bytes());
+    }
+    flush_full(writer, buffer)
+}
+
+fn copy_image_ordinals(
+    input: &MergeImageInput<'_>,
+    ord_start: u32,
+    ord_count: u32,
+    out_width: u8,
+    writer: &mut PageWriter,
+    buffer: &mut Vec<u8>,
+    scratch: &mut [u8; READ_WINDOW],
+) -> io::Result<()> {
+    let mut done = 0usize;
+    let total = ord_count as usize;
+    let in_w = input.ord_width;
+    let max_ords = READ_WINDOW / in_w;
+    while done < total {
+        let take = (total - done).min(max_ords);
+        let byte_off = input.ord_table_start + (ord_start as usize + done) * in_w;
+        input.file.copy_at(byte_off, &mut scratch[..take * in_w]);
+        for chunk in scratch[..take * in_w].chunks_exact(in_w) {
+            let local = if in_w == 2 {
+                u32::from(u16::from_le_bytes(
+                    chunk.try_into().expect("two-byte ordinal"),
+                ))
+            } else {
+                u32::from_le_bytes(chunk.try_into().expect("four-byte ordinal"))
+            };
+            write_ordinal(writer, buffer, input.base_ordinal + local, out_width)?;
+        }
+        done += take;
+    }
+    Ok(())
+}
+
 impl LabelPagePlan {
     /// Rows in the immutable source, independent of concurrent inserts.
     pub fn series_count(&self) -> usize {
@@ -108,43 +306,123 @@ impl LabelPagePlan {
         let cache = self.index.cache.as_ref().expect("budgeted plan");
         let source = &self.source;
         let old = self.previous.as_deref();
-        let count = old.map_or(0, |p| p.images.len());
-        let list_bytes = size_of::<Pages>() + ARC_HEADER + (count + 1) * size_of::<Arc<Image>>();
-        let list_charge = reserve(cache, list_bytes)?;
-        let used = old.map_or(0, |p| p.filter_bytes);
-        let budget = (cache.stats().budget / 32)
-            .min(1 << 20)
-            .saturating_sub(used);
-        let filter_bytes = (source.postings as usize).div_ceil(4).min(budget / 8) * 8;
-        let mut metadata = size_of::<Image>() + 2 * ARC_HEADER + filter_bytes;
-        let mut ncolumns = 0;
-        let mut largest = 0;
-        for scope in source.scopes.values() {
-            for (name, values) in &scope.names {
-                metadata += size_of::<Column>() + name.len();
-                ncolumns += 1;
-                largest = largest.max(match values {
+        let old_images = old.map_or(&[][..], |p| p.images.as_slice());
+
+        let kept_count = plan_kept_runs(old_images, source.series.len());
+        let kept = &old_images[..kept_count];
+        let merged = &old_images[kept_count..];
+
+        let total_series = merged
+            .iter()
+            .fold(source.series.len(), |acc, img| acc + img.series_count);
+        let ordinal_width: u8 = if total_series <= u16::MAX as usize + 1 {
+            2
+        } else {
+            4
+        };
+        let ord_w = ordinal_width as usize;
+
+        // Build the combined SlotLocalBounds in memory before reserving charges
+        // so budget exhaustion fails cleanly without writing any scratch bytes.
+        let mut slot_bounds = SlotLocalBounds::new();
+        for img in merged {
+            slot_bounds.merge_from(&img.slot_bounds);
+        }
+        for ordinal in 0..source.series.len() {
+            let id = source
+                .series
+                .get(ordinal)
+                .ok_or_else(|| io::Error::other("missing label ordinal"))?;
+            slot_bounds.record(id);
+        }
+        slot_bounds.shrink_to_fit();
+
+        // Collect all distinct (scope, name, compact) columns and upper-bound sizes.
+        let mut col_specs: BTreeSet<(ScopeId, Box<[u8]>, bool)> = BTreeSet::new();
+        let mut largest_source = 0usize;
+        for (&scope, index) in &source.scopes {
+            for (name, values) in &index.names {
+                let compact = matches!(values, LabelValues::Compact(_));
+                col_specs.insert((scope, name.clone(), compact));
+                largest_source = largest_source.max(match values {
                     LabelValues::Exact(dict) => dict.postings.len(),
                     LabelValues::Compact(table) => table.len(),
                 });
             }
         }
+        for img in merged {
+            for col in &img.columns {
+                col_specs.insert((col.scope, col.name.clone(), col.compact));
+            }
+        }
+
+        let total_entries: u64 = merged
+            .iter()
+            .map(|img| img.stats.entries)
+            .fold(source.entries, u64::saturating_add);
+        let max_postings: u64 = merged
+            .iter()
+            .map(|img| img.stats.postings)
+            .fold(source.postings, u64::saturating_add);
+
+        let list_count = kept.len() + 1;
+        let list_bytes = size_of::<Pages>() + ARC_HEADER + list_count * size_of::<Arc<Image>>();
+        let list_charge = reserve(cache, list_bytes)?;
+
+        let max_filter_budget = (cache.stats().budget / 32).min(1 << 20);
+        let kept_filter: usize = kept.iter().map(|img| img.filter_bytes).sum();
+        let remaining_filter = max_filter_budget.saturating_sub(kept_filter);
+        let slots_left = MAX_LABEL_RUNS.saturating_sub(kept.len()).max(1);
+        let run_filter_cap = if slots_left == 1 {
+            remaining_filter
+        } else {
+            remaining_filter / slots_left
+        };
+        let desired_filter = (max_postings as usize).div_ceil(4);
+        let filter_bytes = desired_filter.min(run_filter_cap / 8) * 8;
+
+        let ncolumns = col_specs.len();
+        let mut metadata =
+            size_of::<Image>() + 2 * ARC_HEADER + filter_bytes + slot_bounds.heap_bytes();
+        for (_, name, _) in &col_specs {
+            metadata += size_of::<Column>() + name.len();
+        }
         let image_charge = reserve(cache, metadata)?;
-        // One column's sort space, the filter's construction copy and the
-        // writer buffer coexist with both generations during preparation.
+
+        // Sort space for one source column, filter build copy, writer chunk, and
+        // bounded per-input streaming buffers for any merged images.
+        let merge_scratch = merged.len() * (2 * READ_WINDOW + 1024);
         let scratch = reserve(
             cache,
-            largest * size_of::<(u64, u32)>() + filter_bytes + (64 << 10) + CHUNK,
+            largest_source * size_of::<(u64, u32)>()
+                + filter_bytes
+                + (64 << 10)
+                + CHUNK
+                + merge_scratch,
         )?;
-        let expected = source.series.len() * ID
-            + source.postings as usize * KEY
-            + source.entries as usize * ORDINAL;
+
+        let expected =
+            total_series * ID + max_postings as usize * KEY + total_entries as usize * ord_w;
         writer.preflight(expected)?;
-        // Send bounded batches through the scratch writer. One append
-        // per two-byte ordinal would take a session guard for each ID.
+
+        // Phase 1: write the concatenated SeriesId table.
         let mut buffer = Vec::with_capacity(CHUNK);
-        let mut columns = Vec::with_capacity(ncolumns);
-        let mut filter = FingerprintFilter::new(source.postings as usize, filter_bytes);
+        let mut base_ordinals = Vec::with_capacity(merged.len());
+        let mut next_ord = 0usize;
+        let mut copy_buf = [0u8; READ_WINDOW];
+        for img in merged {
+            base_ordinals.push(next_ord as u32);
+            let total_bytes = img.series_count * ID;
+            let mut off = 0usize;
+            while off < total_bytes {
+                let take = (total_bytes - off).min(READ_WINDOW);
+                img.file.copy_at(off, &mut copy_buf[..take]);
+                writer.append(&copy_buf[..take])?;
+                off += take;
+            }
+            next_ord += img.series_count;
+        }
+        let source_base = next_ord as u32;
         for ordinal in 0..source.series.len() {
             let id = source
                 .series
@@ -155,12 +433,24 @@ impl LabelPagePlan {
         }
         writer.append(&buffer)?;
         buffer.clear();
+
+        // Phase 2: write columns (fast path for single unmerged generation,
+        // streaming k-way merge when folding older runs).
+        let mut columns = Vec::with_capacity(ncolumns);
+        let mut filter = FingerprintFilter::new(max_postings as usize, filter_bytes);
+        let mut physical_postings = 0u64;
         {
             let mut mark = filter.inserter();
-            let mut entries = Vec::with_capacity(largest);
-            for (&scope, index) in &source.scopes {
-                for (name, values) in &index.names {
-                    entries.clear();
+            let mut entries: Vec<(u64, u32)> = Vec::with_capacity(largest_source);
+            let mut collision_ords: Vec<u32> = Vec::new();
+            for (scope, name, compact) in col_specs {
+                entries.clear();
+                let source_has = source
+                    .scopes
+                    .get(&scope)
+                    .and_then(|idx| idx.values(&source.hasher, &name))
+                    .filter(|values| matches!(values, LabelValues::Compact(_)) == compact);
+                if let Some(values) = source_has {
                     match values {
                         LabelValues::Exact(dict) => {
                             for (i, &raw) in dict.postings.iter().enumerate() {
@@ -174,65 +464,279 @@ impl LabelPagePlan {
                         }
                     }
                     entries.sort_unstable_by_key(|&(hash, _)| hash);
-                    let start = writer.position();
-                    let mut end = 0u32;
-                    for &(key, raw) in &entries {
-                        mark(source.hasher.hash_one((start, key)));
-                        end += source.posting(raw).len() as u32;
-                        buffer.extend_from_slice(&key.to_le_bytes());
+                }
+
+                let mut img_inputs: Vec<MergeImageInput<'_>> = Vec::new();
+                for (img, &base_ord) in merged.iter().zip(&base_ordinals) {
+                    if let Some(col) = img.find_column(scope, &name, compact) {
+                        img_inputs.push(MergeImageInput {
+                            file: &img.file,
+                            ord_table_start: col.start + col.keys * KEY,
+                            ord_width: img.ordinal_width as usize,
+                            base_ordinal: base_ord,
+                            cursor: ImageKeyCursor::new(&img.file, col),
+                        });
+                    }
+                }
+
+                let start = writer.position();
+                let mut col_keys = 0usize;
+                let mut end = 0u32;
+
+                if img_inputs.is_empty() {
+                    // Fast single-source path: group any duplicate hashes (64-bit collisions)
+                    // into one sorted ordinal range so lookups stay strictly sorted.
+                    let mut i = 0;
+                    while i < entries.len() {
+                        let hash = entries[i].0;
+                        let mut j = i + 1;
+                        while j < entries.len() && entries[j].0 == hash {
+                            j += 1;
+                        }
+                        let mut count = 0u32;
+                        for &(_, raw) in &entries[i..j] {
+                            count += source.posting(raw).len() as u32;
+                        }
+                        mark(source.hasher.hash_one((start, hash)));
+                        end += count;
+                        buffer.extend_from_slice(&hash.to_le_bytes());
                         buffer.extend_from_slice(&end.to_le_bytes());
                         flush_full(&mut writer, &mut buffer)?;
-                    }
-                    for &(_, raw) in &entries {
-                        let mut written = Ok(());
-                        source.posting(raw).visit(|ordinal| {
-                            if written.is_ok() {
-                                buffer.extend_from_slice(&(ordinal as u16).to_le_bytes());
-                                written = flush_full(&mut writer, &mut buffer);
-                            }
-                        });
-                        written?;
+                        col_keys += 1;
+                        i = j;
                     }
                     writer.append(&buffer)?;
                     buffer.clear();
-                    columns.push(Column {
-                        scope,
-                        name: name.clone(),
-                        start,
-                        keys: entries.len(),
-                        compact: matches!(values, LabelValues::Compact(_)),
-                    });
+
+                    let mut i = 0;
+                    while i < entries.len() {
+                        let hash = entries[i].0;
+                        let mut j = i + 1;
+                        while j < entries.len() && entries[j].0 == hash {
+                            j += 1;
+                        }
+                        if j - i == 1 {
+                            let raw = entries[i].1;
+                            let mut written = Ok(());
+                            source.posting(raw).visit(|ordinal| {
+                                if written.is_ok() {
+                                    written = write_ordinal(
+                                        &mut writer,
+                                        &mut buffer,
+                                        source_base + ordinal,
+                                        ordinal_width,
+                                    );
+                                }
+                            });
+                            written?;
+                        } else {
+                            collision_ords.clear();
+                            for &(_, raw) in &entries[i..j] {
+                                source
+                                    .posting(raw)
+                                    .visit(|ordinal| collision_ords.push(source_base + ordinal));
+                            }
+                            collision_ords.sort_unstable();
+                            for &ord in &collision_ords {
+                                write_ordinal(&mut writer, &mut buffer, ord, ordinal_width)?;
+                            }
+                        }
+                        i = j;
+                    }
+                    writer.append(&buffer)?;
+                    buffer.clear();
+                } else {
+                    // Streaming k-way merge: Pass 1 writes merged keys table,
+                    // Pass 2 streams remapped ordinals in ascending base_ordinal order.
+                    let mut src_idx = 0usize;
+                    loop {
+                        let mut min_hash: Option<u64> = entries.get(src_idx).map(|&(h, _)| h);
+                        for inp in &img_inputs {
+                            if let Some((h, _, _)) = inp.cursor.peek() {
+                                min_hash = Some(min_hash.map_or(h, |cur| cur.min(h)));
+                            }
+                        }
+                        let Some(hash) = min_hash else {
+                            break;
+                        };
+                        let mut count = 0u32;
+                        for inp in &mut img_inputs {
+                            while let Some((h, _, c)) = inp.cursor.peek() {
+                                if h != hash {
+                                    break;
+                                }
+                                count += c;
+                                inp.cursor.advance();
+                            }
+                        }
+                        while src_idx < entries.len() && entries[src_idx].0 == hash {
+                            count += source.posting(entries[src_idx].1).len() as u32;
+                            src_idx += 1;
+                        }
+                        mark(source.hasher.hash_one((start, hash)));
+                        end += count;
+                        buffer.extend_from_slice(&hash.to_le_bytes());
+                        buffer.extend_from_slice(&end.to_le_bytes());
+                        flush_full(&mut writer, &mut buffer)?;
+                        col_keys += 1;
+                    }
+                    writer.append(&buffer)?;
+                    buffer.clear();
+
+                    for inp in &mut img_inputs {
+                        inp.cursor.reset();
+                    }
+                    let mut src_idx = 0usize;
+                    loop {
+                        let mut min_hash: Option<u64> = entries.get(src_idx).map(|&(h, _)| h);
+                        for inp in &img_inputs {
+                            if let Some((h, _, _)) = inp.cursor.peek() {
+                                min_hash = Some(min_hash.map_or(h, |cur| cur.min(h)));
+                            }
+                        }
+                        let Some(hash) = min_hash else {
+                            break;
+                        };
+                        for inp in &mut img_inputs {
+                            let first = inp.cursor.peek();
+                            if first.is_some_and(|(h, _, _)| h == hash) {
+                                let (_, s0, c0) = first.expect("checked");
+                                inp.cursor.advance();
+                                if inp.cursor.peek().is_some_and(|(h, _, _)| h == hash) {
+                                    // Rare intra-image collision: sort combined ordinals.
+                                    collision_ords.clear();
+                                    collect_image_ordinals(
+                                        inp,
+                                        s0,
+                                        c0,
+                                        &mut copy_buf,
+                                        &mut collision_ords,
+                                    );
+                                    while let Some((h, s, c)) = inp.cursor.peek() {
+                                        if h != hash {
+                                            break;
+                                        }
+                                        collect_image_ordinals(
+                                            inp,
+                                            s,
+                                            c,
+                                            &mut copy_buf,
+                                            &mut collision_ords,
+                                        );
+                                        inp.cursor.advance();
+                                    }
+                                    collision_ords.sort_unstable();
+                                    for &ord in &collision_ords {
+                                        write_ordinal(
+                                            &mut writer,
+                                            &mut buffer,
+                                            ord,
+                                            ordinal_width,
+                                        )?;
+                                    }
+                                } else {
+                                    copy_image_ordinals(
+                                        inp,
+                                        s0,
+                                        c0,
+                                        ordinal_width,
+                                        &mut writer,
+                                        &mut buffer,
+                                        &mut copy_buf,
+                                    )?;
+                                }
+                            }
+                        }
+                        let src_start = src_idx;
+                        while src_idx < entries.len() && entries[src_idx].0 == hash {
+                            src_idx += 1;
+                        }
+                        let src_runs = src_idx - src_start;
+                        if src_runs == 1 {
+                            let raw = entries[src_start].1;
+                            let mut written = Ok(());
+                            source.posting(raw).visit(|ordinal| {
+                                if written.is_ok() {
+                                    written = write_ordinal(
+                                        &mut writer,
+                                        &mut buffer,
+                                        source_base + ordinal,
+                                        ordinal_width,
+                                    );
+                                }
+                            });
+                            written?;
+                        } else if src_runs > 1 {
+                            collision_ords.clear();
+                            for &(_, raw) in &entries[src_start..src_idx] {
+                                source
+                                    .posting(raw)
+                                    .visit(|ordinal| collision_ords.push(source_base + ordinal));
+                            }
+                            collision_ords.sort_unstable();
+                            for &ord in &collision_ords {
+                                write_ordinal(&mut writer, &mut buffer, ord, ordinal_width)?;
+                            }
+                        }
+                    }
+                    writer.append(&buffer)?;
+                    buffer.clear();
                 }
+
+                physical_postings += col_keys as u64;
+                columns.push(Column {
+                    scope,
+                    name,
+                    compact,
+                    start,
+                    keys: col_keys,
+                });
             }
         }
-        columns.sort_unstable_by(|a, b| (a.scope, &a.name).cmp(&(b.scope, &b.name)));
+        columns.sort_unstable_by(|a, b| {
+            (a.scope, &*a.name, a.compact).cmp(&(b.scope, &*b.name, b.compact))
+        });
         let bytes = writer.position();
         drop(buffer);
         let file = writer.seal()?;
         drop(scratch);
+
+        let img_stats = LabelIndexStats {
+            series: total_series as u64,
+            postings: physical_postings,
+            entries: total_entries,
+            heap_bytes: image_charge.bytes as u64,
+            paged_series: total_series as u64,
+            page_bytes: bytes as u64,
+            paged_images: 1,
+        };
         let image = Arc::new(Image {
             file,
             columns,
             hasher: source.hasher,
             filter,
+            filter_bytes,
+            slot_bounds,
+            series_count: total_series,
+            ordinal_width,
+            stats: img_stats,
             _charge: image_charge,
         });
-        let mut images = Vec::with_capacity(count + 1);
-        let mut stats = source.stats();
-        stats.heap_bytes = (metadata + list_bytes) as u64;
-        stats.paged_series = stats.series;
-        stats.page_bytes = bytes as u64;
-        if let Some(old) = old {
-            images.extend_from_slice(&old.images);
-            stats += old.stats;
-            stats.heap_bytes -= old._charge.bytes as u64;
-        }
+
+        let mut images = Vec::with_capacity(list_count);
+        images.extend_from_slice(kept);
         images.push(image);
+
+        let mut stats = LabelIndexStats::default();
+        for img in &images {
+            stats += img.stats;
+        }
+        stats.heap_bytes += list_charge.bytes as u64;
+
         let next = Arc::new(Pages {
             images,
             trim_next: AtomicUsize::new(0),
             stats,
-            filter_bytes: used + filter_bytes,
             _charge: list_charge,
         });
         let Ok(mut state) = self.index.state.write() else {
@@ -252,6 +756,35 @@ impl LabelPagePlan {
     }
 }
 
+fn collect_image_ordinals(
+    input: &MergeImageInput<'_>,
+    ord_start: u32,
+    ord_count: u32,
+    scratch: &mut [u8; READ_WINDOW],
+    out: &mut Vec<u32>,
+) {
+    let mut done = 0usize;
+    let total = ord_count as usize;
+    let in_w = input.ord_width;
+    let max_ords = READ_WINDOW / in_w;
+    while done < total {
+        let take = (total - done).min(max_ords);
+        let byte_off = input.ord_table_start + (ord_start as usize + done) * in_w;
+        input.file.copy_at(byte_off, &mut scratch[..take * in_w]);
+        for chunk in scratch[..take * in_w].chunks_exact(in_w) {
+            let local = if in_w == 2 {
+                u32::from(u16::from_le_bytes(
+                    chunk.try_into().expect("two-byte ordinal"),
+                ))
+            } else {
+                u32::from_le_bytes(chunk.try_into().expect("four-byte ordinal"))
+            };
+            out.push(input.base_ordinal + local);
+        }
+        done += take;
+    }
+}
+
 fn flush_full(writer: &mut PageWriter, buffer: &mut Vec<u8>) -> io::Result<()> {
     if buffer.len() > CHUNK - KEY {
         writer.append(buffer)?;
@@ -260,22 +793,103 @@ fn flush_full(writer: &mut PageWriter, buffer: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
+/// Ascending ordinal posting(s) returned by `Image::lookup` (at most two slices
+/// if a merged image holds both an exact and a compact column for one label).
+#[derive(Clone, Copy)]
+enum ImagePosting<'a> {
+    Empty,
+    One(&'a [u8]),
+    Two(&'a [u8], &'a [u8]),
+}
+
+impl<'a> ImagePosting<'a> {
+    #[inline]
+    fn is_empty(self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn ord_count(self, width: usize) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(a) => a.len() / width,
+            Self::Two(a, b) => (a.len() + b.len()) / width,
+        }
+    }
+
+    #[inline]
+    fn slice_contains(slice: &[u8], width: usize, target: u32) -> bool {
+        let count = slice.len() / width;
+        let (mut lo, mut hi) = (0, count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let ord = read_ordinal(slice, mid, width);
+            match ord.cmp(&target) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn contains(self, width: usize, target: u32) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(a) => Self::slice_contains(a, width, target),
+            Self::Two(a, b) => {
+                Self::slice_contains(a, width, target) || Self::slice_contains(b, width, target)
+            }
+        }
+    }
+
+    #[inline]
+    fn for_each(self, width: usize, mut f: impl FnMut(u32) -> bool) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(a) => visit_slice(a, width, &mut f),
+            Self::Two(a, b) => visit_slice(a, width, &mut f) && visit_slice(b, width, &mut f),
+        }
+    }
+}
+
+#[inline]
+fn read_ordinal(slice: &[u8], idx: usize, width: usize) -> u32 {
+    let at = idx * width;
+    if width == 2 {
+        u32::from(u16::from_le_bytes(
+            slice[at..at + 2].try_into().expect("two-byte ordinal"),
+        ))
+    } else {
+        u32::from_le_bytes(slice[at..at + 4].try_into().expect("four-byte ordinal"))
+    }
+}
+
+#[inline]
+fn visit_slice(slice: &[u8], width: usize, f: &mut impl FnMut(u32) -> bool) -> bool {
+    for chunk in slice.chunks_exact(width) {
+        let ord = if width == 2 {
+            u32::from(u16::from_le_bytes(
+                chunk.try_into().expect("two-byte ordinal"),
+            ))
+        } else {
+            u32::from_le_bytes(chunk.try_into().expect("four-byte ordinal"))
+        };
+        if !f(ord) {
+            return false;
+        }
+    }
+    true
+}
+
 impl Image {
-    /// Pull every colliding list into one consecutive ordinal range.
-    fn lookup<'a>(
+    fn lookup_column<'a>(
         &self,
         pin: &'a OnceCell<PageFile>,
-        scope: ScopeId,
-        name: &[u8],
+        column: &Column,
         value: &[u8],
     ) -> &'a [u8] {
-        let Ok(pos) = self
-            .columns
-            .binary_search_by(|c| (c.scope, &*c.name).cmp(&(scope, name)))
-        else {
-            return &[];
-        };
-        let column = &self.columns[pos];
         let hash = if column.compact {
             self.hasher.hash_one(fingerprint(&self.hasher, value))
         } else {
@@ -287,9 +901,13 @@ impl Image {
         {
             return &[];
         }
-        let file = pin.get_or_init(|| self.file.clone());
+        let file = pin.get_or_init(|| {
+            LABEL_PAGE_FAULTS.fetch_add(1, Ordering::Relaxed);
+            self.file.clone()
+        });
         let data = &file.as_ref()[column.start..];
         let (keys, ordinals) = data.split_at(column.keys * KEY);
+        let ord_w = self.ordinal_width as usize;
         let key = |i: usize| {
             let at = i * KEY;
             u64::from_le_bytes(keys[at..at + 8].try_into().expect("eight-byte value hash"))
@@ -299,7 +917,7 @@ impl Image {
                 return 0;
             }
             let at = i * KEY;
-            ORDINAL
+            ord_w
                 * u32::from_le_bytes(keys[at - 4..at].try_into().expect("four-byte posting end"))
                     as usize
         };
@@ -317,19 +935,46 @@ impl Image {
         }
         &ordinals[end(lo)..end(hi)]
     }
+
+    /// Look up `(scope, name, value)` across both exact and compact columns if
+    /// present in this image.
+    fn lookup<'a>(
+        &self,
+        pin: &'a OnceCell<PageFile>,
+        scope: ScopeId,
+        name: &[u8],
+        value: &[u8],
+    ) -> ImagePosting<'a> {
+        let start = self
+            .columns
+            .partition_point(|c| (c.scope, &*c.name) < (scope, name));
+        let mut first: Option<&'a [u8]> = None;
+        for col in &self.columns[start..] {
+            if col.scope != scope || &*col.name != name {
+                break;
+            }
+            let slice = self.lookup_column(pin, col, value);
+            if slice.is_empty() {
+                continue;
+            }
+            match first {
+                None => first = Some(slice),
+                Some(a) => return ImagePosting::Two(a, slice),
+            }
+        }
+        match first {
+            None => ImagePosting::Empty,
+            Some(a) => ImagePosting::One(a),
+        }
+    }
 }
 
-fn expand(pin: &OnceCell<PageFile>, ordinals: &[u8], ids: &mut Vec<SeriesId>) {
-    if ordinals.is_empty() {
-        return;
-    }
-    let data = pin.get().expect("nonempty posting pins its page").as_ref();
-    for chunk in ordinals.chunks_exact(ORDINAL) {
-        let at = u16::from_le_bytes(chunk.try_into().expect("two-byte ordinal")) as usize * ID;
-        ids.push(SeriesId(u64::from_le_bytes(
-            data[at..at + ID].try_into().expect("eight-byte series ID"),
-        )));
-    }
+#[inline]
+fn decode_id(data: &[u8], ord: u32) -> SeriesId {
+    let at = ord as usize * ID;
+    SeriesId(u64::from_le_bytes(
+        data[at..at + ID].try_into().expect("eight-byte series ID"),
+    ))
 }
 
 impl Pages {
@@ -342,17 +987,49 @@ impl Pages {
         scope: ScopeId,
         metric: &[u8],
         limit: usize,
+        bounds: Option<&SlotLocalBounds>,
         ids: &mut Vec<SeriesId>,
     ) -> Option<()> {
         for image in &self.images {
-            let file = OnceCell::new();
-            let ordinals = image.lookup(&file, scope, b"__name__", metric);
-            let count = ordinals.len() / ORDINAL;
-            if count > limit.checked_sub(ids.len())? {
-                return None;
+            if bounds.is_some_and(|b| !image.slot_bounds.overlaps(b)) {
+                LABEL_PAGE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                continue;
             }
-            ids.try_reserve_exact(count).ok()?;
-            expand(&file, ordinals, ids);
+            LABEL_PAGE_PROBES.fetch_add(1, Ordering::Relaxed);
+            let file = OnceCell::new();
+            let posting = image.lookup(&file, scope, b"__name__", metric);
+            if posting.is_empty() {
+                continue;
+            }
+            let ord_w = image.ordinal_width as usize;
+            let data = file.get().expect("nonempty posting pins its page").as_ref();
+            if let Some(b) = bounds {
+                let mut ok = true;
+                posting.for_each(ord_w, |ord| {
+                    let id = decode_id(data, ord);
+                    if b.may_contain(id) {
+                        if ids.len() >= limit {
+                            ok = false;
+                            return false;
+                        }
+                        ids.push(id);
+                    }
+                    true
+                });
+                if !ok {
+                    return None;
+                }
+            } else {
+                let count = posting.ord_count(ord_w);
+                if count > limit.checked_sub(ids.len())? {
+                    return None;
+                }
+                ids.try_reserve_exact(count).ok()?;
+                posting.for_each(ord_w, |ord| {
+                    ids.push(decode_id(data, ord));
+                    true
+                });
+            }
         }
         Some(())
     }
@@ -361,17 +1038,25 @@ impl Pages {
         &self,
         scope: ScopeId,
         clauses: &[Vec<LabelTerm<'_>>],
+        bounds: Option<&SlotLocalBounds>,
         ids: &mut Vec<SeriesId>,
         admit: &mut impl FnMut(usize) -> bool,
     ) -> Option<()> {
         for image in &self.images {
+            if bounds.is_some_and(|b| !image.slot_bounds.overlaps(b)) {
+                LABEL_PAGE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            LABEL_PAGE_PROBES.fetch_add(1, Ordering::Relaxed);
             // Each lookup owns a short-lived pin. The shared handle never
             // faults in data and remains available to the trimming worker.
             let file = OnceCell::new();
+            let ord_w = image.ordinal_width as usize;
+            let mut postings: smallvec::SmallVec<[ImagePosting<'_>; 4]> = smallvec::SmallVec::new();
             'branch: for terms in clauses {
-                // One required equality per OR branch is a safe superset.
+                // Intersect all required exact equalities per OR branch.
                 // Unknown branches force the caller's complete fallback.
-                let mut shortest: Option<&[u8]> = None;
+                postings.clear();
                 // Try selective labels first. A negative filter hit for a
                 // new pod can then skip even the ubiquitous metric's page.
                 for metric in [false, true] {
@@ -390,16 +1075,51 @@ impl Pages {
                         if found.is_empty() {
                             continue 'branch;
                         }
-                        if shortest.is_none_or(|prior| prior.len() > found.len()) {
-                            shortest = Some(found);
-                        }
+                        postings.push(found);
                     }
                 }
-                let shortest = shortest?;
-                let count = shortest.len() / ORDINAL;
-                admit(ids.len().checked_add(count)?).then_some(())?;
-                ids.reserve(count);
-                expand(&file, shortest, ids);
+                if postings.is_empty() {
+                    return None;
+                }
+                let (min_idx, _) = postings
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, p)| p.ord_count(ord_w))
+                    .expect("nonempty postings");
+                let shortest = postings.swap_remove(min_idx);
+                let data = file.get().expect("nonempty posting pins its page").as_ref();
+
+                if postings.is_empty() && bounds.is_none() {
+                    let count = shortest.ord_count(ord_w);
+                    admit(ids.len().checked_add(count)?).then_some(())?;
+                    ids.reserve(count);
+                    shortest.for_each(ord_w, |ord| {
+                        ids.push(decode_id(data, ord));
+                        true
+                    });
+                } else {
+                    let mut ok = true;
+                    shortest.for_each(ord_w, |ord| {
+                        if postings.iter().all(|other| other.contains(ord_w, ord)) {
+                            let id = decode_id(data, ord);
+                            if bounds.is_none_or(|b| b.may_contain(id)) {
+                                let Some(next) = ids.len().checked_add(1) else {
+                                    ok = false;
+                                    return false;
+                                };
+                                if !admit(next) {
+                                    ok = false;
+                                    return false;
+                                }
+                                ids.push(id);
+                            }
+                        }
+                        true
+                    });
+                    if !ok {
+                        return None;
+                    }
+                }
             }
         }
         Some(())

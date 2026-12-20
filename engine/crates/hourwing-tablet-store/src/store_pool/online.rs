@@ -80,6 +80,9 @@ const LABEL_ROWS_PER_STEP: usize = 65_536;
 const LABEL_FILES_PER_STEP: usize = 8;
 const TABLET_PROBES_PER_STEP: usize = 2 * TABLETS_PER_STEP;
 const RETRY_TRIM_PER_TABLET: usize = 32;
+const RETRY_PAGE_MIN_HOT: usize = 512;
+const RETRY_PAGE_KEEP_HOT: usize = 128;
+const RETRY_PAGE_TABLETS_PER_STEP: usize = 32;
 const TRIM_TABLETS_PER_LOCK: usize = 8;
 const MAX_TRIM_BATCHES: usize = 4;
 
@@ -254,6 +257,8 @@ pub struct OnlineMaintenance {
     identity_failure: Option<Instant>,
     label_after: Option<TabletId>,
     label_failure: Option<Instant>,
+    retry_after: Option<TabletId>,
+    retry_failure: Option<Instant>,
     last_wal_scan: Option<u64>,
     clean_catalogs: BTreeMap<TabletId, CatalogVersion>,
     merge_turns: BTreeMap<TabletId, MergeTurns>,
@@ -726,6 +731,7 @@ impl OnlineMaintenance {
             work,
             pages,
             mut label_pages,
+            retry_pages,
             mut scan,
         ) = {
             let Some(mut pool) = shared_pool.try_lock_exclusive() else {
@@ -833,6 +839,42 @@ impl OnlineMaintenance {
                     }
                 }
             }
+            // Spill cold RetryLedger prefixes into one shared anonymous scratch
+            // PageFile per turn to keep resident RAM flat across the 10m TTL window.
+            let mut retry_pages = hourwing_tablet_contract::RetryLedgerPageBatch::new();
+            if self
+                .retry_failure
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+            {
+                let start = self.retry_after.map_or(Unbounded, Excluded);
+                let tablet_ids: Vec<TabletId> = pool
+                    .tablets
+                    .range((start, Unbounded))
+                    .chain(
+                        pool.tablets
+                            .range(..=self.retry_after.unwrap_or(TabletId::INVALID)),
+                    )
+                    .take(RETRY_PAGE_TABLETS_PER_STEP)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in tablet_ids {
+                    self.retry_after = Some(id);
+                    if pool.pending_tablets.contains_key(&id) {
+                        continue;
+                    }
+                    if let Some(state) = pool.tablets.get_mut(&id) {
+                        if let Some(ledger) = Arc::get_mut(&mut state.retry_ledger) {
+                            ledger.flush_if_unique();
+                        }
+                        if let Some(plan) = state
+                            .retry_ledger
+                            .page_plan(RETRY_PAGE_MIN_HOT, RETRY_PAGE_KEEP_HOT)
+                        {
+                            retry_pages.push(id, plan);
+                        }
+                    }
+                }
+            }
             // Only the paged catalog can grow beyond V1's inline part limits.
             split_windows = pool.catalog_v2_enabled;
             let scan = self.bounds.snapshot(&residency, &pool.tablets);
@@ -855,6 +897,7 @@ impl OnlineMaintenance {
                 work,
                 pages,
                 label_pages,
+                retry_pages,
                 scan,
             )
         };
@@ -900,6 +943,36 @@ impl OnlineMaintenance {
             }
         }
         drop(label_pages);
+        if !retry_pages.is_empty() {
+            before_sync();
+            match fs.page_writer(&root).and_then(|writer| match writer {
+                Some(file) => retry_pages.seal(file),
+                None => Ok(Vec::new()),
+            }) {
+                Ok(ready_retry) if !ready_retry.is_empty() => {
+                    let mut pool = shared_pool.lock_exclusive();
+                    let locked_at = Instant::now();
+                    for (id, seg) in &ready_retry {
+                        if pool.pending_tablets.contains_key(id) {
+                            continue;
+                        }
+                        if let Some(ledger) = pool
+                            .tablets
+                            .get_mut(id)
+                            .and_then(|state| Arc::get_mut(&mut state.retry_ledger))
+                        {
+                            ledger.install_paged(seg);
+                        }
+                    }
+                    drop(pool);
+                    stats.max_pool_lock_time = stats.max_pool_lock_time.max(locked_at.elapsed());
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    self.retry_failure = Some(Instant::now());
+                }
+            }
+        }
         config.planner_config.max_l0_batch =
             config.planner_config.max_l0_batch.min(L0_INPUTS_PER_TABLET);
         let retention_cutoff_ms = config

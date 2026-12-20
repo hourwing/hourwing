@@ -1145,4 +1145,60 @@ mod tests {
         assert!(snap.active_by_scope_total.is_empty());
         assert!(snap.active_schemas.is_empty());
     }
+
+    #[test]
+    fn w1b_fixed_and_rotating_ids_plateau_across_four_two_hour_active_windows() {
+        let mut card = PrimaryCardinality::new(QuotaLimits::default(), Default::default(), None);
+        card.expire();
+        let base_wall_ms = card.wall_ms;
+        let t1 = TabletId(1);
+        let scope = ScopeId(1);
+        let fixed_n = 512u64;
+        let rotate_n = 512u64;
+        let mut window_bytes = Vec::new();
+        let mut next_rotate = 10_000u64;
+        let first_rotated_id = SeriesId(next_rotate);
+
+        // Run 4 full consecutive 2-hour active windows (8 hours total).
+        for win in 0..4i64 {
+            let now = base_wall_ms + (win + 1) * (ACTIVE_WINDOW_MS + EXPIRY_BUCKET_MS);
+            card.wall_ms = now;
+            card.expire();
+            let exp = now + ACTIVE_WINDOW_MS;
+            // Refresh fixed cohort every window.
+            for id in 1..=fixed_n {
+                card.mark_active_with_schema((t1, SeriesId(id)), scope, exp, None);
+            }
+            // Insert brand-new rotating cohort for this window.
+            for _ in 0..rotate_n {
+                card.mark_active_with_schema((t1, SeriesId(next_rotate)), scope, exp, None);
+                next_rotate += 1;
+            }
+            assert_eq!(
+                card.active_series_total(),
+                fixed_n + rotate_n,
+                "window {win}: active set must stay exactly fixed + current rotating cohort"
+            );
+            window_bytes.push(card.buffer_bytes());
+        }
+        // Buffer bytes across windows 1..=3 must stay flat (zero growth across 2h rollovers).
+        assert_eq!(
+            window_bytes[1], window_bytes[3],
+            "ActiveBlocks buffer bytes grew across 2h active windows: {window_bytes:?}"
+        );
+
+        // Reactivate an expired rotating ID from window 0 and verify exact accounting.
+        let reactivate_now = base_wall_ms + 6 * (ACTIVE_WINDOW_MS + EXPIRY_BUCKET_MS);
+        card.wall_ms = reactivate_now;
+        card.expire();
+        assert_eq!(card.active_series_total(), 0);
+        assert_eq!(card.buffer_bytes(), 0);
+        card.mark_active_with_schema(
+            (t1, first_rotated_id),
+            scope,
+            reactivate_now + ACTIVE_WINDOW_MS,
+            None,
+        );
+        assert_eq!(card.active_series_total(), 1);
+    }
 }

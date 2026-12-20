@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, TryLockError};
 
 mod pages;
-pub use pages::LabelPagePlan;
+pub use pages::{label_page_query_stats, LabelPagePlan, LabelPageQueryStats, MAX_LABEL_RUNS};
 
 /// Queued inserts beyond this count wait for the readers instead of growing the queue.
 const MAX_QUEUED: usize = 1 << 16;
@@ -89,6 +89,8 @@ pub struct LabelIndexStats {
     pub paged_series: u64,
     /// Logical file lengths, independent of OS page residency.
     pub page_bytes: u64,
+    /// Number of resident paged-label image descriptors (bounded by `MAX_LABEL_RUNS` per tablet).
+    pub paged_images: u64,
 }
 
 impl std::ops::AddAssign for LabelIndexStats {
@@ -99,6 +101,7 @@ impl std::ops::AddAssign for LabelIndexStats {
         self.heap_bytes += other.heap_bytes;
         self.paged_series += other.paged_series;
         self.page_bytes += other.page_bytes;
+        self.paged_images += other.paged_images;
     }
 }
 
@@ -351,8 +354,10 @@ impl Generations {
                 headers.resize(bytes, bytes).then_some(())?;
             }
         }
+        let hasher = self.active.hasher;
         self.sealed.push(Arc::new(std::mem::take(&mut self.active)));
         self.active.charge = next;
+        self.active.hasher = hasher;
         Some(())
     }
 
@@ -1543,11 +1548,23 @@ impl LabelIndex {
     /// Count all resident postings, including compact fingerprint collisions,
     /// before expanding them. Each page checks the remaining room before
     /// translation. An oversized result must not trigger a directory scan.
+    #[cfg(test)]
     pub(crate) fn bounded_metric_candidates(
         &self,
         scope: ScopeId,
         metric: &[u8],
         max_ids: usize,
+        on_demoted: impl FnOnce() -> Option<Vec<SeriesId>>,
+    ) -> Option<Vec<SeriesId>> {
+        self.bounded_metric_candidates_for_bounds(scope, metric, max_ids, None, on_demoted)
+    }
+
+    pub(crate) fn bounded_metric_candidates_for_bounds(
+        &self,
+        scope: ScopeId,
+        metric: &[u8],
+        max_ids: usize,
+        bounds: Option<&crate::parts::SlotLocalBounds>,
         on_demoted: impl FnOnce() -> Option<Vec<SeriesId>>,
     ) -> Option<Vec<SeriesId>> {
         let state = self.state.read().ok()?;
@@ -1559,44 +1576,85 @@ impl LabelIndex {
             let index = generation.scopes.get(&scope)?;
             Some((generation, index.values(&generation.hasher, b"__name__")?))
         });
-        let room = values
-            .clone()
-            .try_fold(max_ids, |room, (generation, column)| {
-                room.checked_sub(usize::try_from(generation.count(column, metric)).ok()?)
-            })?;
-
-        // Keep the state lock through the queue snapshot, as in candidates().
-        // Charge duplicates too, before sorting and deduplicating in place.
-        let queued = self.queued.lock().ok()?;
-        let pending = queued.iter().filter(|entry| entry.scope == scope);
-        let pending_count = pending.clone().take(room.saturating_add(1)).count();
-        if pending_count > room {
-            return None;
-        }
-        let total = max_ids - room + pending_count;
         let pages = state.pages.clone();
-        let mut ids = Vec::with_capacity(total);
-        if pending_count != 0 {
-            ids.extend(pending.map(|entry| entry.series));
-        }
-        drop(queued);
-        for (generation, column) in values {
-            let mut add = |ordinal: u32| {
-                if let Some(id) = generation.series.get(ordinal as usize) {
-                    ids.push(id);
+        let mut ids = if let Some(bounds) = bounds {
+            let mut ids = Vec::new();
+            let queued = self.queued.lock().ok()?;
+            for entry in queued.iter().filter(|entry| entry.scope == scope) {
+                if bounds.may_contain(entry.series) {
+                    if ids.len() >= max_ids {
+                        return None;
+                    }
+                    ids.push(entry.series);
                 }
-            };
-            generation.for_each_posting(column, metric, |posting| posting.visit(&mut add));
-        }
-        drop(state);
-        if ids.len() != total {
-            return None;
-        }
+            }
+            drop(queued);
+            let mut ok = true;
+            for (generation, column) in values {
+                let mut add = |ordinal: u32| {
+                    if !ok {
+                        return;
+                    }
+                    if let Some(id) = generation.series.get(ordinal as usize) {
+                        if bounds.may_contain(id) {
+                            if ids.len() >= max_ids {
+                                ok = false;
+                                return;
+                            }
+                            ids.push(id);
+                        }
+                    }
+                };
+                generation.for_each_posting(column, metric, |posting| posting.visit(&mut add));
+                if !ok {
+                    return None;
+                }
+            }
+            drop(state);
+            ids
+        } else {
+            let room = values
+                .clone()
+                .try_fold(max_ids, |room, (generation, column)| {
+                    room.checked_sub(usize::try_from(generation.count(column, metric)).ok()?)
+                })?;
+
+            // Keep the state lock through the queue snapshot, as in candidates().
+            // Charge duplicates too, before sorting and deduplicating in place.
+            let queued = self.queued.lock().ok()?;
+            let pending = queued.iter().filter(|entry| entry.scope == scope);
+            let pending_count = pending.clone().take(room.saturating_add(1)).count();
+            if pending_count > room {
+                return None;
+            }
+            let total = max_ids - room + pending_count;
+            let mut ids = Vec::with_capacity(total);
+            if pending_count != 0 {
+                ids.extend(pending.map(|entry| entry.series));
+            }
+            drop(queued);
+            for (generation, column) in values {
+                let mut add = |ordinal: u32| {
+                    if let Some(id) = generation.series.get(ordinal as usize) {
+                        ids.push(id);
+                    }
+                };
+                generation.for_each_posting(column, metric, |posting| posting.visit(&mut add));
+            }
+            drop(state);
+            if ids.len() != total {
+                return None;
+            }
+            ids
+        };
         if let Some(pages) = pages {
-            pages.append_metric(scope, metric, max_ids, &mut ids)?;
+            pages.append_metric(scope, metric, max_ids, bounds, &mut ids)?;
         }
         ids.sort_unstable();
         ids.dedup();
+        if bounds.is_some() && ids.capacity() > max_ids {
+            ids.shrink_to(max_ids);
+        }
         Some(ids)
     }
 
@@ -1616,6 +1674,16 @@ impl LabelIndex {
         &self,
         scope: ScopeId,
         clauses: &[Vec<LabelTerm<'_>>],
+        admit: impl FnMut(usize) -> bool,
+    ) -> Option<Vec<SeriesId>> {
+        self.candidates_if_bounds(scope, clauses, None, admit)
+    }
+
+    pub(crate) fn candidates_if_bounds(
+        &self,
+        scope: ScopeId,
+        clauses: &[Vec<LabelTerm<'_>>],
+        bounds: Option<&crate::parts::SlotLocalBounds>,
         mut admit: impl FnMut(usize) -> bool,
     ) -> Option<Vec<SeriesId>> {
         if clauses
@@ -1633,20 +1701,34 @@ impl LabelIndex {
         let pages = state.pages.clone();
         for generation in state.iter() {
             if let Some(index) = generation.scopes.get(&scope) {
+                let before = out.len();
                 generation.append_candidates(index, clauses, &mut out, &mut admit)?;
+                if let Some(b) = bounds {
+                    let mut write = before;
+                    for read in before..out.len() {
+                        let id = out[read];
+                        if b.may_contain(id) {
+                            out[write] = id;
+                            write += 1;
+                        }
+                    }
+                    out.truncate(write);
+                }
             }
         }
         // Hold the read lock so no insert can fold the queue between the two reads.
         let queued = self.queued.lock().ok()?;
         for entry in queued.iter().filter(|entry| entry.scope == scope) {
-            admit(out.len().checked_add(1)?).then_some(())?;
-            out.push(entry.series);
+            if bounds.is_none_or(|b| b.may_contain(entry.series)) {
+                admit(out.len().checked_add(1)?).then_some(())?;
+                out.push(entry.series);
+            }
         }
         drop(queued);
         drop(state);
         // Never fault in a scratch page while holding the insert lock.
         if let Some(pages) = pages {
-            pages.append_candidates(scope, clauses, &mut out, &mut admit)?;
+            pages.append_candidates(scope, clauses, bounds, &mut out, &mut admit)?;
         }
         out.sort_unstable();
         out.dedup();
@@ -2141,7 +2223,7 @@ mod tests {
         assert_eq!(index.stats().paged_series, 4);
         let mut pinned_ids = Vec::new();
         reader
-            .append_candidates(scope, &all, &mut pinned_ids, &mut |_| true)
+            .append_candidates(scope, &all, None, &mut pinned_ids, &mut |_| true)
             .unwrap();
         assert_eq!(pinned_ids, [a]);
         assert!(cache.measured_bytes() > index.stats().heap_bytes as usize);
@@ -3406,5 +3488,175 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn paged_label_generations_compact_to_bounded_runs_intersect_and_prune_by_slot_bounds() {
+        let cache = Arc::new(LabelCache::new(16 << 20));
+        let index = Arc::new(LabelIndex::with_cache(Some(cache.clone())));
+        index.set_generation_rows(16);
+        let scope = ScopeId(1);
+        // 24 retired waves (each 16 series across 4 slots -> local 1..=96 per slot),
+        // followed by 1 active wave (16 series -> local 97..=100 per slot).
+        let mut all_expected = Vec::new();
+        for wave in 0..25u64 {
+            for i in 0..16u64 {
+                let slot = (i % 4) as u16;
+                let local = wave * 4 + (i / 4) + 1;
+                let sid = id(slot, local);
+                let inst = format!("inst-{}", i % 4);
+                let pod = format!("pod-w{wave}-{}", i % 2);
+                let row = labels(&[
+                    ("__name__", "http_requests_total"),
+                    ("instance", &inst),
+                    ("pod", &pod),
+                    ("series_id", &format!("{}", i % 4)),
+                ]);
+                index.insert(scope, sid, &row);
+                all_expected.push((wave, i, sid));
+            }
+            while let Some(plan) = index.page_plan() {
+                assert!(plan.publish(page_writer()).unwrap());
+                let st = index.stats();
+                assert!(
+                    st.paged_images <= MAX_LABEL_RUNS as u64,
+                    "paged_images {} exceeded MAX_LABEL_RUNS {}",
+                    st.paged_images,
+                    MAX_LABEL_RUNS
+                );
+                assert_eq!(cache.measured_bytes(), st.heap_bytes as usize);
+            }
+        }
+        let st = index.stats();
+        assert!(st.paged_images >= 1 && st.paged_images <= MAX_LABEL_RUNS as u64);
+        assert_eq!(st.series, 25 * 16);
+
+        // Multi-term intersection inside merged pages narrows to exact wave+slot matches.
+        let multi = [vec![
+            exact("__name__", "http_requests_total"),
+            exact("instance", "inst-0"),
+            exact("pod", "pod-w5-0"),
+            exact("series_id", "0"),
+        ]];
+        let got_multi = index.candidates(scope, &multi).unwrap();
+        let expected_multi: Vec<SeriesId> = all_expected
+            .iter()
+            .filter(|&&(w, i, _)| w == 5 && i % 4 == 0 && i % 2 == 0)
+            .map(|&(_, _, s)| s)
+            .collect();
+        assert_eq!(got_multi, expected_multi);
+
+        // Disjoint SlotLocalBounds covering ONLY active wave 24 skips retired images
+        // and returns ONLY active wave IDs (zero retired candidates leaked).
+        let mut active_bounds = crate::parts::SlotLocalBounds::new();
+        for &(w, _, sid) in &all_expected {
+            if w == 24 {
+                active_bounds.record(sid);
+            }
+        }
+        let before_stats = label_page_query_stats();
+        let bounded = index
+            .bounded_metric_candidates_for_bounds(
+                scope,
+                b"http_requests_total",
+                128,
+                Some(&active_bounds),
+                || panic!("not demoted"),
+            )
+            .unwrap();
+        let after_stats = label_page_query_stats();
+        assert!(
+            after_stats.skipped_by_bounds > before_stats.skipped_by_bounds,
+            "expected disjoint retired images to be skipped by SlotLocalBounds"
+        );
+        let mut expected_active: Vec<SeriesId> = all_expected
+            .iter()
+            .filter(|&&(w, _, _)| w == 24)
+            .map(|&(_, _, s)| s)
+            .collect();
+        expected_active.sort_unstable();
+        assert_eq!(bounded, expected_active);
+
+        // Returning old ID from wave 0 widens its slot's bounds and MUST be found!
+        let returning_id = all_expected[0].2;
+        active_bounds.record(returning_id);
+        let with_returning = index
+            .candidates_if_bounds(
+                scope,
+                &[vec![
+                    exact("__name__", "http_requests_total"),
+                    exact("pod", "pod-w0-0"),
+                    exact("series_id", "0"),
+                ]],
+                Some(&active_bounds),
+                |_| true,
+            )
+            .unwrap();
+        assert!(
+            with_returning.contains(&returning_id),
+            "returning old ID must never be pruned by SlotLocalBounds"
+        );
+
+        drop(index);
+        assert_eq!((cache.stats().eager_bytes, cache.measured_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn merged_label_pages_widen_ordinals_past_u16_boundary() {
+        // 18 generations x 4,096 rows = 73,728 series (> 65,536 u16 boundary),
+        // forcing LSM merge into a u32-ordinal multi-generation Image.
+        let cache = Arc::new(LabelCache::new(64 << 20));
+        let index = Arc::new(LabelIndex::with_cache(Some(cache.clone())));
+        index.set_generation_rows(4096);
+        let scope = ScopeId(1);
+        let total = 18 * 4096u64;
+        for n in 0..total {
+            let sid = id((n % 4) as u16, n / 4 + 1);
+            let bucket = format!("b{}", n % 1024);
+            let row = labels(&[("__name__", "wide_metric"), ("bucket", &bucket)]);
+            index.insert(scope, sid, &row);
+            if (n + 1) % 4096 == 0 {
+                while let Some(plan) = index.page_plan() {
+                    assert!(plan.publish(page_writer()).unwrap());
+                    assert!(index.stats().paged_images <= MAX_LABEL_RUNS as u64);
+                }
+            }
+        }
+        // Flush the final sealed generation by inserting one sentinel row.
+        let sentinel = id(0, total + 10);
+        index.insert(
+            scope,
+            sentinel,
+            &labels(&[("__name__", "wide_metric"), ("bucket", "sentinel")]),
+        );
+        while let Some(plan) = index.page_plan() {
+            assert!(plan.publish(page_writer()).unwrap());
+        }
+        let st = index.stats();
+        assert!(st.paged_images <= MAX_LABEL_RUNS as u64);
+        assert_eq!(st.paged_series, total);
+        assert_eq!(cache.measured_bytes(), st.heap_bytes as usize);
+
+        // Verify ordinal 0, 65_535, 65_536, and 73_727 all resolve identically.
+        for probe in [0u64, 65_535, 65_536, total - 1] {
+            let expected_sid = id((probe % 4) as u16, probe / 4 + 1);
+            let bucket = format!("b{}", probe % 1024);
+            let got = index
+                .candidates(
+                    scope,
+                    &[vec![
+                        exact("__name__", "wide_metric"),
+                        exact("bucket", &bucket),
+                    ]],
+                )
+                .unwrap();
+            assert!(
+                got.binary_search(&expected_sid).is_ok(),
+                "missing series at ordinal {probe}"
+            );
+            assert_eq!(got.len(), (total / 1024) as usize);
+        }
+        drop(index);
+        assert_eq!((cache.stats().eager_bytes, cache.measured_bytes()), (0, 0));
     }
 }

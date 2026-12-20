@@ -377,6 +377,45 @@ class ChurnBenchTests(unittest.TestCase):
             self.assertIn("cycle_id=", expr)
             self.assertIn("instance", expr)
 
+    def test_compare_pair_reports_query_work_deltas(self):
+        r1 = query_run(1)
+        r10 = query_run(10)
+        for r, cand_before, cand_after, pages_after, probes_after, imgs in (
+            (r1, 100, 1100, 500, 10, 12),
+            (r10, 150, 1180, 510, 10, 36),
+        ):
+            r["metrics_before_b2"] = {
+                "1": {
+                    "hourwing_query_candidates_examined_total": cand_before,
+                    "hourwing_query_part_pages_read_total": 0,
+                    "hourwing_query_label_page_probes_total": 0,
+                    "hourwing_query_label_page_skipped_total": 0,
+                    "hourwing_query_label_page_faults_total": 0,
+                }
+            }
+            r["metrics_after_b2"] = {
+                "1": {
+                    "hourwing_query_candidates_examined_total": cand_after,
+                    "hourwing_query_part_pages_read_total": pages_after,
+                    "hourwing_query_label_page_probes_total": probes_after,
+                    "hourwing_query_label_page_skipped_total": 200,
+                    "hourwing_query_label_page_faults_total": 5,
+                    "hourwing_label_index_paged_images": imgs,
+                    "hourwing_storage_retry_ledger_paged_entries": 4000,
+                }
+            }
+        cmp = cb.compare_pair(r1, r10)
+        self.assertEqual(cmp["digest_mismatches"], [])
+        qw = cmp["query_work"]["b2_warm"]
+        self.assertEqual(qw["candidates_examined"]["1x"], 1000)
+        self.assertEqual(qw["candidates_examined"]["10x"], 1030)
+        self.assertAlmostEqual(qw["candidates_examined"]["growth"], 0.03, places=6)
+        self.assertEqual(qw["part_pages_read"]["1x"], 500)
+        self.assertEqual(qw["part_pages_read"]["10x"], 510)
+        self.assertAlmostEqual(qw["part_pages_read"]["growth"], 0.02, places=6)
+        self.assertEqual(qw["label_page_probes"]["growth"], 0.0)
+        self.assertEqual(qw["paged_images"], {"1x": 12, "10x": 36})
+
 
 if __name__ == "__main__":
     unittest.main()

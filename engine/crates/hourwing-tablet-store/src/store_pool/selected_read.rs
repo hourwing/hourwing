@@ -11,9 +11,10 @@
 use super::*;
 use crate::codec::PageIndexEntry;
 use crate::l1_part::hash_shard_for_series;
-use crate::part_pages::{keep_listed, PageBuffers, PartPages};
+use crate::part_pages::{keep_listed, record_candidates_examined, PageBuffers, PartPages};
 use hourwing_tablet_contract::parts::{
     origin_bounds_fully_visible, SeriesIdBitmap, SeriesTimeBounds, SeriesTimeIndex, SeriesTimeView,
+    SlotLocalBounds,
 };
 use hourwing_tablet_contract::LabelTerm;
 use std::cmp::Reverse;
@@ -33,6 +34,8 @@ pub struct SelectedReadView<F: Fs> {
     staging: StagingRows,
     /// Single-window cost hint only. Scans always use the caller's full union.
     staging_window: Option<TimeRange>,
+    /// Query windows pinned when opening this view (used for sound `SlotLocalBounds`).
+    windows: Vec<TimeRange>,
     /// The pinned catalogs, which describe every pinned part below.
     l0_parts: L0Catalog,
     l1_parts: L1Catalog,
@@ -119,6 +122,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 [window] => Some(*window),
                 _ => None,
             },
+            windows: windows.to_vec(),
             l0_parts: Arc::clone(&state.l0_parts),
             l1_parts: Arc::clone(&state.l1_parts),
             l0,
@@ -183,6 +187,7 @@ fn missing_part() -> ContractError {
 
 /// Count work in pinned sections, including staging. An unavailable count
 /// disables the cost shortcut. The time scan still checks every matcher.
+#[cfg(test)]
 pub(super) fn window_candidates(
     directory: &ReplicaSeriesDirectory,
     scope: ScopeId,
@@ -208,6 +213,10 @@ impl<F: Fs> SelectedReadView<F> {
 
     /// Count only pinned sections. Lengths need no time-index or identity page reads.
     pub fn window_label_candidates(&self, clauses: &[Vec<LabelTerm<'_>>]) -> Option<Vec<SeriesId>> {
+        let bounds = self.window_slot_bounds();
+        if bounds.as_ref().is_some_and(SlotLocalBounds::is_empty) {
+            return Some(Vec::new());
+        }
         let l0 = self.l0.iter().map(|(id, _)| {
             self.l0_parts
                 .get(id)
@@ -228,13 +237,59 @@ impl<F: Fs> SelectedReadView<F> {
                 ),
                 _ => self.staging.len(),
             });
-        window_candidates(
-            &self.directory,
+        self.directory.label_candidates_for_window_bounds(
             self.scope,
             clauses,
-            0,
-            l0.chain(l1).chain(staged),
+            bounds.as_ref(),
+            || {
+                l0.chain(l1)
+                    .chain(staged)
+                    .fold(0usize, usize::saturating_add)
+            },
         )
+    }
+
+    /// Build sound per-slot `[min_local, max_local]` bounds across all pinned
+    /// L0/L1 parts and visible in-window staging rows. Returns `None` if any
+    /// catalog entry is missing or windows are unspecified with non-empty staging.
+    fn window_slot_bounds(&self) -> Option<SlotLocalBounds> {
+        let mut bounds = SlotLocalBounds::new();
+        for (part_id, _) in &self.l0 {
+            let part = self.l0_parts.get(part_id)?;
+            if let Some(section) = part.section_for_scope(self.scope) {
+                if let Some(pages) = self.part_pages.peek_l0(part, section) {
+                    pages.merge_slot_bounds(&section.series_time_bounds, &mut bounds);
+                } else {
+                    section
+                        .series_time_bounds
+                        .merge_slot_local_bounds(&mut bounds);
+                }
+            }
+        }
+        for (part_id, _) in &self.l1 {
+            let part = self.l1_parts.get(part_id)?;
+            if let Some(pages) = self.part_pages.peek_l1(part) {
+                pages.merge_slot_bounds(&part.series_time_bounds, &mut bounds);
+            } else {
+                part.series_time_bounds.merge_slot_local_bounds(&mut bounds);
+            }
+        }
+        if !self.staging.is_empty() {
+            let win_slice: &[TimeRange] = if !self.windows.is_empty() {
+                &self.windows
+            } else if let Some(w) = self.staging_window.as_ref() {
+                std::slice::from_ref(w)
+            } else {
+                return None;
+            };
+            let visible = staged_in(self.scope, self.watermark, win_slice);
+            for row in self.staging.indexed_chunks(&visible) {
+                if visible(row.scope, row.origin, row.timestamp_ms) {
+                    bounds.record(row.series_id);
+                }
+            }
+        }
+        Some(bounds)
     }
 
     /// `select` supplies the sorted, disjoint windows for this definition.
@@ -278,6 +333,7 @@ impl<F: Fs> SelectedReadView<F> {
             directory,
             staging: staged_rows,
             staging_window: _,
+            windows: _,
             l0_parts,
             l1_parts,
             l0: l0_files,
@@ -364,7 +420,9 @@ impl<F: Fs> SelectedReadView<F> {
         let mut selected = Vec::new();
         let mut best_multi: Vec<Latest> = Vec::new();
         let mut scratch = ScanScratch::default();
+        let mut examined = 0u64;
         for id in candidate_order {
+            examined += 1;
             if probe.is_some()
                 && !staging.contains_key(&id)
                 && !cursors.iter().any(|c| c.may_have_rows(id, windows))
@@ -457,6 +515,7 @@ impl<F: Fs> SelectedReadView<F> {
                 }
             }
         }
+        record_candidates_examined(examined);
         Ok(())
     }
 }
@@ -1263,6 +1322,7 @@ mod tests {
             directory,
             staging,
             staging_window: None,
+            windows: Vec::new(),
             l0_parts: Arc::new(l0.iter().map(|(_, m)| (m.part_id, (*m).clone())).collect()),
             l1_parts: Arc::new(l1.iter().map(|(_, m)| (m.part_id, (*m).clone())).collect()),
             l0: l0.iter().map(|(path, m)| (m.part_id, pin(path))).collect(),

@@ -11,7 +11,7 @@ use std::mem::size_of;
 use std::sync::{Arc, Weak};
 
 mod bounds;
-pub use bounds::{SeriesTimeBatch, SeriesTimeIndex, SeriesTimeView};
+pub use bounds::{SeriesTimeBatch, SeriesTimeIndex, SeriesTimeView, SlotLocalBounds};
 
 /// Automatic hysteresis tier for a `ScopeId` based on 7-day 2h-window p95 active series (Spec §5.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -329,6 +329,52 @@ impl SeriesIdBitmap {
             bm.union_into(&mut acc);
         }
         acc.len()
+    }
+
+    /// Returns whether `self` and `other` share at least `min_overlap` series IDs,
+    /// using a zero-allocation sorted two-pointer scan with early exit.
+    pub fn overlap_at_least(&self, other: &Self, min_overlap: u64) -> bool {
+        if min_overlap == 0 {
+            return true;
+        }
+        let (a_len, b_len) = (self.len(), other.len());
+        if a_len < min_overlap || b_len < min_overlap {
+            return false;
+        }
+        let mut a = self.iter();
+        let mut b = other.iter();
+        let (mut cur_a, mut cur_b) = (a.next(), b.next());
+        let mut shared = 0u64;
+        let (mut rem_a, mut rem_b) = (a_len, b_len);
+        while let (Some(va), Some(vb)) = (cur_a, cur_b) {
+            match va.cmp(&vb) {
+                std::cmp::Ordering::Equal => {
+                    shared += 1;
+                    if shared >= min_overlap {
+                        return true;
+                    }
+                    rem_a -= 1;
+                    rem_b -= 1;
+                    cur_a = a.next();
+                    cur_b = b.next();
+                }
+                std::cmp::Ordering::Less => {
+                    rem_a -= 1;
+                    if shared + rem_a < min_overlap {
+                        return false;
+                    }
+                    cur_a = a.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    rem_b -= 1;
+                    if shared + rem_b < min_overlap {
+                        return false;
+                    }
+                    cur_b = b.next();
+                }
+            }
+        }
+        false
     }
 }
 

@@ -16,6 +16,145 @@ const ROWS: usize = 8192;
 // Both representations charge exactly the same number of packed bytes.
 const RECORD: usize = 3 * 8 + 3;
 
+/// Per-slot `[min_local, max_local]` zone map over [`SeriesId`]s, sorted by slot.
+///
+/// Within each slot, `SeriesId::local()` is monotonically allocated, so disjoint
+/// per-slot ranges soundly exclude out-of-window label generations while any
+/// returning old ID present in a pinned part or staging widens its slot range.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlotLocalBounds {
+    entries: Vec<(u16, u64, u64)>,
+}
+
+impl SlotLocalBounds {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<(u16, u64, u64)>()
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.entries.shrink_to_fit();
+    }
+
+    #[inline]
+    pub fn record(&mut self, id: SeriesId) {
+        let slot = id.slot().0;
+        let local = id.local();
+        match self.entries.binary_search_by_key(&slot, |&(s, _, _)| s) {
+            Ok(pos) => {
+                let entry = &mut self.entries[pos];
+                if local < entry.1 {
+                    entry.1 = local;
+                }
+                if local > entry.2 {
+                    entry.2 = local;
+                }
+            }
+            Err(pos) => self.entries.insert(pos, (slot, local, local)),
+        }
+    }
+
+    /// Fast path when feeding `SeriesId`s in ascending `(slot, local)` order.
+    #[inline]
+    pub fn record_sorted(&mut self, id: SeriesId) {
+        let slot = id.slot().0;
+        let local = id.local();
+        if let Some(last) = self.entries.last_mut() {
+            if last.0 == slot {
+                if local < last.1 {
+                    last.1 = local;
+                }
+                if local > last.2 {
+                    last.2 = local;
+                }
+                return;
+            }
+            if slot > last.0 {
+                self.entries.push((slot, local, local));
+                return;
+            }
+        } else {
+            self.entries.push((slot, local, local));
+            return;
+        }
+        self.record(id);
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.entries.is_empty() {
+            return;
+        }
+        if self.entries.is_empty() {
+            self.entries.extend_from_slice(&other.entries);
+            return;
+        }
+        let mut merged = Vec::with_capacity(self.entries.len().max(other.entries.len()));
+        let (mut i, mut j) = (0, 0);
+        while i < self.entries.len() && j < other.entries.len() {
+            let a = self.entries[i];
+            let b = other.entries[j];
+            if a.0 < b.0 {
+                merged.push(a);
+                i += 1;
+            } else if b.0 < a.0 {
+                merged.push(b);
+                j += 1;
+            } else {
+                merged.push((a.0, a.1.min(b.1), a.2.max(b.2)));
+                i += 1;
+                j += 1;
+            }
+        }
+        merged.extend_from_slice(&self.entries[i..]);
+        merged.extend_from_slice(&other.entries[j..]);
+        self.entries = merged;
+    }
+
+    /// Whether any slot's `[min_local, max_local]` interval overlaps `other`.
+    #[inline]
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let (mut i, mut j) = (0, 0);
+        while i < self.entries.len() && j < other.entries.len() {
+            let a = self.entries[i];
+            let b = other.entries[j];
+            if a.0 < b.0 {
+                i += 1;
+            } else if b.0 < a.0 {
+                j += 1;
+            } else {
+                if a.1 <= b.2 && b.1 <= a.2 {
+                    return true;
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub fn may_contain(&self, id: SeriesId) -> bool {
+        let slot = id.slot().0;
+        let local = id.local();
+        self.entries
+            .binary_search_by_key(&slot, |&(s, _, _)| s)
+            .ok()
+            .is_some_and(|pos| {
+                let (_, lo, hi) = self.entries[pos];
+                lo <= local && local <= hi
+            })
+    }
+}
+
 /// Sorted per-series time bounds, shared by catalog generations. Empty indexes
 /// and constant columns need no encoded payload.
 #[derive(Clone, Default)]
@@ -462,6 +601,37 @@ impl SeriesTimeIndex {
 
     pub(super) fn ids(&self) -> impl Iterator<Item = u64> + '_ {
         self.view().into_ids()
+    }
+
+    /// Compute per-slot `[min_local, max_local]` bounds over all IDs in this index.
+    pub fn slot_local_bounds(&self) -> SlotLocalBounds {
+        let mut bounds = SlotLocalBounds::new();
+        self.merge_slot_local_bounds(&mut bounds);
+        bounds.shrink_to_fit();
+        bounds
+    }
+
+    /// Fold all IDs in this index into `out`.
+    pub fn merge_slot_local_bounds(&self, out: &mut SlotLocalBounds) {
+        let Some(data) = self.data.as_ref() else {
+            return;
+        };
+        match &data.0 {
+            Contents::Single(row) => out.record(row.series_id),
+            Contents::Packed(_) => {
+                if out.is_empty() {
+                    for raw in self.ids() {
+                        out.record_sorted(SeriesId(raw));
+                    }
+                } else {
+                    let mut local = SlotLocalBounds::new();
+                    for raw in self.ids() {
+                        local.record_sorted(SeriesId(raw));
+                    }
+                    out.merge_from(&local);
+                }
+            }
+        }
     }
 
     pub fn block_count(&self) -> usize {

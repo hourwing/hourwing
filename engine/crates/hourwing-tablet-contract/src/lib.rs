@@ -52,7 +52,10 @@ pub use ids::{
     SubBatchOrdinals, TabletId, TabletSeq, DEFAULT_MACRO_SEGMENTS, MAX_LOCAL_SERIES_ID,
     MAX_SLOT_ID, SLOTS_PER_GROUP, SLOTS_PER_MACRO_SEGMENT,
 };
-pub use label_index::{LabelIndexStats, LabelTerm, ValuePredicate, ValueSelector};
+pub use label_index::{
+    label_page_query_stats, LabelIndexStats, LabelPageQueryStats, LabelTerm, ValuePredicate,
+    ValueSelector, MAX_LABEL_RUNS,
+};
 pub use lease::{
     Clock, ControlPlaneEpochGate, LeaseTimingConfig, MonotonicReadLease, ReadExecutionTicket,
     RevokeLeaseAck, SimClock, DEFAULT_ELECTION_TIMEOUT_NS, DEFAULT_HEARTBEAT_INTERVAL_NS,
@@ -61,12 +64,13 @@ pub use lease::{
 pub use parts::{
     evaluate_compaction, CompactionDecision, CompactionPolicy, L0PartMeta, L0ScopeSection,
     ScopeTier, SeriesIdBitmap, SeriesTimeBounds, SeriesTimeIndex, SingleScopePartMeta,
+    SlotLocalBounds,
 };
 pub use retry_ledger::{
-    ExportedRetryLedgerEntry, LedgerLookup, MonoInstant, MonoMillis, RetryLedger,
-    RetryLedgerConfig, RetryLedgerEntry, RetryLedgerKey, SubBatchReceipt,
-    DEFAULT_RETRY_LEDGER_MAX_BYTES, DEFAULT_RETRY_LEDGER_MAX_ENTRIES, DEFAULT_RETRY_LEDGER_TTL_MS,
-    RETRY_LEDGER_ENTRY_BYTES,
+    ExportedRetryLedgerEntry, LedgerLookup, MonoInstant, MonoMillis, PreparedRetrySegment,
+    RetryLedger, RetryLedgerConfig, RetryLedgerEntry, RetryLedgerKey, RetryLedgerPageBatch,
+    RetryLedgerPagePlan, SubBatchReceipt, DEFAULT_RETRY_LEDGER_MAX_BYTES,
+    DEFAULT_RETRY_LEDGER_MAX_ENTRIES, DEFAULT_RETRY_LEDGER_TTL_MS, RETRY_LEDGER_ENTRY_BYTES,
 };
 pub use series::{
     cmp_packed_canonical_labels, decode_packed_canonical_labels, encode_canonical_label_bytes,

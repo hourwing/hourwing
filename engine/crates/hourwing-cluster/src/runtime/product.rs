@@ -1106,6 +1106,7 @@ impl ClusterRuntime {
                 compact_rows,
                 (l0_parts, l1_parts, receipts, ledger_charge),
                 replica_receipts,
+                retry_paged_receipts,
             ) = {
                 let pool = node.pool.read();
                 let compact = pool.compact_staging_rows();
@@ -1129,6 +1130,7 @@ impl ClusterRuntime {
                     compact,
                     pool.part_and_retry_counts(),
                     pool.replica_replay_count(),
+                    pool.retry_ledger_paged_entries(),
                 )
             };
             for (name, kind, value) in [
@@ -1149,6 +1151,11 @@ impl ClusterRuntime {
                     "hourwing_storage_retry_ledger_charge_bytes",
                     "gauge",
                     ledger_charge,
+                ),
+                (
+                    "hourwing_storage_retry_ledger_paged_entries",
+                    "gauge",
+                    retry_paged_receipts,
                 ),
                 (
                     "hourwing_storage_wal_late_batches_total",
@@ -1289,9 +1296,22 @@ impl ClusterRuntime {
                 ("heap_bytes", index.heap_bytes),
                 ("paged_series", index.paged_series),
                 ("page_bytes", index.page_bytes),
+                ("paged_images", index.paged_images),
             ] {
                 let _ = writeln!(out, "# TYPE hourwing_label_index_{name} gauge");
                 let _ = writeln!(out, "hourwing_label_index_{name} {value}");
+            }
+            let lp_stats = hourwing_tablet_contract::label_page_query_stats();
+            let qw_stats = hourwing_tablet_store::query_work_stats();
+            for (name, value) in [
+                ("label_page_probes_total", lp_stats.probes),
+                ("label_page_skipped_total", lp_stats.skipped_by_bounds),
+                ("label_page_faults_total", lp_stats.faults),
+                ("candidates_examined_total", qw_stats.candidates_examined),
+                ("part_pages_read_total", qw_stats.part_pages_read),
+            ] {
+                let _ = writeln!(out, "# TYPE hourwing_query_{name} counter");
+                let _ = writeln!(out, "hourwing_query_{name} {value}");
             }
             for (name, kind, value) in [
                 ("entries", "gauge", pages.entries as u64),

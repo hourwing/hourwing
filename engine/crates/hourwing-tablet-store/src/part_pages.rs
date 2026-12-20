@@ -18,12 +18,38 @@ use hourwing_tablet_contract::engine::TimedSample;
 use hourwing_tablet_contract::error::{ContractError, Result};
 use hourwing_tablet_contract::ids::{OriginSeq, ScopeId, SeriesId, TabletId};
 use hourwing_tablet_contract::parts::{
-    L0PartMeta, L0ScopeSection, SeriesIndexStamp, SingleScopePartMeta,
+    L0PartMeta, L0ScopeSection, SeriesIndexStamp, SeriesTimeIndex, SingleScopePartMeta,
+    SlotLocalBounds,
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+static QUERY_CANDIDATES_EXAMINED: AtomicU64 = AtomicU64::new(0);
+static QUERY_PART_PAGES_READ: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide counters for storage query candidate and data-page work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryWorkStats {
+    pub candidates_examined: u64,
+    pub part_pages_read: u64,
+}
+
+pub fn query_work_stats() -> QueryWorkStats {
+    QueryWorkStats {
+        candidates_examined: QUERY_CANDIDATES_EXAMINED.load(Ordering::Relaxed),
+        part_pages_read: QUERY_PART_PAGES_READ.load(Ordering::Relaxed),
+    }
+}
+
+#[inline]
+pub(crate) fn record_candidates_examined(count: u64) {
+    if count != 0 {
+        QUERY_CANDIDATES_EXAMINED.fetch_add(count, Ordering::Relaxed);
+    }
+}
 
 /// Pages of about 400 parts of a million samples each.
 pub const DEFAULT_PART_PAGES_CACHE_BYTES: usize = 64 << 20;
@@ -34,6 +60,7 @@ pub struct PartPages {
     pages: Vec<PageIndexEntry>,
     location: Location,
     stamp: Stamp,
+    slot_bounds: OnceLock<Box<SlotLocalBounds>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -120,6 +147,15 @@ impl PartPages {
         &self.pages
     }
 
+    /// Lazily compute and cache per-slot `[min_local, max_local]` bounds for
+    /// this part from its catalog `SeriesTimeIndex`, merging into `out`.
+    pub fn merge_slot_bounds(&self, index: &SeriesTimeIndex, out: &mut SlotLocalBounds) {
+        let bounds = self
+            .slot_bounds
+            .get_or_init(|| Box::new(index.slot_local_bounds()));
+        out.merge_from(bounds);
+    }
+
     fn heap_bytes(&self) -> usize {
         // Self includes the Weak handles. Account separately for allocations
         // that cannot be freed until those handles are dropped.
@@ -155,6 +191,7 @@ impl PartPages {
         buffers.frame.resize(page.byte_len as usize, 0);
         read_exact_at(file, &mut buffers.frame, offset)
             .map_err(|e| ContractError::StorageIo(format!("read data page: {e}")))?;
+        QUERY_PART_PAGES_READ.fetch_add(1, Ordering::Relaxed);
         decode_samples_page_filtered(page, &buffers.frame, &mut buffers.raw, keep, out)
     }
 }
@@ -359,6 +396,7 @@ impl PartPagesCache {
                 page_len: summary.page_len,
             },
             stamp,
+            slot_bounds: OnceLock::new(),
         });
         self.insert((meta.part_id, scope), Arc::clone(&pages));
         Ok((pages, reader.into_file()))
@@ -388,9 +426,36 @@ impl PartPagesCache {
             pages,
             location: Location::L1 { pages_end },
             stamp,
+            slot_bounds: OnceLock::new(),
         });
         self.insert((meta.part_id, meta.scope_id), Arc::clone(&pages));
         Ok((pages, file))
+    }
+
+    /// Read-only cache peek without touching hit/miss statistics.
+    pub(crate) fn peek_l0(
+        &self,
+        meta: &L0PartMeta,
+        section: &L0ScopeSection,
+    ) -> Option<Arc<PartPages>> {
+        let stamp = Stamp::l0(meta, section);
+        let state = self.state.lock();
+        state
+            .entries
+            .get(&(meta.part_id, section.scope_id))
+            .filter(|(pages, _)| pages.stamp == stamp)
+            .map(|(pages, _)| Arc::clone(pages))
+    }
+
+    /// Read-only cache peek without touching hit/miss statistics.
+    pub(crate) fn peek_l1(&self, meta: &SingleScopePartMeta) -> Option<Arc<PartPages>> {
+        let stamp = Stamp::l1(meta);
+        let state = self.state.lock();
+        state
+            .entries
+            .get(&(meta.part_id, meta.scope_id))
+            .filter(|(pages, _)| pages.stamp == stamp)
+            .map(|(pages, _)| Arc::clone(pages))
     }
 
     fn lookup(&self, key: Key, stamp: &Stamp) -> Option<Arc<PartPages>> {

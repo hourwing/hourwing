@@ -5204,6 +5204,14 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .sum()
     }
 
+    /// Number of live client retry receipts currently backed by anonymous scratch pages.
+    pub fn retry_ledger_paged_entries(&self) -> u64 {
+        self.tablets
+            .values()
+            .map(|state| state.retry_ledger.paged_entries() as u64)
+            .sum()
+    }
+
     pub fn primary_identity_version(&self, tablet: TabletId) -> Option<PrimaryIdentityVersion> {
         let state = self.tablets.get(&tablet)?;
         Some(PrimaryIdentityVersion {

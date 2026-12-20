@@ -5,10 +5,13 @@
 use crate::error::{ContractError, PayloadDigestMismatchError, Result};
 use crate::fence::LineageHistory;
 use crate::ids::{Epoch, ReadWatermark, ScopeId, SubBatchId, TabletSeq};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
+
+mod pages;
+pub use pages::{PreparedRetrySegment, RetryLedgerPageBatch, RetryLedgerPagePlan};
 
 /// Default retry ledger validity window: 10 minutes (`600,000 ms`, D6 / M6).
 pub const DEFAULT_RETRY_LEDGER_TTL_MS: u64 = 600_000;
@@ -349,6 +352,208 @@ impl<'a> Iterator for ExpiryOrderIter<'a> {
 struct RetryLedgerBase {
     chronological: ExpiryOrder,
     by_key: HashMap<IndexKey, IndexedEntry>,
+    paged: VecDeque<pages::PagedSegment>,
+    paged_live_len: usize,
+    deleted_in_paged: HashSet<(IndexKey, u64)>,
+}
+
+impl RetryLedgerBase {
+    #[inline]
+    fn live_len(&self) -> usize {
+        self.by_key.len() + self.paged_live_len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.live_len() == 0
+    }
+
+    fn get_paged(&self, key: &IndexKey) -> Option<IndexedEntry> {
+        for seg in self.paged.iter().rev() {
+            if let Some(entry) = seg.get(key, &self.deleted_in_paged) {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn get(&self, key: &IndexKey) -> Option<IndexedEntry> {
+        if let Some(&entry) = self.by_key.get(key) {
+            return Some(entry);
+        }
+        if self.paged.is_empty() {
+            return None;
+        }
+        self.get_paged(key)
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &IndexKey) -> bool {
+        self.by_key.contains_key(key) || (!self.paged.is_empty() && self.get_paged(key).is_some())
+    }
+
+    fn delete_key(&mut self, key: IndexKey, exp: MonoMillis, seq: u64) -> bool {
+        if self
+            .by_key
+            .get(&key)
+            .is_some_and(|cur| cur.insert_seq == seq)
+        {
+            self.by_key.remove(&key);
+            self.chronological.remove(&(exp, seq, key));
+            return true;
+        }
+        if !self.paged.is_empty()
+            && self.paged.iter().rev().any(|s| s.has_exact(&key, seq))
+            && self.deleted_in_paged.insert((key, seq))
+        {
+            self.paged_live_len = self.paged_live_len.saturating_sub(1);
+            return true;
+        }
+        false
+    }
+
+    fn peek_first_paged(&self) -> Option<ExpiryKey> {
+        for seg in &self.paged {
+            if let Some(ek) = seg.peek_first_live(&self.deleted_in_paged) {
+                return Some(ek);
+            }
+        }
+        None
+    }
+
+    fn peek_first(&self) -> Option<ExpiryKey> {
+        let hot = self.chronological.first().copied();
+        if self.paged.is_empty() {
+            return hot;
+        }
+        let paged = self.peek_first_paged();
+        match (paged, hot) {
+            (Some(p), Some(h)) => Some(if p <= h { p } else { h }),
+            (Some(p), None) => Some(p),
+            (None, Some(h)) => Some(h),
+            (None, None) => None,
+        }
+    }
+
+    fn evict_expired_paged_segments(&mut self, now: MonoMillis) -> usize {
+        if self.paged.is_empty() || !self.deleted_in_paged.is_empty() {
+            return 0;
+        }
+        let mut evicted = 0usize;
+        while self
+            .paged
+            .front()
+            .is_some_and(|seg| now >= seg.max_expires_at())
+        {
+            let seg = self.paged.pop_front().expect("checked front segment");
+            let count = seg.remaining();
+            self.paged_live_len = self.paged_live_len.saturating_sub(count);
+            evicted += count;
+        }
+        evicted
+    }
+
+    fn pop_first(&mut self) -> Option<ExpiryKey> {
+        loop {
+            while let Some(seg) = self.paged.front_mut() {
+                if seg.skip_deleted_front(&mut self.deleted_in_paged) {
+                    break;
+                }
+                self.paged.pop_front();
+            }
+            let paged_front = self.paged.front().map(|s| s.front_key());
+            let hot_front = self.chronological.first().copied();
+            let take_paged = match (paged_front, hot_front) {
+                (Some(p), Some(h)) => p <= h,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => return None,
+            };
+            if take_paged {
+                let seg = self.paged.front_mut().expect("checked front segment");
+                let item = seg.pop_first_live(&mut self.deleted_in_paged);
+                if seg.remaining() == 0 {
+                    self.paged.pop_front();
+                }
+                if let Some(item) = item {
+                    self.paged_live_len = self.paged_live_len.saturating_sub(1);
+                    return Some(item);
+                }
+            } else if let Some(item) = self.chronological.pop_first() {
+                let (_, seq, key) = item;
+                if let Some(cur) = self.by_key.get(&key) {
+                    if cur.insert_seq == seq {
+                        self.by_key.remove(&key);
+                        return Some(item);
+                    }
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+
+    fn iter_after(&self, cursor: Option<ExpiryKey>) -> BaseChronoIter<'_> {
+        BaseChronoIter {
+            paged: pages::PagedChainIter::new(&self.paged, &self.deleted_in_paged, cursor)
+                .peekable(),
+            hot: self.chronological.iter_after(cursor).peekable(),
+            by_key: &self.by_key,
+        }
+    }
+}
+
+struct BaseChronoIter<'a> {
+    paged: std::iter::Peekable<pages::PagedChainIter<'a>>,
+    hot: std::iter::Peekable<ExpiryOrderIter<'a>>,
+    by_key: &'a HashMap<IndexKey, IndexedEntry>,
+}
+
+impl BaseChronoIter<'_> {
+    fn next_hot(&mut self) -> Option<(ExpiryKey, IndexedEntry)> {
+        for &item in self.hot.by_ref() {
+            let (_, seq, key) = item;
+            let Some(&cur) = self.by_key.get(&key) else {
+                continue;
+            };
+            if cur.insert_seq == seq {
+                return Some((item, cur));
+            }
+        }
+        None
+    }
+
+    fn peek_hot(&mut self) -> Option<ExpiryKey> {
+        while let Some(&&item) = self.hot.peek() {
+            let (_, seq, key) = item;
+            if self
+                .by_key
+                .get(&key)
+                .is_some_and(|cur| cur.insert_seq == seq)
+            {
+                return Some(item);
+            }
+            self.hot.next();
+        }
+        None
+    }
+}
+
+impl Iterator for BaseChronoIter<'_> {
+    type Item = (ExpiryKey, IndexedEntry);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let p = self.paged.peek().map(|&(ek, _)| ek);
+        let h = self.peek_hot();
+        match (p, h) {
+            (Some(pe), Some(he)) if pe <= he => self.paged.next(),
+            (Some(_), Some(_)) => self.next_hot(),
+            (Some(_), None) => self.paged.next(),
+            (None, Some(_)) => self.next_hot(),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Orders entries by `(expires_at, insert_seq, key)` so
@@ -534,8 +739,7 @@ impl RetryLedger {
         if let Some(base) = Arc::get_mut(&mut self.base) {
             if !self.removed_base.is_empty() {
                 for (key, (exp, seq)) in std::mem::take(&mut self.removed_base) {
-                    base.chronological.remove(&(exp, seq, key));
-                    base.by_key.remove(&key);
+                    base.delete_key(key, exp, seq);
                 }
             }
             if !self.added_by_key.is_empty() {
@@ -547,38 +751,36 @@ impl RetryLedger {
                 }
             }
             self.base_min_cursor = None;
-            self.live_len = base.by_key.len();
+            self.live_len = base.live_len();
         }
     }
 
     #[inline]
-    fn get_live(&self, key: &IndexKey) -> Option<&IndexedEntry> {
+    fn get_live(&self, key: &IndexKey) -> Option<IndexedEntry> {
         if self.added_by_key.is_empty() && self.removed_base.is_empty() {
-            return self.base.by_key.get(key);
+            return self.base.get(key);
         }
-        if let Some(entry) = self.added_by_key.get(key) {
+        if let Some(&entry) = self.added_by_key.get(key) {
             return Some(entry);
         }
         if self.removed_base.contains_key(key) {
             return None;
         }
-        self.base.by_key.get(key)
+        self.base.get(key)
     }
 
     fn peek_base_min(&self) -> Option<ExpiryKey> {
-        let mut iter = self.base.chronological.iter_after(self.base_min_cursor);
-        for &item in &mut iter {
+        if self.removed_base.is_empty() && self.base_min_cursor.is_none() {
+            return self.base.peek_first();
+        }
+        for (item, _) in self.base.iter_after(self.base_min_cursor) {
             let (_, seq, key) = item;
             if let Some(&(_, rem_seq)) = self.removed_base.get(&key) {
                 if rem_seq == seq {
                     continue;
                 }
             }
-            if let Some(cur) = self.base.by_key.get(&key) {
-                if cur.insert_seq == seq {
-                    return Some(item);
-                }
-            }
+            return Some(item);
         }
         None
     }
@@ -598,17 +800,9 @@ impl RetryLedger {
         self.flush_if_unique();
         if self.added_by_key.is_empty() && self.removed_base.is_empty() {
             if let Some(base) = Arc::get_mut(&mut self.base) {
-                while let Some(item) = base.chronological.pop_first() {
-                    let (_, seq, key) = item;
-                    if let Some(cur) = base.by_key.get(&key) {
-                        if cur.insert_seq == seq {
-                            base.by_key.remove(&key);
-                            self.live_len = base.by_key.len();
-                            return Some(item);
-                        }
-                    }
-                }
-                return None;
+                let item = base.pop_first();
+                self.live_len = base.live_len();
+                return item;
             }
         }
 
@@ -647,9 +841,8 @@ impl RetryLedger {
         self.flush_if_unique();
         if self.added_by_key.is_empty() && self.removed_base.is_empty() {
             if let Some(base) = Arc::get_mut(&mut self.base) {
-                base.chronological.remove(&(exp, seq, key));
-                if base.by_key.remove(&key).is_some() {
-                    self.live_len = base.by_key.len();
+                if base.delete_key(key, exp, seq) {
+                    self.live_len = base.live_len();
                 }
                 return;
             }
@@ -657,7 +850,7 @@ impl RetryLedger {
         if self.added_by_key.remove(&key).is_some() {
             self.added_chronological.remove(&(exp, seq, key));
             self.live_len = self.live_len.saturating_sub(1);
-        } else if self.base.by_key.contains_key(&key)
+        } else if self.base.contains_key(&key)
             && self.removed_base.insert(key, (exp, seq)).is_none()
         {
             self.live_len = self.live_len.saturating_sub(1);
@@ -670,6 +863,13 @@ impl RetryLedger {
             return 0;
         }
         let mut evicted = 0usize;
+        self.flush_if_unique();
+        if self.added_by_key.is_empty() && self.removed_base.is_empty() {
+            if let Some(base) = Arc::get_mut(&mut self.base) {
+                evicted += base.evict_expired_paged_segments(now);
+                self.live_len = base.live_len();
+            }
+        }
         while let Some((expires_at, _, _)) = self.peek_min_live() {
             if expires_at > now {
                 self.min_expires_at = Some(expires_at);
@@ -699,38 +899,52 @@ impl RetryLedger {
             // A deleted base key may already have a replacement in the overlay.
             // Its deletion was counted in live_len when originally staged.
             if let Some((key, (exp, seq))) = self.removed_base.pop_first() {
-                base.chronological.remove(&(exp, seq, key));
-                base.by_key.remove(&key);
+                base.delete_key(key, exp, seq);
                 if self.removed_base.is_empty() {
                     self.removed_base = BTreeMap::new();
                     self.base_min_cursor = None;
                 }
-                if base.by_key.is_empty() {
+                if base.is_empty() && base.deleted_in_paged.is_empty() {
                     *base = RetryLedgerBase::default();
                 }
                 continue;
             }
 
-            let oldest = (base.chronological.first(), self.added_chronological.first());
-            let (order, entries) = match oldest {
-                (Some(b), Some(a)) if b <= a => (&mut base.chronological, &mut base.by_key),
-                (_, Some(_)) => (&mut self.added_chronological, &mut self.added_by_key),
-                (Some(_), None) => (&mut base.chronological, &mut base.by_key),
+            let base_front = base.peek_first();
+            let added_front = self.added_chronological.first().copied();
+            let take_base = match (base_front, added_front) {
+                (Some(b), Some(a)) => b <= a,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
                 (None, None) => break,
             };
-            let Some(&(expires_at, _, key)) = order.first() else {
-                break;
-            };
-            if expires_at > now {
-                break;
-            }
-            order.pop_first();
-            entries.remove(&key);
-            self.live_len -= 1;
-            // B-trees can retain an empty root. Drop it only on transition to empty.
-            if entries.is_empty() {
-                *order = ExpiryOrder::default();
-                *entries = HashMap::new();
+            if take_base {
+                let Some((expires_at, _, _)) = base_front else {
+                    break;
+                };
+                if expires_at > now {
+                    break;
+                }
+                if base.pop_first().is_some() {
+                    self.live_len = self.live_len.saturating_sub(1);
+                }
+                if base.is_empty() && base.deleted_in_paged.is_empty() {
+                    *base = RetryLedgerBase::default();
+                }
+            } else {
+                let Some((expires_at, _, key)) = added_front else {
+                    break;
+                };
+                if expires_at > now {
+                    break;
+                }
+                self.added_chronological.pop_first();
+                self.added_by_key.remove(&key);
+                self.live_len = self.live_len.saturating_sub(1);
+                if self.added_by_key.is_empty() {
+                    self.added_chronological = ExpiryOrder::default();
+                    self.added_by_key = HashMap::new();
+                }
             }
             if self.live_len == 0 {
                 self.min_expires_at = None;
@@ -830,6 +1044,21 @@ impl RetryLedger {
             && self.used_bytes() + RETRY_LEDGER_ENTRY_BYTES <= self.config.max_bytes
         {
             if let Some(base) = Arc::get_mut(&mut self.base) {
+                if !base.paged.is_empty() {
+                    if let Some(existing) = base.get_paged(&compact) {
+                        if existing.payload_sha256 != payload_sha256 {
+                            return Err(ContractError::PayloadDigestMismatch(Box::new(
+                                PayloadDigestMismatchError {
+                                    scope_id: key.scope_id,
+                                    sub_batch_id: key.sub_batch_id,
+                                    expected_sha256: existing.payload_sha256,
+                                    actual_sha256: payload_sha256,
+                                },
+                            )));
+                        }
+                        return Ok(());
+                    }
+                }
                 if base.by_key.is_empty() {
                     let initial = 256
                         .min(self.config.max_entries)
@@ -873,7 +1102,7 @@ impl RetryLedger {
                         };
                         base.chronological.insert((expires_at, seq, compact));
                         vacant.insert(indexed);
-                        self.live_len = base.by_key.len();
+                        self.live_len = base.live_len();
                         return Ok(());
                     }
                 }
@@ -925,7 +1154,7 @@ impl RetryLedger {
             if let Some(base) = Arc::get_mut(&mut self.base) {
                 base.chronological.insert((expires_at, seq, key));
                 base.by_key.insert(key, indexed);
-                self.live_len = base.by_key.len();
+                self.live_len = base.live_len();
                 return Ok(());
             }
         }
@@ -988,11 +1217,27 @@ impl RetryLedger {
                         continue;
                     }
                     let compact = IndexKey::from(key);
+                    if !base.paged.is_empty() {
+                        if let Some(existing) = base.get_paged(&compact) {
+                            if existing.payload_sha256 != payload_sha256 {
+                                self.live_len = base.live_len();
+                                return Err(ContractError::PayloadDigestMismatch(Box::new(
+                                    PayloadDigestMismatchError {
+                                        scope_id: key.scope_id,
+                                        sub_batch_id: key.sub_batch_id,
+                                        expected_sha256: existing.payload_sha256,
+                                        actual_sha256: payload_sha256,
+                                    },
+                                )));
+                            }
+                            continue;
+                        }
+                    }
                     match base.by_key.entry(compact) {
                         hashbrown::hash_map::Entry::Occupied(existing) => {
                             let expected_sha256 = existing.get().payload_sha256;
                             if expected_sha256 != payload_sha256 {
-                                self.live_len = base.by_key.len();
+                                self.live_len = base.live_len();
                                 return Err(ContractError::PayloadDigestMismatch(Box::new(
                                     PayloadDigestMismatchError {
                                         scope_id: key.scope_id,
@@ -1022,7 +1267,7 @@ impl RetryLedger {
                         }
                     }
                 }
-                self.live_len = base.by_key.len();
+                self.live_len = base.live_len();
                 return Ok(());
             }
         }
@@ -1037,19 +1282,12 @@ impl RetryLedger {
         // one tree lookup per live key and no second copy of the key per value.
         let mut base = self
             .base
-            .chronological
             .iter_after(self.base_min_cursor)
-            .filter_map(|&item| {
+            .filter(|&(item, _)| {
                 let (_, seq, key) = item;
-                if self
-                    .removed_base
+                self.removed_base
                     .get(&key)
-                    .is_some_and(|&(_, removed)| removed == seq)
-                {
-                    return None;
-                }
-                let value = self.base.by_key.get(&key)?;
-                (value.insert_seq == seq).then_some((item, value))
+                    .is_none_or(|&(_, removed)| removed != seq)
             })
             .peekable();
         let mut added = self
@@ -1057,7 +1295,7 @@ impl RetryLedger {
             .iter_after(None)
             .filter_map(|&item| {
                 let (_, seq, key) = item;
-                let value = self.added_by_key.get(&key)?;
+                let value = *self.added_by_key.get(&key)?;
                 (value.insert_seq == seq).then_some((item, value))
             })
             .peekable();
@@ -1070,7 +1308,7 @@ impl RetryLedger {
                 (None, None) => break,
             };
             let ((_, _, key), value) = next.expect("peeked ledger entry");
-            visit(key, value);
+            visit(key, &value);
         }
     }
 
@@ -1914,5 +2152,149 @@ mod tests {
                 oracle.export_portable_entries(now)
             );
         }
+    }
+
+    #[test]
+    fn paged_retry_ledger_matches_unpaged_oracle_across_overlays_retires_and_expiry() {
+        use hourwing_faultfs::{Fs, RealFs};
+
+        let cfg = RetryLedgerConfig {
+            ttl_ms: 10_000,
+            max_entries: 4096,
+            max_bytes: 4096 * RETRY_LEDGER_ENTRY_BYTES,
+        };
+        let mut paged = RetryLedger::new(cfg).expect("paged");
+        let mut oracle = RetryLedger::new(cfg).expect("oracle");
+
+        let spill = |ledger: &mut RetryLedger| -> bool {
+            ledger.flush_if_unique();
+            let Some(plan) = ledger.page_plan(128, 32) else {
+                return false;
+            };
+            let mut batch = RetryLedgerPageBatch::new();
+            batch.push(crate::ids::TabletId(1), plan);
+            let writer = RealFs::default()
+                .page_writer(&std::env::temp_dir())
+                .unwrap()
+                .unwrap();
+            let ready = batch.seal(writer).unwrap();
+            assert_eq!(ready.len(), 1);
+            ledger.install_paged(&ready[0].1)
+        };
+
+        // 1. Insert 600 entries in batches, spilling periodically and verifying
+        //    concurrent overlay writes while a spill plan is in flight.
+        for i in 1..=600u64 {
+            let now = MonoMillis(1_000 + i * 10);
+            let key = RetryLedgerKey::new(ScopeId((i % 3) as u32 + 1), SubBatchId(u128::from(i)));
+            let d = digest((i % 251) as u8);
+            let receipt = SubBatchReceipt {
+                epoch: Epoch(1),
+                tablet_seq: TabletSeq(i),
+            };
+            if i == 300 {
+                // Capture plan off-lock, perform concurrent overlay write, then install!
+                paged.flush_if_unique();
+                let plan = paged.page_plan(128, 32).expect("plan at 300");
+                let mut batch = RetryLedgerPageBatch::new();
+                batch.push(crate::ids::TabletId(1), plan);
+                let writer = RealFs::default()
+                    .page_writer(&std::env::temp_dir())
+                    .unwrap()
+                    .unwrap();
+                let ready = batch.seal(writer).unwrap();
+                // Concurrent write while plan held base_snapshot:
+                paged.record(key, d, receipt, now).unwrap();
+                oracle.record(key, d, receipt, now).unwrap();
+                assert!(paged.install_paged(&ready[0].1));
+            } else {
+                paged.record(key, d, receipt, now).unwrap();
+                oracle.record(key, d, receipt, now).unwrap();
+                if matches!(i, 160 | 480 | 600) {
+                    assert!(spill(&mut paged));
+                }
+            }
+        }
+        assert!(paged.paged_entries() >= 400);
+        assert_eq!(paged.len(), oracle.len());
+        assert_eq!(paged.used_bytes(), oracle.used_bytes());
+        assert_eq!(paged.export_entries(), oracle.export_entries());
+
+        // 2. Verify DuplicateHit, PayloadDigestMismatch, and Fresh inside paged & hot.
+        let check_now = MonoMillis(7_500);
+        for probe in [1u64, 50, 200, 300, 450, 600] {
+            let key = RetryLedgerKey::new(
+                ScopeId((probe % 3) as u32 + 1),
+                SubBatchId(u128::from(probe)),
+            );
+            let d = digest((probe % 251) as u8);
+            let bad = digest(((probe + 1) % 251) as u8);
+            assert_eq!(
+                paged.check(key, &d, check_now).unwrap(),
+                oracle.check(key, &d, check_now).unwrap()
+            );
+            assert!(matches!(
+                paged.check(key, &bad, check_now),
+                Err(ContractError::PayloadDigestMismatch(_))
+            ));
+            assert!(matches!(
+                oracle.check(key, &bad, check_now),
+                Err(ContractError::PayloadDigestMismatch(_))
+            ));
+        }
+        let fresh_key = RetryLedgerKey::new(ScopeId(1), SubBatchId(999_999));
+        assert_eq!(
+            paged.check(fresh_key, &digest(7), check_now).unwrap(),
+            LedgerLookup::Fresh
+        );
+
+        // 3. Test retire_earlier_generation on a key inside a PagedSegment, then re-insert!
+        let retired_key = RetryLedgerKey::new(ScopeId(2), SubBatchId(1));
+        let retired_entry = RetryLedgerEntry {
+            key: retired_key,
+            payload_sha256: digest(1),
+            receipt: SubBatchReceipt {
+                epoch: Epoch(2),
+                tablet_seq: TabletSeq(700),
+            },
+            recorded_at: check_now,
+        };
+        paged.install_wal_write(retired_entry, check_now).unwrap();
+        oracle.install_wal_write(retired_entry, check_now).unwrap();
+        assert_eq!(paged.len(), oracle.len());
+        assert_eq!(paged.export_entries(), oracle.export_entries());
+        assert_eq!(
+            paged.export_portable_entries(check_now),
+            oracle.export_portable_entries(check_now)
+        );
+
+        // 4. Test out-of-order portable import older than paged segments.
+        let ooo = ExportedRetryLedgerEntry {
+            key: RetryLedgerKey::new(ScopeId(1), SubBatchId(88_888)),
+            payload_sha256: digest(99),
+            receipt: SubBatchReceipt {
+                epoch: Epoch(1),
+                tablet_seq: TabletSeq(701),
+            },
+            age_ms: 9_500, // expires at check_now + 500 = 8_000 (older than all entries!)
+        };
+        paged.install_portable_entries(&[ooo], check_now).unwrap();
+        oracle.install_portable_entries(&[ooo], check_now).unwrap();
+        assert_eq!(paged.export_entries(), oracle.export_entries());
+
+        // 5. Partial expiry, trim_expired_if_unique, and full whole-segment expiry.
+        for t in [8_000u64, 12_500, 14_500, 18_000] {
+            let now = MonoMillis(t);
+            if t == 12_500 {
+                paged.trim_expired_if_unique(now, 64);
+                oracle.trim_expired_if_unique(now, 64);
+            }
+            assert_eq!(paged.evict_expired(now), oracle.evict_expired(now));
+            assert_eq!(paged.len(), oracle.len());
+            assert_eq!(paged.used_bytes(), oracle.used_bytes());
+            assert_eq!(paged.export_entries(), oracle.export_entries());
+        }
+        assert_eq!(paged.len(), 0);
+        assert_eq!(paged.paged_entries(), 0);
     }
 }

@@ -7,9 +7,11 @@ use super::*;
 use crate::codec::{
     PageIndexEntry, MAX_DECOMPRESSED_META_BYTES, MAX_DECOMPRESSED_PAGE_BYTES, MAX_SAMPLES_PER_PAGE,
 };
-use crate::part_pages::{keep_listed, PageBuffers, PageLookups, PartPages, PartPagesCache};
+use crate::part_pages::{
+    keep_listed, record_candidates_examined, PageBuffers, PageLookups, PartPages, PartPagesCache,
+};
 use hourwing_faultfs::read_exact_at;
-use hourwing_tablet_contract::parts::SeriesTimeIndex;
+use hourwing_tablet_contract::parts::{SeriesTimeIndex, SlotLocalBounds};
 use hourwing_tablet_contract::SampleValue;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -436,6 +438,9 @@ impl RateFilter {
             .filter(|(id, _)| *id == sample.series_id)
             .unwrap_or_else(|| {
                 let id = sample.series_id;
+                if self.candidates.is_none() {
+                    record_candidates_examined(1);
+                }
                 let check = || {
                     self.directory.matches_metric_visible(
                         id,
@@ -613,6 +618,24 @@ impl<F: Fs> RateReadView<F> {
             disk_samples = disk_samples.saturating_add(section.sample_count);
             parts.push(PartScan::new(Part { file, pages }));
         }
+        // Build sound per-slot [min_local, max_local] bounds across pinned parts
+        // and visible in-window staging so out-of-window label generations are
+        // skipped without page faults or retired candidate expansion.
+        let mut window_bounds = SlotLocalBounds::new();
+        for (part, index) in parts.iter().zip(&indexes) {
+            part.part.pages.merge_slot_bounds(index, &mut window_bounds);
+        }
+        if !self.staging.is_empty() {
+            for (scope, sample) in self.staging.iter() {
+                if *scope == self.scope
+                    && sample.timestamp_ms >= self.range.min_ts
+                    && sample.timestamp_ms <= self.range.max_ts
+                    && sample.origin.is_visible_at(self.watermark)
+                {
+                    window_bounds.record(sample.series_id);
+                }
+            }
+        }
         // A busy five-minute range can contain millions of samples from
         // a few IDs. Use eager and cached postings, but never walk a paged
         // directory to build one on a miss. RateFilter checks every ID it
@@ -621,21 +644,37 @@ impl<F: Fs> RateReadView<F> {
         const LOOKUP_BYTES: usize = MAX_CANDIDATES * size_of::<SeriesId>();
         let mut lookups = self.part_pages.lookups();
         let mut allow_candidates = left >= LOOKUP_BYTES && lookups.resize(LOOKUP_BYTES);
-        let candidates = if allow_candidates {
+        let candidates = if window_bounds.is_empty() {
+            if allow_candidates {
+                left -= LOOKUP_BYTES;
+            }
+            Some(Vec::new())
+        } else if allow_candidates {
             left -= LOOKUP_BYTES;
             required
                 .iter()
                 .find_map(|&(name, value)| {
-                    self.directory
-                        .narrow_exact_candidates(self.scope, name, value)
+                    self.directory.narrow_exact_candidates_for_bounds(
+                        self.scope,
+                        name,
+                        value,
+                        Some(&window_bounds),
+                    )
                 })
                 .or_else(|| {
-                    self.directory
-                        .bounded_metric_candidates(self.scope, &metric, MAX_CANDIDATES)
+                    self.directory.bounded_metric_candidates_for_bounds(
+                        self.scope,
+                        &metric,
+                        MAX_CANDIDATES,
+                        Some(&window_bounds),
+                    )
                 })
         } else {
             None
         };
+        if let Some(ids) = &candidates {
+            record_candidates_examined(ids.len() as u64);
+        }
         let mut filter = RateFilter {
             directory: self.directory,
             scope: self.scope,

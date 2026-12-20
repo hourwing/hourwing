@@ -1383,7 +1383,33 @@ pub(crate) fn plan_l1_merge_with_windows(
         // Stop repeatedly rewriting a large historical part for a small
         // trailing batch. Preserve age order among balanced runs. If file
         // count requires progress, remember the smallest legal fallback.
+        //
+        // On online multi-tablet nodes (`per_tablet_only`), also avoid fusing
+        // two substantial disjoint churn waves (`< 25%` overlap) into one L1
+        // part: merging disjoint waves yields zero delta compression while
+        // interleaving retired series into active-window data pages and bounds.
+        // Under file-count pressure (`> max_parts_per_scope`), older retired
+        // disjoint runs may still coalesce as long as they stay strictly
+        // isolated from the active tail generation.
+        const CHURN_COHESION_MIN_SERIES: u64 = 256;
+        let parts_cohesive = |a: &SingleScopePartMeta, b: &SingleScopePartMeta| -> bool {
+            let (a_len, b_len) = (a.series_bitmap.len(), b.series_bitmap.len());
+            let max_series = a_len.max(b_len);
+            if max_series < CHURN_COHESION_MIN_SERIES {
+                return true;
+            }
+            let min_series = a_len.min(b_len);
+            let min_overlap = (min_series / 4).max(1);
+            a.series_bitmap
+                .overlap_at_least(&b.series_bitmap, min_overlap)
+        };
         let pressure = parts.len() > planner_cfg.max_parts_per_scope;
+        let active_tail = if per_tablet_only {
+            parts.len().checked_sub(1)
+        } else {
+            None
+        };
+        let mut disjoint_balanced: Option<(usize, usize)> = None;
         let mut fallback: Option<(u64, usize, usize)> = None;
         let ids =
             |start: usize, end: usize| parts[start..end].iter().map(|part| part.part_id).collect();
@@ -1394,7 +1420,9 @@ pub(crate) fn plan_l1_merge_with_windows(
             }
             let mut window = MergeProbe::new(first)?;
             let mut largest = first.sample_count;
+            let mut cohesive = true;
             let mut balanced = None;
+            let mut local_disjoint_balanced = None;
             let upper = start.saturating_add(max_w).min(parts.len());
             for (offset, &part) in parts[start + 1..upper].iter().enumerate() {
                 if part.hash_shard != first.hash_shard
@@ -1402,9 +1430,26 @@ pub(crate) fn plan_l1_merge_with_windows(
                 {
                     break;
                 }
+                let end = start + offset + 2;
+                if per_tablet_only
+                    && cohesive
+                    && (!parts_cohesive(parts[end - 2], part) || !parts_cohesive(first, part))
+                {
+                    cohesive = false;
+                }
+                if per_tablet_only && !cohesive {
+                    if !pressure || balanced.is_some() {
+                        break;
+                    }
+                    let touches_active_tail = active_tail.is_some_and(|tail_idx| {
+                        end > tail_idx || parts_cohesive(part, parts[tail_idx])
+                    });
+                    if touches_active_tail {
+                        break;
+                    }
+                }
                 window.push(first, part)?;
                 largest = largest.max(part.sample_count);
-                let end = start + offset + 2;
                 if end - start < min_w {
                     continue;
                 }
@@ -1414,7 +1459,11 @@ pub(crate) fn plan_l1_merge_with_windows(
                 let total_samples = window.total_samples;
                 let rest = total_samples.saturating_sub(largest);
                 if largest <= rest.saturating_mul(2) {
-                    balanced = Some(end);
+                    if cohesive {
+                        balanced = Some(end);
+                    } else {
+                        local_disjoint_balanced = Some(end);
+                    }
                 } else if pressure
                     && !spare
                     && fallback.is_none_or(|(cost, _, _)| total_samples < cost)
@@ -1425,6 +1474,12 @@ pub(crate) fn plan_l1_merge_with_windows(
             if let Some(end) = balanced {
                 return Ok(Some(ids(start, end)));
             }
+            if let (None, Some(end)) = (disjoint_balanced, local_disjoint_balanced) {
+                disjoint_balanced = Some((start, end));
+            }
+        }
+        if let Some((start, end)) = disjoint_balanced {
+            return Ok(Some(ids(start, end)));
         }
         Ok(fallback.map(|(_, start, end)| ids(start, end)))
     };
@@ -2452,6 +2507,176 @@ mod tests {
                 row(s1, 150, 2, 15.0),
                 row(s2, 200, 3, 20.0),
             ]
+        );
+    }
+
+    #[test]
+    fn online_churn_cohesion_keeps_active_wave_isolated_from_disjoint_retired_waves() {
+        let classifier = ScopeTierClassifier::new(ScopeTierConfig::default()).unwrap();
+        let policy = ScopeTierConfig::default().default_policy_for_tier(ScopeTier::Large);
+        let cfg = CompactionPlannerConfig {
+            min_merge_width: 2,
+            max_merge_width: 4,
+            max_parts_per_scope: 3,
+            max_l0_batch: 4,
+        };
+        let make_wave = |part_id: u64, base_local: u64, min_ts: i64| {
+            let tr = TimeRange::inclusive(min_ts, min_ts + 60_000).unwrap();
+            let mut bm = SeriesIdBitmap::new();
+            let mut bounds = Vec::with_capacity(300);
+            for i in 0..300 {
+                let sid = SeriesId::encode(SlotId(1), base_local + i).unwrap();
+                bm.insert(sid);
+                bounds.push(SeriesTimeBounds {
+                    series_id: sid,
+                    time_range: tr,
+                });
+            }
+            SingleScopePartMeta {
+                part_id,
+                tablet_id: TabletId(1),
+                scope_id: ScopeId(1),
+                magic: *PART_MAGIC,
+                level: 1,
+                hash_shard: (0, 0),
+                time_window: tr,
+                min_origin: OriginSeq::new(Epoch(1), TabletSeq(part_id), 0),
+                max_origin: OriginSeq::new(Epoch(1), TabletSeq(part_id), 0),
+                series_bitmap: bm,
+                series_time_bounds: bounds.into(),
+                sample_count: 300,
+                exemplar_count: 0,
+            }
+        };
+
+        // Two disjoint same-day waves (30 min apart) below pressure must NOT merge even though
+        // U = 600 <= 2.0 * W (300) and span < 2h.
+        let r0 = make_wave(1, 1, 1_000_000);
+        let a0 = make_wave(2, 10_001, 2_800_000);
+        let task = plan_l1_merge_with_windows(
+            &[&r0, &a0],
+            &classifier,
+            Some(policy),
+            cfg,
+            None,
+            None,
+            MergeTurn::Normal,
+            true,
+            |_| Some(300),
+        )
+        .unwrap();
+        assert_eq!(task, None);
+
+        // Two active parts sharing the same series cohort DO merge immediately ahead of
+        // any older disjoint pressure merge.
+        let r1 = make_wave(3, 1_001, 1_600_000);
+        let r2 = make_wave(4, 2_001, 2_200_000);
+        let a1 = make_wave(5, 10_001, 3_400_000);
+        let task = plan_l1_merge_with_windows(
+            &[&r0, &r1, &r2, &a0, &a1],
+            &classifier,
+            Some(policy),
+            cfg,
+            None,
+            None,
+            MergeTurn::Normal,
+            true,
+            |_| Some(300),
+        )
+        .unwrap();
+        assert_eq!(
+            task,
+            Some(CompactionTask::PartCountPressureMerge {
+                scope_id: ScopeId(1),
+                candidate_part_ids: vec![2, 5],
+            })
+        );
+
+        // Once active is already consolidated (len = 4 > max_parts_per_scope = 3),
+        // pressure coalesces the oldest retired pair (r0 + r1), never touching a0.
+        let task = plan_l1_merge_with_windows(
+            &[&r0, &r1, &r2, &a0],
+            &classifier,
+            Some(policy),
+            cfg,
+            None,
+            None,
+            MergeTurn::Normal,
+            true,
+            |_| Some(300),
+        )
+        .unwrap();
+        assert_eq!(
+            task,
+            Some(CompactionTask::PartCountPressureMerge {
+                scope_id: ScopeId(1),
+                candidate_part_ids: vec![1, 3],
+            })
+        );
+
+        // Even a small initial active flush (< 256 series, e.g. from an early WAL rotation)
+        // must NOT merge into a large disjoint retired wave, yet must merge with the next
+        // overlapping active flush.
+        let make_small_active = |part_id: u64, min_ts: i64| {
+            let tr = TimeRange::inclusive(min_ts, min_ts + 15_000).unwrap();
+            let mut bm = SeriesIdBitmap::new();
+            let mut bounds = Vec::with_capacity(64);
+            for i in 0..64 {
+                let sid = SeriesId::encode(SlotId(1), 10_001 + i).unwrap();
+                bm.insert(sid);
+                bounds.push(SeriesTimeBounds {
+                    series_id: sid,
+                    time_range: tr,
+                });
+            }
+            SingleScopePartMeta {
+                part_id,
+                tablet_id: TabletId(1),
+                scope_id: ScopeId(1),
+                magic: *PART_MAGIC,
+                level: 1,
+                hash_shard: (0, 0),
+                time_window: tr,
+                min_origin: OriginSeq::new(Epoch(1), TabletSeq(part_id), 0),
+                max_origin: OriginSeq::new(Epoch(1), TabletSeq(part_id), 0),
+                series_bitmap: bm,
+                series_time_bounds: bounds.into(),
+                sample_count: 160,
+                exemplar_count: 0,
+            }
+        };
+        let a_small = make_small_active(6, 2_750_000);
+        let task = plan_l1_merge_with_windows(
+            &[&r2, &a_small],
+            &classifier,
+            Some(policy),
+            cfg,
+            None,
+            None,
+            MergeTurn::Normal,
+            true,
+            |_| Some(300),
+        )
+        .unwrap();
+        assert_eq!(task, None);
+        let task = plan_l1_merge_with_windows(
+            &[&r2, &a_small, &a0],
+            &classifier,
+            Some(policy),
+            cfg,
+            None,
+            None,
+            MergeTurn::Normal,
+            true,
+            |_| Some(300),
+        )
+        .unwrap();
+        assert_eq!(
+            task,
+            Some(CompactionTask::RegularUnionMerge {
+                scope_id: ScopeId(1),
+                candidate_part_ids: vec![6, 2],
+            })
         );
     }
 }

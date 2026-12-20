@@ -58,6 +58,7 @@ HW_METRIC_PREFIXES = (
     "hourwing_peer_read_body_bytes_total",
     "hourwing_window_plans_total",
     "hourwing_window_declines_total",
+    "hourwing_query_",
     "hourwing_promql_",
 )
 HW_METRIC_WORDS = ("candidate", "page_read", "pages_read", "series_read")
@@ -1132,6 +1133,11 @@ def cmd_b1b2(args):
                 report["peak_rss_warm_bytes"] = vm_cluster.stop()
                 vm_cluster.start("cold", disable_cache=True)
                 query_port = vm_cluster.vmselect_port
+            report["metrics_before_b2_cold"] = (
+                {str(n): filter_metrics(ql.metrics(p), HW_METRIC_PREFIXES, HW_METRIC_WORDS)
+                 for n, p in sorted(hw_cluster.http.items())}
+                if hw_cluster else vm_cluster.metrics_snapshot()
+            )
             report["b2_cold"] = run_b2_pass(
                 args.loadgen, query_port, api_prefix, active_tip_ms, args.gauges, args.targets,
                 work, "cold", args.qps, max(2, args.query_warmup // 2), args.query_duration,
@@ -1587,6 +1593,54 @@ def compare_pair(r1: dict, r10: dict) -> dict:
         match_inputs(r1, r10)
         res["rss_growth"] = {k: ratio_delta(r1["rss_per_active_bytes"][k], r10["rss_per_active_bytes"][k])
                              for k in ("steady", "net_steady", "peak")}
+        if engine == "hourwing":
+            def metric_sum(snap: dict | None, key: str) -> float | None:
+                if not isinstance(snap, dict):
+                    return None
+                vals = [node.get(key) for node in snap.values() if isinstance(node, dict)]
+                if not vals or any(v is None for v in vals):
+                    return None
+                return float(sum(vals))
+
+            qw = {}
+            for phase, before_key, after_key in (
+                ("b2_warm", "metrics_before_b2", "metrics_after_b2"),
+                ("b2_cold", "metrics_before_b2_cold", "metrics_after_b2_cold"),
+            ):
+                if phase not in p1:
+                    continue
+                phase_work = {}
+                for short, mname in (
+                    ("candidates_examined", "hourwing_query_candidates_examined_total"),
+                    ("part_pages_read", "hourwing_query_part_pages_read_total"),
+                    ("label_page_probes", "hourwing_query_label_page_probes_total"),
+                    ("label_page_skipped", "hourwing_query_label_page_skipped_total"),
+                    ("label_page_faults", "hourwing_query_label_page_faults_total"),
+                ):
+                    a1 = metric_sum(r1.get(after_key), mname)
+                    a10 = metric_sum(r10.get(after_key), mname)
+                    if a1 is None or a10 is None:
+                        continue
+                    b1 = metric_sum(r1.get(before_key), mname) or 0.0
+                    b10 = metric_sum(r10.get(before_key), mname) or 0.0
+                    d1, d10 = max(0.0, a1 - b1), max(0.0, a10 - b10)
+                    phase_work[short] = {
+                        "1x": int(round(d1)),
+                        "10x": int(round(d10)),
+                        "growth": ratio_delta(d1, d10) if d1 > 0 else (0.0 if d10 == 0 else None),
+                    }
+                for short, mname in (
+                    ("paged_images", "hourwing_label_index_paged_images"),
+                    ("retry_ledger_paged_entries", "hourwing_storage_retry_ledger_paged_entries"),
+                ):
+                    v1 = metric_sum(r1.get(after_key), mname)
+                    v10 = metric_sum(r10.get(after_key), mname)
+                    if v1 is not None and v10 is not None:
+                        phase_work[short] = {"1x": int(round(v1)), "10x": int(round(v10))}
+                if phase_work:
+                    qw[phase] = phase_work
+            if qw:
+                res["query_work"] = qw
         for phase, queries in p1.items():
             res["queries"][phase] = {}
             for name, item in queries.items():
