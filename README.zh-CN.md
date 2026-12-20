@@ -75,7 +75,7 @@ hourwing start --single-node --dir ./hourwing-single
 
 每次发布都会产生新的 Pod 和标签组合。即使保留了一年的历史，看最近五分钟的看板也应只为这次查询需要的数据付出成本。
 
-我们的[高基数与 Churn 设计目标](docs/product-design.md#高基数和-churn-的核心目标)是让历史序列持续增长，内存主要取决于活跃工作集，局部编号空间可以循环使用，查询成本主要取决于查询范围。标签索引已支持[分代复用编号](docs/evidence/2026-12-15-index-generations.md)，后台可以[逐代释放堆内存](docs/evidence/2026-12-15-label-pages.md)。窄窗口查询可以跳过过大的候选列表。进程内存能否长期稳定仍需[持续更替测试](docs/evidence/2026-12-13-long-history.md)验证。
+我们的[高基数与 Churn 设计目标](docs/product-design.md#高基数和-churn-的核心目标)是让历史序列持续增长，内存主要取决于活跃工作集，局部编号空间可以循环使用，查询成本主要取决于查询范围。标签索引已支持[分代复用编号](docs/evidence/2026-12-15-index-generations.md)、[匿名分页 LSM 合并释放堆内存](docs/evidence/2026-12-15-label-pages.md)与完备时间区段裁剪。144 轮固定/轮换 ID 持续更替单机测试尾段 RSS 均收敛于 64 MiB 阈值内（`51.7 / 51.8 MiB`），4 次重启审计零错（[长历史报告](docs/evidence/2026-12-13-long-history.md)）。
 
 ### 单机实测
 
@@ -84,10 +84,10 @@ hourwing start --single-node --dir ./hourwing-single
 | 测试 | 负载 | 结果 |
 | --- | --- | --- |
 | 千万序列校验 | 1,000 万条活跃序列，每条 2 个点 | 稳态总 RSS **2.10 GiB**，三个进程的峰值之和 **4.21 GiB**。重启前后各核对 2,000 万个点，全部一致 |
-| 历史序列增长 | 固定 20 万条活跃序列，历史序列从 20 万增至 200 万 | 同日和跨日的稳态 RSS 分别增加 **12.10%** 和 **14.46%**，均超过 10% 目标 |
+| 历史序列增长（10×） | 固定 20 万条活跃序列，历史序列从 20 万增至 200 万 | 同日和跨日稳态 RSS 增幅分别为 **+7.06%** 和 **−0.11%**（满足 ≤ 10% 目标）；温/冷候选序列增幅 **0.000%**、读页增幅 **+0.86% / −0.59%**、温旧代标签页探测 **0.000%**，冷固定窗口 Q1–Q3 P99 增幅均 **≤ +8.71%** |
 | 新序列写入 | 最高测试档为每秒新增 **8 万条**，每轮 2 分钟 | 连续 3 轮，每轮 8 批写入均在各自的 15 秒期限内完成 |
 
-同一历史负载下，VictoriaMetrics `v1.158.0-cluster` 的稳态 RSS 分别增加 156.28% 和 152.05%。这些增幅取三轮配对结果的中位数，仅统计存储进程。两边均保留两份数据。Hourwing 等待两份日志同步落盘后确认写入，VictoriaMetrics 可在落盘前确认。
+同一配对历史负载下，VictoriaMetrics `v1.158.0-cluster` 的稳态 RSS 分别增加 **+164.7%**（同日）与 **+137.5%**（跨日，初版基线为 +156.28% / +152.05%）。这些增幅取三轮配对结果的中位数，仅统计存储进程。两边均保留两份数据。Hourwing 等待两份日志同步落盘后确认写入，VictoriaMetrics 可在落盘前确认。
 
 [早期回填测试](docs/evidence/2026-12-16-replica-memory.md)单独比较了两版 Hourwing 的写入内存、临时文件开销和吞吐。
 
@@ -109,19 +109,19 @@ hourwing start --single-node --dir ./hourwing-single
 
 Hourwing 目前是**开发预览版**。以下结果来自不同测试，适用范围见各自报告。
 
-- **升级与恢复**。参见[兼容策略](docs/compatibility.md)。节点回来后可以[迁回副本](docs/evidence/2026-12-13-planned-return.md)。单主机[滚动升级演练](docs/evidence/2026-12-13-rolling-upgrade.md)中，逐台停机 1 秒或 10 秒均未拒写。两个正式版本间的升级要等 `v0.1` 发布后才能验证。[Kubernetes 早期测试](docs/evidence/2026-12-12-helm-elasticity-on-kind.md)观察到的主副本集中问题，还需在迁回功能合入后复测。
+- **升级与恢复**。参见[兼容策略](docs/compatibility.md)。节点回来后[迁回副本](docs/evidence/2026-12-13-planned-return.md)，已启用 Raft Pre-Vote 阻止隔离节点推高任期、相对慢盘检测经既有再均衡有界迁主/疏散（85 ms 慢盘 5.87 秒零主、写 P99 降 93.7%、零丢 ACK），G6 `v3` 矩阵覆盖计划停机、短停回归与长停回填（1,000×30 零违例）。单主机[滚动升级演练](docs/evidence/2026-12-13-rolling-upgrade.md#6-w6-recovery-under-sustained-load-2026-12-20)中，逐台停机 1 秒或 10 秒均未拒写。两个正式版本间的升级要等 `v0.1` 发布后才能验证。[Kubernetes 早期测试](docs/evidence/2026-12-12-helm-elasticity-on-kind.md)观察到的主副本集中问题，还需在迁回功能合入后复测。
 - **故障与运维**。单台 Linux 主机上的[断电、分区和慢盘测试](docs/evidence/2026-12-13-single-host-failure-gate.md)未丢失已确认写入。支持不停机[吊销节点或网关证书](docs/evidence/2026-12-13-certificate-revocation.md)。
 - **指标与链路**。[OTLP 对照测试](docs/evidence/2026-12-13-otlp-and-exemplars.md)在相同输入下对比了 Hourwing 与 Prometheus 3.17 的结果。当前版本把[有效的 exemplar](docs/configuration.md#8-otlp-metrics--exemplars)随样本写入 WAL 和数据文件，重启后仍可查询。完整链路由外部系统保存。
-- **资源与性能**。[最新共享 WAL 微基准](docs/evidence/2026-12-15-engine-performance-and-catalog.md)通过 12 项中的 11 项。单并发写 32 个分片的吞吐为单分片的 94.8%，低于 95% 的目标。200 万序列的两轮定时写入均超时。此前的[四小时磁盘对比](docs/evidence/2026-12-13-product-path-disk-bytes.md)早于目录优化，仍需重测。
-- **近期重点。** [路线图](ROADMAP.md)列出了 `v0.1` 前仍需完成的工作，包括持续更替下的内存稳定性、基数治理、持续写入与压缩、分布式告警查询、租户与产品隔离，以及负载下的故障恢复。[集群副本数可选](docs/product-design.md#集群副本数如何选择)还在设计阶段。独立主机上的千万序列（G7）和从 3 台扩至 6 台（G8）在 `v0.1` 之后进行，是 `v1.0` 的条件。
+- **资源与性能**。[最新共享 WAL 微基准](docs/evidence/2026-12-15-engine-performance-and-catalog.md)通过 12 项中的 11 项（单并发写 32 分片为 94.8%，略低于 95%）。热点身份页优化将 `primary_resolve` 降低 74.5%、200 万序列写 P50 降低 13.8%，Linux 复测与 `M1-G3` 剩余 1 项仍待确认。在[配对磁盘字节对照](docs/evidence/2026-12-13-product-path-disk-bytes.md#6-w2c-paired-re-measurement-after-adaptive-leaf-catalog-fix-2026-12-20)中（对照 VictoriaMetrics `v1.158.0-cluster`），64 KiB 自适应目录数据包仅占 `46.4 B/序列`（RF=2，`0.346×` VM 索引，4 小时逻辑跨度 / 618 万样本 0 字节增长），16 分钟真实 15 秒墙钟跨 10 分钟 `RetryLedger` TTL 后总目录稳定在 `148.8 B/序列`（`1.104×` VM 索引），5 万序列分裂后数据包保持 `1.039×` VM。
+- **近期重点。** `v0.1` 开发预览的单机核心能力（Churn 内存、基数治理、分布式告警查询、双模式 PromQL 一致性、存储内租户隔离、目录体积、负载下恢复）已完成单机实现与实测，待独立验收与发版确认（详见[路线图](ROADMAP.md)）。[集群副本数可选](docs/product-design.md#集群副本数如何选择)还在设计阶段。独立主机上的千万序列（`M1-G7`）和从 3 台扩至 6 台（`M1-G8`）在 `v0.1` 之后进行，是 `v1.0` 的条件。
 
 #### 集群故障时客户端会看到什么
 
 | 返回 | 原因 | 怎么处理 |
 | --- | --- | --- |
-| 写入 `503` | 分片没有第二个能落盘的副本、主副本正在切换、节点过载，或者写入结果未知。存储节点崩溃后，副本在它上面的分片大约 8 秒写不进去，直到临时副本接手。计划重启（先 `SIGTERM` 再启动）会让它的分片拒绝写入两次，每次不到 0.5 秒：一次在停机时，一次在它把分片接回来时。 | 原样重发同一个请求。Hourwing 认得出原样重试；重发的样本只会在相同时间戳上写入相同的值。 |
+| 写入 `503` | 分片没有第二个能落盘的副本、主副本正在切换、节点过载，或者写入结果未知。存储节点崩溃后，副本在它上面的分片大约 8 秒写不进去，直到临时副本接手。单机滚动重启演练中，计划重启（先 `SIGTERM` 再启动）在 1 秒和 10 秒停机下均未拒写（门禁上限 `< 1 s`）。 | 原样重发同一个请求。Hourwing 认得出原样重试；重发的样本只会在相同时间戳上写入相同的值。 |
 | 连接断开，没有响应 | 这次写入可能已经保存，也可能没有。 | 原样重发同一个请求。 |
-| 写入 `429` | 租户超出了写入配额：活跃序列数、新序列速率、每秒样本数或字节数。Remote Write 2.0 的响应会说明写入了多少样本。 | 调高配额。Prometheus 默认会丢弃被拒绝的样本，除非设置了 `retry_on_http_429`。 |
+| 写入 `429` | 租户或产品超出了写入配额：活跃序列数、新序列速率、每秒样本数或字节数。基数超限响应会明确指出触发的配额及主要贡献指标/变化标签；Remote Write 2.0 响应会说明写入了多少样本。 | 调高配额或通过 `/api/v1/status/cardinality` 排查来源。Prometheus 默认会丢弃被拒绝的样本，除非设置了 `retry_on_http_429`。 |
 | 写入 `400` 或 `413` | 请求格式不对，或者太大。 | 修正请求，重试没有用。 |
 | 查询 `503` | 没有哪个副本拥有所需的全部历史数据（`coverage gap`）、同时运行的查询太多，或者查询超时。查询宁可失败，也不返回不完整的结果。 | 重试。 |
 | 查询 `422` | 查询超出了样本数、序列数或内存预算（`cost_limit`）。 | 缩小查询条件或时间范围。 |
@@ -150,10 +150,10 @@ Hourwing 目前是**开发预览版**。以下结果来自不同测试，适用�
 
 ## 核心特性
 
-- **高基数序列目录**。分片把序列标识和标签整理成[只读分页文件](docs/design-proposals/high-cardinality.md#temporary-pages-in-the-product-engine)，新序列先写入可更新的尾部。匹配时核对租户、产品和完整标签。持续更换标签时的内存上限仍在验证。
-- **Prometheus 3.16.0 官方求值语料 2,434/2,434 全通 + 原生直方图**。通过上游求值语料（23,312 次逐点比对、0 跳过），支持指数桶、自定义桶原生直方图（RW1 + RW2）。存储节点可以为 `sum(rate(requests_total[5m]))` 和 `sum by (instance) (rate(requests_total[5m]))` 先算小计，详见[适用条件和限制](docs/evidence/2026-12-12-mixed-scale.md)。
-- **租户与产品隔离**。通过 `/r/<route_key>/api/v1/...`、`X-Hourwing-Route-Key` 或 `X-Scope-OrgID` 指定范围，如 `acme:checkout`。可启用严格 Bearer 鉴权（`require_route_key: true`），按租户和产品设置基数限额（`HTTP 429`）。各范围有独立的 L0 分段和 L1 数据块。共享节点上的[读写性能隔离](docs/product-design.md#读写存分离)仍在验证。
-- **集群版双副本持久化**。主备副本都完成 WAL 同步后才返回 HTTP 204。经 [TLA+/TLC 形式化验证](specs/tla/README.md) 与 23,000 种子确定性故障矩阵验证，分布式存储与集群核心 crate 全量执行 `#![forbid(unsafe_code)]`。
+- **高基数序列目录与基数治理**。分片把序列标识和标签整理成[只读匿名分页文件](docs/design-proposals/high-cardinality.md#temporary-pages-in-the-product-engine)并结合完备时间区段裁剪，新序列写入可更新的尾部。[`GET /api/v1/status/cardinality`](docs/evidence/2026-12-20-w8-churn-governance.md) 与控制台 `#governance` 页面按租户、产品、指标与标签提供活跃序列 Top-N、新序列速率与变化标签 Churn 归因（开启写入开销 `≤ 0.13%`），`HTTP 429` 配额拒写直接给出触发配额与主要贡献者。
+- **Prometheus 3.16.0 双模式 2,434/2,434 全通 + 分布式告警下推**。单机与分布式集群两种模式均通过上游求值语料（23,312 次比对、0 跳过）与 539 项 Compliance 校验（[PromQL 报告](docs/evidence/2026-12-15-promql-p0.md)），支持指数桶、自定义桶原生直方图（RW1 + RW2）。存储节点下推多标签（`≤ 8`）计数器窗口、`count`/`group`、即时选择器与经典直方图桶求和（超预算整查询回退），[Churn 告警查询](docs/evidence/2026-12-20-w3-churn-alerts.md)跨节点正文字节减少 `99.07%`。
+- **租户与产品隔离**。通过 `/r/<route_key>/api/v1/...`、`X-Hourwing-Route-Key` 或 `X-Scope-OrgID` 指定范围，如 `acme:checkout`。支持严格 Bearer 鉴权（`require_route_key: true`）与按产品基数限额（`HTTP 429`）。各范围有独立的 L0 分段和 L1 数据块；存储内 [`StorageScheduler`](docs/evidence/2026-12-20-w5-tenant-isolation.md) 为控制/心跳、复制与 WAL 解码预留专用通道，按 `ScopeId` 加权公平调度读取并隔离 `(租户, 产品)` 网关查询槽位（单机宽扫干扰下跨产品查询 P99 降 `90.85%`、跨租户降 `31.7%`）。
+- **集群版双副本持久化与负载下恢复**。主备副本都完成 WAL 同步后才返回 HTTP 204。经 [TLA+/TLC 形式化验证](specs/tla/README.md) 与确定性故障矩阵（含 `v3` 计划停机/短停回归/长停回填）验证，内置 Raft Pre-Vote 与相对慢盘有界疏散，分布式存储与集群核心 crate 全量执行 `#![forbid(unsafe_code)]`。
 - **原子 Retention TTL**：通过 `--retention-period 30d` 或 `cluster.json` 中的 `retention_period`（重启后生效），由后台维护协程通过原子 manifest 发布自动回收过期 L0/L1 分片，零写放大。
 - **单个程序，按需拆分角色**。默认 `--role all`。集群可独立部署无状态网关（`--role gateway`）和存储节点（`--role storage`）。网关同时接收读写，存储节点也承担部分查询计算。
 - **引擎自监控与命令行状态巡检**：开启 `--self-monitoring`（或 `"self_monitoring": true`）即可将节点与集群指标写入独立隔离的 `hourwing-internal` 租户；配合 `GET /api/v1/status/cluster`、`hourwing status` 与外部独立 Prometheus 抓取 `/metrics`，彻底解除循环依赖。

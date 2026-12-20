@@ -48,6 +48,12 @@ jobs:
           python3 -B -m unittest discover -s bench/product-path -p test_otlp_compat.py
           python3 -B -m unittest discover -s bench/product-path -p test_revocation_probe.py
           python3 -B -m unittest discover -s bench/product-path -p test_disk_bytes.py
+          python3 -B -m unittest discover -s bench/product-path -p test_churn_alerts.py
+          python3 -B -m unittest discover -s bench/product-path -p test_churn_bench.py
+          python3 -B -m unittest discover -s bench/product-path -p test_churn_governance.py
+          python3 -B -m unittest discover -s bench/product-path -p test_promql_range.py
+          python3 -B -m unittest discover -s bench/product-path -p test_tenant_isolation.py
+          python3 -B -m unittest discover -s engine/bench/promql -p replay_test.py
       - name: Check query rejection, budget release and continued dual-replica writes
         run: python3 -B bench/product-path/query-budget.py engine/target/debug/hourwing
       - name: Restore a stopped cluster and verify history after another restart

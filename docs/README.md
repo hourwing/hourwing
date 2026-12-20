@@ -29,12 +29,14 @@
 | Topic | Latest report |
 | --- | --- |
 | 10M active series, 10× history and new-series rate | [Product-engine audit and paired runs](evidence/2026-12-18-w1-churn-baseline.md) · [receipts](evidence/2026-12-18-w1-churn-baseline.json) · [reproduce](../bench/product-path/README.md#fixed-hot-set-and-changing-history) |
-| Backfill and sustained churn | [replica memory](evidence/2026-12-16-replica-memory.md) · [write residency](evidence/2026-12-15-write-residency.md) · [long history baseline](evidence/2026-12-13-long-history.md) |
+| Backfill and sustained churn | [replica memory](evidence/2026-12-16-replica-memory.md) · [write residency](evidence/2026-12-15-write-residency.md) · [long history (144 rounds)](evidence/2026-12-13-long-history.md) |
+| Cardinality & churn governance | [W8 churn governance](evidence/2026-12-20-w8-churn-governance.md) · [receipts](evidence/2026-12-20-w8-churn-governance.json) |
 | Write path, catalog and 2M-series capacity | [engine performance and catalog](evidence/2026-12-15-engine-performance-and-catalog.md) |
-| Disk bytes per sample vs VictoriaMetrics | [product-path disk bytes](evidence/2026-12-13-product-path-disk-bytes.md) |
-| Distributed query execution | [storage windows](evidence/2026-12-16-storage-windows.md) · [node windows](evidence/2026-12-16-node-windows.md) · [paged extrema](evidence/2026-12-16-paged-extrema.md) |
-| PromQL compatibility | [PromQL P0](evidence/2026-12-15-promql-p0.md) |
-| Failures on one host | [single-host failure gate](evidence/2026-12-13-single-host-failure-gate.md) · [planned return](evidence/2026-12-13-planned-return.md) · [rolling upgrade](evidence/2026-12-13-rolling-upgrade.md) |
+| Disk bytes per sample & catalog vs VictoriaMetrics | [product-path disk bytes & W2c](evidence/2026-12-13-product-path-disk-bytes.md) · [receipts](evidence/2026-12-13-product-path-disk-bytes.json) |
+| Distributed query execution & churn alerts | [W3 churn alerts](evidence/2026-12-20-w3-churn-alerts.md) · [storage windows](evidence/2026-12-16-storage-windows.md) · [node windows](evidence/2026-12-16-node-windows.md) · [paged extrema](evidence/2026-12-16-paged-extrema.md) |
+| Tenant & product isolation | [W5 storage scheduler & isolation](evidence/2026-12-20-w5-tenant-isolation.md) |
+| PromQL compatibility | [PromQL P0 (dual mode)](evidence/2026-12-15-promql-p0.md) · [receipts](evidence/2026-12-15-promql-p0.json) |
+| Failures & recovery under load (one host) | [rolling upgrade & W6 recovery](evidence/2026-12-13-rolling-upgrade.md) · [single-host failure gate](evidence/2026-12-13-single-host-failure-gate.md) · [planned return](evidence/2026-12-13-planned-return.md) |
 | Online expansion | [online scale](evidence/2026-12-12-online-scale.md) · [Helm on kind](evidence/2026-12-12-helm-elasticity-on-kind.md) |
 | Earlier VictoriaMetrics comparisons | [v8 ingest and isolation](evidence/2026-12-08-m1-g7-v8-compaction-throughput-and-cvm-readiness.md) · [v9 soak](evidence/2026-12-08-m1-g7-v9-retention-ttl-and-30m-soak.md) |
 

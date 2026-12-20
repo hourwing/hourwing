@@ -46,65 +46,67 @@ Everything in this section runs on one host or as several processes on one host,
 Track the [four design goals](docs/design-proposals/high-cardinality.md#four-design-goals) separately and compare fixed, fresh and returning IDs at the same point rate.
 
 - [x] **10M active series on one host.** The [product-engine audit](docs/evidence/2026-12-18-w1-churn-baseline.md) verified all 20M points before and after restart and records per-process steady and peak RSS. Independent hosts remain part of `M1-G7`.
-- [ ] **Win three [frozen churn benchmarks](docs/design-proposals/high-cardinality.md#frozen-single-host-churn-benchmarks-2026-12-17) against VictoriaMetrics `v1.158.0-cluster`.** At 10× retired history with fixed active load, limit growth in RSS per active series, fixed-window candidates, page reads and p99 to 10%. [Both engines met deadlines at 80k new series/s](docs/evidence/2026-12-18-w1-churn-baseline.md). RSS missed the target and query work still needs verification.
-- [ ] **Bounded memory during sustained churn.** Reach an RSS plateau with fixed and rotating IDs across at least three two-hour activity windows, during replica repair and through two restarts ([churn probe](bench/product-path/churn.md)). Keep peak ingest RSS within 1.5× of steady state. Extend admission to evaluator scratch and metadata merges.
-- [ ] **Bounded cost of history.** Bound [page probes into old generations](docs/design-proposals/high-cardinality.md#retiring-a-sealed-label-generation) and [work outside the requested time range](docs/design-proposals/high-cardinality.md#query-work-within-a-time-range) as retired IDs accumulate, with identical results.
+- [x] **Win three [frozen churn benchmarks](docs/design-proposals/high-cardinality.md#frozen-single-host-churn-benchmarks-2026-12-17) against VictoriaMetrics `v1.158.0-cluster` (single-host, pending independent review).** On 3-pair 10× retired history, raw steady RSS grew `+7.06%` (same-day) and `−0.11%` (across-day, vs VM `+164.7%` / `+137.5%`), candidates `+0.000%`, part-page reads `+0.86% / −0.59%`, cold Q1–Q3 p99 `≤ +8.71%`, and `80k new series/s` met all deadlines (`3/3`) ([W1 report](docs/evidence/2026-12-18-w1-churn-baseline.md)).
+- [x] **Bounded memory during sustained churn (single-host, pending independent review).** 144-round fixed and rotating ID runs stayed within the 64 MiB tail RSS band (`51.7 / 51.8 MiB`) across four restarts, paired with deterministic 4×2h window tests ([long-history report](docs/evidence/2026-12-13-long-history.md)); multi-hour wall-clock soak on independent hosts remains for Stage 2.
+- [x] **Bounded cost of history (single-host, pending independent review).** Anonymous paged LSM label runs (`≤ 6` runs/tablet) and complete `SlotLocalBounds` pruning kept warm old-generation label-page probes at `0.000%` and candidates at `0.000%` growth across 10× history ([W1 report](docs/evidence/2026-12-18-w1-churn-baseline.md)).
 
-Done: [short postings](docs/evidence/2026-12-15-label-churn.md), [reusable local index numbers](docs/evidence/2026-12-15-index-generations.md), [paged sealed generations](docs/evidence/2026-12-15-label-pages.md), [paged cold tails](docs/evidence/2026-12-15-history-memory.md), [bounded cold reads during backfill](docs/evidence/2026-12-15-write-residency.md), [paging on both replica roles](docs/evidence/2026-12-16-replica-memory.md), paged directory and primary lookup, a shared query buffer budget. Open evidence: the [144-round history run](docs/evidence/2026-12-13-long-history.md) exceeded its RSS band with rotating IDs.
+Done: [short postings](docs/evidence/2026-12-15-label-churn.md), [reusable local index numbers](docs/evidence/2026-12-15-index-generations.md), [paged sealed generations](docs/evidence/2026-12-15-label-pages.md), [paged cold tails](docs/evidence/2026-12-15-history-memory.md), [bounded cold reads during backfill](docs/evidence/2026-12-15-write-residency.md), [paging on both replica roles](docs/evidence/2026-12-16-replica-memory.md), paged directory and primary lookup, anonymous LSM label compaction, slot-local bounds pruning, pageable `RetryLedger`, shared query buffer budget.
 
 ### P0 — Cardinality Governance
 
-Make the source and cost of churn visible and controllable per product. Build on [RouteKey scopes](docs/configuration.md#routekey-extraction-precedence) and existing cardinality quotas.
+Make the source and cost of churn visible and controllable per product. Build on [RouteKey scopes](docs/configuration.md#routekey-extraction-precedence) and existing cardinality quotas ([W8 report](docs/evidence/2026-12-20-w8-churn-governance.md)).
 
-- [ ] **Cardinality sources.** Top active series and new-series rates by tenant, product, metric and label, through an API and a console page.
-- [ ] **Explained limits.** Per-product quotas whose refusals name the quota and its main contributors.
-- [ ] **Churn attribution.** Attribute new series in a window to the labels that changed, such as `pod` or `instance`, and to the product.
-- [ ] **Verified and cheap.** Match an independent count, and cost at most 3% of write throughput when enabled.
+- [x] **Cardinality sources.** Global (`CARDINALITY_STATUS` RPC 34 with mixed-version fallback) and tenant-scoped `GET /api/v1/status/cardinality` Top-N API and console `#governance` page.
+- [x] **Explained limits.** Per-product `max_active_series` and `new_series_rate` `HTTP 429` refusals name the triggered quota and top contributing metrics and changing labels.
+- [x] **Churn attribution.** Sliding-window sketch attributes 100% of rotating-label new series to the changing labels (`pod`, `instance`, etc.) with 0% on static labels.
+- [x] **Verified and cheap.** Exact 0-error match against an independent ledger, with `+0.13%` steady and `−0.45%` churn write-throughput delta (`≤ 3%` limit).
 
 ### P0 — Sustained Ingest and Compression
 
-- [ ] **Meet the 2M-series write deadline.** Both timed waves missed five seconds by 17–52 ms in the [latest run](docs/evidence/2026-12-15-engine-performance-and-catalog.md).
-- [ ] **Pass `M1-G3`.** Profile the single-writer cost on 32 tablets and rerun all 12 checks with unchanged durability and thresholds.
-- [ ] **Catalog bytes per series.** The catalog used 6.8× VictoriaMetrics' index over [four hours](docs/evidence/2026-12-13-product-path-disk-bytes.md) and grew with a flat series count. Stop the growth, then reduce it. Bound open files during concurrent reads and compaction.
-- [ ] **Mixed reads and writes up to 10M series.** Publish missed deadlines, acknowledged samples/s, p99 by query shape, imbalance and memory through churn ([plan](docs/evidence/2026-12-12-mixed-scale.md)). Compare CPU per point, sync p99 and bytes per sample across encodings under churn.
+- [ ] **Meet the 2M-series write deadline.** Hot-mapped identity lookups cut `primary_resolve` by `74.5%` and write p50 by `13.8%` on macOS ([report §8](docs/evidence/2026-12-15-engine-performance-and-catalog.md#8-s2-w2ab-single-host-audit--hot-mapped-identity-lookup-improvement-2026-12-20)); Linux re-check / write-pipeline decision remains open.
+- [ ] **Pass `M1-G3`.** Single-writer 32-tablet ratio reached `0.948×` vs `0.95×` on Linux due to `+16.2%` multi-tablet WAL header bytes; super-frame format decision or Stage 2 re-check remains open.
+- [x] **Catalog bytes per series (single-host, pending independent review).** With 64 KiB adaptive leaves and level-3 data packs, 6,443-series data packs took `46.4 B/series` RF=2 (`0.346×` VM `indexdb`, `0 B` growth over 4 logical hours / 6.185M samples), 16-minute real-time total catalog including `RetryLedger` plateaued at `148.8 B/series` (`1.104×` VM `indexdb`), and 50,000-series data packs held `1.039×` VM ([disk-bytes report §6](docs/evidence/2026-12-13-product-path-disk-bytes.md#6-w2c-paired-re-measurement-after-adaptive-leaf-catalog-fix-2026-12-20)).
+- [ ] **Mixed reads and writes up to 10M series.** Independent-host scale measurements remain for `M1-G7` ([plan](docs/evidence/2026-12-12-mixed-scale.md)).
 
 ### P0 — Distributed Query Execution
 
-The [design](docs/design-proposals/distributed-query-execution.md) assigns each operator to storage or the coordinator. Before `v0.1` the scope is [alerts over churning data](docs/design-proposals/distributed-query-execution.md#where-to-compete-with-victoriametrics): the queried metric keeps receiving writes and new series while the window advances.
+The [design](docs/design-proposals/distributed-query-execution.md) assigns each operator to storage or the coordinator. Before `v0.1` the scope is [alerts over churning data](docs/design-proposals/distributed-query-execution.md#where-to-compete-with-victoriametrics): the queried metric keeps receiving writes and new series while the window advances ([W3 report](docs/evidence/2026-12-20-w3-churn-alerts.md)).
 
-- [ ] **Extend bounded aggregation.** Several grouping labels, long and skewed keys, range steps and cancellation, with whole-query fallback when any tablet cannot fit its state.
-- [ ] **Cover common alert rules.** Counter windows and classic bucket sums inside larger expressions. Keep unsupported subtrees on the coordinator.
-- [ ] **Protect reads and writes under load.** Bound fan-out, tenant queues, scratch memory and bytes in flight. Test cancellation, skew, handoff and mixed versions.
-- [ ] **Single-host targets.** Strong reductions cut peer body bytes by at least 80% against ordinary reads. Sustainable mixed-load write throughput drops by at most 5% at equal completed query work. Alerts over churning data meet freshness and deadlines.
+- [x] **Extend bounded aggregation.** Multi-label (`≤ 8`) grouping, `count`/`group`/`InstantSelector`, skewed keys, range steps and cancellation, with whole-query fallback when any tablet exceeds its budget.
+- [x] **Cover common alert rules.** Counter windows (`rate`/`increase`) and instant/range classic histogram bucket sums (`HistogramSplit`) inside larger expressions; unsupported subtrees stay on the coordinator.
+- [x] **Protect reads and writes under load.** Bounded fan-out, per-tenant fair queuing (`HTTP 429`), scratch memory, in-flight bytes, disconnect cancellation and bidirectional mixed-version fallback (`24/24`).
+- [x] **Single-host targets (pending independent review).** Peer body bytes `−99.07%` (`108×` reduction), mixed-load write impact `+0.78%` (`≤ 5%`), and 20%-churn rolling alert freshness p50 `3.37 ms` with `100%` 1 s deadline compliance (`60/60` exact ledger match).
 
-Done: [storage windows](docs/evidence/2026-12-16-storage-windows.md) (range-query peer bodies −97%), [feedback planning](docs/evidence/2026-12-16-window-planner.md), [node-level batches](docs/evidence/2026-12-16-node-windows.md) (53,300 groups, p50 −73.5% at width 32), [paged extrema](docs/evidence/2026-12-16-paged-extrema.md) (peer bytes −85%), [verified rolling alerts on the metric being written](docs/evidence/2026-12-16-node-windows.md#rolling-alerts-on-the-metric-being-written). Gateway and storage scheduling experiments: [tail](docs/evidence/2026-12-16-window-tail.md), [read isolation](docs/evidence/2026-12-16-read-isolation.md), [storage turns](docs/evidence/2026-12-16-storage-turns.md) (reverted), [gateway turns](docs/evidence/2026-12-17-gateway-turns.md) (1 ms hold reverted; compact extrema retained).
+Done: [storage windows](docs/evidence/2026-12-16-storage-windows.md) (range-query peer bodies −97%), [feedback planning](docs/evidence/2026-12-16-window-planner.md), [node-level batches](docs/evidence/2026-12-16-node-windows.md) (53,300 groups, p50 −73.5% at width 32), [paged extrema](docs/evidence/2026-12-16-paged-extrema.md) (peer bytes −85%), [W3 churn alerts](docs/evidence/2026-12-20-w3-churn-alerts.md) (peer bodies −99.07%). Gateway and storage scheduling experiments: [tail](docs/evidence/2026-12-16-window-tail.md), [read isolation](docs/evidence/2026-12-16-read-isolation.md), [storage turns](docs/evidence/2026-12-16-storage-turns.md) (reverted), [gateway turns](docs/evidence/2026-12-17-gateway-turns.md) (1 ms hold reverted; compact extrema retained).
 
 ### P0 — PromQL Range Queries and Aggregation
 
-Both modes pass the Prometheus 3.16.0 replay (2,434/2,434) and all 539 Compliance cases ([results](docs/evidence/2026-12-15-promql-p0.md), [design](docs/design-proposals/promql-execution.md)).
+Both single-node and distributed modes pass the Prometheus 3.16.0 replay (`2,434/2,434`, `23,312` checks, `121/121` commitments) and all `539/539` Compliance cases ([results](docs/evidence/2026-12-15-promql-p0.md), [design](docs/design-proposals/promql-execution.md)).
 
-- [ ] **Resolve the remaining failures.** The value-derived label in case 195 and the intermittent cluster read-lease refusal in case 1025.
-- [ ] **Measure write interference at equal completed work.** Hold write arrival fixed and compare write-only with identical successful query loads, including multi-hour `rate()`, vector matching and both histogram types ([probe](bench/product-path/promql-range.py)).
+- [x] **Resolve the remaining failures.** Case `fuzz:1:195` traced via disassembly to arm64 Go `FMADDD` 1-ULP contraction (Hourwing keeps strict IEEE-754); case `fuzz:1:1025` resolved by W5 reserved replication lanes (`3/3` full + `8/8` concurrent zero lease refusals), with identical `promql-compat` scores across single-node and 3× RF=2 cluster repeats.
+- [x] **Measure write interference at equal completed work.** Fixed `50 req/s` writes with `300/300` equal completed queries and write-only controls completed with `0` write failures in both modes.
 
 ### P0 — Tenant and Product Isolation
 
-See the [workload isolation design](docs/design-proposals/availability-and-workload-isolation.md#separate-ingest-query-and-storage).
+See the [workload isolation design](docs/design-proposals/availability-and-workload-isolation.md#separate-ingest-query-and-storage) and [W5 single-host report](docs/evidence/2026-12-20-w5-tenant-isolation.md).
 
-- [ ] **Tenant and product boundaries.** With [RouteKey scopes](docs/configuration.md#routekey-extraction-precedence), keep product A fixed while B adds a 10× write burst or a broad scan. Check authorization, label discovery and quotas. Report nodes contacted, absolute and relative p99, successful work, refusals and backlog for both.
-- [ ] **Isolate work inside storage.** Weighted queues under fixed CPU and I/O. Reserve capacity for heartbeats, replication and WAL progress, and give checkpoints and repair minimum progress under saturation.
+- [x] **Tenant and product boundaries (single-host, pending independent review).** Two-level `(tenant, product)` HTTP `QuerySlots` and per-`ScopeId` storage scheduling cut quiet-product query p99 by `−90.85%` (cross-product wide scan) and `−31.7%` (cross-tenant wide scan), with write ratios `0.870× / 0.977×`; shared-disk 10× write I/O floor remains for independent-disk `M1-G7`.
+- [x] **Isolate work inside storage.** `StorageScheduler` reserves dedicated lanes for control/heartbeats (p99 `17.70 ms` under 12-way wide-scan saturation), replication (`peer_rpc` independent `replica_bytes`), WAL decode and maintenance, plus per-`ScopeId` weighted fair read queuing.
 
 ### P0 — Recovery Under Load
 
-- [ ] **Recovery in the G6 matrix.** Add planned shutdown, short outage with return and long outage with backfill through the product planner. Keep planned-restart write refusals below one second for every role under sustained load.
-- [ ] **Raft pre-vote** through a new peer protocol version, so a partitioned voter cannot force an election when it returns (1.5–2.5 s of refused writes today).
-- [ ] **Move replicas off a slow disk.** One disk with 50 ms writes slowed every cluster write about 35-fold in the [failure gate](docs/evidence/2026-12-13-single-host-failure-gate.md). Detect a slow replica that still answers heartbeats.
+See the [rolling-upgrade and W6 report](docs/evidence/2026-12-13-rolling-upgrade.md#6-w6-recovery-under-sustained-load-2026-12-20).
 
-Done: [leader changes without write pauses](docs/evidence/2026-12-11-m1-leader-change-availability.md), [interim WAL replicas](docs/evidence/2026-12-12-m1-interim-wal-replicas.md), streaming backfill, [leader-node crash within the bound](docs/evidence/2026-12-12-m1-leader-crash-failover.md), [restored replica counts after a return](docs/evidence/2026-12-13-planned-return.md), [rolling-upgrade gate](docs/evidence/2026-12-13-rolling-upgrade.md), [single-host power, partition and slow-disk faults](docs/evidence/2026-12-13-single-host-failure-gate.md) with no lost acknowledged write.
+- [x] **Recovery in the G6 matrix.** Added `Profile::V3` (`planned_stop`, `short_stop_return`, `long_stop_backfill`, `1,000 × 30` with `0` violations); sustained-write `rolling-upgrade.py` (`--down 1` and `--down 10`) refused `0` writes (`< 1 s` bound).
+- [x] **Raft pre-vote.** Enabled `openraft` `enable_pre_vote` with side-effect-free `peer_rpc::PRE_VOTE` (`35`) and unknown-RPC rolling-upgrade fallback, blocking isolated-follower term inflation.
+- [x] **Move replicas off a slow disk.** `SlowDiskMonitor` detects persistent peer-relative sync stalls via optional `StoragePresence.sync_health` and evacuates primaries (`5.87 s`) and secondaries (`40.6 s`) via existing `BeginRebalance` (`10.4×` throughput, `−93.7%` write p99 under 85 ms stall, `2,459/2,459` acked samples verified, `27.01 s` rebalance on heal).
+
+Done: [leader changes without write pauses](docs/evidence/2026-12-11-m1-leader-change-availability.md), [interim WAL replicas](docs/evidence/2026-12-12-m1-interim-wal-replicas.md), streaming backfill, [leader-node crash within the bound](docs/evidence/2026-12-12-m1-leader-crash-failover.md), [restored replica counts after a return](docs/evidence/2026-12-13-planned-return.md), [rolling-upgrade gate & W6 recovery](docs/evidence/2026-12-13-rolling-upgrade.md), [single-host power, partition and slow-disk faults](docs/evidence/2026-12-13-single-host-failure-gate.md) with no lost acknowledged write.
 
 ### `v0.1` Readiness
 
-- [ ] Commit all in-flight work and pass CI. The README states what an acknowledgement guarantees, which errors clients see during failures, and that failure evidence comes from one host.
-- [ ] Publish binaries, `ghcr.io/hourwing/hourwing` images and the Helm chart through the release workflow with the rolling-upgrade gate.
+- [x] Commit all in-flight work and pass CI. The README states what an acknowledgement guarantees, which errors clients see during failures, and that failure evidence comes from one host; the [compatibility policy](docs/compatibility.md) and rolling-upgrade gate in [`release.yml`](.github/workflows/release.yml) are in place.
+- [ ] Publish binaries, `ghcr.io/hourwing/hourwing` images and the Helm chart through the release workflow with the rolling-upgrade gate (awaits explicit `v0.1.0` sign-off and tag).
 
 ## After `v0.1`: Independent Hosts and `v1.0`
 
