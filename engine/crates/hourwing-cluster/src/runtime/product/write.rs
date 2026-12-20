@@ -24,6 +24,16 @@ const _: () = assert!(
         && COLD_GROUP_REQUESTS <= GROUP_REQUESTS
 );
 const COLLECT_FOR: Duration = Duration::from_micros(800);
+/// Coalescing window applied ONLY to a dominant multi-tenant writer (>= 4x the
+/// quietest actively competing scope on the same node AND >= 1,500 recent
+/// samples) before it locks shared tablets, waking immediately on any
+/// quiet-scope arrival or when a batch fills.
+const DOMINANT_COLLECT_FOR: Duration = Duration::from_millis(60);
+const WRITE_SCOPE_TTL: Duration = Duration::from_secs(10);
+const WRITE_ACTIVE_COMPETE_TTL: Duration = Duration::from_secs(3);
+const WRITE_DECAY_STEP: Duration = Duration::from_secs(2);
+const DOMINANT_SAMPLE_RATIO: u64 = 4;
+const DOMINANT_MIN_SAMPLES: u64 = 1_500;
 const READY_BATCH_BYTES: usize = 256 << 10;
 const PRIMARY_WORKERS: usize = 4;
 pub(super) const QUEUE_WAIT: Duration = Duration::from_secs(8);
@@ -34,11 +44,123 @@ type WriteReply = Result<PrimaryReply, ClusterHttpError>;
 type ReplicaBatches = BTreeMap<Option<NodeId>, BTreeMap<(TabletId, TabletSeq), ReplicateWrite>>;
 type TabletFailures = BTreeMap<TabletId, ClusterHttpError>;
 
+#[derive(Clone, Copy, Debug)]
+struct ScopeWriteStats {
+    last_seen: Instant,
+    decayed_at: Instant,
+    window_samples: u64,
+    batches: u64,
+    virtual_cost: u64,
+}
+
+impl ScopeWriteStats {
+    fn new(now: Instant, base_vcost: u64) -> Self {
+        Self {
+            last_seen: now,
+            decayed_at: now,
+            window_samples: 0,
+            batches: 0,
+            virtual_cost: base_vcost,
+        }
+    }
+
+    fn decay(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.decayed_at);
+        let steps = (elapsed.as_nanos() / WRITE_DECAY_STEP.as_nanos()) as u32;
+        if steps > 0 {
+            self.window_samples = if steps >= 64 {
+                0
+            } else {
+                self.window_samples >> steps
+            };
+            self.decayed_at = now;
+        }
+    }
+
+    fn record(&mut self, now: Instant, samples: usize) {
+        self.decay(now);
+        self.last_seen = now;
+        let charge = (samples as u64).max(1);
+        self.window_samples = self.window_samples.saturating_add(charge);
+        self.batches = self.batches.saturating_add(1);
+        self.virtual_cost = self.virtual_cost.saturating_add(charge);
+    }
+}
+
 struct WriteQueueState {
     pending: VecDeque<QueuedWrite>,
     active_tablets: BTreeSet<TabletId>,
+    scope_stats: HashMap<ScopeId, ScopeWriteStats>,
     collecting: usize,
+    pacing_dominant: bool,
     closed: bool,
+}
+
+impl WriteQueueState {
+    fn prune_scopes(&mut self, now: Instant) {
+        self.scope_stats.retain(|scope, st| {
+            self.pending.iter().any(|item| item.scope == *scope)
+                || now.saturating_duration_since(st.last_seen) < WRITE_SCOPE_TTL
+        });
+        for st in self.scope_stats.values_mut() {
+            st.decay(now);
+        }
+    }
+
+    fn touch_scope(&mut self, scope: ScopeId, now: Instant) {
+        let base = self
+            .scope_stats
+            .values()
+            .map(|s| s.virtual_cost)
+            .min()
+            .unwrap_or(0);
+        let entry = self
+            .scope_stats
+            .entry(scope)
+            .or_insert_with(|| ScopeWriteStats::new(now, base));
+        entry.decay(now);
+        entry.last_seen = now;
+    }
+
+    fn is_dominant_scope(&self, scope: ScopeId, now: Instant) -> bool {
+        if self.scope_stats.len() < 2 {
+            return false;
+        }
+        let Some(mine) = self.scope_stats.get(&scope) else {
+            return false;
+        };
+        if mine.window_samples < DOMINANT_MIN_SAMPLES {
+            return false;
+        }
+        // Only pace against scopes that are actively writing right now (not
+        // an idle scope left over from an earlier phase or prefill).
+        let Some(min_other) = self
+            .scope_stats
+            .iter()
+            .filter(|(&other, st)| {
+                other != scope
+                    && st.window_samples > 0
+                    && st.batches >= 2
+                    && now.saturating_duration_since(st.last_seen) < WRITE_ACTIVE_COMPETE_TTL
+            })
+            .map(|(_, st)| st.window_samples)
+            .min()
+        else {
+            return false;
+        };
+        mine.window_samples >= min_other.saturating_mul(DOMINANT_SAMPLE_RATIO)
+    }
+
+    fn scope_vcost(&self, scope: ScopeId) -> u64 {
+        self.scope_stats.get(&scope).map_or(0, |st| st.virtual_cost)
+    }
+
+    fn record_claimed(&mut self, now: Instant, scope: ScopeId, samples: usize) {
+        self.touch_scope(scope, now);
+        if let Some(st) = self.scope_stats.get_mut(&scope) {
+            st.record(now, samples);
+        }
+    }
 }
 
 struct WriteQueue {
@@ -46,6 +168,8 @@ struct WriteQueue {
     state: Mutex<WriteQueueState>,
     idle_ready: Condvar,
     collect_ready: Condvar,
+    fair_grants: AtomicU64,
+    dominant_paced: AtomicU64,
 }
 
 impl WriteQueue {
@@ -55,11 +179,15 @@ impl WriteQueue {
             state: Mutex::new(WriteQueueState {
                 pending: VecDeque::new(),
                 active_tablets: BTreeSet::new(),
+                scope_stats: HashMap::new(),
                 collecting: 0,
+                pacing_dominant: false,
                 closed: false,
             }),
             idle_ready: Condvar::new(),
             collect_ready: Condvar::new(),
+            fair_grants: AtomicU64::new(0),
+            dominant_paced: AtomicU64::new(0),
         }
     }
 
@@ -132,6 +260,8 @@ impl Drop for WriteCredit {
 struct QueuedWrite {
     subs: Vec<PrimaryWriteInput>,
     tablets: Vec<TabletId>,
+    scope: ScopeId,
+    samples: usize,
     reply: WriteResponder,
     queued_at: Instant,
     start_by: Instant,
@@ -333,6 +463,10 @@ impl PrimaryWrites {
                 "duplicate tablet in primary request",
             ));
         }
+        let scope = subs
+            .first()
+            .map_or(ScopeId::DEFAULT, |item| item.sub.scope_id);
+        let samples = subs.iter().map(|item| item.sample_count).sum();
         let mut state = queue.state.lock();
         if state.closed {
             return Err(ClusterHttpError::unavailable(
@@ -342,9 +476,13 @@ impl PrimaryWrites {
         if state.pending.len() >= QUEUE_DEPTH {
             return Err(ClusterHttpError::unavailable("primary write queue full"));
         }
+        state.touch_scope(scope, queued_at);
+        let is_quiet = !state.is_dominant_scope(scope, queued_at);
         state.pending.push_back(QueuedWrite {
             subs,
             tablets,
+            scope,
+            samples,
             reply,
             queued_at,
             start_by: (queued_at + QUEUE_WAIT).min(deadline),
@@ -352,7 +490,10 @@ impl PrimaryWrites {
         });
         if state.collecting > 0 {
             queue.collect_ready.notify_one();
-        } else {
+        } else if is_quiet || state.pending.len() >= GROUP_REQUESTS.min(QUEUE_DEPTH / 2) {
+            // Wake any worker waiting in dominant-writer coalescing immediately.
+            queue.idle_ready.notify_all();
+        } else if !state.pacing_dominant {
             queue.idle_ready.notify_one();
         }
         Ok(())
@@ -381,12 +522,14 @@ impl PrimaryWrites {
         cold_mode: impl FnOnce() -> bool,
     ) -> Option<(Vec<QueuedWrite>, ActiveTabletsGuard)> {
         let mut expired = Vec::new();
-        let (mut requests, mut claimed, mut amount) = {
+        let (mut requests, mut claimed, mut amount, seed_quiet) = {
             let mut state = queue.state.lock();
             loop {
                 let now = Instant::now();
-                let mut blocked = BTreeSet::new();
-                let mut chosen_idx = None;
+                state.prune_scopes(now);
+                let mut blocked_by_scope: HashMap<ScopeId, BTreeSet<TabletId>> = HashMap::new();
+                let mut runnable: Vec<(usize, ScopeId, bool, u64, Instant, Instant, usize)> =
+                    Vec::new();
                 let mut idx = 0usize;
                 while idx < state.pending.len() {
                     if state.pending[idx].reply.is_closed() {
@@ -401,24 +544,83 @@ impl PrimaryWrites {
                         }
                         continue;
                     }
+                    let scope = state.pending[idx].scope;
                     let tablets = &state.pending[idx].tablets;
-                    if !has_overlap_set(tablets, &state.active_tablets)
-                        && !has_overlap_set(tablets, &blocked)
-                    {
-                        chosen_idx = Some(idx);
-                        break;
+                    let same_scope_blocked = blocked_by_scope
+                        .get(&scope)
+                        .is_some_and(|set| has_overlap_set(tablets, set));
+                    if !has_overlap_set(tablets, &state.active_tablets) && !same_scope_blocked {
+                        let dominant = state.is_dominant_scope(scope, now);
+                        let vcost = state.scope_vcost(scope);
+                        runnable.push((
+                            idx,
+                            scope,
+                            dominant,
+                            vcost,
+                            state.pending[idx].queued_at,
+                            state.pending[idx].start_by,
+                            state.pending[idx].credit.amount,
+                        ));
+                    } else {
+                        add_to_set(tablets, blocked_by_scope.entry(scope).or_default());
                     }
-                    add_to_set(tablets, &mut blocked);
                     idx += 1;
                 }
-                if let Some(pick) = chosen_idx {
-                    if let Some(first) = state.pending.remove(pick) {
-                        let mut claimed = BTreeSet::new();
-                        add_to_set(&first.tablets, &mut claimed);
-                        add_to_set(&first.tablets, &mut state.active_tablets);
-                        state.collecting += 1;
-                        let amount = first.credit.amount;
-                        break (vec![first], claimed, amount);
+                if !runnable.is_empty() {
+                    // When multiple scopes compete and ONLY dominant-writer requests are
+                    // runnable, coalesce them briefly BEFORE locking shared tablets so a
+                    // quiet tenant arriving during the window starts with 0 ms queue wait
+                    // and shared disk fsync storms stay bounded.
+                    let all_dominant = runnable.iter().all(|r| r.2);
+                    let runnable_bytes: usize = runnable.iter().map(|r| r.6).sum();
+                    if all_dominant
+                        && !state.closed
+                        && runnable.len() < GROUP_REQUESTS.min(QUEUE_DEPTH / 2)
+                        && runnable_bytes < GROUP_BYTES
+                    {
+                        if let Some(pace_until) = runnable
+                            .iter()
+                            .map(|r| (r.4 + DOMINANT_COLLECT_FOR).min(r.5))
+                            .min()
+                        {
+                            if now < pace_until {
+                                if !expired.is_empty() {
+                                    drop(state);
+                                    for item in expired.drain(..) {
+                                        item.reply_expired();
+                                    }
+                                    state = queue.state.lock();
+                                    continue;
+                                }
+                                if !state.pacing_dominant {
+                                    state.pacing_dominant = true;
+                                    queue.dominant_paced.fetch_add(1, Ordering::Relaxed);
+                                    queue.idle_ready.wait_until(&mut state, pace_until);
+                                    state.pacing_dominant = false;
+                                } else {
+                                    queue.idle_ready.wait(&mut state);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let pick = runnable
+                        .iter()
+                        .min_by_key(|r| (r.2, r.3, r.0))
+                        .map(|r| (r.0, !r.2));
+                    if let Some((pick_idx, is_quiet)) = pick {
+                        if pick_idx > 0 {
+                            queue.fair_grants.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if let Some(first) = state.pending.remove(pick_idx) {
+                            let mut claimed = BTreeSet::new();
+                            add_to_set(&first.tablets, &mut claimed);
+                            add_to_set(&first.tablets, &mut state.active_tablets);
+                            state.record_claimed(now, first.scope, first.samples);
+                            state.collecting += 1;
+                            let amount = first.credit.amount;
+                            break (vec![first], claimed, amount, is_quiet);
+                        }
                     }
                 }
                 if !expired.is_empty() {
@@ -462,11 +664,13 @@ impl PrimaryWrites {
         // Always drain runnable siblings once, even when there is no time to sleep.
         let until = requests[0].collect_until();
         let mut coalesced_expired = Vec::new();
+        let mut piggybacked_dominant_bytes = 0usize;
+        let dominant_piggyback_limit = (max_bytes / 4).max(READY_BATCH_BYTES);
         {
             let mut state = queue.state.lock();
             loop {
                 let now = Instant::now();
-                let mut blocked = BTreeSet::new();
+                let mut blocked_by_scope: HashMap<ScopeId, BTreeSet<TabletId>> = HashMap::new();
                 let mut saw_oversized_runnable = false;
                 let mut idx = 0usize;
                 while idx < state.pending.len()
@@ -485,21 +689,30 @@ impl PrimaryWrites {
                         }
                         continue;
                     }
+                    let scope = state.pending[idx].scope;
                     let tablets = &state.pending[idx].tablets;
-                    let conflict = tablets.iter().any(|tid| {
-                        blocked.contains(tid)
-                            || (!claimed.contains(tid) && state.active_tablets.contains(tid))
-                    });
+                    let same_scope_blocked = blocked_by_scope
+                        .get(&scope)
+                        .is_some_and(|set| has_overlap_set(tablets, set));
+                    let conflict = same_scope_blocked
+                        || tablets.iter().any(|tid| {
+                            !claimed.contains(tid) && state.active_tablets.contains(tid)
+                        });
                     if conflict {
-                        add_to_set(tablets, &mut blocked);
+                        add_to_set(tablets, blocked_by_scope.entry(scope).or_default());
                         idx += 1;
                         continue;
                     }
-                    if state.pending[idx].credit.amount > max_bytes.saturating_sub(amount) {
+                    let req_bytes = state.pending[idx].credit.amount;
+                    let dominant_sibling = seed_quiet && state.is_dominant_scope(scope, now);
+                    let exceeds_piggyback = dominant_sibling
+                        && piggybacked_dominant_bytes.saturating_add(req_bytes)
+                            > dominant_piggyback_limit;
+                    if req_bytes > max_bytes.saturating_sub(amount) || exceeds_piggyback {
                         if !has_overlap_set(tablets, &claimed) {
                             saw_oversized_runnable = true;
                         }
-                        add_to_set(tablets, &mut blocked);
+                        add_to_set(tablets, blocked_by_scope.entry(scope).or_default());
                         idx += 1;
                         continue;
                     }
@@ -507,7 +720,11 @@ impl PrimaryWrites {
                         add_to_set(&write.tablets, &mut claimed);
                         add_to_set(&write.tablets, &mut guard.tablets);
                         add_to_set(&write.tablets, &mut state.active_tablets);
+                        state.record_claimed(now, write.scope, write.samples);
                         amount += write.credit.amount;
+                        if dominant_sibling {
+                            piggybacked_dominant_bytes += write.credit.amount;
+                        }
                         requests.push(write);
                     }
                 }
@@ -687,6 +904,19 @@ impl PrimaryWrites {
             "hourwing_primary_write_queue_bytes {}",
             self.bytes.load(Ordering::Relaxed)
         );
+        let (fair_grants, dominant_paced) = self.queue.get().map_or((0, 0), |q| {
+            (
+                q.fair_grants.load(Ordering::Relaxed),
+                q.dominant_paced.load(Ordering::Relaxed),
+            )
+        });
+        for (name, value) in [
+            ("write_fair_grants_total", fair_grants),
+            ("write_tenant_throttled_total", dominant_paced),
+        ] {
+            let _ = writeln!(out, "# TYPE hourwing_storage_scheduler_{name} counter");
+            let _ = writeln!(out, "hourwing_storage_scheduler_{name} {value}");
+        }
     }
 
     pub(in crate::runtime) fn record_wal_group(&self, count: u64) {
@@ -1469,6 +1699,7 @@ mod tests {
                 },
                 writes: Default::default(),
                 fanout: Default::default(),
+                scheduler: Default::default(),
                 cardinality: RwLock::new(cardinality),
                 maintenance: Default::default(),
                 maintenance_backlog: Default::default(),
@@ -3557,5 +3788,103 @@ mod tests {
             started.elapsed() < Duration::from_millis(100),
             "stale primary (durable < required) must fail closed without waiting"
         );
+    }
+
+    #[test]
+    fn quiet_scope_preempts_dominant_writer_and_dominant_coalesces_before_locking_tablets() {
+        let queue = Arc::new(WriteQueue::new(QUEUE_BYTES));
+        let writes = PrimaryWrites::default();
+        assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
+
+        let quiet_scope = ScopeId(10);
+        let noisy_scope = ScopeId(20);
+        {
+            let now = Instant::now();
+            let mut state = queue.state.lock();
+            state.record_claimed(now, quiet_scope, 50);
+            state.record_claimed(now, quiet_scope, 50);
+            state.record_claimed(now, noisy_scope, 5_000);
+            assert!(state.is_dominant_scope(noisy_scope, now));
+            assert!(!state.is_dominant_scope(quiet_scope, now));
+        }
+
+        // Enqueue a dominant-scope write first; a worker trying to claim it
+        // should coalesce briefly WITHOUT locking `active_tablets`, and wake
+        // immediately when a quiet-scope write arrives on the same tablet.
+        let mut noisy_in = sub(1, 1);
+        noisy_in.tablet_id = TabletId(1);
+        noisy_in.scope_id = noisy_scope;
+        let (tx_n, _rx_n) = tokio::sync::oneshot::channel();
+        writes
+            .enqueue(
+                vec![noisy_in],
+                WriteResponder::Peer(tx_n),
+                Instant::now() + QUEUE_WAIT,
+            )
+            .unwrap();
+
+        let q_clone = Arc::clone(&queue);
+        let worker = std::thread::spawn(move || {
+            let started = Instant::now();
+            let (group, guard) = PrimaryWrites::claim_group(&q_clone, || false).unwrap();
+            let elapsed = started.elapsed();
+            let scopes: Vec<ScopeId> = group.iter().map(|w| w.scope).collect();
+            drop(guard);
+            (scopes, elapsed)
+        });
+
+        // Give the worker time to enter dominant coalescing wait.
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(
+            queue.state.lock().active_tablets.is_empty(),
+            "dominant writer should not lock shared tablets during pre-claim coalescing"
+        );
+
+        let mut quiet_in = sub(2, 2);
+        quiet_in.tablet_id = TabletId(1);
+        quiet_in.scope_id = quiet_scope;
+        let (tx_q, _rx_q) = tokio::sync::oneshot::channel();
+        let wake_at = Instant::now();
+        writes
+            .enqueue(
+                vec![quiet_in],
+                WriteResponder::Peer(tx_q),
+                Instant::now() + QUEUE_WAIT,
+            )
+            .unwrap();
+
+        let (scopes, total_elapsed) = worker.join().unwrap();
+        assert!(
+            wake_at.elapsed() < Duration::from_millis(40),
+            "quiet arrival must wake dominant coalescing immediately"
+        );
+        assert!(
+            total_elapsed < DOMINANT_COLLECT_FOR,
+            "quiet arrival should preempt remaining dominant wait ({total_elapsed:?})"
+        );
+        assert_eq!(
+            scopes[0], quiet_scope,
+            "quiet scope must lead the claimed group"
+        );
+        assert!(
+            scopes.contains(&noisy_scope),
+            "waiting noisy request should coalesce with quiet seed"
+        );
+        assert!(queue.fair_grants.load(Ordering::Relaxed) >= 1);
+        assert!(queue.dominant_paced.load(Ordering::Relaxed) >= 1);
+
+        // An idle scope that stopped writing (> WRITE_ACTIVE_COMPETE_TTL ago or
+        // decayed to 0 samples) must NEVER make the sole active scope self-pace.
+        {
+            let mut state = queue.state.lock();
+            let now = Instant::now();
+            state.scope_stats.clear();
+            state.record_claimed(now, quiet_scope, 500);
+            state.record_claimed(now, noisy_scope, 500);
+            // Simulate noisy_scope going idle and decaying to 0.
+            let idle = state.scope_stats.get_mut(&noisy_scope).unwrap();
+            idle.window_samples = 0;
+            assert!(!state.is_dominant_scope(quiet_scope, now));
+        }
     }
 }

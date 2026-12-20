@@ -409,9 +409,15 @@ impl PartialFanout {
                 sent = batch_sent;
                 Ok(reply)
             } else if planned.target_node.0 == self.rpc.id {
-                local
-                    .ok_or_else(|| ClusterHttpError::internal("local partial on remote worker"))?
-                    .window_partial(request, compact, Some(&self.cancel))
+                let local_rt = local
+                    .ok_or_else(|| ClusterHttpError::internal("local partial on remote worker"))?;
+                let _read_permit = local_rt
+                    .product()
+                    .ok()
+                    .map(|p| p.scheduler.acquire_local_read(scope, Some(deadline)))
+                    .transpose()
+                    .map_err(|_| ClusterHttpError::timeout())?;
+                local_rt.window_partial(request, compact, Some(&self.cancel))
             } else {
                 match self
                     .rpc

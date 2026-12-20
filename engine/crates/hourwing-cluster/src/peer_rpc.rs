@@ -146,9 +146,10 @@ struct Limits {
     replicas: usize,
     reads: usize,
     read_waiters: usize,
-    /// Buffered request bodies per lane; primary writes have their own budget.
+    /// Buffered request bodies per lane; primary writes and replication have their own budgets.
     raft_bytes: usize,
     control_bytes: usize,
+    replica_bytes: usize,
     data_bytes: usize,
     streams_per_connection: usize,
     /// A connection closes when a whole frame, even a ping, takes longer than this.
@@ -166,6 +167,7 @@ const LIMITS: Limits = Limits {
     read_waiters: 16,
     raft_bytes: 256 << 20,
     control_bytes: 64 << 20,
+    replica_bytes: 128 << 20,
     data_bytes: 512 << 20,
     streams_per_connection: 256,
     idle: Duration::from_secs(30),
@@ -766,8 +768,14 @@ impl PeerRpc {
         Fut: Future<Output = Reply> + Send + 'static,
     {
         // Keep Raft, replication, and write progress independent of read admission.
+        // Admit read_slots + read_waiters at transport level so the storage
+        // scheduler's per-ScopeId weighted fair queue enforces `read_slots`
+        // fairly instead of blocking blindly FIFO before decoding the scope.
         let limits = Limits {
-            reads: read_slots.clamp(1, LIMITS.reads),
+            reads: read_slots
+                .saturating_add(LIMITS.read_waiters)
+                .clamp(1, LIMITS.reads + LIMITS.read_waiters),
+            read_waiters: 0,
             ..LIMITS
         };
         self.serve_with(listener, handle, limits).await
@@ -1403,12 +1411,19 @@ struct Outgoing {
 }
 
 /// Messages waiting to be written, interleaved chunk by chunk.
+/// Small messages (`<= CHUNK`, e.g. alerting replies, replication acks, small
+/// writes) are prioritized ahead of multi-chunk bulk scan replies with bounded
+/// anti-starvation (at most `SMALL_BURST` small messages per bulk chunk).
 #[derive(Default)]
 struct Outbox {
     signals: VecDeque<(u32, u8)>,
+    small: VecDeque<Outgoing>,
     active: VecDeque<Outgoing>,
     parked: HashMap<u32, Outgoing>,
+    small_streak: usize,
 }
+
+const SMALL_BURST: usize = 4;
 
 impl Outbox {
     fn push(&mut self, out: Out) {
@@ -1418,19 +1433,31 @@ impl Outbox {
                 method,
                 body,
                 grant,
-            } => self.active.push_back(Outgoing {
-                stream,
-                method,
-                body,
-                offset: 0,
-                head_sent: false,
-                grant,
-            }),
+            } => {
+                let is_small = method.is_none() && !grant && body.len() <= CHUNK;
+                let msg = Outgoing {
+                    stream,
+                    method,
+                    body,
+                    offset: 0,
+                    head_sent: false,
+                    grant,
+                };
+                if is_small {
+                    self.small.push_back(msg);
+                } else {
+                    self.active.push_back(msg);
+                }
+            }
             Out::Signal { stream, kind } => self.signals.push_back((stream, kind)),
             Out::Granted(stream) => {
                 if let Some(mut message) = self.parked.remove(&stream) {
                     message.grant = false;
-                    self.active.push_back(message);
+                    if message.body.len() <= CHUNK {
+                        self.small.push_back(message);
+                    } else {
+                        self.active.push_back(message);
+                    }
                 }
             }
             Out::Abandon { stream, always } => {
@@ -1438,6 +1465,8 @@ impl Outbox {
                 // cancel only when it has seen the stream. A request sent whole is `None`.
                 let seen = if self.parked.remove(&stream).is_some() {
                     Some(true)
+                } else if let Some(i) = self.small.iter().position(|m| m.stream == stream) {
+                    self.small.remove(i).map(|m| m.head_sent)
                 } else {
                     self.active
                         .iter()
@@ -1452,13 +1481,22 @@ impl Outbox {
         }
     }
 
+    fn pop_next(&mut self) -> Option<Outgoing> {
+        if !self.small.is_empty() && (self.active.is_empty() || self.small_streak < SMALL_BURST) {
+            self.small_streak += 1;
+            return self.small.pop_front();
+        }
+        self.small_streak = 0;
+        self.active.pop_front().or_else(|| self.small.pop_front())
+    }
+
     /// Appends control frames, then one chunk per message in turn until `batch` is full.
     fn fill(&mut self, batch: &mut Vec<u8>) {
         while let Some((stream, kind)) = self.signals.pop_front() {
             put_frame(batch, stream, kind, &[], &[]);
         }
         while batch.len() < BATCH {
-            let Some(mut message) = self.active.pop_front() else {
+            let Some(mut message) = self.pop_next() else {
                 break;
             };
             let end = message.body.len().min(message.offset + CHUNK);
@@ -1552,6 +1590,7 @@ struct Server {
     read_waiters: Arc<Semaphore>,
     raft_bytes: Arc<Semaphore>,
     control_bytes: Arc<Semaphore>,
+    replica_bytes: Arc<Semaphore>,
     data_bytes: Arc<Semaphore>,
 }
 
@@ -1672,6 +1711,7 @@ impl Server {
             read_waiters: semaphore(limits.read_waiters),
             raft_bytes: semaphore(limits.raft_bytes),
             control_bytes: semaphore(limits.control_bytes),
+            replica_bytes: semaphore(limits.replica_bytes),
             data_bytes: semaphore(limits.data_bytes),
         }
     }
@@ -1875,6 +1915,8 @@ impl Server {
             Some(&self.raft_bytes)
         } else if is_control_method(method) {
             Some(&self.control_bytes)
+        } else if method == REPLICATE {
+            Some(&self.replica_bytes)
         } else {
             Some(&self.data_bytes)
         };
@@ -2043,7 +2085,13 @@ impl StreamTask {
                 Gate::Permit(permit) => Some(permit),
                 Gate::None => None,
             };
-            let slot = Arc::clone(&server.data).acquire_owned().await.ok()?;
+            // Replication holds its own dedicated `replicas` permit and never
+            // competes with scans or backfills for shared `data` slots.
+            let slot = if method == REPLICATE {
+                None
+            } else {
+                Some(Arc::clone(&server.data).acquire_owned().await.ok()?)
+            };
             let body = PeerBody {
                 bytes,
                 _held: [credit, None],
@@ -2214,6 +2262,7 @@ mod tests {
         read_waiters: 2,
         raft_bytes: 64 << 20,
         control_bytes: 64 << 20,
+        replica_bytes: 64 << 20,
         data_bytes: 64 << 20,
         streams_per_connection: 64,
         idle: Duration::from_secs(30),
@@ -2825,6 +2874,7 @@ mod tests {
     async fn lane_budgets_answer_busy_while_raft_proceeds() {
         let limits = Limits {
             control_bytes: 1024,
+            replica_bytes: 1 << 20,
             data_bytes: 1 << 20,
             ..TEST_LIMITS
         };

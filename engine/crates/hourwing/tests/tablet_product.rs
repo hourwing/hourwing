@@ -1951,3 +1951,6 @@ mod otlp;
 
 #[path = "tablet_product/governance.rs"]
 mod governance;
+
+#[path = "tablet_product/isolation.rs"]
+mod isolation;

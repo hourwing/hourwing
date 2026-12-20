@@ -18,10 +18,12 @@ pub(crate) mod cardinality;
 mod fanout;
 mod partial_rate;
 pub(crate) mod repair;
+pub(crate) mod scheduler;
 mod wire;
 mod write;
 pub(crate) use fanout::FanoutPool;
 pub(super) use partial_rate::{ProductPartialOutcome, RateReplies};
+pub(crate) use scheduler::StorageScheduler;
 pub(crate) use write::PrimaryWrites;
 
 pub(crate) struct ProductRuntime {
@@ -30,6 +32,7 @@ pub(crate) struct ProductRuntime {
     pub generation: String,
     pub writes: PrimaryWrites,
     pub fanout: FanoutPool,
+    pub scheduler: Arc<StorageScheduler>,
     pub cardinality: RwLock<cardinality::PrimaryCardinality>,
     pub maintenance: Mutex<MaintenanceStatus>,
     pub maintenance_backlog: MaintenanceBacklog,
@@ -1335,6 +1338,7 @@ impl ClusterRuntime {
             "hourwing_storage_retention_period_seconds {retention_seconds:.3}"
         );
         product.writes.append_metrics(out);
+        product.scheduler.append_metrics(out);
         product.repair.append_metrics(out);
         let backlog = &product.maintenance_backlog;
         for (name, value) in [
@@ -2000,6 +2004,11 @@ impl ClusterRuntime {
                 }
                 let sent = Instant::now();
                 let reply: ReadReply = if target.0 == product.rpc.id {
+                    let scope = request.scopes.first().copied().unwrap_or(ScopeId::DEFAULT);
+                    let _read_permit = product
+                        .scheduler
+                        .acquire_local_read(scope, Some(Instant::now() + Duration::from_secs(10)))
+                        .map_err(|_| ClusterHttpError::timeout())?;
                     self.receive_read_with_budget(request, inspection_budget.as_deref())?
                 } else {
                     call_peer_read(
@@ -2545,29 +2554,34 @@ impl ClusterRuntime {
         bytes.map(bytes::Bytes::from).map_err(|e| e.to_string())
     }
 
+    pub(crate) fn product_scheduler(&self) -> Result<Arc<StorageScheduler>, ClusterHttpError> {
+        Ok(Arc::clone(&self.product()?.scheduler))
+    }
+
     pub(crate) async fn receive_primary_rpc(
         self: Arc<Self>,
         body: peer_rpc::PeerBody,
     ) -> Result<Vec<u8>, String> {
         let deadline = Instant::now() + peer_rpc::PRIMARY_REPLY_WAIT;
         let (reply, answer) = tokio::sync::oneshot::channel();
+        let scheduler = self.product_scheduler().map_err(|error| error.message)?;
         let response = tokio::time::timeout_at(deadline.into(), async {
-            tokio::task::spawn_blocking(move || {
-                let subs = if wire::is_binary_primary_write(&body) {
-                    wire::decode_primary_writes(&body)?
-                } else {
-                    wire::decode_legacy_primary_writes_json(&body)?
-                };
-                let queued = self.product().and_then(|product| {
-                    product
-                        .writes
-                        .enqueue(subs, write::WriteResponder::Peer(reply), deadline)
-                });
-                drop(body);
-                queued.map_err(|e| e.message)
-            })
-            .await
-            .map_err(|error| error.to_string())??;
+            scheduler
+                .run_wal_decode(move || {
+                    let subs = if wire::is_binary_primary_write(&body) {
+                        wire::decode_primary_writes(&body)?
+                    } else {
+                        wire::decode_legacy_primary_writes_json(&body)?
+                    };
+                    let queued = self.product().and_then(|product| {
+                        product
+                            .writes
+                            .enqueue(subs, write::WriteResponder::Peer(reply), deadline)
+                    });
+                    drop(body);
+                    queued.map_err(|e| e.message)
+                })
+                .await??;
             answer
                 .await
                 .map_err(|_| write::reply_unavailable().message)?

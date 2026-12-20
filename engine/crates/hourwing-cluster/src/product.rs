@@ -336,6 +336,9 @@ impl ProductNode {
                 generation: format!("{}-{generation}", std::process::id()),
                 writes: Default::default(),
                 fanout: Default::default(),
+                scheduler: crate::runtime::product::scheduler::StorageScheduler::new(
+                    options.memory.read_slots(),
+                ),
                 cardinality: RwLock::new(cardinality),
                 maintenance: Mutex::default(),
                 maintenance_backlog: Default::default(),
@@ -445,38 +448,89 @@ impl ProductNode {
                             .await
                             .map(bytes::Bytes::from);
                     }
-                    tokio::task::spawn_blocking(move || {
-                        let reply = match method {
-                            peer_rpc::ROUTING
-                            | peer_rpc::ENSURE_ROUTE
-                            | peer_rpc::HEARTBEAT
-                            | peer_rpc::DEPART
-                            | peer_rpc::COVERAGE
-                            | peer_rpc::PRESENCE => control.receive_control(peer, method, &body),
-                            peer_rpc::ENROLL => runtime.receive_enroll(&control, &body),
-                            peer_rpc::BACKFILL => runtime.receive_backfill(&body),
-                            peer_rpc::EXPANSION_PROBE => {
-                                expansion.probe(&control, &runtime, peer, &body)
-                            }
-                            peer_rpc::STATUS => peer_rpc::reply(Ok(serde_json::json!({
-                                "raft": control.status(), "storage": runtime.product_storage_status(),
-                                "topology": expansion.status_topology(control.peer_rpc()),
-                            })))
-                            .map_err(|e| e.to_string()),
-                            peer_rpc::CARDINALITY_STATUS => {
+                    let Ok(scheduler) = runtime.product_scheduler() else {
+                        return Err("product storage scheduler unavailable".into());
+                    };
+                    match method {
+                        peer_rpc::ROUTING
+                        | peer_rpc::ENSURE_ROUTE
+                        | peer_rpc::HEARTBEAT
+                        | peer_rpc::DEPART
+                        | peer_rpc::COVERAGE
+                        | peer_rpc::PRESENCE => scheduler
+                            .run_control(move || {
+                                control
+                                    .receive_control(peer, method, &body)
+                                    .map(bytes::Bytes::from)
+                            })
+                            .await?,
+                        peer_rpc::EXPANSION_PROBE => scheduler
+                            .run_control(move || {
+                                expansion
+                                    .probe(&control, &runtime, peer, &body)
+                                    .map(bytes::Bytes::from)
+                            })
+                            .await?,
+                        peer_rpc::STATUS => scheduler
+                            .run_control(move || {
+                                peer_rpc::reply(Ok(serde_json::json!({
+                                    "raft": control.status(),
+                                    "storage": runtime.product_storage_status(),
+                                    "topology": expansion.status_topology(control.peer_rpc()),
+                                })))
+                                .map(bytes::Bytes::from)
+                                .map_err(|e| e.to_string())
+                            })
+                            .await?,
+                        peer_rpc::CARDINALITY_STATUS => scheduler
+                            .run_control(move || {
                                 let parsed: Result<
                                     crate::runtime::product::cardinality::governance::CardinalityStatusRpcRequest,
                                     String,
                                 > = crate::control_plane::socket::parse(&body);
-                                let resp = parsed.and_then(|req| runtime.local_cardinality_governance(req));
-                                peer_rpc::reply(resp).map_err(|e| e.to_string())
-                            }
-                            _ => return runtime.product_rpc_response(peer, method, &body),
-                        };
-                        reply.map(bytes::Bytes::from)
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?
+                                let resp =
+                                    parsed.and_then(|req| runtime.local_cardinality_governance(req));
+                                peer_rpc::reply(resp)
+                                    .map(bytes::Bytes::from)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await?,
+                        peer_rpc::REPLICATE | peer_rpc::VERIFY | peer_rpc::VERIFY_BATCH => {
+                            scheduler
+                                .run_replication(move || {
+                                    runtime.product_rpc_response(peer, method, &body)
+                                })
+                                .await?
+                        }
+                        peer_rpc::ENROLL => scheduler
+                            .run_maintenance(move || {
+                                runtime
+                                    .receive_enroll(&control, &body)
+                                    .map(bytes::Bytes::from)
+                            })
+                            .await?,
+                        peer_rpc::BACKFILL => scheduler
+                            .run_maintenance(move || {
+                                runtime.receive_backfill(&body).map(bytes::Bytes::from)
+                            })
+                            .await?,
+                        peer_rpc::METADATA_WRITE => scheduler
+                            .run_wal_decode(move || {
+                                runtime.product_rpc_response(peer, method, &body)
+                            })
+                            .await?,
+                        _ => {
+                            let scope =
+                                crate::runtime::product::scheduler::extract_read_scope(
+                                    method, &body,
+                                );
+                            scheduler
+                                .run_read(scope, move || {
+                                    runtime.product_rpc_response(peer, method, &body)
+                                })
+                                .await?
+                        }
+                    }
                 }
             },
         ));
@@ -511,10 +565,22 @@ impl ProductNode {
                 }
                 let presence = control.clone();
                 let (control, runtime, specs) = (control.clone(), runtime.clone(), specs.clone());
-                let heartbeat = tokio::task::spawn_blocking(move || {
-                    control.bootstrap_catalog_if_needed(&specs);
-                    runtime.product_heartbeat();
-                });
+                let heartbeat = async {
+                    if let Ok(scheduler) = runtime.product_scheduler() {
+                        let _ = scheduler
+                            .run_control(move || {
+                                control.bootstrap_catalog_if_needed(&specs);
+                                runtime.product_heartbeat();
+                            })
+                            .await;
+                    } else {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            control.bootstrap_catalog_if_needed(&specs);
+                            runtime.product_heartbeat();
+                        })
+                        .await;
+                    }
+                };
                 let _ = tokio::join!(heartbeat, presence.announce_presence());
             }
         });
@@ -562,17 +628,22 @@ impl ProductNode {
                 let started = std::time::Instant::now();
                 let work_runtime = runtime.clone();
                 let step = step.clone();
-                worker = match tokio::task::spawn_blocking(move || {
-                    if work_runtime.product_page_pressure() {
-                        work_runtime.product_trim_pages(&mut worker);
+                worker = match match work_runtime.product_scheduler() {
+                    Ok(scheduler) => {
+                        scheduler
+                            .run_maintenance(move || {
+                                if work_runtime.product_page_pressure() {
+                                    work_runtime.product_trim_pages(&mut worker);
+                                }
+                                if run_checkpoint {
+                                    step(&work_runtime, &mut worker);
+                                }
+                                worker
+                            })
+                            .await
                     }
-                    if run_checkpoint {
-                        step(&work_runtime, &mut worker);
-                    }
-                    worker
-                })
-                .await
-                {
+                    Err(err) => Err(err.message),
+                } {
                     Ok(worker) => worker,
                     Err(err) => {
                         let error = format!("tablet maintenance worker: {err}");
@@ -697,6 +768,9 @@ impl GatewayNode {
                 generation: format!("gw-{}-{generation}", std::process::id()),
                 writes: Default::default(),
                 fanout: Default::default(),
+                scheduler: crate::runtime::product::scheduler::StorageScheduler::new(
+                    options.memory.read_slots(),
+                ),
                 cardinality: RwLock::new(cardinality),
                 maintenance: Mutex::default(),
                 maintenance_backlog: Default::default(),

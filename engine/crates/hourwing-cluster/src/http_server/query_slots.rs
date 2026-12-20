@@ -18,6 +18,57 @@ const HINTS: usize = 512;
 const TTL: Duration = Duration::from_secs(30);
 const MAX_BYPASSES: usize = 2;
 pub(super) const MAX_TENANT_OUTSTANDING: usize = 16;
+const SCOPE_ACTIVE_TTL: Duration = Duration::from_secs(10);
+const SCOPE_COMPETE_TTL: Duration = Duration::from_secs(5);
+const SCOPE_DECAY_STEP: Duration = Duration::from_secs(2);
+const HEAVY_QUERY_EWMA_US: u64 = 15_000;
+const LIGHT_QUERY_EWMA_US: u64 = 8_000;
+const HEAVY_QUERY_WORK_RATIO: u64 = 3;
+const MIN_HEAVY_QUERY_WORK_US: u64 = 30_000;
+
+#[derive(Clone, Copy, Debug)]
+struct ScopeQueryStats {
+    last_seen: Instant,
+    decayed_at: Instant,
+    ewma_us: u64,
+    window_work_us: u64,
+}
+
+impl ScopeQueryStats {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_seen: now,
+            decayed_at: now,
+            ewma_us: 0,
+            window_work_us: 0,
+        }
+    }
+
+    fn decay(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.decayed_at);
+        let steps = (elapsed.as_nanos() / SCOPE_DECAY_STEP.as_nanos()) as u32;
+        if steps > 0 {
+            self.window_work_us = if steps >= 64 {
+                0
+            } else {
+                self.window_work_us >> steps
+            };
+            self.decayed_at = now;
+        }
+    }
+
+    fn record(&mut self, now: Instant, elapsed_us: u64) {
+        self.decay(now);
+        self.last_seen = now;
+        let charge = elapsed_us.max(50);
+        self.ewma_us = if self.ewma_us == 0 {
+            charge
+        } else {
+            (self.ewma_us * 3 + charge) / 4
+        };
+        self.window_work_us = self.window_work_us.saturating_add(charge);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Class {
@@ -40,14 +91,16 @@ struct Waiter {
 
 struct TenantQueue {
     tenant: u64,
+    scope: u64,
     waiting: VecDeque<Waiter>,
     bypasses: usize,
 }
 
 impl TenantQueue {
-    fn new(tenant: u64) -> Self {
+    fn new(tenant: u64, scope: u64) -> Self {
         Self {
             tenant,
+            scope,
             waiting: VecDeque::new(),
             bypasses: 0,
         }
@@ -71,9 +124,12 @@ impl TenantQueue {
 }
 
 struct State {
+    capacity: usize,
     hints: Box<[Option<Hint>]>,
     tenants: VecDeque<TenantQueue>,
     active_by_tenant: HashMap<u64, usize>,
+    active_by_scope: HashMap<u64, usize>,
+    scope_stats: HashMap<u64, ScopeQueryStats>,
     max_outstanding_per_tenant: usize,
     queued: u64,
     prioritized: u64,
@@ -91,27 +147,94 @@ impl State {
     }
 
     fn prune(&mut self) {
+        let now = Instant::now();
         for queue in &mut self.tenants {
             queue.waiting.retain(|w| !w.sender.is_closed());
         }
         self.tenants.retain(|q| !q.waiting.is_empty());
+        self.scope_stats.retain(|scope, st| {
+            self.active_by_scope.contains_key(scope)
+                || self.tenants.iter().any(|q| q.scope == *scope)
+                || now.saturating_duration_since(st.last_seen) < SCOPE_ACTIVE_TTL
+        });
+        for st in self.scope_stats.values_mut() {
+            st.decay(now);
+        }
     }
 
-    fn outstanding(&self, tenant: u64) -> usize {
-        let active = self.active_by_tenant.get(&tenant).copied().unwrap_or(0);
+    fn touch_scope(&mut self, scope: u64, now: Instant) {
+        let entry = self
+            .scope_stats
+            .entry(scope)
+            .or_insert_with(|| ScopeQueryStats::new(now));
+        entry.decay(now);
+        entry.last_seen = now;
+    }
+
+    fn is_heavy_under_contention(&self, scope: u64, class: Class, now: Instant) -> bool {
+        if self.capacity < 2 || self.scope_stats.len() < 2 {
+            return false;
+        }
+        let Some(mine) = self.scope_stats.get(&scope) else {
+            return false;
+        };
+        let mut min_other_work = None::<u64>;
+        let mut has_light_other = false;
+        for (&other, st) in &self.scope_stats {
+            if other == scope {
+                continue;
+            }
+            let active_now = self.active_by_scope.contains_key(&other)
+                || now.saturating_duration_since(st.last_seen) < SCOPE_COMPETE_TTL;
+            if !active_now {
+                continue;
+            }
+            if st.window_work_us > 0 {
+                min_other_work =
+                    Some(min_other_work.map_or(st.window_work_us, |m| m.min(st.window_work_us)));
+            }
+            if st.ewma_us < LIGHT_QUERY_EWMA_US {
+                has_light_other = true;
+            }
+        }
+        let work_heavy = min_other_work.is_some_and(|min_other| {
+            mine.window_work_us >= MIN_HEAVY_QUERY_WORK_US
+                && mine.window_work_us >= min_other.saturating_mul(HEAVY_QUERY_WORK_RATIO)
+        });
+        let latency_heavy =
+            (mine.ewma_us >= HEAVY_QUERY_EWMA_US || class == Class::Large) && has_light_other;
+        work_heavy || latency_heavy
+    }
+
+    fn scope_cap(&self, scope: u64, class: Class, now: Instant) -> usize {
+        if self.is_heavy_under_contention(scope, class, now) {
+            // Reserve gateway CPU and JSON-serialization headroom for quiet
+            // alerting tenants/products by capping a heavy wide-scan scope to 1
+            // concurrent evaluation per gateway while competing; single-tenant
+            // workloads still borrow 100% of `capacity`.
+            1
+        } else {
+            self.capacity
+        }
+    }
+
+    fn outstanding_scope(&self, scope: u64) -> usize {
+        let active = self.active_by_scope.get(&scope).copied().unwrap_or(0);
         let queued = self
             .tenants
             .iter()
-            .find(|q| q.tenant == tenant)
-            .map_or(0, |q| q.waiting.len());
+            .filter(|q| q.scope == scope)
+            .map(|q| q.waiting.len())
+            .sum::<usize>();
         active + queued
     }
 
-    fn increment_active(&mut self, tenant: u64) {
+    fn increment_active(&mut self, tenant: u64, scope: u64) {
         *self.active_by_tenant.entry(tenant).or_insert(0) += 1;
+        *self.active_by_scope.entry(scope).or_insert(0) += 1;
     }
 
-    fn decrement_active(&mut self, tenant: u64) {
+    fn decrement_active(&mut self, tenant: u64, scope: u64) {
         if let Some(count) = self.active_by_tenant.get_mut(&tenant) {
             if *count <= 1 {
                 self.active_by_tenant.remove(&tenant);
@@ -119,36 +242,62 @@ impl State {
                 *count -= 1;
             }
         }
+        if let Some(count) = self.active_by_scope.get_mut(&scope) {
+            if *count <= 1 {
+                self.active_by_scope.remove(&scope);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 
-    fn enqueue(&mut self, tenant: u64, waiter: Waiter) {
-        if let Some(queue) = self.tenants.iter_mut().find(|q| q.tenant == tenant) {
+    fn enqueue(&mut self, tenant: u64, scope: u64, waiter: Waiter) {
+        if let Some(queue) = self
+            .tenants
+            .iter_mut()
+            .find(|q| q.tenant == tenant && q.scope == scope)
+        {
             queue.waiting.push_back(waiter);
         } else {
-            let mut queue = TenantQueue::new(tenant);
+            let mut queue = TenantQueue::new(tenant, scope);
             queue.waiting.push_back(waiter);
             self.tenants.push_back(queue);
         }
         self.queued += 1;
     }
 
-    fn next(&mut self, last_released: Option<u64>) -> Option<(u64, Waiter)> {
+    fn next(
+        &mut self,
+        last_released_tenant: Option<u64>,
+        last_released_scope: Option<u64>,
+    ) -> Option<(u64, u64, Waiter)> {
         self.prune();
         if self.tenants.is_empty() {
             return None;
         }
-        // Choose the waiting tenant with the fewest currently executing slots,
-        // yielding to any other waiting tenant before granting back-to-back
-        // turns to the tenant that just released a slot, and breaking remaining
-        // ties by round-robin order.
+        let now = Instant::now();
         let pick = self
             .tenants
             .iter()
             .enumerate()
+            .filter(|(_, q)| {
+                let class = q.waiting.front().map_or(Class::Unknown, |w| w.class);
+                let active_scope = self.active_by_scope.get(&q.scope).copied().unwrap_or(0);
+                active_scope < self.scope_cap(q.scope, class, now)
+            })
             .min_by_key(|(_, q)| {
+                let active_t = self.active_by_tenant.get(&q.tenant).copied().unwrap_or(0);
+                let active_s = self.active_by_scope.get(&q.scope).copied().unwrap_or(0);
+                let work_s = self
+                    .scope_stats
+                    .get(&q.scope)
+                    .map_or(0, |st| st.window_work_us);
                 (
-                    self.active_by_tenant.get(&q.tenant).copied().unwrap_or(0),
-                    usize::from(Some(q.tenant) == last_released),
+                    active_t,
+                    active_s,
+                    work_s,
+                    usize::from(Some(q.tenant) == last_released_tenant),
+                    usize::from(Some(q.scope) == last_released_scope),
                 )
             })
             .map(|(idx, _)| idx)?;
@@ -158,10 +307,11 @@ impl State {
             self.prioritized += 1;
         }
         let tenant = queue.tenant;
+        let scope = queue.scope;
         if !queue.waiting.is_empty() {
             self.tenants.push_back(queue);
         }
-        Some((tenant, waiter))
+        Some((tenant, scope, waiter))
     }
 
     #[cfg(test)]
@@ -188,6 +338,8 @@ pub(super) struct Permit {
     queue: Arc<QuerySlots>,
     token: Option<OwnedSemaphorePermit>,
     tenant: u64,
+    scope: u64,
+    started: Instant,
 }
 
 impl QuerySlots {
@@ -196,13 +348,17 @@ impl QuerySlots {
     }
 
     pub(super) fn with_tenant_limit(count: usize, max_outstanding_per_tenant: usize) -> Arc<Self> {
+        let capacity = count.max(1);
         Arc::new(Self {
-            permits: Arc::new(Semaphore::new(count)),
+            permits: Arc::new(Semaphore::new(capacity)),
             hashes: RandomState::new(),
             state: Mutex::new(State {
+                capacity,
                 hints: vec![None; HINTS].into_boxed_slice(),
                 tenants: VecDeque::new(),
                 active_by_tenant: HashMap::new(),
+                active_by_scope: HashMap::new(),
+                scope_stats: HashMap::new(),
                 max_outstanding_per_tenant: max_outstanding_per_tenant.max(1),
                 queued: 0,
                 prioritized: 0,
@@ -218,6 +374,13 @@ impl QuerySlots {
             return 0;
         };
         self.hashes.hash_one(name).max(1)
+    }
+
+    /// Hash a full product `RouteKey` (`namespace` or `namespace:product`) for
+    /// second-level product isolation inside the same tenant. Uses the same
+    /// hasher as [`Self::tenant_id`] so single-level routes share one identity.
+    pub(super) fn scope_id(&self, route_key: Option<&str>) -> u64 {
+        self.tenant_id(route_key)
     }
 
     /// Only the keyed digest survives. Include the route, request headers and
@@ -273,29 +436,55 @@ impl QuerySlots {
         });
     }
 
+    #[cfg(test)]
     pub(super) fn try_acquire_or_enqueue(
         self: &Arc<Self>,
         tenant: u64,
         key: Option<u64>,
     ) -> Result<SlotTicket, TenantLimitExceeded> {
+        self.try_acquire_or_enqueue_scoped(tenant, tenant, key)
+    }
+
+    pub(super) fn try_acquire_or_enqueue_scoped(
+        self: &Arc<Self>,
+        tenant: u64,
+        scope: u64,
+        key: Option<u64>,
+    ) -> Result<SlotTicket, TenantLimitExceeded> {
+        let now = Instant::now();
         let mut state = self.state.lock();
-        // Cancelled waiters cannot consume a tenant's outstanding share.
+        // Cancelled waiters cannot consume a tenant/product's outstanding share.
         state.prune();
-        if state.outstanding(tenant) >= state.max_outstanding_per_tenant {
+        state.touch_scope(scope, now);
+        if state.outstanding_scope(scope) >= state.max_outstanding_per_tenant {
             state.tenant_rejections += 1;
             return Err(TenantLimitExceeded);
         }
-        if let Ok(token) = self.permits.clone().try_acquire_owned() {
-            state.increment_active(tenant);
-            return Ok(SlotTicket::Ready(Permit {
-                queue: self.clone(),
-                token: Some(token),
-                tenant,
-            }));
+        let class = state.classify(key, now);
+        let active_scope = state.active_by_scope.get(&scope).copied().unwrap_or(0);
+        let under_cap = active_scope < state.scope_cap(scope, class, now);
+        let other_runnable_waiting = state.tenants.iter().any(|q| {
+            if q.scope == scope || q.waiting.is_empty() {
+                return false;
+            }
+            let other_class = q.waiting.front().map_or(Class::Unknown, |w| w.class);
+            let other_active = state.active_by_scope.get(&q.scope).copied().unwrap_or(0);
+            other_active < state.scope_cap(q.scope, other_class, now)
+        });
+        if under_cap && !other_runnable_waiting {
+            if let Ok(token) = self.permits.clone().try_acquire_owned() {
+                state.increment_active(tenant, scope);
+                return Ok(SlotTicket::Ready(Permit {
+                    queue: self.clone(),
+                    token: Some(token),
+                    tenant,
+                    scope,
+                    started: now,
+                }));
+            }
         }
-        let class = state.classify(key, Instant::now());
         let (sender, rx) = oneshot::channel();
-        state.enqueue(tenant, Waiter { class, sender });
+        state.enqueue(tenant, scope, Waiter { class, sender });
         Ok(SlotTicket::Queued(rx))
     }
 
@@ -344,30 +533,45 @@ impl Drop for Permit {
             return;
         };
         let mut release_tenant = self.tenant;
+        let mut release_scope = self.scope;
+        let now = Instant::now();
+        let elapsed_us = now.saturating_duration_since(self.started).as_micros() as u64;
+        let mut recorded = false;
         loop {
             let next = {
                 let mut state = self.queue.state.lock();
-                state.decrement_active(release_tenant);
-                let Some((next_tenant, waiter)) = state.next(Some(release_tenant)) else {
+                if !recorded {
+                    if let Some(st) = state.scope_stats.get_mut(&release_scope) {
+                        st.record(now, elapsed_us);
+                    }
+                    recorded = true;
+                }
+                state.decrement_active(release_tenant, release_scope);
+                let Some((next_tenant, next_scope, waiter)) =
+                    state.next(Some(release_tenant), Some(release_scope))
+                else {
                     // Release under the same mutex as try-acquire and enqueue.
                     // Otherwise an arrival can miss the last release.
                     drop(token);
                     return;
                 };
-                state.increment_active(next_tenant);
-                (next_tenant, waiter)
+                state.increment_active(next_tenant, next_scope);
+                (next_tenant, next_scope, waiter)
             };
             // Send outside the lock. Cancellation can race delivery. The
             // receiver either owns the same token or we pass it on here.
-            match next.1.sender.send(Permit {
+            match next.2.sender.send(Permit {
                 queue: self.queue.clone(),
                 token: Some(token),
                 tenant: next.0,
+                scope: next.1,
+                started: Instant::now(),
             }) {
                 Ok(()) => return,
                 Err(mut returned) => {
                     token = returned.token.take().expect("undelivered permit");
                     release_tenant = next.0;
+                    release_scope = next.1;
                 }
             }
         }
@@ -580,5 +784,50 @@ mod tests {
             slots.key("/a", &[], &[("query".into(), "x".repeat(16 << 10))], false),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn same_tenant_products_isolate_heavy_scans_from_quiet_alerts() {
+        let slots = QuerySlots::with_tenant_limit(2, 4);
+        let tenant = slots.tenant_id(Some("acme"));
+        let scans = slots.scope_id(Some("acme:scans"));
+        let alerts = slots.scope_id(Some("acme:alerts"));
+        assert_ne!(scans, alerts);
+
+        // Seed heavy scan stats vs light alert stats.
+        {
+            let now = Instant::now();
+            let mut st = slots.state.lock();
+            st.touch_scope(scans, now);
+            st.touch_scope(alerts, now);
+            st.scope_stats.get_mut(&scans).unwrap().record(now, 40_000);
+            st.scope_stats.get_mut(&alerts).unwrap().record(now, 2_000);
+        }
+
+        // First scan acquires slot 1; second scan is capped to 1/2 slots while alerts
+        // are active, leaving slot 2 immediately available for acme:alerts.
+        let SlotTicket::Ready(s1) = slots
+            .try_acquire_or_enqueue_scoped(tenant, scans, None)
+            .unwrap()
+        else {
+            panic!("first scan should acquire immediately");
+        };
+        let SlotTicket::Queued(s2_rx) = slots
+            .try_acquire_or_enqueue_scoped(tenant, scans, None)
+            .unwrap()
+        else {
+            panic!("second heavy scan should yield headroom under multi-product contention");
+        };
+        let SlotTicket::Ready(a1) = slots
+            .try_acquire_or_enqueue_scoped(tenant, alerts, None)
+            .unwrap()
+        else {
+            panic!("quiet sibling product should acquire reserved headroom immediately");
+        };
+        drop(a1);
+        drop(s1);
+        let s2 = s2_rx.await.unwrap();
+        drop(s2);
+        assert_eq!(slots.available_permits(), 2);
     }
 }

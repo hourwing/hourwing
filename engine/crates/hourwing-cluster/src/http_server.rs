@@ -679,17 +679,23 @@ impl ClusterHttpApp {
         // A cancelled worker signals cancellation cooperatively and keeps its permit until exit.
         let slots = self.query_slots.clone();
         let key = slots.key(&raw_uri, &raw_headers, &params, is_range);
-        let tenant = {
+        let (tenant, scope) = {
             let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
                 .iter()
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
-            let ns = extract_http_route(&raw_uri, borrowed_hdrs)
+            match extract_http_route(&raw_uri, borrowed_hdrs)
                 .ok()
-                .and_then(|ext| ext.route_key.map(|k| k.namespace().to_owned()));
-            slots.tenant_id(ns.as_deref())
+                .and_then(|ext| ext.route_key)
+            {
+                Some(rk) => (
+                    slots.tenant_id(Some(rk.namespace())),
+                    slots.scope_id(Some(rk.as_str())),
+                ),
+                None => (0, 0),
+            }
         };
-        let permit = match slots.try_acquire_or_enqueue(tenant, key) {
+        let permit = match slots.try_acquire_or_enqueue_scoped(tenant, scope, key) {
             Ok(SlotTicket::Ready(permit)) => permit,
             Ok(SlotTicket::Queued(rx)) => {
                 let Ok(Ok(permit)) = tokio::time::timeout_at(deadline.into(), rx).await else {
