@@ -9,6 +9,7 @@ import json
 import math
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -41,28 +42,56 @@ GROUP_COVERAGE = {
 }
 
 
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 @contextlib.contextmanager
-def serve(binary):
+def serve(binary, single_node=False):
     with tempfile.TemporaryDirectory(prefix="hourwing-promql-") as tmp:
         log_path = Path(tmp) / "server.log"
+        if single_node:
+            http_port = _free_port()
+            peer_port = _free_port()
+            cmd = [
+                binary, "start", "--single-node",
+                "--dir", str(Path(tmp) / "data"),
+                "--listen", f"127.0.0.1:{http_port}",
+                "--peer", f"127.0.0.1:{peer_port}",
+                "--threads", "1", "--allow-anonymous",
+            ]
+        else:
+            cmd = [binary, "--listen", "127.0.0.1:0", "--threads", "1",
+                   "--tablet-cluster-dir", str(Path(tmp) / "data")]
         with log_path.open("wb") as log:
-            proc = subprocess.Popen([binary, "--listen", "127.0.0.1:0", "--threads", "1",
-                                     "--tablet-cluster-dir", str(Path(tmp) / "data")],
-                                    stdout=log, stderr=log)
+            proc = subprocess.Popen(cmd, stdout=log, stderr=log)
         try:
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + 20
+            port = None
             while time.monotonic() < deadline:
                 log = log_path.read_text()
                 ready = re.search(r"HTTP API listening addr=127\.0\.0\.1:(\d+)", log)
                 if ready:
-                    break
+                    port = int(ready[1])
+                    if not single_node:
+                        break
+                    try:
+                        with contextlib.closing(http.client.HTTPConnection(
+                                "127.0.0.1", port, timeout=2)) as probe:
+                            probe.request("GET", "/-/ready")
+                            if probe.getresponse().status == 200:
+                                break
+                    except OSError:
+                        pass
                 if proc.poll() is not None:
                     raise RuntimeError(log)
                 time.sleep(0.015)
             else:
                 raise RuntimeError(f"server startup timed out: {log}")
             with contextlib.closing(http.client.HTTPConnection(
-                    "127.0.0.1", int(ready[1]), timeout=30)) as connection:
+                    "127.0.0.1", port, timeout=30)) as connection:
                 yield connection
         finally:
             if proc.poll() is None:
@@ -360,7 +389,7 @@ def select_feature_group(group, audit_path, reference_source, records, provenanc
 
 
 def replay(binary, corpus, commitments_only=False, *, testdata=(), retry_audit=None,
-           feature_group=None, group_audit=None, reference_source=None):
+           feature_group=None, group_audit=None, reference_source=None, single_node=False):
     if feature_group is not None:
         if feature_group not in GROUP_COVERAGE:
             raise ValueError(f"unknown feature group: {feature_group}")
@@ -405,7 +434,7 @@ def replay(binary, corpus, commitments_only=False, *, testdata=(), retry_audit=N
                 conn = rejected = None
                 continue
             if conn is None:
-                conn = processes.enter_context(serve(binary))
+                conn = processes.enter_context(serve(binary, single_node=single_node) if single_node else serve(binary))
             if op == "load":
                 receipt = {"corpus_record": index, **write_fixture(conn, record)}
                 loads.append(receipt)
@@ -454,6 +483,7 @@ def replay(binary, corpus, commitments_only=False, *, testdata=(), retry_audit=N
     mode = ("feature-group" if feature_group else "blocked" if retry_audit else "testdata" if testdata
             else "commitments" if commitments_only else "full")
     report = {"schema": 2, "mode": mode,
+            "server_mode": "single-node" if single_node else "cluster",
             "reference": REFERENCE, "reference_revision": REVISION, **provenance,
             "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "binary_sha256": binary_hash, "cases": len(results), "counts": dict(counts),
@@ -492,6 +522,8 @@ def main():
                       help="compare two full audits and enumerate the original blocked cohort")
     parser.add_argument("--group-audit", type=Path, metavar="AUDIT", help="full audit that defines group membership")
     parser.add_argument("--reference-source", type=Path, metavar="DIR", help="pinned Prometheus source for --feature-group")
+    parser.add_argument("--single-node", action="store_true",
+                        help="launch `hourwing start --single-node --allow-anonymous` instead of `hourwing-tablet-cluster`")
     args = parser.parse_args()
     if args.feature_group and (args.group_audit is None or args.reference_source is None):
         parser.error("--feature-group requires --group-audit and --reference-source")
@@ -504,7 +536,7 @@ def main():
         report = replay(binary, args.corpus, args.commitments_only,
                         testdata=args.testdata or (), retry_audit=args.retry_blocked_audit,
                         feature_group=args.feature_group, group_audit=args.group_audit,
-                        reference_source=args.reference_source)
+                        reference_source=args.reference_source, single_node=args.single_node)
     with args.output.open("x") as out:
         json.dump(report, out, ensure_ascii=False, indent=2)
         out.write("\n")

@@ -922,5 +922,664 @@
       },
       "total_completed": 300
     }
+  },
+  "w4_closure_2026_12_20": {
+    "date": "2026-12-20",
+    "scope": "local development, single host, macOS arm64, release build, Rust 1.88.0",
+    "binaries": {
+      "hourwing_sha256": "548b7b698d7c24616f1346499696b82845795a52fc1728e8f537f0e45e75bc18",
+      "hourwing_tablet_cluster_sha256": "896b99914caaa05c3a063bf2ffe26cf397ceea6a8119952bfd8c01f2610f5a06"
+    },
+    "scripts": {
+      "replay_py_sha256": "fbb7c1df0834434eafe8970eba91dcdabd1caef62dc6bf269074dfe395ed68f5",
+      "promql_range_py_sha256": "6c23a78fe8eece4e896536bf77c5c7a46f2fe6997a124df84e97fad078af61a5"
+    },
+    "receipts_sha256": {
+      "audit_cluster": "0ba81d94c1e7d383a0791e7e96daad683e163cea4c3928d2a6682a2c19624d3e",
+      "audit_single": "4fb93da192b24bb23ba01d237f73ef2bc9f19f0e8be21da0187ea81e4f6ec7d1",
+      "compat_single": "154e144800f9fcfa6b1906ec8e4ec6081a5454481cbb9f693b1b2e2703974987",
+      "compat_cluster_r1": "8864940bdf70600879271d84641ce273640e01f32d6883dde7d5a56bb880d1f2",
+      "compat_cluster_r2": "1673cb9b7dcaff2250df43c63c9923621ef2abc11b404a63daf2bc67bcb28674",
+      "compat_cluster_r3": "b5a8a11bb2607a3ca52c0ab7feae5c0f242c6cd3a7f646acaa62eaffd6f5a419"
+    },
+    "replay": {
+      "single": {
+        "directives": 2434,
+        "counts": {
+          "pass": 2434
+        },
+        "checks_executed": 23312,
+        "commitments_passed": 13,
+        "commitments_total": 13
+      },
+      "cluster": {
+        "directives": 2434,
+        "counts": {
+          "pass": 2434
+        },
+        "checks_executed": 23312,
+        "commitments_passed": 13,
+        "commitments_total": 13
+      }
+    },
+    "compat": {
+      "compat-single": {
+        "scored": {
+          "corpus": {
+            "total": 852,
+            "passed": 851,
+            "excluded": 1391,
+            "pass_error_message": 0,
+            "failed_ids": [
+              [
+                "type_and_unit.test:265",
+                "fail_value"
+              ]
+            ]
+          },
+          "compliance": {
+            "total": 539,
+            "passed": 539,
+            "excluded": 0,
+            "pass_error_message": 1,
+            "failed_ids": []
+          },
+          "fuzz": {
+            "total": 1999,
+            "passed": 1981,
+            "excluded": 1,
+            "pass_error_message": 14,
+            "failed_ids": [
+              [
+                "fuzz:1:169",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:195",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:293",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:302",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:474",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:533",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:548",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:890",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:927",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:929",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1274",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1346",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1351",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1404",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1497",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1687",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1800",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1941",
+                "fail_value"
+              ]
+            ]
+          }
+        },
+        "fuzz_1_195": "fail_value",
+        "fuzz_1_1025": "pass"
+      },
+      "compat-cluster-r1": {
+        "scored": {
+          "corpus": {
+            "total": 852,
+            "passed": 851,
+            "excluded": 1391,
+            "pass_error_message": 0,
+            "failed_ids": [
+              [
+                "type_and_unit.test:265",
+                "fail_value"
+              ]
+            ]
+          },
+          "compliance": {
+            "total": 539,
+            "passed": 539,
+            "excluded": 0,
+            "pass_error_message": 1,
+            "failed_ids": []
+          },
+          "fuzz": {
+            "total": 1999,
+            "passed": 1981,
+            "excluded": 1,
+            "pass_error_message": 12,
+            "failed_ids": [
+              [
+                "fuzz:1:169",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:195",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:293",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:302",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:474",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:533",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:548",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:890",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:927",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:929",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1274",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1346",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1351",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1404",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1497",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1687",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1800",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1941",
+                "fail_value"
+              ]
+            ]
+          }
+        },
+        "fuzz_1_195": "fail_value",
+        "fuzz_1_1025": "pass"
+      },
+      "compat-cluster-r2": {
+        "scored": {
+          "corpus": {
+            "total": 852,
+            "passed": 851,
+            "excluded": 1391,
+            "pass_error_message": 0,
+            "failed_ids": [
+              [
+                "type_and_unit.test:265",
+                "fail_value"
+              ]
+            ]
+          },
+          "compliance": {
+            "total": 539,
+            "passed": 539,
+            "excluded": 0,
+            "pass_error_message": 1,
+            "failed_ids": []
+          },
+          "fuzz": {
+            "total": 1999,
+            "passed": 1981,
+            "excluded": 1,
+            "pass_error_message": 12,
+            "failed_ids": [
+              [
+                "fuzz:1:169",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:195",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:293",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:302",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:474",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:533",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:548",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:890",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:927",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:929",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1274",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1346",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1351",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1404",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1497",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1687",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1800",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1941",
+                "fail_value"
+              ]
+            ]
+          }
+        },
+        "fuzz_1_195": "fail_value",
+        "fuzz_1_1025": "pass"
+      },
+      "compat-cluster-r3": {
+        "scored": {
+          "corpus": {
+            "total": 852,
+            "passed": 851,
+            "excluded": 1391,
+            "pass_error_message": 0,
+            "failed_ids": [
+              [
+                "type_and_unit.test:265",
+                "fail_value"
+              ]
+            ]
+          },
+          "compliance": {
+            "total": 539,
+            "passed": 539,
+            "excluded": 0,
+            "pass_error_message": 1,
+            "failed_ids": []
+          },
+          "fuzz": {
+            "total": 1999,
+            "passed": 1981,
+            "excluded": 1,
+            "pass_error_message": 12,
+            "failed_ids": [
+              [
+                "fuzz:1:169",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:195",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:293",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:302",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:474",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:533",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:548",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:890",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:927",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:929",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1274",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1346",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1351",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1404",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1497",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1687",
+                "fail_error"
+              ],
+              [
+                "fuzz:1:1800",
+                "fail_value"
+              ],
+              [
+                "fuzz:1:1941",
+                "fail_value"
+              ]
+            ]
+          }
+        },
+        "fuzz_1_195": "fail_value",
+        "fuzz_1_1025": "pass"
+      }
+    },
+    "case_conclusions": {
+      "fuzz:1:195": {
+        "verdict": "keep_strict_ieee754",
+        "cause": "arm64 Go 1.26.0 FMADDD contraction in prometheus@v0.315.0/promql/quantile.go:167 causes 1-ULP delta (0.018987441696766683 vs 0.01898744169676668) turned into exact string label by count_values; input buckets match 0 ULP"
+      },
+      "fuzz:1:1025": {
+        "verdict": "resolved_by_w5_reserved_replication_lane",
+        "cluster_full_passes": "3/3",
+        "targeted_8way_probes_release_and_debug": "8/8 each, 0 read-lease refusals"
+      }
+    },
+    "controlled_write_interference": {
+      "single": {
+        "write_only": {
+          "ack_rate_req_s_med": 50.01,
+          "p50_ms_med": 15.486,
+          "p99_ms_med": 57.787,
+          "p99_ms_pairs": [
+            30.101,
+            80.832,
+            57.787
+          ],
+          "aa_p99_spread_pct": 87.79,
+          "failures": 0,
+          "ack_counts": [
+            751,
+            751,
+            751
+          ]
+        },
+        "mixed_equal_300_queries": {
+          "ack_rate_req_s_med": 50.06,
+          "p50_ms_med": 14.992,
+          "p99_ms_med": 79.093,
+          "p99_ms_pairs": [
+            79.093,
+            81.57,
+            79.004
+          ],
+          "http_p99_ms_med": 75.551,
+          "failures": 0,
+          "ack_counts": [
+            215,
+            216,
+            212
+          ],
+          "queries": {
+            "rate_30s": {
+              "completed_pairs": [
+                50,
+                50,
+                50
+              ],
+              "median_ms_med": 5.308,
+              "p99_ms_med": 9.662
+            },
+            "rate_15s": {
+              "completed_pairs": [
+                50,
+                50,
+                50
+              ],
+              "median_ms_med": 8.263,
+              "p99_ms_med": 9.861
+            },
+            "sum": {
+              "completed_pairs": [
+                50,
+                50,
+                50
+              ],
+              "median_ms_med": 13.39,
+              "p99_ms_med": 14.629
+            },
+            "matching": {
+              "completed_pairs": [
+                50,
+                50,
+                50
+              ],
+              "median_ms_med": 6.248,
+              "p99_ms_med": 6.793
+            },
+            "classic": {
+              "completed_pairs": [
+                50,
+                50,
+                50
+              ],
+              "median_ms_med": 31.791,
+              "p99_ms_med": 34.102
+            },
+            "native": {
+              "completed_pairs": [
+                50,
+                50,
+                50
+              ],
+              "median_ms_med": 4.777,
+              "p99_ms_med": 5.365
+            }
+          }
+        }
+      },
+      "cluster": {
+        "write_only": {
+          "ack_rate_req_s_med": 49.89,
+          "p50_ms_med": 53.329,
+          "p99_ms_med": 111.326,
+          "p99_ms_pairs": [
+            111.326,
+            110.322,
+            153.502
+          ],
+          "aa_p99_spread_pct": 38.79,
+          "failures": 0,
+          "ack_counts": [
+            751,
+            751,
+            751
+          ]
+        },
+        "mixed_equal_300_queries": {
+          "ack_rate_req_s_med": 49.54,
+          "p50_ms_med": 66.951,
+          "p99_ms_med": 107.314,
+          "p99_ms_pairs": [
+            107.314,
+            115.297,
+            80.288
+          ],
+          "http_p99_ms_med": 103.829,
+          "failures": 0,
+          "ack_counts": [
+            219,
+            221,
+            234
+          ],
+          "queries": {
+            "rate_30s": {
+              "completed_pairs": [
+                50,
+                50,
+                50
+              ],
+              "median_ms_med": 6.431,
+              "p99_ms_med": 9.153
+            },
+            "rate_15s": {
+              "completed_pairs": [
+                50,
+                50,
+                50
+              ],
+              "median_ms_med": 8.904,
+              "p99_ms_med": 9.788
+            },
+            "sum": {
+              "completed_pairs": [
+                50,
+                50,
+                50
+              ],
+              "median_ms_med": 13.587,
+              "p99_ms_med": 17.218
+            },
+            "matching": {
+              "completed_pairs": [
+                50,
+                50,
+                50
+              ],
+              "median_ms_med": 7.041,
+              "p99_ms_med": 7.565
+            },
+            "classic": {
+              "completed_pairs": [
+                50,
+                50,
+                50
+              ],
+              "median_ms_med": 31.535,
+              "p99_ms_med": 38.78
+            },
+            "native": {
+              "completed_pairs": [
+                50,
+                50,
+                50
+              ],
+              "median_ms_med": 5.177,
+              "p99_ms_med": 6.472
+            }
+          }
+        }
+      }
+    }
   }
 }

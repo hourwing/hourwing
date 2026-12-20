@@ -1,7 +1,7 @@
 //! Compute each selector's storage bounds before reading any samples.
 use crate::parser::{expr_key, At, BoundDurations, Expr, RangeModifier};
 use crate::{Error, MatchOp, Matcher, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 pub(crate) fn shifted(
@@ -124,12 +124,19 @@ pub fn plan_reads(
     }
     let durations = BoundDurations::new(expr, start, end, step)?;
     let last = i128::from(end) - (i128::from(end) - i128::from(start)) % i128::from(step.max(1));
+    let mut stats_selectors = HashSet::new();
+    crate::eval::select_histogram_stats(
+        expr,
+        crate::eval::HistogramStats::Unused,
+        &mut stats_selectors,
+    );
     let mut plan = Plan {
         durations,
         start,
         end,
         lookback,
         subquery_step,
+        stats_selectors,
         windows: StoragePlan::default(),
     };
     plan.visit(expr, start, last as i64)?;
@@ -142,6 +149,7 @@ struct Plan<'a> {
     end: i64,
     lookback: i64,
     subquery_step: i64,
+    stats_selectors: HashSet<usize>,
     windows: StoragePlan<'a>,
 }
 
@@ -162,9 +170,13 @@ impl<'a> Plan<'a> {
                     selector_bounds(first, bound.range, timing.range_modifier, self.lookback)?;
                 let last =
                     selector_bounds(last, bound.range, timing.range_modifier, self.lookback)?;
+                // Histogram stats functions (histogram_count/sum/avg) inspect the sample
+                // immediately preceding the selected sample to detect counter resets across
+                // native histograms, so storage must retain full window samples for them.
                 let latest_only = *first.end() == *last.end()
                     && bound.range.is_none()
-                    && timing.range_modifier.is_none();
+                    && timing.range_modifier.is_none()
+                    && !self.stats_selectors.contains(&expr_key(expr));
                 self.windows
                     .selectors
                     .push((matchers, *first.start()..=*last.end()));
@@ -317,5 +329,23 @@ mod tests {
         windows.sort_by_key(|range| *range.start());
         assert_eq!(windows, [4100..=6100, 8000..=13_000]);
         assert_eq!(plan.selectors.len(), 2);
+    }
+
+    #[test]
+    fn histogram_stats_selectors_disable_latest_only_for_counter_reset_detection() {
+        for q in [
+            "histogram_count(sum(metric))",
+            "histogram_sum(avg(metric))",
+            "histogram_avg(metric)",
+        ] {
+            let expr = parse(q).unwrap();
+            let plan = plan_reads(&expr, 10_000, 10_000, 0, 5_000, 60_000).unwrap();
+            assert_eq!(plan.selector_latest_only, vec![false], "query: {q}");
+        }
+        for q in ["sum(metric)", "histogram_quantile(0.5, sum(metric))"] {
+            let expr = parse(q).unwrap();
+            let plan = plan_reads(&expr, 10_000, 10_000, 0, 5_000, 60_000).unwrap();
+            assert_eq!(plan.selector_latest_only, vec![true], "query: {q}");
+        }
     }
 }

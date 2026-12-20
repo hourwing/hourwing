@@ -1292,13 +1292,17 @@ fn absence_labels(expr: &Expr) -> Labels {
     labels
 }
 #[derive(Clone, Copy)]
-enum HistogramStats {
+pub(crate) enum HistogramStats {
     Unused,
     Enabled,
     FullBuckets,
 }
 
-fn select_histogram_stats(expr: &Expr, mode: HistogramStats, selectors: &mut HashSet<usize>) {
+pub(crate) fn select_histogram_stats(
+    expr: &Expr,
+    mode: HistogramStats,
+    selectors: &mut HashSet<usize>,
+) {
     use HistogramStats::*;
     match expr {
         Expr::Selector { .. } => {

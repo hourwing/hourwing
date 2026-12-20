@@ -97,28 +97,106 @@ def verify(response, name, start, step):
         raise ValueError(f"missing series {sorted(expected)}")
 
 
-def ingest(request, start, period_ms, stop):
-    """One closed-loop writer to independent series in the same tenant."""
+def _percentile(ordered, pct):
+    if not ordered:
+        return None
+    rank = max(1, math.ceil(pct * len(ordered)))
+    return round(ordered[rank - 1], 3)
+
+
+def ingest(request, start, period_ms, stop, mode="closed", max_inflight=16):
+    """Background writer to independent series in the same tenant.
+
+    `closed` waits for each acknowledgement before scheduling the next write
+    (original behavior). `fixed` schedules writes at a fixed arrival period
+    (open-loop up to `max_inflight` concurrent writers) and measures
+    `scheduled_to_ack_ms` so query interference cannot hide behind reduced
+    offered write rate.
+    """
     acks = []
+    http_ms = []
     failures = []
-    while not stop.is_set():
-        index = len(acks) + len(failures)
-        body = write_payload(({"__name__": "hw_bench_load", "instance": str(i)}, start + index, index)
-                             for i in range(SERIES))
-        before = time.monotonic()
-        code, _ = request("/api/v1/write", body)
-        elapsed = time.monotonic() - before
-        if 200 <= code < 300:
-            acks.append(elapsed * 1000)
-        else:
-            failures.append(code)
-        stop.wait(max(0, period_ms / 1000 - elapsed))
-    rank = math.ceil(0.99 * len(acks))
-    return dict(period_ms=period_ms, batch_samples=SERIES, acknowledged=len(acks), failures=failures,
-                p99_ms=round(sorted(acks)[rank - 1], 3) if acks else None)
+    started_at = time.monotonic()
+    if mode == "closed":
+        while not stop.is_set():
+            index = len(acks) + len(failures)
+            body = write_payload(({"__name__": "hw_bench_load", "instance": str(i)}, start + index, index)
+                                 for i in range(SERIES))
+            before = time.monotonic()
+            code, _ = request("/api/v1/write", body)
+            elapsed = time.monotonic() - before
+            if 200 <= code < 300:
+                acks.append(elapsed * 1000)
+                http_ms.append(elapsed * 1000)
+            else:
+                failures.append(code)
+            stop.wait(max(0, period_ms / 1000 - elapsed))
+    elif mode == "fixed":
+        period_s = max(period_ms, 1) / 1000.0
+        index = 0
+        pending = []
+
+        def send_one(idx, scheduled_at):
+            body = write_payload(
+                ({"__name__": "hw_bench_load", "instance": str(i)}, start + idx, idx)
+                for i in range(SERIES)
+            )
+            send_start = time.monotonic()
+            code, _ = request("/api/v1/write", body)
+            done = time.monotonic()
+            return code, (done - scheduled_at) * 1000.0, (done - send_start) * 1000.0
+
+        with ThreadPoolExecutor(max_workers=max_inflight) as writers:
+            while not stop.is_set():
+                due = started_at + index * period_s
+                wait_s = due - time.monotonic()
+                if wait_s > 0:
+                    if stop.wait(wait_s):
+                        break
+                # Keep bounded concurrency without silently dropping arrivals.
+                while len(pending) >= max_inflight:
+                    code, sched_ms, req_ms = pending.pop(0).result()
+                    if 200 <= code < 300:
+                        acks.append(sched_ms)
+                        http_ms.append(req_ms)
+                    else:
+                        failures.append(code)
+                pending.append(writers.submit(send_one, index, due))
+                index += 1
+            for fut in pending:
+                code, sched_ms, req_ms = fut.result()
+                if 200 <= code < 300:
+                    acks.append(sched_ms)
+                    http_ms.append(req_ms)
+                else:
+                    failures.append(code)
+    else:
+        raise ValueError(f"unsupported write mode: {mode}")
+
+    duration_s = max(time.monotonic() - started_at, 1e-6)
+    ordered = sorted(acks)
+    ordered_http = sorted(http_ms)
+    offered = len(acks) + len(failures)
+    return dict(
+        mode=mode,
+        period_ms=period_ms,
+        batch_samples=SERIES,
+        duration_s=round(duration_s, 3),
+        offered=offered,
+        acknowledged=len(acks),
+        offered_rate_req_s=round(offered / duration_s, 2),
+        ack_rate_req_s=round(len(acks) / duration_s, 2),
+        failures=failures,
+        p50_ms=_percentile(ordered, 0.50),
+        p95_ms=_percentile(ordered, 0.95),
+        p99_ms=_percentile(ordered, 0.99),
+        max_ms=round(ordered[-1], 3) if ordered else None,
+        http_p50_ms=_percentile(ordered_http, 0.50),
+        http_p99_ms=_percentile(ordered_http, 0.99),
+    )
 
 
-def run(port, end, rounds, write_period_ms):
+def run(port, end, rounds, write_period_ms, write_mode="closed", write_only_seconds=0.0):
     start = end - STEPS * INTERVAL
     headers = {"X-Scope-OrgID": "range-" + uuid.uuid4().hex}
 
@@ -136,12 +214,21 @@ def run(port, end, rounds, write_period_ms):
         code, data = request("/api/v1/write", payload(instance, start))
         if not 200 <= code < 300:
             raise RuntimeError(f"fixture write {code}: {data[:200]}")
-    report = {"end": end, "instances": SERIES, "rounds": rounds}
+    report = {"end": end, "instances": SERIES, "rounds": rounds, "write_mode": write_mode}
     stop = Event()
     with ThreadPoolExecutor(max_workers=1) as pool:
-        writes = pool.submit(ingest, request, start, write_period_ms, stop) if write_period_ms else None
+        writes = (
+            pool.submit(ingest, request, start, write_period_ms, stop, write_mode)
+            if write_period_ms
+            else None
+        )
         try:
-            report["queries"] = measure(request, start, end, rounds)
+            if write_only_seconds > 0:
+                report["write_only_seconds"] = write_only_seconds
+                report["queries"] = {}
+                time.sleep(write_only_seconds)
+            else:
+                report["queries"] = measure(request, start, end, rounds)
         finally:
             stop.set()
         if writes is not None:
@@ -173,7 +260,8 @@ def measure(request, start, end, rounds):
         completed = [t["ms"] for t in trials[1:] if "error" not in t]
         queries[name] = dict(expr=expr, step=step, warmup=trials[0], trials=trials[1:],
                              completed=len(completed),
-                             median_ms=statistics.median(completed) if completed else None)
+                             median_ms=statistics.median(completed) if completed else None,
+                             p99_ms=_percentile(sorted(completed), 0.99))
     return queries
 
 
@@ -184,14 +272,25 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--write-period-ms", type=int, default=0,
                         help="issue a concurrent 32-sample write at this interval (0 disables)")
+    parser.add_argument("--write-mode", choices=("closed", "fixed"), default="closed",
+                        help="writer scheduling mode: closed-loop or fixed arrival rate")
+    parser.add_argument("--write-only-seconds", type=float, default=0.0,
+                        help="run a write-only control for N seconds instead of queries")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    if args.rounds < 1 or args.end < 10800 or args.end % 30 or args.write_period_ms < 0:
-        parser.error("need at least one round, a 30-second aligned end and a nonnegative write period")
-    report = run(args.port, args.end, args.rounds, args.write_period_ms)
+    if args.rounds < 1 or args.end < 10800 or args.end % 30 or args.write_period_ms < 0 or args.write_only_seconds < 0:
+        parser.error("need at least one round, a 30-second aligned end and nonnegative write options")
+    if args.write_only_seconds > 0 and args.write_period_ms <= 0:
+        parser.error("--write-only-seconds requires --write-period-ms > 0")
+    report = run(args.port, args.end, args.rounds, args.write_period_ms,
+                 write_mode=args.write_mode, write_only_seconds=args.write_only_seconds)
     args.out.write_text(json.dumps(report, indent=2) + "\n")
     for name, record in report["queries"].items():
         print(name, record["completed"], "/", args.rounds, "median ms", record["median_ms"])
+    if "writes" in report:
+        w = report["writes"]
+        print("writes", w["mode"], "ack", w["acknowledged"], "rate", w["ack_rate_req_s"],
+              "req/s p50", w["p50_ms"], "p99", w["p99_ms"], "ms")
     if ("writes" in report and (not report["writes"]["acknowledged"] or report["writes"]["failures"])
-            or any(record["completed"] != args.rounds for record in report["queries"].values())):
+            or (args.write_only_seconds == 0 and any(record["completed"] != args.rounds for record in report["queries"].values()))):
         raise SystemExit(1)

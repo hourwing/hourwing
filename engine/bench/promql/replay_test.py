@@ -112,6 +112,22 @@ class FeatureGroupReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "directive expression disagrees"):
             replay.select_feature_group("integral", self.audit, self.source, self.records, self.provenance, self.flags)
 
+    def test_single_node_flag_forwards_to_serve_and_records_server_mode(self):
+        connection = object()
+        binary = self.root / "hourwing"
+        binary.write_bytes(b"hourwing")
+        corpus = self.root / "corpus"
+        with ExitStack() as mocks:
+            mocks.enter_context(patch.object(replay, "corpus_records", return_value=(self.records, self.provenance)))
+            mocks.enter_context(patch.object(replay, "feature_flags", return_value=self.flags))
+            serve_mock = mocks.enter_context(patch.object(replay, "serve", return_value=nullcontext(connection)))
+            mocks.enter_context(patch.object(replay, "write_fixture", return_value={"http": 204}))
+            mocks.enter_context(patch.object(replay, "check_query", return_value=None))
+            report = replay.replay(binary, corpus, feature_group="integral", group_audit=self.audit,
+                                   reference_source=self.source, single_node=True)
+        serve_mock.assert_called_once_with(binary, single_node=True)
+        self.assertEqual(report["server_mode"], "single-node")
+
 
 if __name__ == "__main__":
     unittest.main()

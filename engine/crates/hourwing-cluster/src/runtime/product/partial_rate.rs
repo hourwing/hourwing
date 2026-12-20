@@ -810,19 +810,26 @@ impl ClusterRuntime {
             check_deadline(deadline)?;
         }
         let (id, node) = self.product_node()?;
-        let snapshot = self.refresh_snapshot()?;
-        if !plain_scope(&snapshot, request.scope) {
-            return Err(ClusterHttpError::unavailable(
-                "rate partial scope placement changed",
-            ));
+        let scope_owned = |snap: &RoutingTableSnapshot| {
+            plain_scope(snap, request.scope)
+                && snap.owned_time_ranges_for_tablet(
+                    request.group,
+                    request.tablet,
+                    &[request.scope],
+                    range,
+                ) == [range]
+        };
+        let mut snapshot = self.refresh_snapshot()?;
+        if !scope_owned(&snapshot) {
+            // A freshly created RouteKey/ScopeId or recent placement change may not have
+            // reached this storage node's 1 s routing cache yet; fetch current leader state
+            // once before rejecting the partial read.
+            snapshot = self
+                .control_plane
+                .current_routing_snapshot(self.clock.now())
+                .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
         }
-        if snapshot.owned_time_ranges_for_tablet(
-            request.group,
-            request.tablet,
-            &[request.scope],
-            range,
-        ) != [range]
-        {
+        if !scope_owned(&snapshot) {
             return Err(ClusterHttpError::unavailable(
                 "rate partial scope placement changed",
             ));
