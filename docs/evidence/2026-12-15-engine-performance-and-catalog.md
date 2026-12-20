@@ -179,3 +179,38 @@ python3 -B ../bench/product-path/capacity.py target/release/hourwing \
 python3 -B ../bench/product-path/single-node.py target/release/hourwing \
   /tmp/single-work --seconds 20 --kills 3 --compare
 ```
+
+---
+
+## 8. S2 W2a/b Single-Host Audit & Hot-Mapped Identity Lookup Improvement (2026-12-20)
+
+- **Environment**: Single host (Apple M4 Pro, 14 CPUs, 48 GiB RAM, macOS arm64, APFS loopback TCP, RF=2 dual-replica synchronous WAL `F_FULLFSYNC` before HTTP 204 ACK).
+- **Design**: [ingestion-and-durability.md#w2-write-path-latency--shared-wal-coalescing-design-comparison-2026-12-20](../design-proposals/ingestion-and-durability.md#w2-write-path-latency--shared-wal-coalescing-design-comparison-2026-12-20)
+- **Changes kept** (zero disk, WAL, manifest, `SeriesId`, or replication protocol format changes):
+  1. `PageFile::is_mapping_touched()` (`hourwing-faultfs`) + hot-mapped slice reads in `Run::bucket_range`/`Run::find` (`hourwing-tablet-contract`): avoids ~13,300 `pread()` syscalls per 20k batch on already-touched identity mappings while keeping cold churn runs on `pread()`.
+  2. `PersistentTabletPool::primary_resolve_snapshot` (`hourwing-tablet-store`) + lock-free single-threaded `PRIMARY_RESOLVE` (`hourwing-cluster`): drops `pool.read()` before identity lookups and sample flattening (`primary_prepare_wait`/`replica_prepare_wait` `0.00 ms`).
+  3. `TabletWalHeader::encode_validated_into` (`hourwing-tablet-contract`/`hourwing-tablet-store`): avoids redundant validation and stack copies per WAL frame.
+
+### 8.1 `CAPACITY 2M` 3-Pair Alternating A/B (`6a2caef1` Base vs Hot-Mapped Candidate)
+
+Three alternating pairs (`Base -> Cand`, `Cand -> Base`, `Base -> Cand`) of `capacity.py --series 2000000 --waves 2 --reserve-disk-mib 4096` (all `6/6` runs verified `8,000,000` points live and after restart across `64/64` RF=2 pairs, `20/20` queries `0` errors):
+
+| Metric | Base `6a2caef1` (3 runs / median / A/A spread) | Candidate (3 runs / median) | Paired Delta Median |
+| --- | --- | --- | ---: |
+| `primary_resolve` avg (ms) | `5.86, 5.26, 5.69` / **5.69** (`10.6%`) | `1.44, 1.43, 1.45` / **1.44** | **`−74.54%`** (`3.95×` faster) |
+| `primary_group` avg (ms) | `43.93, 44.74, 43.74` / **43.93** (`2.3%`) | `41.48, 39.33, 40.96` / **40.96** | **`−6.35%`** |
+| Write `p50` (ms) | `69.21, 70.11, 66.12` / **69.21** (`5.8%`) | `59.64, 55.71, 59.11` / **59.11** | **`−13.83%`** |
+| Write `p99` (ms) | `102.64, 136.80, 117.73` / **117.73** (`29.0%`) | `125.93, 109.52, 115.76` / **115.76** | **`−1.67%`** |
+| Read `p50` (ms) | `30.92, 45.12, 30.08` / **30.92** (`48.6%`) | `27.73, 28.30, 24.14` / **27.73** | **`−19.75%`** |
+| Wave 2 / Wave 3 `lag_ms` | `15.55, 30.33, 2.39` / `8.31, 8.03, 48.20` | `7.72, 4.16, 12.14` / `1.74, 0.00, 15.12` | **`−50.4% / −79.1%`** |
+| Live / Restarted RSS (3 nodes, MiB) | `437.4 / 451.9` (`2.1% / 2.2%`) | `446.9 / 461.9` | **`+2.17% / +2.04%`** |
+
+- **Final committed binary confirmation (`sha256: 966bbbc14425cb9bc9968da87d476c58bf8e8aefd0d13a145c828b9039b5653f`, after reverting the `WalIo` late-batch drain loop)**: Wave 1 unpaced `2.030 s` (`985,222 sps`), Wave 2 `4.997 s` (`lag_ms = 0`), Wave 3 `5.004 s` (`lag_ms = 3.62 ms`), `primary_resolve = 1.49 ms`, `primary_group = 38.34 ms`, write `p50 / p99 = 57.35 / 77.25 ms`, read `p50 / p99 = 27.44 / 77.13 ms`, `20/20` queries `0` errors, `8,000,000` points verified live and after restart; full `./tools/check.sh` (`27/27 tablet_product`, `0` clippy warnings) passed.
+- **Mixed dashboard + churn regression check (`sweep-dash`, 12 rounds, 2 QPS dashboards, expiry, 2 restarts)**: **PASS** (`passed: true`, `within_deadlines: true`, `100/100` queries `0` errors, `hot/rate/cold p99 = 79.66 / 78.70 / 75.61 ms`, `tail_span = 20.0 MiB`, `tail_slope = −1.529 MiB/round`, `plateau: true`, `1,301,000` points verified across live/restarted/late writes).
+- **Remaining `W2(a)` boundary on shared APFS**: Per-node instrumentation shows the 3-node loopback cluster forms a directed replication ring (`Node 1 -> Node 2 -> Node 3 -> Node 1`) requiring 5 serial `F_FULLFSYNC` rounds (`~5.1 ms` each = `~25.5 ms`) plus ~15 ms RPC/CPU (`Node 3` `primary_group = 42.83 ms`), leaving `1.7–7.7 ms` tail lag on batch `#99` (`due = 4.950 s`). Re-testing on Linux/ext4 (where `fdatasync` is ~1.7 ms vs 5.1 ms APFS) or approving R-03 Step 3 write pipelining (protocol/TLA+ change) is required to close the remaining single-host deadline margin.
+
+### 8.2 `M1-G3` Single-Host APFS Audit & Pure-CPU Profiling (`6a2caef1`)
+
+- **3-receipt APFS baseline (`6a2caef1`, `g3_gate.py`)**: `c=1` passed 6/6 (`16_wal` `1.067×`, `32_wal` `1.002×`, `p99` `0.578/0.791×`, `fsync` `−0.004`); `c=8` missed on APFS (`16_wal`: `throughput 0.953`, `p99 1.240`, `fsync +0.004`; `32_wal`: `throughput 0.927`, `p99 1.156`, `fsync +0.008`, `59–60` vs `57` fsyncs) due to APFS `F_FULLFSYNC` jitter and `+16.2%` WAL bytes (`12.85` vs `11.06 B/sample`).
+- **Pure-CPU phase profile (release mode, 2,048 samples/req)**: `prepare + finish` is `6.61 µs` (`1_tablet`) vs `16.25 µs` (`16_tablets`) vs `18.23 µs` (`32_tablets`) — only `+11.6 µs` pure CPU difference.
+- **Pruned WAL experiments**: `WalIo` sibling waits (`350 µs` / `1 ms`) and multi-late-batch loops improved absolute `c=8` throughput (`+25%` to `+48%`) but benefited `1_tablet` disproportionately, regressing the `32_wal / 1_tablet` ratio (`0.927 -> 0.801 / 0.667`), and were reverted so `WalIo` retains the exact `6a2caef1` coalescing profile. Closing the remaining Linux `c=1 32_wal` `0.948 vs 0.950` gap structurally requires Candidate A (multi-tablet coalesced WAL super-frame format change, pending §6 approval).

@@ -10,7 +10,7 @@ use std::os::unix::{
     io::AsRawFd,
 };
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 static MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -21,6 +21,7 @@ static RELEASED_BYTES: AtomicU64 = AtomicU64::new(0);
 struct Mapping {
     backing: Option<ReopenFile>,
     len: usize,
+    touched: AtomicBool,
     state: Mutex<PageState>,
 }
 
@@ -82,6 +83,12 @@ impl PageFile {
         TOUCHED_BYTES.load(Ordering::Relaxed)
     }
 
+    /// Fast lock-free check for whether any handle on this mapping has already pinned it.
+    #[inline]
+    pub fn is_mapping_touched(&self) -> bool {
+        self.mapping.touched.load(Ordering::Relaxed)
+    }
+
     /// Nonblocking hint for a maintenance pass. All clones see the same
     /// mapping, even if this handle has no view. Defer on contention or
     /// after a best-effort Darwin hint until another reader pins the image.
@@ -139,6 +146,7 @@ impl PageFile {
             TOUCHED_BYTES.fetch_add(self.mapping.len as u64, Ordering::Relaxed);
         }
         state.usage = PageUse::Touched;
+        self.mapping.touched.store(true, Ordering::Release);
         state.pages.clone()
     }
 
@@ -155,6 +163,7 @@ impl PageFile {
         if state.usage != PageUse::Cold {
             return false;
         }
+        self.mapping.touched.store(false, Ordering::Release);
         TOUCHED_BYTES.fetch_sub(self.mapping.len as u64, Ordering::Relaxed);
         RELEASED_BYTES.fetch_add(self.mapping.len as u64, Ordering::Relaxed);
         true
@@ -393,6 +402,7 @@ impl PageWriter {
                     None
                 },
                 len: pages.len(),
+                touched: AtomicBool::new(false),
                 state: Mutex::new(PageState {
                     pages: Arc::new(pages),
                     usage: PageUse::Cold,

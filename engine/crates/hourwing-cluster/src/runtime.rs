@@ -3166,12 +3166,197 @@ impl ClusterRuntime {
             }
             pred(cur_id, max_ts)
         }
+        struct ResolveSnap {
+            epoch: Epoch,
+            dir_gen: u64,
+            omit_def: TabletSeq,
+            alloc: Arc<hourwing_tablet_contract::series::PrimarySeriesAllocator>,
+            directory: Arc<hourwing_tablet_contract::series::ReplicaSeriesDirectory>,
+        }
+        fn resolve_and_flatten_one(
+            mut input: PrimaryWriteInput,
+            snap: Option<ResolveSnap>,
+        ) -> (PrimaryWriteInput, PreResolvedSub) {
+            let mut pre = PreResolvedSub {
+                epoch: Epoch::ZERO,
+                dir_gen: 0,
+                directory_len: 0,
+                ids: Vec::new(),
+                all_resolved: false,
+                prebuilt: None,
+            };
+            let Some(snap) = snap else {
+                return (input, pre);
+            };
+            let sub = &input.sub;
+            let mut ids = Vec::with_capacity(sub.series.len());
+            let mut all_resolved = true;
+            let mut failed = false;
+            for series in &sub.series {
+                let start = series.label_start as usize;
+                let end = start + series.label_len as usize;
+                let Some(packed_labels) = sub.label_arena.get(start..end) else {
+                    failed = true;
+                    break;
+                };
+                match snap.alloc.find_existing_packed_shared(
+                    sub.scope_id,
+                    series.slot,
+                    packed_labels,
+                    Some(snap.omit_def),
+                    &snap.directory,
+                ) {
+                    Ok(Some((series_id, first_origin, None)))
+                        if first_origin != OriginSeq::ZERO =>
+                    {
+                        ids.push(Some(series_id));
+                    }
+                    Ok(_) => {
+                        all_resolved = false;
+                        ids.push(None);
+                    }
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            let directory_len = if !failed && all_resolved {
+                snap.directory.len()
+            } else {
+                0
+            };
+            let dir_gen = if !failed && all_resolved {
+                snap.dir_gen
+            } else {
+                0
+            };
+            let epoch = snap.epoch;
+            drop(snap);
+            if !failed {
+                pre = PreResolvedSub {
+                    epoch,
+                    dir_gen,
+                    directory_len,
+                    ids,
+                    all_resolved,
+                    prebuilt: None,
+                };
+            }
+            if pre.all_resolved && pre.epoch.is_nonzero() && input.sub.exemplars.is_empty() {
+                let expected_samples = input.sample_count;
+                let compact_eligible = pre.dir_gen != 0
+                    && (hourwing_tablet_store::COMPACT_FLOAT_MIN_BATCH
+                        ..=hourwing_tablet_store::COMPACT_FLOAT_MAX_BATCH)
+                        .contains(&expected_samples);
+                let taken_series = std::mem::take(&mut input.sub.series);
+                let mut compact_rows = if compact_eligible {
+                    Some((
+                        None::<i64>,
+                        true,
+                        None::<hourwing_tablet_contract::SeriesId>,
+                        Vec::with_capacity(expected_samples),
+                    ))
+                } else {
+                    None
+                };
+                let mut flat_samples: Vec<(hourwing_tablet_contract::SeriesId, i64, SampleValue)> =
+                    Vec::new();
+                let mut flat_starts: Vec<i64> = Vec::new();
+                let mut max_ts = i64::MIN;
+                for (idx, series) in taken_series.into_iter().enumerate() {
+                    if let Some(series_id) = pre.ids.get(idx).copied().flatten() {
+                        series.samples.for_each_owned(|smp| {
+                            if let Some((first_ts, strictly_sorted, prev_sid, rows)) =
+                                compact_rows.as_mut()
+                            {
+                                let ts_ok = match *first_ts {
+                                    None => {
+                                        *first_ts = Some(smp.timestamp_ms);
+                                        true
+                                    }
+                                    Some(t) => smp.timestamp_ms == t,
+                                };
+                                if smp.start_timestamp_ms == 0 && ts_ok {
+                                    if let SampleValue::Float(v) = smp.value {
+                                        if prev_sid.is_some_and(|p| p >= series_id) {
+                                            *strictly_sorted = false;
+                                        }
+                                        *prev_sid = Some(series_id);
+                                        rows.push((series_id, v));
+                                        return;
+                                    }
+                                }
+                                // Diverged from compact homogeneous float layout: materialize prefix once.
+                                let prev_ts = first_ts.unwrap_or(smp.timestamp_ms);
+                                flat_samples.reserve(expected_samples);
+                                for (sid, v) in std::mem::take(rows) {
+                                    max_ts = max_ts.max(prev_ts);
+                                    flat_samples.push((sid, prev_ts, SampleValue::Float(v)));
+                                }
+                                compact_rows = None;
+                            }
+                            if !flat_starts.is_empty() {
+                                flat_starts.push(smp.start_timestamp_ms);
+                            } else if smp.start_timestamp_ms != 0 {
+                                flat_starts = Vec::with_capacity(expected_samples);
+                                flat_starts.resize(flat_samples.len(), 0);
+                                flat_starts.push(smp.start_timestamp_ms);
+                            }
+                            max_ts = max_ts.max(smp.timestamp_ms);
+                            flat_samples.push((series_id, smp.timestamp_ms, smp.value));
+                        });
+                    }
+                }
+                pre.prebuilt = Some(match compact_rows {
+                    Some((Some(timestamp_ms), strictly_sorted, _, mut rows)) => {
+                        let unique_sorted = if strictly_sorted {
+                            true
+                        } else {
+                            rows.sort_by_key(|&(sid, _)| sid);
+                            rows.windows(2).all(|w| w[0].0 < w[1].0)
+                        };
+                        if unique_sorted
+                            && (hourwing_tablet_store::COMPACT_FLOAT_MIN_BATCH
+                                ..=hourwing_tablet_store::COMPACT_FLOAT_MAX_BATCH)
+                                .contains(&rows.len())
+                        {
+                            PreBuiltSamples::CompactFloats {
+                                dir_gen: pre.dir_gen,
+                                timestamp_ms,
+                                rows,
+                            }
+                        } else {
+                            let mut samples = Vec::with_capacity(rows.len());
+                            for (sid, v) in rows {
+                                samples.push((sid, timestamp_ms, SampleValue::Float(v)));
+                            }
+                            PreBuiltSamples::Full {
+                                flat_samples: samples,
+                                flat_starts: Vec::new(),
+                                max_ts: timestamp_ms,
+                            }
+                        }
+                    }
+                    _ => PreBuiltSamples::Full {
+                        flat_samples,
+                        flat_starts,
+                        max_ts,
+                    },
+                });
+            }
+            (input, pre)
+        }
         let is_product = self.product.is_some();
         let is_single = self.single_replica();
         let mut planned_subs = planned_subs;
         let (preresolved, pre_clean_card_gen): (Vec<PreResolvedSub>, Option<u64>) = {
             let pre_timer = crate::latency::PRIMARY_RESOLVE.timer();
-            let mut resolved_meta = Vec::with_capacity(planned_subs.len());
+            // Snapshot immutable copy-on-write allocator/directory `Arc`s under a brief
+            // read lock (~5 us), then drop `pool.read()` before running paged lookups and
+            // sample flattening so concurrent `replica_prepare`/`commit_advance` writes
+            // never block on `PRIMARY_RESOLVE`.
+            let mut snaps: Vec<Option<ResolveSnap>> = Vec::with_capacity(planned_subs.len());
             {
                 let pool_r = primary_node.pool.read();
                 for input in &planned_subs {
@@ -3181,213 +3366,54 @@ impl ClusterRuntime {
                         ReplicaFrameSize::Fits
                     };
                     let sub = &input.sub;
-                    let mut pre = PreResolvedSub {
-                        epoch: Epoch::ZERO,
-                        dir_gen: 0,
-                        directory_len: 0,
-                        ids: Vec::new(),
-                        all_resolved: false,
-                        prebuilt: None,
-                    };
                     if frame_size != ReplicaFrameSize::Fits || sub.series.is_empty() {
-                        resolved_meta.push(pre);
+                        snaps.push(None);
                         continue;
                     }
-                    let Ok(fence) = pool_r.tablet_fence_state(sub.tablet_id) else {
-                        resolved_meta.push(pre);
+                    let Ok((fence, alloc, directory, dir_gen)) =
+                        pool_r.primary_resolve_snapshot(sub.tablet_id)
+                    else {
+                        snaps.push(None);
                         continue;
                     };
-                    if fence.role != TabletRole::Primary
-                        || fence.installed_epoch != sub.epoch
+                    if fence.installed_epoch != sub.epoch
                         || fence.fenced_epoch != sub.epoch
                         || fence.durable_seq > fence.committed_seq
                     {
-                        resolved_meta.push(pre);
+                        snaps.push(None);
                         continue;
                     }
-                    let omit_def_if_committed_le = if !is_product {
+                    let omit_def = if !is_product {
                         Some(TabletSeq(u64::MAX))
                     } else if caught_up_tablets.contains(&sub.tablet_id) {
                         Some(fence.committed_seq)
                     } else {
                         None
                     };
-                    if omit_def_if_committed_le.is_none() {
-                        resolved_meta.push(pre);
-                        continue;
-                    }
-                    let Ok((alloc, directory)) =
-                        pool_r.primary_allocator_and_directory(sub.tablet_id)
-                    else {
-                        resolved_meta.push(pre);
+                    let Some(omit_def) = omit_def else {
+                        snaps.push(None);
                         continue;
                     };
-                    let mut ids = Vec::with_capacity(sub.series.len());
-                    let mut all_resolved = true;
-                    let mut failed = false;
-                    for series in &sub.series {
-                        let start = series.label_start as usize;
-                        let end = start + series.label_len as usize;
-                        let Some(packed_labels) = sub.label_arena.get(start..end) else {
-                            failed = true;
-                            break;
-                        };
-                        match alloc.find_existing_packed_shared(
-                            sub.scope_id,
-                            series.slot,
-                            packed_labels,
-                            omit_def_if_committed_le,
-                            directory,
-                        ) {
-                            Ok(Some((series_id, first_origin, None)))
-                                if first_origin != OriginSeq::ZERO =>
-                            {
-                                ids.push(Some(series_id));
-                            }
-                            Ok(_) => {
-                                all_resolved = false;
-                                ids.push(None);
-                            }
-                            Err(_) => {
-                                failed = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !failed {
-                        let directory_len = if all_resolved { directory.len() } else { 0 };
-                        let dir_gen = if all_resolved {
-                            pool_r
-                                .tablet_directory_reset_gen(sub.tablet_id)
-                                .unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        pre = PreResolvedSub {
-                            epoch: fence.installed_epoch,
-                            dir_gen,
-                            directory_len,
-                            ids,
-                            all_resolved,
-                            prebuilt: None,
-                        };
-                    }
-                    resolved_meta.push(pre);
+                    snaps.push(Some(ResolveSnap {
+                        epoch: fence.installed_epoch,
+                        dir_gen,
+                        omit_def,
+                        alloc,
+                        directory,
+                    }));
                 }
             }
-            // Flatten completely resolved sample batches off-lock and concurrently pre-check
-            // active cardinality under a shared read lock so steady-state writes skip cardinality
-            // HashMap probes under `pool.write()`.
-            let mut all_prebuilt = !planned_subs.is_empty();
-            for (input, pre) in planned_subs.iter_mut().zip(resolved_meta.iter_mut()) {
-                if pre.all_resolved && pre.epoch.is_nonzero() && input.sub.exemplars.is_empty() {
-                    let expected_samples = input.sample_count;
-                    let compact_eligible = pre.dir_gen != 0
-                        && (hourwing_tablet_store::COMPACT_FLOAT_MIN_BATCH
-                            ..=hourwing_tablet_store::COMPACT_FLOAT_MAX_BATCH)
-                            .contains(&expected_samples);
-                    let taken_series = std::mem::take(&mut input.sub.series);
-                    let mut compact_rows = if compact_eligible {
-                        Some((
-                            None::<i64>,
-                            true,
-                            None::<hourwing_tablet_contract::SeriesId>,
-                            Vec::with_capacity(expected_samples),
-                        ))
-                    } else {
-                        None
-                    };
-                    let mut flat_samples: Vec<(
-                        hourwing_tablet_contract::SeriesId,
-                        i64,
-                        SampleValue,
-                    )> = Vec::new();
-                    let mut flat_starts: Vec<i64> = Vec::new();
-                    let mut max_ts = i64::MIN;
-                    for (idx, series) in taken_series.into_iter().enumerate() {
-                        if let Some(series_id) = pre.ids.get(idx).copied().flatten() {
-                            series.samples.for_each_owned(|smp| {
-                                if let Some((first_ts, strictly_sorted, prev_sid, rows)) =
-                                    compact_rows.as_mut()
-                                {
-                                    let ts_ok = match *first_ts {
-                                        None => {
-                                            *first_ts = Some(smp.timestamp_ms);
-                                            true
-                                        }
-                                        Some(t) => smp.timestamp_ms == t,
-                                    };
-                                    if smp.start_timestamp_ms == 0 && ts_ok {
-                                        if let SampleValue::Float(v) = smp.value {
-                                            if prev_sid.is_some_and(|p| p >= series_id) {
-                                                *strictly_sorted = false;
-                                            }
-                                            *prev_sid = Some(series_id);
-                                            rows.push((series_id, v));
-                                            return;
-                                        }
-                                    }
-                                    // Diverged from compact homogeneous float layout: materialize prefix once.
-                                    let prev_ts = first_ts.unwrap_or(smp.timestamp_ms);
-                                    flat_samples.reserve(expected_samples);
-                                    for (sid, v) in std::mem::take(rows) {
-                                        max_ts = max_ts.max(prev_ts);
-                                        flat_samples.push((sid, prev_ts, SampleValue::Float(v)));
-                                    }
-                                    compact_rows = None;
-                                }
-                                if !flat_starts.is_empty() {
-                                    flat_starts.push(smp.start_timestamp_ms);
-                                } else if smp.start_timestamp_ms != 0 {
-                                    flat_starts = Vec::with_capacity(expected_samples);
-                                    flat_starts.resize(flat_samples.len(), 0);
-                                    flat_starts.push(smp.start_timestamp_ms);
-                                }
-                                max_ts = max_ts.max(smp.timestamp_ms);
-                                flat_samples.push((series_id, smp.timestamp_ms, smp.value));
-                            });
-                        }
-                    }
-                    pre.prebuilt = Some(match compact_rows {
-                        Some((Some(timestamp_ms), strictly_sorted, _, mut rows)) => {
-                            let unique_sorted = if strictly_sorted {
-                                true
-                            } else {
-                                rows.sort_by_key(|&(sid, _)| sid);
-                                rows.windows(2).all(|w| w[0].0 < w[1].0)
-                            };
-                            if unique_sorted
-                                && (hourwing_tablet_store::COMPACT_FLOAT_MIN_BATCH
-                                    ..=hourwing_tablet_store::COMPACT_FLOAT_MAX_BATCH)
-                                    .contains(&rows.len())
-                            {
-                                PreBuiltSamples::CompactFloats {
-                                    dir_gen: pre.dir_gen,
-                                    timestamp_ms,
-                                    rows,
-                                }
-                            } else {
-                                let mut samples = Vec::with_capacity(rows.len());
-                                for (sid, v) in rows {
-                                    samples.push((sid, timestamp_ms, SampleValue::Float(v)));
-                                }
-                                PreBuiltSamples::Full {
-                                    flat_samples: samples,
-                                    flat_starts: Vec::new(),
-                                    max_ts: timestamp_ms,
-                                }
-                            }
-                        }
-                        _ => PreBuiltSamples::Full {
-                            flat_samples,
-                            flat_starts,
-                            max_ts,
-                        },
-                    });
-                } else {
-                    all_prebuilt = false;
-                }
+            let total_subs = planned_subs.len();
+            let mut resolved_meta = Vec::with_capacity(total_subs);
+            let mut rebuilt_subs = Vec::with_capacity(total_subs);
+            for (input, snap) in planned_subs.into_iter().zip(snaps) {
+                let (input, pre) = resolve_and_flatten_one(input, snap);
+                rebuilt_subs.push(input);
+                resolved_meta.push(pre);
             }
+            planned_subs = rebuilt_subs;
+            let all_prebuilt =
+                !planned_subs.is_empty() && resolved_meta.iter().all(|pre| pre.prebuilt.is_some());
             let pre_clean_card_gen = if all_prebuilt {
                 cardinality_group.as_ref().and_then(|(product, ..)| {
                     let card_r = product.cardinality.read();

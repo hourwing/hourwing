@@ -230,6 +230,13 @@ impl TabletWalHeader {
     pub fn encode(&self) -> Result<[u8; TABLET_WAL_HEADER_LEN]> {
         self.validate()?;
         let mut out = [0u8; TABLET_WAL_HEADER_LEN];
+        self.encode_validated_into(&mut out);
+        Ok(out)
+    }
+
+    /// Writes an already-validated header directly into `out` without an intermediate copy.
+    #[inline]
+    pub fn encode_validated_into(&self, out: &mut [u8; TABLET_WAL_HEADER_LEN]) {
         out[0..8].copy_from_slice(&self.tablet_id.0.to_le_bytes());
         out[8..16].copy_from_slice(&self.epoch.0.to_le_bytes());
         out[16..24].copy_from_slice(&self.tablet_seq.0.to_le_bytes());
@@ -242,7 +249,6 @@ impl TabletWalHeader {
         out[40..44].copy_from_slice(&self.payload_crc32c.to_le_bytes());
         let header_crc = crc32c::crc32c(&out[0..44]);
         out[44..48].copy_from_slice(&header_crc.to_le_bytes());
-        Ok(out)
     }
 
     /// Decodes and verifies a 48-byte little-endian `TabletWalHeader` including `header_crc32c`.

@@ -5735,6 +5735,44 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         Ok((alloc, &state.directory))
     }
 
+    /// Snapshots an active primary's fence, allocator, directory, and reset generation in one
+    /// lookup so callers can drop the pool read lock before running off-lock parallel resolution.
+    pub fn primary_resolve_snapshot(
+        &self,
+        tablet_id: TabletId,
+    ) -> Result<(
+        &TabletFenceState,
+        Arc<PrimarySeriesAllocator>,
+        Arc<ReplicaSeriesDirectory>,
+        u64,
+    )> {
+        let state = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        if state.fence.role != TabletRole::Primary {
+            return Err(ContractError::RoleMismatch {
+                tablet_id,
+                expected: TabletRole::Primary.as_str(),
+                actual: state.fence.role.as_str(),
+            });
+        }
+        let alloc = state
+            .allocator
+            .as_ref()
+            .ok_or(ContractError::RoleMismatch {
+                tablet_id,
+                expected: TabletRole::Primary.as_str(),
+                actual: state.fence.role.as_str(),
+            })?;
+        Ok((
+            &state.fence,
+            Arc::clone(alloc),
+            Arc::clone(&state.directory),
+            state.directory_reset_gen,
+        ))
+    }
+
     /// Returns the tablet's current directory and monotonic reset generation token.
     /// While `directory_reset_gen` is unchanged, any `(scope_id, series_id)` verified
     /// against this directory remains valid.

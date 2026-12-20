@@ -1206,7 +1206,10 @@ pub(crate) fn append_compact_primary_floats_frame_into(
         rows.len() as u32,
         &out[body_start..],
     )?;
-    out[frame_start..body_start].copy_from_slice(&hdr.encode()?);
+    let hdr_dst: &mut [u8; TABLET_WAL_HEADER_LEN] = (&mut out[frame_start..body_start])
+        .try_into()
+        .expect("WAL header slice length");
+    hdr.encode_validated_into(hdr_dst);
     Ok(())
 }
 
@@ -1257,7 +1260,10 @@ pub(crate) fn append_compact_secondary_floats_frame_into(
         rows.len() as u32,
         &out[body_start..],
     )?;
-    out[frame_start..body_start].copy_from_slice(&hdr.encode()?);
+    let hdr_dst: &mut [u8; TABLET_WAL_HEADER_LEN] = (&mut out[frame_start..body_start])
+        .try_into()
+        .expect("WAL header slice length");
+    hdr.encode_validated_into(hdr_dst);
     Ok(())
 }
 

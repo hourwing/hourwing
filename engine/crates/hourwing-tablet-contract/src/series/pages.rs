@@ -46,6 +46,14 @@ impl Slab {
         }
     }
 
+    #[inline]
+    pub(super) fn is_hot_mapped(&self) -> bool {
+        match self {
+            Self::Heap(_) => true,
+            Self::File(file, _) => file.is_mapping_touched(),
+        }
+    }
+
     // Inspect the saved range without pinning a mapping via Deref.
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -664,9 +672,14 @@ impl Run {
             return 0..0;
         }
         let pos = ((fingerprint >> self.shift) as usize) * 8;
-        let mut offsets = [0; 16];
-        self.offsets.copy_at(pos, &mut offsets);
-        let first = word(&offsets, 0);
+        let (first, second) = if self.offsets.is_hot_mapped() {
+            let slice = &self.offsets[pos..pos + 16];
+            (word(slice, 0), word(slice, 8))
+        } else {
+            let mut offsets = [0; 16];
+            self.offsets.copy_at(pos, &mut offsets);
+            (word(&offsets, 0), word(&offsets, 8))
+        };
         let narrow = self.data.len() <= u32::MAX as usize;
         if narrow {
             let required = bucket_mask(fingerprint);
@@ -680,7 +693,7 @@ impl Run {
             u64::MAX
         };
         let start = (first & offset_mask) as usize;
-        let end = (word(&offsets, 8) & offset_mask) as usize;
+        let end = (second & offset_mask) as usize;
         start..end
     }
 }

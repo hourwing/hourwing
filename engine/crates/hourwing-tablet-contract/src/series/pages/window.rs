@@ -110,6 +110,19 @@ impl Run {
         if range.is_empty() {
             return None;
         }
+        if self.data.is_hot_mapped() {
+            let mut bytes = &self.data[range];
+            while !bytes.is_empty() {
+                let n = width(bytes);
+                if word(bytes, 0) == fp {
+                    if let Some(hit) = check(&bytes[..n]) {
+                        return Some(hit);
+                    }
+                }
+                bytes = &bytes[n..];
+            }
+            return None;
+        }
         let mut cursor = Window::new(&self.data, range, [0u8; 512]);
         while !cursor.is_empty() {
             let bytes = cursor.head();
