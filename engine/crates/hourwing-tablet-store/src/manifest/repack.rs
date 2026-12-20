@@ -120,7 +120,11 @@ pub(super) const LIMITS: Limits = Limits {
     leaves: MAX_BATCH_LEAVES,
     bytes: 2 << 20,
     raw_bytes: 2 << 20,
-    adaptive_leaf_bytes: 24 << 10,
+    // 64 KiB keeps realistic multi-label ~155 B/series tablets (~200-400 series/
+    // tablet, ~31-62 KiB raw) collapsed in one root leaf and keeps full 256-ID
+    // single-slot buckets (~40 KiB raw) from shattering into tiny per-slot leaves
+    // or 5-level chains, while bounding per-cut rewrite amplification.
+    adaptive_leaf_bytes: 64 << 10,
 };
 
 fn replaced(edits: &Edits<'_>, tablet: TabletId) -> bool {

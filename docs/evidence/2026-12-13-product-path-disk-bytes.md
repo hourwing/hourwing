@@ -55,3 +55,63 @@ The final read then failed: `/api/v1/series` answered `503 storage I/O error: op
 - **Independent hosts and disks**: both clusters shared one disk and kernel with each other and with a demonstration cluster. Disk use, not speed, is measured, so the sharing does not change the figures.
 - **Long retention**: four hours of data. Neither system's retention or downsampling ran.
 - **Caches**: `vmstorage` writes its caches only when it stops, after the measurements, so they are excluded. Every file under Hourwing's data directories counts.
+
+## 6. W2c Paired Re-Measurement After Adaptive-Leaf Catalog Fix (2026-12-20)
+
+- **Code**: post-W6 release build (SHA-256 prefix `010184a1`, Rust `1.88.0`, `hourwing 0.1.0 (peer protocol 1, cluster versions 1)`), comparing before (`1d1f387d`, `adaptive_leaf_bytes = 24 KiB`, catalog Zstd level `1`) and after (`010184a1`, `adaptive_leaf_bytes = 64 KiB`, catalog data-pack Zstd level `>= 3`, metadata pack Zstd level unchanged — **zero on-disk format changes**).
+- **Environment**: Single Apple silicon (arm64) macOS host with 48 GiB memory, 3-process loopback RF=2 Hourwing cluster (32 tablets, 1 GiB budget/process) paired against a 3-node VictoriaMetrics `v1.158.0-cluster` (`vmstorage-prod`, `vminsert-prod -replicationFactor=2`, `vmselect-prod -replicationFactor=2`), using [`disk-bytes.py --fixed-series`](../../bench/product-path/disk-bytes.py) so both engines receive identical Snappy Remote Write 1.0 payloads and reconcile exact series and windowed sample counts.
+- **Root cause found and fixed**: `ba9e6e24` introduced adaptive leaves (`ADAPTIVE_LEAF_KIND_BASE + depth`), but its `24 KiB` cap shattered realistic ~155 B/series multi-label tablets (`~31 KiB` raw at 6,443 series / 32 tablets) into `2,128` tiny `depth = 5` leaves per node (`315 B` raw each, Zstd ratio `1.28×` plus `115 KB`/node of 53-byte headers), leaving series data packs at `1,992,323 B` (`309.2 B/series`, `2.31×` VictoriaMetrics `indexdb`). Raising `repack::LIMITS.adaptive_leaf_bytes` to `64 KiB` (matching the existing `manifest/tests.rs` design boundary) and compressing immutable catalog data packs at Zstd level `>= 3` keeps realistic 6,443-series tablets collapsed into a single root adaptive leaf per tablet (`21` objects/node) and keeps full 256-ID single-slot buckets collapsed without extra format versions.
+- **Verdict**: **PASS** on all three paired runs (`counts.equal == true`, `0` series or sample discrepancies). On fixed series, Hourwing's series definition `data_packs` grew by **`0` bytes** across 4 full logical hours (`960` scrapes, `6,185,280` samples, `150+` manifest cuts) and took **`46.4 B/series`** RF=2 (**`0.346×`** VictoriaMetrics `indexdb`, `6.7×` smaller than before). In a real-time 16-minute wall-clock run at 15 s scrape intervals crossing the 10-minute `RetryLedger` TTL, total `catalog` (`data_packs + metadata_pack + MANIFEST`) plateaued at `t = 10 min` (`958,464 B`, **`148.8 B/series`** RF=2 = **`1.104×`** VictoriaMetrics `indexdb` `<= 2×`), and at `50,000` fixed series (past the `64 KiB` split into `depth = 5` leaves) `data_packs` stayed at **`1.039×`** and total `catalog` at **`1.401×`** VictoriaMetrics `indexdb` (`<= 2×`).
+
+### 6.1 Paired Results (`hourwing` `010184a1` vs VictoriaMetrics `v1.158.0-cluster`, RF=2)
+
+| Workload | Exact Parity | Hourwing `data_packs` (RF=2) | Hourwing Total `catalog` (RF=2) | VM `indexdb` (RF=2, post force-merge) | Ratio (`data_packs` / Total `catalog` vs VM) | Hourwing `parts` vs VM `data` (B/sample) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 6,443 fixed series × 960 scrapes (4 h logical, before fix `1d1f387d`) | 6,443 / 6,185,280 | ~2.00 MB (`309.2 B/s`) | 16.34 MB* | 864,256 B (`134.1 B/s`) | `2.31×` / —* | `1.00` vs `2.36` |
+| **6,443 fixed series × 960 scrapes (4 h logical, after fix `010184a1`)** | **6,443 / 6,185,280** | **299,008 B (`46.4 B/s`, 3 files)** | 14.64 MB* | **864,256 B (`134.1 B/s`, 18 files)** | **`0.346×`** / —* | **`1.01` vs `2.37`** |
+| **6,443 fixed series × 64 real 15 s scrapes (16 min wall-clock)** | **6,443 / 412,352** | **299,008 B (`46.4 B/s`, 3 files)** | **958,464 B (`148.8 B/s`, 9 files)** | **868,352 B (`134.8 B/s`, 18 files)** | **`0.344×` / `1.104×`** | **`1.91` vs `2.91`** (total `4.47` vs `5.05`) |
+| **50,000 fixed series × 60 scrapes (15 min logical, post-split)** | **50,000 / 3,000,000** | **6,598,656 B (`132.0 B/s`, 3 files)** | **8,896,512 B (`177.9 B/s`, 9 files)** | **6,348,800 B (`127.0 B/s`, 18 files)** | **`1.039×` / `1.401×`** | **`1.04` vs `3.76`** (total `4.04` vs `5.88`) |
+
+\* In the accelerated 194-second 4-hour logical run, all `3,840` write batches (`245,760` tablet sub-batches) landed inside the 10-minute wall-clock `RetryLedger` TTL, inflating the transient `metadata_pack` (`14.3 MB`). The 16-minute real-time run confirms `metadata_pack` plateaus once the 10-minute TTL window fills (`647 KiB` steady state at 15 s scrapes).
+
+### 6.2 Catalog Non-Growth Timeline
+
+**4-hour logical span (`6,443` fixed series, `010184a1`):**
+
+| Scrape (logical time) | Samples | Hourwing `data_packs` | VM `indexdb` |
+| --- | ---: | ---: | ---: |
+| Scrape 4 (45 s) | 25,772 | 299,008 B | 12,288 B |
+| Scrape 120 (30 min) | 773,160 | 299,008 B | 864,256 B |
+| Scrape 240 (1 h) | 1,546,320 | 299,008 B | 864,256 B |
+| Scrape 480 (2 h) | 3,092,640 | 299,008 B | 864,256 B |
+| Scrape 720 (3 h) | 4,638,960 | 299,008 B | 864,256 B |
+| Scrape 960 (4 h) & settled | 6,185,280 | **299,008 B (0 B growth)** | **864,256 B** |
+
+**16-minute real-time wall-clock soak (`6,443` fixed series, real 15 s scrapes, `010184a1`):**
+
+| Wall time (scrape) | Hourwing `data_packs` | Hourwing `metadata_pack` | Hourwing Total `catalog` | VM `indexdb` |
+| --- | ---: | ---: | ---: | ---: |
+| 1 min (scrape 4) | 299,008 B | 73,728 B | 385,024 B | 868,352 B |
+| 5 min (scrape 20) | 299,008 B | 311,296 B | 622,592 B | 868,352 B |
+| 10 min (scrape 40, TTL full) | 299,008 B | 622,592 B | 933,888 B | 868,352 B |
+| 11 min (scrape 44) | 299,008 B | 651,264 B | 962,560 B | 868,352 B |
+| 13 min (scrape 52) | 299,008 B | 671,744 B | 983,040 B | 868,352 B |
+| 15 min (scrape 60) | 299,008 B | 647,168 B | 958,464 B | 868,352 B |
+| 16 min (scrape 64) & settled | **299,008 B** | **647,168 B** | **958,464 B** (`1.104×` VM) | **868,352 B** |
+
+### 6.3 Reproduce
+
+```bash
+(cd engine && cargo build --release --locked -p hourwing --bin hourwing)
+# 4-hour logical span (6,443 fixed series x 960 scrapes = 6,185,280 samples)
+python3 -B bench/product-path/disk-bytes.py engine/target/release/hourwing "$VM_BIN" "$WORK_4H" \
+  --fixed-series 6443 --scrapes 960 --step-seconds 15 --batch-series 2000 --count-window 900
+# 16-minute real-time 15s soak crossing the 10-minute RetryLedger TTL
+python3 -B bench/product-path/disk-bytes.py engine/target/release/hourwing "$VM_BIN" "$WORK_RT" \
+  --fixed-series 6443 --scrapes 64 --step-seconds 15 --batch-series 2000 --pace-seconds 15.0 --sample-every 4
+# 50,000 fixed series post-split scale check
+python3 -B bench/product-path/disk-bytes.py engine/target/release/hourwing "$VM_BIN" "$WORK_50K" \
+  --fixed-series 50000 --scrapes 60 --step-seconds 15 --batch-series 5000 --count-window 180 --sample-every 15
+```
+
+Note: these runs use synthetic multi-label fixed series on one host with loopback TCP (`--fixed-series`) without `vmagent`; full 4-hour wall-clock `vmagent` + `node_exporter` scrape on independent hosts remains for Stage 2 (`M1-G7`).

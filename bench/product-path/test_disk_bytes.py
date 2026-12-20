@@ -63,6 +63,42 @@ class ArithmeticTest(unittest.TestCase):
         self.assertNotIn('extra', text)
         self.assertTrue(text.startswith('global:\n  scrape_interval: 15s'))
 
+    def test_fixed_series_labels_are_unique_and_deterministic(self):
+        first = probe.fixed_series_labels(6443)
+        second = probe.fixed_series_labels(6443)
+        self.assertEqual(first, second)
+        keys = {tuple(sorted(labels.items())) for labels in first}
+        self.assertEqual(len(keys), 6443)
+        prefixes = probe.encode_series_prefixes(first[:10])
+        batches = probe.build_scrape_batches(prefixes, 1_700_000_000, 3, 4)
+        self.assertEqual(len(batches), 3)
+
+    def test_catalog_breakdown_separates_manifest_metadata_and_data_packs(self):
+        import struct
+        with tempfile.TemporaryDirectory() as root:
+            data_dir = Path(root) / 'data-1'
+            node = data_dir / 'node-1'
+            node.mkdir(parents=True)
+            header = b'HWTBMAN2' + struct.pack('<QQIIQQ', 5, 100, 1, 2, 5, 1)
+            (node / 'MANIFEST').write_bytes(header + b'\x00' * 16)
+            (node / 'catalog-0000000000000005-0000000000000001.hwc').write_bytes(b'm' * 300)
+            (node / 'catalog-0000000000000001-0000000000000001.hwc').write_bytes(b'd' * 700)
+            self.assertEqual(
+                probe.metadata_pack_name(node / 'MANIFEST'),
+                'catalog-0000000000000005-0000000000000001.hwc',
+            )
+            parts = probe.hourwing_catalog_breakdown([data_dir])
+        self.assertEqual(parts['manifest']['files'], 1)
+        self.assertEqual(parts['metadata_pack']['apparent'], 300)
+        self.assertEqual(parts['data_packs']['apparent'], 700)
+
+    def test_per_series_computes_rf2_and_per_copy(self):
+        measured = {'categories': {'catalog': {'allocated': 644300, 'apparent': 600000, 'files': 9}}}
+        out = probe.per_series(measured, 6443, 'catalog')
+        self.assertEqual(out['allocated_per_series'], 100.0)
+        self.assertEqual(out['allocated_per_series_per_copy'], 50.0)
+        self.assertIsNone(probe.per_series(measured, 0, 'catalog'))
+
 
 if __name__ == '__main__':
     os.environ.setdefault('PYTHONDONTWRITEBYTECODE', '1')

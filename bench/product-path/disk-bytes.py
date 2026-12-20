@@ -35,11 +35,13 @@ settings, the versions, the timeline, the counts and both measurements. The exit
 nonzero when the counts disagree or a step fails. All processes share one host, disk and kernel.
 """
 import argparse
+import concurrent.futures
 import importlib.util
 import json
 import math
 import os
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -48,6 +50,9 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 BENCH = Path(__file__).resolve().parent
+if str(BENCH) not in sys.path:
+    sys.path.insert(0, str(BENCH))
+import wire
 spec = importlib.util.spec_from_file_location('latency', BENCH / 'query-latency.py')
 ql = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ql)
@@ -55,6 +60,11 @@ spec.loader.exec_module(ql)
 TABLETS = 32
 ROUTE = '/r/large'
 QUIET_S = 30
+RW_HEADERS = {
+    'Content-Type': 'application/x-protobuf',
+    'Content-Encoding': 'snappy',
+    'X-Prometheus-Remote-Write-Version': '0.1.0',
+}
 
 
 def hourwing_category(name):
@@ -67,6 +77,163 @@ def hourwing_category(name):
     if name.startswith('raft'):
         return 'control_plane'
     return 'other'
+
+
+def metadata_pack_name(manifest_path):
+    """Return the dedicated metadata pack filename referenced by an HWTBMAN2 MANIFEST, or None."""
+    try:
+        head = Path(manifest_path).read_bytes()[:48]
+    except OSError:
+        return None
+    if len(head) < 48 or head[:8] != b'HWTBMAN2':
+        return None
+    generation, ordinal = struct.unpack_from('<QQ', head, 32)
+    if generation == 0 or ordinal == 0:
+        return None
+    return f'catalog-{generation:016x}-{ordinal:016x}.hwc'
+
+
+def hourwing_catalog_breakdown(roots):
+    """Split Hourwing's catalog category into MANIFEST, dedicated metadata pack, and data packs."""
+    parts = {key: {'allocated': 0, 'apparent': 0, 'files': 0}
+             for key in ('manifest', 'metadata_pack', 'data_packs')}
+    for root in roots:
+        for directory, _, files in os.walk(root):
+            meta_name = metadata_pack_name(Path(directory) / 'MANIFEST')
+            for name in files:
+                if hourwing_category(name) != 'catalog':
+                    continue
+                path = Path(directory) / name
+                try:
+                    stat = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if name.startswith('MANIFEST'):
+                    bucket = 'manifest'
+                elif meta_name is not None and name == meta_name:
+                    bucket = 'metadata_pack'
+                else:
+                    bucket = 'data_packs'
+                entry = parts[bucket]
+                entry['allocated'] += stat.st_blocks * 512
+                entry['apparent'] += stat.st_size
+                entry['files'] += 1
+    return parts
+
+
+def fixed_series_labels(count):
+    """Deterministic realistic Prometheus scrape series (4-7 labels, ~125 B raw/series)."""
+    families = [
+        ('http_request_duration_seconds_bucket',
+         lambda k: {
+             'job': 'api-gateway', 'instance': f'10.24.{k // 256}.{(k % 256) + 1}:8080',
+             'service': f'svc-{k % 16:02d}', 'handler': f'/api/v1/resource/{k % 24:02d}',
+             'method': ('GET', 'POST', 'PUT', 'DELETE')[k % 4],
+             'le': ('0.005', '0.01', '0.025', '0.05', '0.1', '0.25', '0.5', '1', '2.5', '5', '+Inf')[k % 11],
+             'series_seq': str(k),
+         }),
+        ('http_requests_total',
+         lambda k: {
+             'job': 'api-gateway', 'instance': f'10.24.{k // 256}.{(k % 256) + 1}:8080',
+             'service': f'svc-{k % 16:02d}', 'handler': f'/api/v1/resource/{k % 24:02d}',
+             'method': ('GET', 'POST', 'PUT', 'DELETE')[k % 4],
+             'code': ('200', '201', '204', '400', '404', '429', '500', '503')[k % 8],
+             'series_seq': str(k),
+         }),
+        ('node_cpu_seconds_total',
+         lambda k: {
+             'job': 'node', 'instance': f'node-{k // 64:04d}.cluster.local:9100',
+             'cpu': str(k % 32), 'mode': ('user', 'system', 'idle', 'iowait', 'irq', 'softirq', 'steal', 'nice')[k % 8],
+             'region': ('us-east-1', 'us-west-2', 'eu-central-1', 'ap-east-1')[k % 4],
+             'series_seq': str(k),
+         }),
+        ('node_disk_io_time_seconds_total',
+         lambda k: {
+             'job': 'node', 'instance': f'node-{k // 64:04d}.cluster.local:9100',
+             'device': f'nvme{k % 4}n{(k // 4) % 2 + 1}',
+             'mount': f'/var/lib/data-{k % 6}', 'fstype': ('ext4', 'xfs')[k % 2],
+             'series_seq': str(k),
+         }),
+        ('node_network_receive_bytes_total',
+         lambda k: {
+             'job': 'node', 'instance': f'node-{k // 64:04d}.cluster.local:9100',
+             'device': f'eth{k % 4}', 'role': ('storage', 'gateway', 'worker', 'ingress')[k % 4],
+             'zone': f'az-{k % 3}', 'series_seq': str(k),
+         }),
+        ('go_gc_duration_seconds',
+         lambda k: {
+             'job': 'victoriametrics', 'instance': f'127.0.0.1:{8400 + (k % 16)}',
+             'process': ('vmstorage', 'vminsert', 'vmselect', 'vmagent')[k % 4],
+             'quantile': ('0', '0.25', '0.5', '0.75', '1')[k % 5],
+             'version': 'v1.158.0', 'series_seq': str(k),
+         }),
+        ('hourwing_tablet_writes_total',
+         lambda k: {
+             'job': 'hourwing', 'instance': f'127.0.0.1:{9201 + (k % 3)}',
+             'tablet': str((k % 32) + 1), 'role': ('primary', 'secondary')[k % 2],
+             'outcome': ('acked', 'retried', 'coalesced')[k % 3], 'series_seq': str(k),
+         }),
+        ('container_memory_working_set_bytes',
+         lambda k: {
+             'job': 'kubelet', 'instance': f'worker-{k // 128:04d}:10250',
+             'namespace': f'prod-ns-{k % 12:02d}', 'pod': f'app-{k % 32:02d}-pod-{k % 97:02d}',
+             'container': ('app', 'sidecar', 'envoy', 'exporter')[k % 4], 'series_seq': str(k),
+         }),
+    ]
+    out = []
+    for idx in range(count):
+        name, builder = families[idx % len(families)]
+        labels = builder(idx // len(families))
+        labels['__name__'] = name
+        out.append(labels)
+    return out
+
+
+def encode_series_prefixes(series_list):
+    """Pre-encode label sub-messages once for fast repeated scrape generation."""
+    prefixes = []
+    for labels in series_list:
+        buf = bytearray()
+        for key, val in sorted(labels.items()):
+            buf += wire.field(1, wire.field(1, key.encode()) + wire.field(2, val.encode()))
+        prefixes.append(bytes(buf))
+    return prefixes
+
+
+def build_scrape_batches(prefixes, timestamp_s, scrape_index, batch_size):
+    """Build Snappy-encoded Remote Write 1.0 payloads for one scrape across all fixed series."""
+    ts_encoded = b'\x10' + wire.varint(int(timestamp_s) * 1000)
+    batches = []
+    total = len(prefixes)
+    for start in range(0, total, batch_size):
+        raw = bytearray()
+        end = min(total, start + batch_size)
+        for idx in range(start, end):
+            # Mix realistic monotonic counters (even) and oscillating gauges (odd).
+            if idx % 2 == 0:
+                val = float((scrape_index + 1) * (1 + (idx % 17)))
+            else:
+                val = round(50.0 + 15.0 * math.sin(0.1 * scrape_index + (idx % 31)), 3)
+            sample = wire.field(2, b'\x09' + struct.pack('<d', val) + ts_encoded)
+            raw += wire.field(1, prefixes[idx] + sample)
+        batches.append(wire.snappy_literal(raw))
+    return batches
+
+
+def per_series(measured, series_count, category):
+    """Allocated and apparent bytes per series (RF=2 and per copy) for one category."""
+    if not series_count:
+        return None
+    entry = measured['categories'].get(category, {'allocated': 0, 'apparent': 0, 'files': 0})
+    return {
+        'allocated_total': entry['allocated'],
+        'apparent_total': entry['apparent'],
+        'files': entry['files'],
+        'allocated_per_series': round(entry['allocated'] / series_count, 3),
+        'apparent_per_series': round(entry['apparent'] / series_count, 3),
+        'allocated_per_series_per_copy': round(entry['allocated'] / (2 * series_count), 3),
+        'apparent_per_series_per_copy': round(entry['apparent'] / (2 * series_count), 3),
+    }
 
 
 def vm_category(relative):
@@ -199,6 +366,12 @@ def version(binary, flag='-version'):
     return (out.stdout or out.stderr).strip().splitlines()[0]
 
 
+def post_rw(port, path, body, timeout=60):
+    code, reply = ql.post(port, path, body, timeout=timeout)
+    if code not in (200, 204):
+        raise RuntimeError(f'POST 127.0.0.1:{port}{path} returned {code}: {reply[:200]!r}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -213,17 +386,35 @@ def main():
     parser.add_argument('--count-window', type=float, default=900.0)
     parser.add_argument('--settle-timeout', type=float, default=1200.0)
     parser.add_argument('--memory-mib', type=int, default=1024)
+    parser.add_argument('--fixed-series', type=int, default=0,
+                        help='if > 0, drive N deterministic fixed series directly without vmagent')
+    parser.add_argument('--scrapes', type=int, default=960,
+                        help='number of scrapes in --fixed-series mode (default 960 = 4h at 15s)')
+    parser.add_argument('--step-seconds', type=int, default=15,
+                        help='logical timestamp step in seconds for --fixed-series mode')
+    parser.add_argument('--batch-series', type=int, default=2000,
+                        help='series per Remote Write request in --fixed-series mode')
+    parser.add_argument('--pace-seconds', type=float, default=0.0,
+                        help='optional wall-clock interval per scrape in --fixed-series mode')
+    parser.add_argument('--sample-every', type=int, default=60,
+                        help='record disk timeline every M scrapes in --fixed-series mode')
     args = parser.parse_args()
     work = args.work.resolve()
     if work.exists() and any(work.iterdir()):
         sys.exit(f'{work} must be empty or absent')
     (work / 'logs').mkdir(parents=True)
     vm = args.vm_bin.resolve()
-    binaries = {name: vm / f'{name}-prod' for name in ('vmstorage', 'vminsert', 'vmselect',
-                                                       'vmagent')}
+    needed = ('vmstorage', 'vminsert', 'vmselect') if args.fixed_series > 0 else (
+        'vmstorage', 'vminsert', 'vmselect', 'vmagent')
+    binaries = {name: vm / f'{name}-prod' for name in needed}
     result = {'settings': {'duration_s': args.duration, 'interval': args.interval,
                            'count_window_s': args.count_window, 'tablets': TABLETS,
-                           'replication_factor': 2, 'memory_mib': args.memory_mib},
+                           'replication_factor': 2, 'memory_mib': args.memory_mib,
+                           'fixed_series': args.fixed_series,
+                           'scrapes': args.scrapes if args.fixed_series > 0 else None,
+                           'step_seconds': args.step_seconds if args.fixed_series > 0 else None,
+                           'batch_series': args.batch_series if args.fixed_series > 0 else None,
+                           'pace_seconds': args.pace_seconds if args.fixed_series > 0 else None},
               'versions': {'hourwing': version(args.hourwing, '--version'),
                            **{name: version(path) for name, path in binaries.items()}},
               'timeline': []}
@@ -260,56 +451,130 @@ def main():
                                  '-loggerLevel=WARN'])
         procs.start('vmselect', [binaries['vmselect'], f'-httpListenAddr=127.0.0.1:{vmselect}',
                                  f'-storageNode={selects}', '-replicationFactor=2',
-                                 '-dedup.minScrapeInterval=1ms',
+                                 '-dedup.minScrapeInterval=1ms', '-search.latencyOffset=1ms',
+                                 '-search.maxUniqueTimeseries=2000000',
+                                 '-search.maxSeries=200000',
                                  f"-cacheDataPath={work / 'vm' / 'select-cache'}",
                                  '-loggerLevel=WARN'])
         for port in [node['http'] for node in storage] + [vminsert, vmselect]:
             wait_http(port, '/health')
-        jobs = {'hourwing': [f'127.0.0.1:{port}' for port in sorted(cluster.http.values())],
-                'victoriametrics': [f"127.0.0.1:{node['http']}" for node in storage]
-                + [f'127.0.0.1:{vminsert}', f'127.0.0.1:{vmselect}'],
-                'vmagent': [f'127.0.0.1:{vmagent}'], 'extra': args.target}
-        if args.node_exporter:
-            procs.start('node_exporter', [args.node_exporter,
-                                          f'--web.listen-address=127.0.0.1:{node_exporter}'])
-            wait_http(node_exporter, '/metrics')
-            jobs['node'] = [f'127.0.0.1:{node_exporter}']
-        (work / 'scrape.yml').write_text(scrape_config(args.interval, jobs))
-        procs.start('vmagent', [
-            binaries['vmagent'], f"-promscrape.config={work / 'scrape.yml'}",
-            f'-remoteWrite.url=http://127.0.0.1:{hourwing_port}{ROUTE}/api/v1/write',
-            f'-remoteWrite.url=http://127.0.0.1:{vminsert}/insert/0/prometheus/api/v1/write',
-            '-remoteWrite.forcePromProto=true,false',
-            f"-remoteWrite.tmpDataPath={work / 'vmagent-queue'}",
-            f'-httpListenAddr=127.0.0.1:{vmagent}', '-promscrape.noStaleMarkers',
-            '-loggerLevel=WARN'])
-        wait_http(vmagent, '/health')
-        started = time.time()
-        deadline = time.monotonic() + args.duration
-        while time.monotonic() < deadline:
-            time.sleep(min(60.0, max(0.0, deadline - time.monotonic())))
-            result['timeline'].append({
-                't_s': round(time.time() - started, 1),
-                'hourwing': usage(hourwing_dirs, lambda rel, name: hourwing_category(name)),
-                'victoriametrics': usage(vm_dirs, lambda rel, name: vm_category(rel)),
-                'rows_sent': metric_sum(vmagent, 'vmagent_remotewrite_block_size_rows_sum')})
-            print(json.dumps({k: (v['total']['allocated'] if isinstance(v, dict) else v)
-                              for k, v in result['timeline'][-1].items()}), flush=True)
 
-        drained = time.monotonic() + 300
-        while metric_sum(vmagent, 'vmagent_remotewrite_pending_data_bytes') > 0:
-            if time.monotonic() > drained:
-                raise RuntimeError('vmagent did not drain its queues')
+        expected_samples = None
+        if args.fixed_series > 0:
+            series_list = fixed_series_labels(args.fixed_series)
+            prefixes = encode_series_prefixes(series_list)
+            logical_span_s = max(0, (args.scrapes - 1) * args.step_seconds)
+            base_s = int(time.time()) - logical_span_s - 60
+            last_s = base_s + logical_span_s
+            expected_samples = args.fixed_series * args.scrapes
+            milestones = {1, 4, 60, 120, 240, 480, 720, args.scrapes}
+            started = time.time()
+            wall_start = time.monotonic()
+            hw_write_path = f'{ROUTE}/api/v1/write'
+            vm_write_path = '/insert/0/prometheus/api/v1/write'
+            rows_sent = 0
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                for idx in range(args.scrapes):
+                    target_wall = wall_start + idx * args.pace_seconds
+                    if args.pace_seconds > 0:
+                        delay = target_wall - time.monotonic()
+                        if delay > 0:
+                            time.sleep(delay)
+                    ts_s = base_s + idx * args.step_seconds
+                    batches = build_scrape_batches(prefixes, ts_s, idx, args.batch_series)
+                    for body in batches:
+                        f_hw = pool.submit(post_rw, hourwing_port, hw_write_path, body, 120)
+                        f_vm = pool.submit(post_rw, vminsert, vm_write_path, body, 120)
+                        f_hw.result()
+                        f_vm.result()
+                    rows_sent += args.fixed_series
+                    scrape_no = idx + 1
+                    if (scrape_no in milestones
+                            or (args.sample_every > 0 and scrape_no % args.sample_every == 0)):
+                        snap = {
+                            'scrape': scrape_no,
+                            'logical_s': (scrape_no - 1) * args.step_seconds,
+                            't_s': round(time.time() - started, 1),
+                            'rows_sent': rows_sent,
+                            'hourwing': usage(hourwing_dirs,
+                                              lambda rel, name: hourwing_category(name)),
+                            'hourwing_catalog_breakdown': hourwing_catalog_breakdown(hourwing_dirs),
+                            'victoriametrics': usage(vm_dirs, lambda rel, name: vm_category(rel)),
+                        }
+                        result['timeline'].append(snap)
+                        hw_cat = snap['hourwing']['categories'].get('catalog', {}).get('allocated', 0)
+                        vm_idx = snap['victoriametrics']['categories'].get('index', {}).get('allocated', 0)
+                        print(json.dumps({
+                            'scrape': scrape_no, 'logical_s': snap['logical_s'],
+                            't_s': snap['t_s'], 'rows_sent': rows_sent,
+                            'hw_total': snap['hourwing']['total']['allocated'],
+                            'hw_catalog': hw_cat,
+                            'hw_cat_data': snap['hourwing_catalog_breakdown']['data_packs']['allocated'],
+                            'hw_cat_meta': snap['hourwing_catalog_breakdown']['metadata_pack']['allocated'],
+                            'vm_total': snap['victoriametrics']['total']['allocated'],
+                            'vm_index': vm_idx,
+                        }), flush=True)
+            low, high = base_s - 0.5, last_s + 0.5
+            # Wait for VM storage nodes to ingest both RF=2 copies, then flush to indexdb/data.
+            vm_wait_deadline = time.monotonic() + 300
+            while time.monotonic() < vm_wait_deadline:
+                added = sum(metric_sum(node['http'], 'vm_rows_added_to_storage_total')
+                            for node in storage)
+                if added >= 2 * expected_samples:
+                    break
+                time.sleep(1)
+            for node in storage:
+                ql.get(node['http'], '/internal/force_flush', timeout=120)
             time.sleep(2)
-        result['vmagent'] = {
-            'rows_sent': metric_sum(vmagent, 'vmagent_remotewrite_block_size_rows_sum'),
-            'requests': metric_sum(vmagent, 'vmagent_remotewrite_requests_total'),
-            'retries': metric_sum(vmagent, 'vmagent_remotewrite_retries_count_total'),
-            'dropped': metric_sum(vmagent, 'vmagent_remotewrite_packets_dropped_total')}
-        result['vmagent']['exit'] = procs.stop('vmagent')
-        ended = time.time()
-        low, high = started - 60, ended + 30
-        time.sleep(35)
+        else:
+            jobs = {'hourwing': [f'127.0.0.1:{port}' for port in sorted(cluster.http.values())],
+                    'victoriametrics': [f"127.0.0.1:{node['http']}" for node in storage]
+                    + [f'127.0.0.1:{vminsert}', f'127.0.0.1:{vmselect}'],
+                    'vmagent': [f'127.0.0.1:{vmagent}'], 'extra': args.target}
+            if args.node_exporter:
+                procs.start('node_exporter', [args.node_exporter,
+                                              f'--web.listen-address=127.0.0.1:{node_exporter}'])
+                wait_http(node_exporter, '/metrics')
+                jobs['node'] = [f'127.0.0.1:{node_exporter}']
+            (work / 'scrape.yml').write_text(scrape_config(args.interval, jobs))
+            procs.start('vmagent', [
+                binaries['vmagent'], f"-promscrape.config={work / 'scrape.yml'}",
+                f'-remoteWrite.url=http://127.0.0.1:{hourwing_port}{ROUTE}/api/v1/write',
+                f'-remoteWrite.url=http://127.0.0.1:{vminsert}/insert/0/prometheus/api/v1/write',
+                '-remoteWrite.forcePromProto=true,false',
+                f"-remoteWrite.tmpDataPath={work / 'vmagent-queue'}",
+                f'-httpListenAddr=127.0.0.1:{vmagent}', '-promscrape.noStaleMarkers',
+                '-loggerLevel=WARN'])
+            wait_http(vmagent, '/health')
+            started = time.time()
+            deadline = time.monotonic() + args.duration
+            while time.monotonic() < deadline:
+                time.sleep(min(60.0, max(0.0, deadline - time.monotonic())))
+                result['timeline'].append({
+                    't_s': round(time.time() - started, 1),
+                    'hourwing': usage(hourwing_dirs, lambda rel, name: hourwing_category(name)),
+                    'hourwing_catalog_breakdown': hourwing_catalog_breakdown(hourwing_dirs),
+                    'victoriametrics': usage(vm_dirs, lambda rel, name: vm_category(rel)),
+                    'rows_sent': metric_sum(vmagent, 'vmagent_remotewrite_block_size_rows_sum')})
+                print(json.dumps({k: (v['total']['allocated'] if isinstance(v, dict) else v)
+                                  for k, v in result['timeline'][-1].items()
+                                  if k != 'hourwing_catalog_breakdown'}), flush=True)
+
+            drained = time.monotonic() + 300
+            while metric_sum(vmagent, 'vmagent_remotewrite_pending_data_bytes') > 0:
+                if time.monotonic() > drained:
+                    raise RuntimeError('vmagent did not drain its queues')
+                time.sleep(2)
+            result['vmagent'] = {
+                'rows_sent': metric_sum(vmagent, 'vmagent_remotewrite_block_size_rows_sum'),
+                'requests': metric_sum(vmagent, 'vmagent_remotewrite_requests_total'),
+                'retries': metric_sum(vmagent, 'vmagent_remotewrite_retries_count_total'),
+                'dropped': metric_sum(vmagent, 'vmagent_remotewrite_packets_dropped_total')}
+            result['vmagent']['exit'] = procs.stop('vmagent')
+            ended = time.time()
+            low, high = started - 60, ended + 30
+            time.sleep(35)
+
         deadline_counts = time.monotonic() + 600
         while True:
             hw_series = series(hourwing_port, f'{hw_api}/series', hw_all, low, high)
@@ -322,11 +587,19 @@ def main():
                 'hourwing_series': len(hw_series), 'vm_series': len(vm_series),
                 'series_only_in_hourwing': len(hw_series - vm_series),
                 'series_only_in_vm': len(vm_series - hw_series)}
-            counts['equal'] = (counts['hourwing_samples'] == counts['vm_samples']
-                               and hw_series == vm_series)
+            if expected_samples is not None:
+                counts['expected_samples'] = expected_samples
+                counts['expected_series'] = args.fixed_series
+            counts['equal'] = (
+                counts['hourwing_samples'] == counts['vm_samples']
+                and hw_series == vm_series
+                and (expected_samples is None
+                     or (counts['hourwing_samples'] == expected_samples
+                         and counts['hourwing_series'] == args.fixed_series))
+            )
             if counts['equal'] or time.monotonic() > deadline_counts:
                 break
-            time.sleep(15)
+            time.sleep(10)
         counts['vm_samples_whole_run'] = instant(
             vmselect, f'{vm_api}/query', f'sum(count_over_time({vm_all}[{int(high - low)}s]))',
             high)
@@ -335,7 +608,7 @@ def main():
             jobs_seen[dict(labels).get('job', '')] += 1
         counts['series_by_job'] = dict(sorted(jobs_seen.items()))
         result['counts'] = counts
-        samples = counts['vm_samples_whole_run']
+        samples = counts['vm_samples_whole_run'] or counts['hourwing_samples']
 
         try:
             result['hourwing_settle'] = cluster.settle(quiet_s=QUIET_S,
@@ -353,6 +626,7 @@ def main():
             time.sleep(2)
         settled = {
             'hourwing': usage(hourwing_dirs, lambda rel, name: hourwing_category(name)),
+            'hourwing_catalog_breakdown': hourwing_catalog_breakdown(hourwing_dirs),
             'victoriametrics': usage(vm_dirs, lambda rel, name: vm_category(rel))}
         for node in storage:
             ql.get(node['http'], '/internal/force_merge', timeout=3600)
@@ -362,12 +636,44 @@ def main():
                 quiet_since = time.monotonic()
             time.sleep(2)
         merged = usage(vm_dirs, lambda rel, name: vm_category(rel))
+        series_count = counts['hourwing_series']
+        hw_cat_ps = per_series(settled['hourwing'], series_count, 'catalog')
+        hw_data_only = {
+            'categories': {'data_packs': settled['hourwing_catalog_breakdown']['data_packs']}
+        }
+        hw_cat_data_ps = per_series(hw_data_only, series_count, 'data_packs')
+        vm_idx_ps = per_series(settled['victoriametrics'], series_count, 'index')
+        vm_idx_merged_ps = per_series(merged, series_count, 'index')
         result['measured'] = {
             'settled': settled, 'vm_after_force_merge': merged,
             'bytes_per_sample': {
                 'hourwing': per_sample(settled['hourwing'], samples),
                 'victoriametrics': per_sample(settled['victoriametrics'], samples),
-                'victoriametrics_after_force_merge': per_sample(merged, samples)}}
+                'victoriametrics_after_force_merge': per_sample(merged, samples)},
+            'catalog_per_series': {
+                'hourwing': hw_cat_ps,
+                'hourwing_data_packs_only': hw_cat_data_ps,
+                'victoriametrics': vm_idx_ps,
+                'victoriametrics_after_force_merge': vm_idx_merged_ps,
+                'ratio_allocated_vs_vm_settled': (
+                    round(hw_cat_ps['allocated_total'] / vm_idx_ps['allocated_total'], 4)
+                    if hw_cat_ps and vm_idx_ps and vm_idx_ps['allocated_total'] else None),
+                'ratio_apparent_vs_vm_settled': (
+                    round(hw_cat_ps['apparent_total'] / vm_idx_ps['apparent_total'], 4)
+                    if hw_cat_ps and vm_idx_ps and vm_idx_ps['apparent_total'] else None),
+                'ratio_data_packs_allocated_vs_vm_settled': (
+                    round(hw_cat_data_ps['allocated_total'] / vm_idx_ps['allocated_total'], 4)
+                    if hw_cat_data_ps and vm_idx_ps and vm_idx_ps['allocated_total'] else None),
+                'ratio_data_packs_apparent_vs_vm_settled': (
+                    round(hw_cat_data_ps['apparent_total'] / vm_idx_ps['apparent_total'], 4)
+                    if hw_cat_data_ps and vm_idx_ps and vm_idx_ps['apparent_total'] else None),
+                'ratio_allocated_vs_vm_merged': (
+                    round(hw_cat_ps['allocated_total'] / vm_idx_merged_ps['allocated_total'], 4)
+                    if hw_cat_ps and vm_idx_merged_ps and vm_idx_merged_ps['allocated_total'] else None),
+                'ratio_apparent_vs_vm_merged': (
+                    round(hw_cat_ps['apparent_total'] / vm_idx_merged_ps['apparent_total'], 4)
+                    if hw_cat_ps and vm_idx_merged_ps and vm_idx_merged_ps['apparent_total'] else None),
+            }}
     except Exception as error:
         result['error'] = f'{type(error).__name__}: {error}'
     finally:
@@ -379,6 +685,7 @@ def main():
     (work / 'disk-bytes.json').write_text(json.dumps(result, indent=1))
     summary = {key: result.get(key) for key in ('counts', 'error')}
     summary['bytes_per_sample'] = result.get('measured', {}).get('bytes_per_sample')
+    summary['catalog_per_series'] = result.get('measured', {}).get('catalog_per_series')
     print(json.dumps(summary, indent=1))
     if result.get('error') or not result.get('counts', {}).get('equal'):
         sys.exit(1)

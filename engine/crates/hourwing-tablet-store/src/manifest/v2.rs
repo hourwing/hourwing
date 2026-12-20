@@ -385,7 +385,18 @@ fn publish_with_limits<'a, 'p, F: Fs + 'p>(
     let packs = prior.map(|root| root.packs.clone()).unwrap_or_default();
     let mut parts = new_part_outputs.into();
     let mut before_seal = || parts.yield_before_sync();
-    let mut files = OutputFiles::new(fs, dir, generation, zstd_level, packs, &mut before_seal);
+    // Long-lived series definition packs benefit substantially from Zstd level >= 3
+    // (mirroring L1 compaction merges), while metadata-only cuts switch back to the
+    // configured fast level before writing incompressible retry-ledger frames.
+    let data_zstd_level = zstd_level.max(3);
+    let mut files = OutputFiles::new(
+        fs,
+        dir,
+        generation,
+        data_zstd_level,
+        packs,
+        &mut before_seal,
+    );
     let repack_cursor = repack::prepare(&mut files, prior, &mut edits, limits)?;
     // Allow one fresh group after an oversized sweep, never after an
     // oversized group. This bounds the number of cuts between sweep steps.
@@ -452,6 +463,7 @@ fn publish_with_limits<'a, 'p, F: Fs + 'p>(
         }
     }
     files.seal()?;
+    files.set_zstd_level(zstd_level);
     let metadata = metadata::write(&mut files, snapshot)?;
     let recent = files
         .recent

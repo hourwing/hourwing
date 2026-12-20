@@ -5996,5 +5996,5645 @@
     "timeline_note": "one entry every five minutes and the last; the probe recorded one a minute"
    }
   }
- ]
+ ],
+ "w2c_2026_12_20": {
+  "host": "single Apple M4 Pro (14 CPUs, 48 GiB RAM, macOS arm64, loopback RF=2)",
+  "runs": {
+   "fixed_6443_4h_before_fix": {
+    "label": "6,443 fixed series x 960 scrapes (4h logical, adaptive_leaf_bytes=24 KiB, zstd=1)",
+    "hourwing_sha256": "1d1f387dd6c10d8a2aa845cd32a7ea4eab1b7d795b6b93df633fe8a5ba6a56fb",
+    "settings": {
+     "duration_s": 14400.0,
+     "interval": "15s",
+     "count_window_s": 900.0,
+     "tablets": 32,
+     "replication_factor": 2,
+     "memory_mib": 1024,
+     "fixed_series": 6443,
+     "scrapes": 960,
+     "step_seconds": 15,
+     "batch_series": 2000,
+     "pace_seconds": 0.0
+    },
+    "versions": {
+     "hourwing": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)",
+     "vmstorage": "vmstorage-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59",
+     "vminsert": "vminsert-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59",
+     "vmselect": "vmselect-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59"
+    },
+    "counts": {
+     "hourwing_samples": 6185280.0,
+     "vm_samples": 6185280.0,
+     "hourwing_series": 6443,
+     "vm_series": 6443,
+     "series_only_in_hourwing": 0,
+     "series_only_in_vm": 0,
+     "expected_samples": 6185280,
+     "expected_series": 6443,
+     "equal": true,
+     "vm_samples_whole_run": 6185280.0,
+     "series_by_job": {
+      "api-gateway": 1612,
+      "hourwing": 805,
+      "kubelet": 805,
+      "node": 2416,
+      "victoriametrics": 805
+     }
+    },
+    "timeline": [
+     {
+      "scrape": 1,
+      "logical_s": 0,
+      "t_s": 0.3,
+      "rows_sent": 6443,
+      "hourwing": {
+       "total": {
+        "allocated": 2572288,
+        "apparent": 2499102,
+        "files": 24
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 24576,
+         "apparent": 3677,
+         "files": 6
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "wal": {
+         "allocated": 2461696,
+         "apparent": 2433712,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 300,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 12288,
+        "apparent": 3377,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 36864,
+        "apparent": 93,
+        "files": 15
+       },
+       "categories": {
+        "data": {
+         "allocated": 12288,
+         "apparent": 63,
+         "files": 3
+        },
+        "index": {
+         "allocated": 12288,
+         "apparent": 6,
+         "files": 3
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 4,
+      "logical_s": 45,
+      "t_s": 0.8,
+      "rows_sent": 25772,
+      "hourwing": {
+       "total": {
+        "allocated": 6504448,
+        "apparent": 3368190,
+        "files": 24
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 24576,
+         "apparent": 3677,
+         "files": 6
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "wal": {
+         "allocated": 6393856,
+         "apparent": 3302800,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 300,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 12288,
+        "apparent": 3377,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 36864,
+        "apparent": 93,
+        "files": 15
+       },
+       "categories": {
+        "data": {
+         "allocated": 12288,
+         "apparent": 63,
+         "files": 3
+        },
+        "index": {
+         "allocated": 12288,
+         "apparent": 6,
+         "files": 3
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 60,
+      "logical_s": 885,
+      "t_s": 12.1,
+      "rows_sent": 386580,
+      "hourwing": {
+       "total": {
+        "allocated": 26193920,
+        "apparent": 23347477,
+        "files": 206
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 2850816,
+         "apparent": 2829613,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 1134592,
+         "apparent": 735609,
+         "files": 179
+        },
+        "wal": {
+         "allocated": 22122496,
+         "apparent": 19720542,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 2838528,
+        "apparent": 2826657,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 1236992,
+        "apparent": 1107996,
+        "files": 45
+       },
+       "categories": {
+        "data": {
+         "allocated": 360448,
+         "apparent": 295384,
+         "files": 18
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 120,
+      "logical_s": 1785,
+      "t_s": 24.2,
+      "rows_sent": 773160,
+      "hourwing": {
+       "total": {
+        "allocated": 44818432,
+        "apparent": 42694079,
+        "files": 318
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 3817472,
+         "apparent": 3793261,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 2015232,
+         "apparent": 1306379,
+         "files": 291
+        },
+        "wal": {
+         "allocated": 38899712,
+         "apparent": 37532726,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 3805184,
+        "apparent": 3790305,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 1994752,
+        "apparent": 1772662,
+        "files": 75
+       },
+       "categories": {
+        "data": {
+         "allocated": 1118208,
+         "apparent": 960050,
+         "files": 48
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 180,
+      "logical_s": 2685,
+      "t_s": 36.4,
+      "rows_sent": 1159740,
+      "hourwing": {
+       "total": {
+        "allocated": 64950272,
+        "apparent": 61695007,
+        "files": 359
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 4694016,
+         "apparent": 4672656,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 2396160,
+         "apparent": 1615472,
+         "files": 332
+        },
+        "wal": {
+         "allocated": 57774080,
+         "apparent": 55345166,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 4681728,
+        "apparent": 4669700,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 3416064,
+        "apparent": 3050132,
+        "files": 120
+       },
+       "categories": {
+        "data": {
+         "allocated": 2539520,
+         "apparent": 2237520,
+         "files": 93
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 240,
+      "logical_s": 3585,
+      "t_s": 48.5,
+      "rows_sent": 1546320,
+      "hourwing": {
+       "total": {
+        "allocated": 83054592,
+        "apparent": 80772166,
+        "files": 397
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 5586944,
+         "apparent": 5561093,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 2830336,
+         "apparent": 1991754,
+         "files": 370
+        },
+        "wal": {
+         "allocated": 74551296,
+         "apparent": 73157606,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 5574656,
+        "apparent": 5558137,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 4190208,
+        "apparent": 3723110,
+        "files": 150
+       },
+       "categories": {
+        "data": {
+         "allocated": 3313664,
+         "apparent": 2910498,
+         "files": 123
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 300,
+      "logical_s": 4485,
+      "t_s": 61.0,
+      "rows_sent": 1932900,
+      "hourwing": {
+       "total": {
+        "allocated": 103088128,
+        "apparent": 99737925,
+        "files": 413
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 6451200,
+         "apparent": 6429029,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 3125248,
+         "apparent": 2277137,
+         "files": 386
+        },
+        "wal": {
+         "allocated": 93425664,
+         "apparent": 90970046,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 6438912,
+        "apparent": 6426073,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 4923392,
+        "apparent": 4664300,
+        "files": 90
+       },
+       "categories": {
+        "data": {
+         "allocated": 4046848,
+         "apparent": 3851688,
+         "files": 63
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 360,
+      "logical_s": 5385,
+      "t_s": 74.0,
+      "rows_sent": 2319480,
+      "hourwing": {
+       "total": {
+        "allocated": 20180992,
+        "apparent": 18020757,
+        "files": 372
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 7364608,
+         "apparent": 7342752,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 3239936,
+         "apparent": 2474823,
+         "files": 345
+        },
+        "wal": {
+         "allocated": 9490432,
+         "apparent": 8141469,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 7352320,
+        "apparent": 7339796,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 5935104,
+        "apparent": 5587832,
+        "files": 120
+       },
+       "categories": {
+        "data": {
+         "allocated": 5058560,
+         "apparent": 4775220,
+         "files": 93
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 420,
+      "logical_s": 6285,
+      "t_s": 86.5,
+      "rows_sent": 2706060,
+      "hourwing": {
+       "total": {
+        "allocated": 40157184,
+        "apparent": 36944596,
+        "files": 358
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 8237056,
+         "apparent": 8217058,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 3469312,
+         "apparent": 2711916,
+         "files": 331
+        },
+        "wal": {
+         "allocated": 28364800,
+         "apparent": 25953909,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 8224768,
+        "apparent": 8214102,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 7028736,
+        "apparent": 6530294,
+        "files": 165
+       },
+       "categories": {
+        "data": {
+         "allocated": 6152192,
+         "apparent": 5717682,
+         "files": 138
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 480,
+      "logical_s": 7185,
+      "t_s": 99.0,
+      "rows_sent": 3092640,
+      "hourwing": {
+       "total": {
+        "allocated": 58421248,
+        "apparent": 56138424,
+        "files": 413
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 9113600,
+         "apparent": 9089158,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 4079616,
+         "apparent": 3221204,
+         "files": 386
+        },
+        "wal": {
+         "allocated": 45142016,
+         "apparent": 43766349,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 9101312,
+        "apparent": 9086202,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 8036352,
+        "apparent": 7445007,
+        "files": 195
+       },
+       "categories": {
+        "data": {
+         "allocated": 7159808,
+         "apparent": 6632395,
+         "files": 168
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 540,
+      "logical_s": 8085,
+      "t_s": 111.2,
+      "rows_sent": 3479220,
+      "hourwing": {
+       "total": {
+        "allocated": 78385152,
+        "apparent": 75041001,
+        "files": 412
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 9949184,
+         "apparent": 9927523,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 4333568,
+         "apparent": 3472976,
+         "files": 385
+        },
+        "wal": {
+         "allocated": 64016384,
+         "apparent": 61578789,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 9936896,
+        "apparent": 9924567,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 8351744,
+        "apparent": 8118751,
+        "files": 85
+       },
+       "categories": {
+        "data": {
+         "allocated": 7475200,
+         "apparent": 7306139,
+         "files": 58
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 600,
+      "logical_s": 8985,
+      "t_s": 123.2,
+      "rows_sent": 3865800,
+      "hourwing": {
+       "total": {
+        "allocated": 96505856,
+        "apparent": 94194571,
+        "files": 389
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 10891264,
+         "apparent": 10870928,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 4734976,
+         "apparent": 3870701,
+         "files": 362
+        },
+        "wal": {
+         "allocated": 80793600,
+         "apparent": 79391229,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 10878976,
+        "apparent": 10867972,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9117696,
+        "apparent": 8784049,
+        "files": 115
+       },
+       "categories": {
+        "data": {
+         "allocated": 8241152,
+         "apparent": 7971437,
+         "files": 88
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 660,
+      "logical_s": 9885,
+      "t_s": 135.5,
+      "rows_sent": 4252380,
+      "hourwing": {
+       "total": {
+        "allocated": 82120704,
+        "apparent": 79756025,
+        "files": 387
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11816960,
+         "apparent": 11797139,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 5095424,
+         "apparent": 4246567,
+         "files": 360
+        },
+        "wal": {
+         "allocated": 65122304,
+         "apparent": 63650606,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 11804672,
+        "apparent": 11794183,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 10543104,
+        "apparent": 10058927,
+        "files": 160
+       },
+       "categories": {
+        "data": {
+         "allocated": 9666560,
+         "apparent": 9246315,
+         "files": 133
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 720,
+      "logical_s": 10785,
+      "t_s": 147.9,
+      "rows_sent": 4638960,
+      "hourwing": {
+       "total": {
+        "allocated": 34201600,
+        "apparent": 31727045,
+        "files": 427
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12689408,
+         "apparent": 12671248,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 5529600,
+         "apparent": 4630074,
+         "files": 400
+        },
+        "wal": {
+         "allocated": 15896576,
+         "apparent": 14364010,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 12677120,
+        "apparent": 12668292,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 11304960,
+        "apparent": 10722682,
+        "files": 190
+       },
+       "categories": {
+        "data": {
+         "allocated": 10428416,
+         "apparent": 9910070,
+         "files": 163
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 780,
+      "logical_s": 11685,
+      "t_s": 160.3,
+      "rows_sent": 5025540,
+      "hourwing": {
+       "total": {
+        "allocated": 53182464,
+        "apparent": 50701731,
+        "files": 415
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13590528,
+         "apparent": 13567723,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 5783552,
+         "apparent": 4895845,
+         "files": 388
+        },
+        "wal": {
+         "allocated": 33722368,
+         "apparent": 32176450,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 13578240,
+        "apparent": 13564767,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 12120064,
+        "apparent": 11738736,
+        "files": 130
+       },
+       "categories": {
+        "data": {
+         "allocated": 11243520,
+         "apparent": 10926124,
+         "files": 103
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 840,
+      "logical_s": 12585,
+      "t_s": 172.8,
+      "rows_sent": 5412120,
+      "hourwing": {
+       "total": {
+        "allocated": 72192000,
+        "apparent": 69704769,
+        "files": 422
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 14487552,
+         "apparent": 14467133,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 6070272,
+         "apparent": 5187033,
+         "files": 395
+        },
+        "wal": {
+         "allocated": 51548160,
+         "apparent": 49988890,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 14475264,
+        "apparent": 14464177,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 13135872,
+        "apparent": 12667728,
+        "files": 160
+       },
+       "categories": {
+        "data": {
+         "allocated": 12259328,
+         "apparent": 11855116,
+         "files": 133
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 900,
+      "logical_s": 13485,
+      "t_s": 185.1,
+      "rows_sent": 5798700,
+      "hourwing": {
+       "total": {
+        "allocated": 91336704,
+        "apparent": 88784752,
+        "files": 453
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 15405056,
+         "apparent": 15380871,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 6471680,
+         "apparent": 5540838,
+         "files": 426
+        },
+        "wal": {
+         "allocated": 69373952,
+         "apparent": 67801330,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 15392768,
+        "apparent": 15377915,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 14266368,
+        "apparent": 13658839,
+        "files": 205
+       },
+       "categories": {
+        "data": {
+         "allocated": 13389824,
+         "apparent": 12846227,
+         "files": 178
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 960,
+      "logical_s": 14385,
+      "t_s": 197.5,
+      "rows_sent": 6185280,
+      "hourwing": {
+       "total": {
+        "allocated": 110583808,
+        "apparent": 108022538,
+        "files": 446
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 16310272,
+         "apparent": 16285976,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 6987776,
+         "apparent": 6061079,
+         "files": 419
+        },
+        "wal": {
+         "allocated": 87199744,
+         "apparent": 85613770,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 16297984,
+        "apparent": 16283020,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 14454784,
+        "apparent": 14180442,
+        "files": 100
+       },
+       "categories": {
+        "data": {
+         "allocated": 13578240,
+         "apparent": 13367830,
+         "files": 73
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     }
+    ],
+    "measured": {
+     "settled": {
+      "hourwing": {
+       "total": {
+        "allocated": 22626304,
+        "apparent": 22308835,
+        "files": 147
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 16343040,
+         "apparent": 16320375,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 6184960,
+         "apparent": 5926651,
+         "files": 120
+        },
+        "wal": {
+         "allocated": 12288,
+         "apparent": 96,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       },
+       "data_packs": {
+        "allocated": 16330752,
+        "apparent": 16317419,
+        "files": 6
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 15474688,
+        "apparent": 15055165,
+        "files": 145
+       },
+       "categories": {
+        "data": {
+         "allocated": 14598144,
+         "apparent": 14242553,
+         "files": 118
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 812588,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     "vm_after_force_merge": {
+      "total": {
+       "allocated": 15474688,
+       "apparent": 15055165,
+       "files": 145
+      },
+      "categories": {
+       "data": {
+        "allocated": 14598144,
+        "apparent": 14242553,
+        "files": 118
+       },
+       "index": {
+        "allocated": 864256,
+        "apparent": 812588,
+        "files": 18
+       },
+       "other": {
+        "allocated": 12288,
+        "apparent": 24,
+        "files": 9
+       }
+      }
+     },
+     "bytes_per_sample": {
+      "hourwing": {
+       "total": 3.6581,
+       "per_copy": 1.829,
+       "categories": {
+        "catalog": 2.6422,
+        "control_plane": 0.0099,
+        "other": 0.004,
+        "parts": 0.9999,
+        "wal": 0.002
+       }
+      },
+      "victoriametrics": {
+       "total": 2.5019,
+       "per_copy": 1.2509,
+       "categories": {
+        "data": 2.3601,
+        "index": 0.1397,
+        "other": 0.002
+       }
+      },
+      "victoriametrics_after_force_merge": {
+       "total": 2.5019,
+       "per_copy": 1.2509,
+       "categories": {
+        "data": 2.3601,
+        "index": 0.1397,
+        "other": 0.002
+       }
+      }
+     },
+     "catalog_per_series": {
+      "hourwing": {
+       "allocated_total": 16343040,
+       "apparent_total": 16320375,
+       "files": 9,
+       "allocated_per_series": 2536.558,
+       "apparent_per_series": 2533.04,
+       "allocated_per_series_per_copy": 1268.279,
+       "apparent_per_series_per_copy": 1266.52
+      },
+      "victoriametrics": {
+       "allocated_total": 864256,
+       "apparent_total": 812588,
+       "files": 18,
+       "allocated_per_series": 134.139,
+       "apparent_per_series": 126.12,
+       "allocated_per_series_per_copy": 67.069,
+       "apparent_per_series_per_copy": 63.06
+      },
+      "victoriametrics_after_force_merge": {
+       "allocated_total": 864256,
+       "apparent_total": 812588,
+       "files": 18,
+       "allocated_per_series": 134.139,
+       "apparent_per_series": 126.12,
+       "allocated_per_series_per_copy": 67.069,
+       "apparent_per_series_per_copy": 63.06
+      },
+      "ratio_allocated_vs_vm_settled": 18.91,
+      "ratio_apparent_vs_vm_settled": 20.0844,
+      "ratio_allocated_vs_vm_merged": 18.91,
+      "ratio_apparent_vs_vm_merged": 20.0844
+     }
+    },
+    "error": null
+   },
+   "fixed_6443_4h_after_fix": {
+    "label": "6,443 fixed series x 960 scrapes (4h logical, adaptive_leaf_bytes=64 KiB, data zstd>=3)",
+    "hourwing_sha256": "010184a1484a6fe3bdb03898d8a3ad4d0f666aa6e089591fdf3d63b6ca1f01e1",
+    "settings": {
+     "duration_s": 14400.0,
+     "interval": "15s",
+     "count_window_s": 900.0,
+     "tablets": 32,
+     "replication_factor": 2,
+     "memory_mib": 1024,
+     "fixed_series": 6443,
+     "scrapes": 960,
+     "step_seconds": 15,
+     "batch_series": 2000,
+     "pace_seconds": 0.0
+    },
+    "versions": {
+     "hourwing": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)",
+     "vmstorage": "vmstorage-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59",
+     "vminsert": "vminsert-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59",
+     "vmselect": "vmselect-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59"
+    },
+    "counts": {
+     "hourwing_samples": 6185280.0,
+     "vm_samples": 6185280.0,
+     "hourwing_series": 6443,
+     "vm_series": 6443,
+     "series_only_in_hourwing": 0,
+     "series_only_in_vm": 0,
+     "expected_samples": 6185280,
+     "expected_series": 6443,
+     "equal": true,
+     "vm_samples_whole_run": 6185280.0,
+     "series_by_job": {
+      "api-gateway": 1612,
+      "hourwing": 805,
+      "kubelet": 805,
+      "node": 2416,
+      "victoriametrics": 805
+     }
+    },
+    "timeline": [
+     {
+      "scrape": 1,
+      "logical_s": 0,
+      "t_s": 0.3,
+      "rows_sent": 6443,
+      "hourwing": {
+       "total": {
+        "allocated": 2572288,
+        "apparent": 2499102,
+        "files": 24
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 24576,
+         "apparent": 3677,
+         "files": 6
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "wal": {
+         "allocated": 2461696,
+         "apparent": 2433712,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 300,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 12288,
+        "apparent": 3377,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 36864,
+        "apparent": 93,
+        "files": 15
+       },
+       "categories": {
+        "data": {
+         "allocated": 12288,
+         "apparent": 63,
+         "files": 3
+        },
+        "index": {
+         "allocated": 12288,
+         "apparent": 6,
+         "files": 3
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 4,
+      "logical_s": 45,
+      "t_s": 1.0,
+      "rows_sent": 25772,
+      "hourwing": {
+       "total": {
+        "allocated": 6967296,
+        "apparent": 3794162,
+        "files": 51
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 389120,
+         "apparent": 364747,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 98304,
+         "apparent": 64902,
+         "files": 24
+        },
+        "wal": {
+         "allocated": 6393856,
+         "apparent": 3302800,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 77824,
+        "apparent": 73275,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 36864,
+        "apparent": 93,
+        "files": 15
+       },
+       "categories": {
+        "data": {
+         "allocated": 12288,
+         "apparent": 63,
+         "files": 3
+        },
+        "index": {
+         "allocated": 12288,
+         "apparent": 6,
+         "files": 3
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 60,
+      "logical_s": 885,
+      "t_s": 12.0,
+      "rows_sent": 386580,
+      "hourwing": {
+       "total": {
+        "allocated": 24911872,
+        "apparent": 22039883,
+        "files": 210
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 1523712,
+         "apparent": 1490386,
+         "files": 11
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 1179648,
+         "apparent": 767114,
+         "files": 181
+        },
+        "wal": {
+         "allocated": 22122496,
+         "apparent": 19720670,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 16384,
+        "apparent": 3968,
+        "files": 4
+       },
+       "metadata_pack": {
+        "allocated": 884736,
+        "apparent": 876033,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 622592,
+        "apparent": 610385,
+        "files": 4
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 1228800,
+        "apparent": 1104258,
+        "files": 45
+       },
+       "categories": {
+        "data": {
+         "allocated": 352256,
+         "apparent": 290251,
+         "files": 18
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 120,
+      "logical_s": 1785,
+      "t_s": 23.4,
+      "rows_sent": 773160,
+      "hourwing": {
+       "total": {
+        "allocated": 43114496,
+        "apparent": 40992188,
+        "files": 313
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 2125824,
+         "apparent": 2100129,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 2002944,
+         "apparent": 1297236,
+         "files": 286
+        },
+        "wal": {
+         "allocated": 38899712,
+         "apparent": 37533110,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 1814528,
+        "apparent": 1808657,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 2011136,
+        "apparent": 1790982,
+        "files": 75
+       },
+       "categories": {
+        "data": {
+         "allocated": 1134592,
+         "apparent": 976975,
+         "files": 48
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 180,
+      "logical_s": 2685,
+      "t_s": 34.9,
+      "rows_sent": 1159740,
+      "hourwing": {
+       "total": {
+        "allocated": 63332352,
+        "apparent": 60018199,
+        "files": 376
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 2957312,
+         "apparent": 2928969,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 2514944,
+         "apparent": 1681967,
+         "files": 349
+        },
+        "wal": {
+         "allocated": 57774080,
+         "apparent": 55345550,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 2646016,
+        "apparent": 2637497,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 3497984,
+        "apparent": 3125810,
+        "files": 120
+       },
+       "categories": {
+        "data": {
+         "allocated": 2621440,
+         "apparent": 2311803,
+         "files": 93
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 240,
+      "logical_s": 3585,
+      "t_s": 47.1,
+      "rows_sent": 1546320,
+      "hourwing": {
+       "total": {
+        "allocated": 81309696,
+        "apparent": 79015518,
+        "files": 396
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 3850240,
+         "apparent": 3820824,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 2822144,
+         "apparent": 1974991,
+         "files": 369
+        },
+        "wal": {
+         "allocated": 74551296,
+         "apparent": 73157990,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 3538944,
+        "apparent": 3529352,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 4300800,
+        "apparent": 3835417,
+        "files": 150
+       },
+       "categories": {
+        "data": {
+         "allocated": 3424256,
+         "apparent": 3021410,
+         "files": 123
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 300,
+      "logical_s": 4485,
+      "t_s": 59.5,
+      "rows_sent": 1932900,
+      "hourwing": {
+       "total": {
+        "allocated": 103981056,
+        "apparent": 100409666,
+        "files": 473
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 6909952,
+         "apparent": 6816752,
+         "files": 11
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 3559424,
+         "apparent": 2560771,
+         "files": 444
+        },
+        "wal": {
+         "allocated": 93425664,
+         "apparent": 90970430,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 4411392,
+        "apparent": 4409683,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 3334144,
+        "apparent": 3319193,
+        "files": 5
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 4866048,
+        "apparent": 4553684,
+        "files": 110
+       },
+       "categories": {
+        "data": {
+         "allocated": 3989504,
+         "apparent": 3739677,
+         "files": 83
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 360,
+      "logical_s": 5385,
+      "t_s": 71.9,
+      "rows_sent": 2319480,
+      "hourwing": {
+       "total": {
+        "allocated": 52203520,
+        "apparent": 49959579,
+        "files": 387
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 5709824,
+         "apparent": 5687041,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 3297280,
+         "apparent": 2520177,
+         "files": 359
+        },
+        "wal": {
+         "allocated": 43110400,
+         "apparent": 41690648,
+         "files": 4
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 5398528,
+        "apparent": 5395569,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 6049792,
+        "apparent": 5711597,
+        "files": 115
+       },
+       "categories": {
+        "data": {
+         "allocated": 5173248,
+         "apparent": 4897590,
+         "files": 88
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 420,
+      "logical_s": 6285,
+      "t_s": 84.2,
+      "rows_sent": 2706060,
+      "hourwing": {
+       "total": {
+        "allocated": 39358464,
+        "apparent": 35860826,
+        "files": 432
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 6909952,
+         "apparent": 6781225,
+         "files": 10
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 3960832,
+         "apparent": 3063979,
+         "files": 404
+        },
+        "wal": {
+         "allocated": 28401664,
+         "apparent": 25953909,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 6201344,
+        "apparent": 6195602,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 790528,
+        "apparent": 779294,
+        "files": 4
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 6811648,
+        "apparent": 6381616,
+        "files": 145
+       },
+       "categories": {
+        "data": {
+         "allocated": 5935104,
+         "apparent": 5567609,
+         "files": 118
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 480,
+      "logical_s": 7185,
+      "t_s": 96.3,
+      "rows_sent": 3092640,
+      "hourwing": {
+       "total": {
+        "allocated": 56803328,
+        "apparent": 54465938,
+        "files": 429
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 7409664,
+         "apparent": 7381765,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 4128768,
+         "apparent": 3256111,
+         "files": 402
+        },
+        "wal": {
+         "allocated": 45178880,
+         "apparent": 43766349,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 7098368,
+        "apparent": 7090293,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 8237056,
+        "apparent": 7659619,
+        "files": 190
+       },
+       "categories": {
+        "data": {
+         "allocated": 7360512,
+         "apparent": 6845612,
+         "files": 163
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 540,
+      "logical_s": 8085,
+      "t_s": 108.4,
+      "rows_sent": 3479220,
+      "hourwing": {
+       "total": {
+        "allocated": 76845056,
+        "apparent": 73423223,
+        "files": 431
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 8241152,
+         "apparent": 8216324,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 4464640,
+         "apparent": 3566397,
+         "files": 404
+        },
+        "wal": {
+         "allocated": 64053248,
+         "apparent": 61578789,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 7929856,
+        "apparent": 7924852,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 7974912,
+        "apparent": 7780454,
+        "files": 70
+       },
+       "categories": {
+        "data": {
+         "allocated": 7098368,
+         "apparent": 6966447,
+         "files": 43
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 600,
+      "logical_s": 8985,
+      "t_s": 120.7,
+      "rows_sent": 3865800,
+      "hourwing": {
+       "total": {
+        "allocated": 94781440,
+        "apparent": 92457901,
+        "files": 403
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 9170944,
+         "apparent": 9140724,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 4694016,
+         "apparent": 3864235,
+         "files": 376
+        },
+        "wal": {
+         "allocated": 80830464,
+         "apparent": 79391229,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 8859648,
+        "apparent": 8849252,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9371648,
+        "apparent": 9032858,
+        "files": 115
+       },
+       "categories": {
+        "data": {
+         "allocated": 8495104,
+         "apparent": 8218851,
+         "files": 88
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 660,
+      "logical_s": 9885,
+      "t_s": 133.2,
+      "rows_sent": 4252380,
+      "hourwing": {
+       "total": {
+        "allocated": 113999872,
+        "apparent": 111657293,
+        "files": 408
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 10063872,
+         "apparent": 10038154,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 5165056,
+         "apparent": 4353725,
+         "files": 380
+        },
+        "wal": {
+         "allocated": 98684928,
+         "apparent": 97203701,
+         "files": 4
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 9752576,
+        "apparent": 9746682,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 10399744,
+        "apparent": 9961710,
+        "files": 145
+       },
+       "categories": {
+        "data": {
+         "allocated": 9523200,
+         "apparent": 9147703,
+         "files": 118
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 720,
+      "logical_s": 10785,
+      "t_s": 145.1,
+      "rows_sent": 4638960,
+      "hourwing": {
+       "total": {
+        "allocated": 32387072,
+        "apparent": 29998704,
+        "files": 419
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11001856,
+         "apparent": 10977215,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 5480448,
+         "apparent": 4595766,
+         "files": 392
+        },
+        "wal": {
+         "allocated": 15818752,
+         "apparent": 14364010,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 10690560,
+        "apparent": 10685743,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 11554816,
+        "apparent": 10977123,
+        "files": 190
+       },
+       "categories": {
+        "data": {
+         "allocated": 10678272,
+         "apparent": 10163116,
+         "files": 163
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 780,
+      "logical_s": 11685,
+      "t_s": 157.6,
+      "rows_sent": 5025540,
+      "hourwing": {
+       "total": {
+        "allocated": 51347456,
+        "apparent": 48958875,
+        "files": 421
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11882496,
+         "apparent": 11858844,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 5734400,
+         "apparent": 4861868,
+         "files": 394
+        },
+        "wal": {
+         "allocated": 33644544,
+         "apparent": 32176450,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 11571200,
+        "apparent": 11567372,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 12238848,
+        "apparent": 11801384,
+        "files": 150
+       },
+       "categories": {
+        "data": {
+         "allocated": 11362304,
+         "apparent": 10987377,
+         "files": 123
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 840,
+      "logical_s": 12585,
+      "t_s": 169.7,
+      "rows_sent": 5412120,
+      "hourwing": {
+       "total": {
+        "allocated": 70397952,
+        "apparent": 67975355,
+        "files": 438
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12783616,
+         "apparent": 12758029,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 6057984,
+         "apparent": 5166723,
+         "files": 411
+        },
+        "wal": {
+         "allocated": 51470336,
+         "apparent": 49988890,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 12472320,
+        "apparent": 12466557,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 13455360,
+        "apparent": 12983970,
+        "files": 160
+       },
+       "categories": {
+        "data": {
+         "allocated": 12578816,
+         "apparent": 12169963,
+         "files": 133
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 900,
+      "logical_s": 13485,
+      "t_s": 181.8,
+      "rows_sent": 5798700,
+      "hourwing": {
+       "total": {
+        "allocated": 89612288,
+        "apparent": 87106891,
+        "files": 470
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13705216,
+         "apparent": 13681647,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 6524928,
+         "apparent": 5562201,
+         "files": 443
+        },
+        "wal": {
+         "allocated": 69296128,
+         "apparent": 67801330,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 13393920,
+        "apparent": 13390175,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 14225408,
+        "apparent": 13664193,
+        "files": 190
+       },
+       "categories": {
+        "data": {
+         "allocated": 13348864,
+         "apparent": 12850186,
+         "files": 163
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 960,
+      "logical_s": 14385,
+      "t_s": 194.4,
+      "rows_sent": 6185280,
+      "hourwing": {
+       "total": {
+        "allocated": 108867584,
+        "apparent": 106347769,
+        "files": 473
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 14589952,
+         "apparent": 14564337,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 7069696,
+         "apparent": 6107949,
+         "files": 446
+        },
+        "wal": {
+         "allocated": 87121920,
+         "apparent": 85613770,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 14278656,
+        "apparent": 14272865,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 14708736,
+        "apparent": 14332980,
+        "files": 130
+       },
+       "categories": {
+        "data": {
+         "allocated": 13832192,
+         "apparent": 13518973,
+         "files": 103
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     }
+    ],
+    "measured": {
+     "settled": {
+      "hourwing": {
+       "total": {
+        "allocated": 20983808,
+        "apparent": 20681909,
+        "files": 144
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 14643200,
+         "apparent": 14616983,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 6242304,
+         "apparent": 6003117,
+         "files": 117
+        },
+        "wal": {
+         "allocated": 12288,
+         "apparent": 96,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 14331904,
+        "apparent": 14325511,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 15527936,
+        "apparent": 15158537,
+        "files": 130
+       },
+       "categories": {
+        "data": {
+         "allocated": 14651392,
+         "apparent": 14344530,
+         "files": 103
+        },
+        "index": {
+         "allocated": 864256,
+         "apparent": 813983,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     "vm_after_force_merge": {
+      "total": {
+       "allocated": 15527936,
+       "apparent": 15158537,
+       "files": 130
+      },
+      "categories": {
+       "data": {
+        "allocated": 14651392,
+        "apparent": 14344530,
+        "files": 103
+       },
+       "index": {
+        "allocated": 864256,
+        "apparent": 813983,
+        "files": 18
+       },
+       "other": {
+        "allocated": 12288,
+        "apparent": 24,
+        "files": 9
+       }
+      }
+     },
+     "bytes_per_sample": {
+      "hourwing": {
+       "total": 3.3925,
+       "per_copy": 1.6963,
+       "categories": {
+        "catalog": 2.3674,
+        "control_plane": 0.0099,
+        "other": 0.004,
+        "parts": 1.0092,
+        "wal": 0.002
+       }
+      },
+      "victoriametrics": {
+       "total": 2.5105,
+       "per_copy": 1.2552,
+       "categories": {
+        "data": 2.3688,
+        "index": 0.1397,
+        "other": 0.002
+       }
+      },
+      "victoriametrics_after_force_merge": {
+       "total": 2.5105,
+       "per_copy": 1.2552,
+       "categories": {
+        "data": 2.3688,
+        "index": 0.1397,
+        "other": 0.002
+       }
+      }
+     },
+     "catalog_per_series": {
+      "hourwing": {
+       "allocated_total": 14643200,
+       "apparent_total": 14616983,
+       "files": 9,
+       "allocated_per_series": 2272.73,
+       "apparent_per_series": 2268.661,
+       "allocated_per_series_per_copy": 1136.365,
+       "apparent_per_series_per_copy": 1134.331
+      },
+      "hourwing_data_packs_only": {
+       "allocated_total": 299008,
+       "apparent_total": 288516,
+       "files": 3,
+       "allocated_per_series": 46.408,
+       "apparent_per_series": 44.78,
+       "allocated_per_series_per_copy": 23.204,
+       "apparent_per_series_per_copy": 22.39
+      },
+      "victoriametrics": {
+       "allocated_total": 864256,
+       "apparent_total": 813983,
+       "files": 18,
+       "allocated_per_series": 134.139,
+       "apparent_per_series": 126.336,
+       "allocated_per_series_per_copy": 67.069,
+       "apparent_per_series_per_copy": 63.168
+      },
+      "victoriametrics_after_force_merge": {
+       "allocated_total": 864256,
+       "apparent_total": 813983,
+       "files": 18,
+       "allocated_per_series": 134.139,
+       "apparent_per_series": 126.336,
+       "allocated_per_series_per_copy": 67.069,
+       "apparent_per_series_per_copy": 63.168
+      },
+      "ratio_allocated_vs_vm_settled": 16.9431,
+      "ratio_apparent_vs_vm_settled": 17.9574,
+      "ratio_data_packs_allocated_vs_vm_settled": 0.346,
+      "ratio_data_packs_apparent_vs_vm_settled": 0.3544,
+      "ratio_allocated_vs_vm_merged": 16.9431,
+      "ratio_apparent_vs_vm_merged": 17.9574
+     }
+    },
+    "error": null
+   },
+   "fixed_6443_16m_realtime": {
+    "label": "6,443 fixed series x 64 real 15s scrapes (16m wall-clock crossing 10m RetryLedger TTL)",
+    "hourwing_sha256": "010184a1484a6fe3bdb03898d8a3ad4d0f666aa6e089591fdf3d63b6ca1f01e1",
+    "settings": {
+     "duration_s": 14400.0,
+     "interval": "15s",
+     "count_window_s": 900.0,
+     "tablets": 32,
+     "replication_factor": 2,
+     "memory_mib": 1024,
+     "fixed_series": 6443,
+     "scrapes": 64,
+     "step_seconds": 15,
+     "batch_series": 2000,
+     "pace_seconds": 15.0
+    },
+    "versions": {
+     "hourwing": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)",
+     "vmstorage": "vmstorage-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59",
+     "vminsert": "vminsert-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59",
+     "vmselect": "vmselect-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59"
+    },
+    "counts": {
+     "hourwing_samples": 412352.0,
+     "vm_samples": 412352.0,
+     "hourwing_series": 6443,
+     "vm_series": 6443,
+     "series_only_in_hourwing": 0,
+     "series_only_in_vm": 0,
+     "expected_samples": 412352,
+     "expected_series": 6443,
+     "equal": true,
+     "vm_samples_whole_run": 412352.0,
+     "series_by_job": {
+      "api-gateway": 1612,
+      "hourwing": 805,
+      "kubelet": 805,
+      "node": 2416,
+      "victoriametrics": 805
+     }
+    },
+    "timeline": [
+     {
+      "scrape": 1,
+      "logical_s": 0,
+      "t_s": 0.2,
+      "rows_sent": 6443,
+      "hourwing": {
+       "total": {
+        "allocated": 2572288,
+        "apparent": 2499102,
+        "files": 24
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 24576,
+         "apparent": 3677,
+         "files": 6
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "wal": {
+         "allocated": 2461696,
+         "apparent": 2433712,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 300,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 12288,
+        "apparent": 3377,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 36864,
+        "apparent": 93,
+        "files": 15
+       },
+       "categories": {
+        "data": {
+         "allocated": 12288,
+         "apparent": 63,
+         "files": 3
+        },
+        "index": {
+         "allocated": 12288,
+         "apparent": 6,
+         "files": 3
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 4,
+      "logical_s": 45,
+      "t_s": 45.2,
+      "rows_sent": 25772,
+      "hourwing": {
+       "total": {
+        "allocated": 1155072,
+        "apparent": 833793,
+        "files": 92
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 385024,
+         "apparent": 360425,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 266240,
+         "apparent": 121607,
+         "files": 65
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 290048,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 73728,
+        "apparent": 68953,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 1150976,
+        "apparent": 992414,
+        "files": 75
+       },
+       "categories": {
+        "data": {
+         "allocated": 270336,
+         "apparent": 178152,
+         "files": 48
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 8,
+      "logical_s": 105,
+      "t_s": 105.2,
+      "rows_sent": 51544,
+      "hourwing": {
+       "total": {
+        "allocated": 1478656,
+        "apparent": 1017411,
+        "files": 155
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 450560,
+         "apparent": 422748,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 524288,
+         "apparent": 242902,
+         "files": 128
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 290048,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 139264,
+        "apparent": 131276,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 1495040,
+        "apparent": 1226695,
+        "files": 135
+       },
+       "categories": {
+        "data": {
+         "allocated": 614400,
+         "apparent": 412433,
+         "files": 108
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 12,
+      "logical_s": 165,
+      "t_s": 165.2,
+      "rows_sent": 77316,
+      "hourwing": {
+       "total": {
+        "allocated": 1540096,
+        "apparent": 1094277,
+        "files": 155
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 512000,
+         "apparent": 483205,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 524288,
+         "apparent": 259311,
+         "files": 128
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 290048,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 200704,
+        "apparent": 191733,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 1372160,
+        "apparent": 1166992,
+        "files": 90
+       },
+       "categories": {
+        "data": {
+         "allocated": 491520,
+         "apparent": 352730,
+         "files": 63
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 16,
+      "logical_s": 225,
+      "t_s": 225.2,
+      "rows_sent": 103088,
+      "hourwing": {
+       "total": {
+        "allocated": 1601536,
+        "apparent": 1192300,
+        "files": 155
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 573440,
+         "apparent": 544260,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 524288,
+         "apparent": 296279,
+         "files": 128
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 290048,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 262144,
+        "apparent": 252788,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 1736704,
+        "apparent": 1414395,
+        "files": 150
+       },
+       "categories": {
+        "data": {
+         "allocated": 856064,
+         "apparent": 600133,
+         "files": 123
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 20,
+      "logical_s": 285,
+      "t_s": 285.2,
+      "rows_sent": 128860,
+      "hourwing": {
+       "total": {
+        "allocated": 1650688,
+        "apparent": 1273649,
+        "files": 155
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 622592,
+         "apparent": 599400,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 524288,
+         "apparent": 322488,
+         "files": 128
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 290048,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 311296,
+        "apparent": 307928,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 1605632,
+        "apparent": 1342278,
+        "files": 105
+       },
+       "categories": {
+        "data": {
+         "allocated": 724992,
+         "apparent": 528016,
+         "files": 78
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 24,
+      "logical_s": 345,
+      "t_s": 345.2,
+      "rows_sent": 154632,
+      "hourwing": {
+       "total": {
+        "allocated": 1720320,
+        "apparent": 1358233,
+        "files": 157
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 684032,
+         "apparent": 658761,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 532480,
+         "apparent": 347711,
+         "files": 130
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 290048,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 372736,
+        "apparent": 367289,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 1961984,
+        "apparent": 1586775,
+        "files": 165
+       },
+       "categories": {
+        "data": {
+         "allocated": 1081344,
+         "apparent": 772513,
+         "files": 138
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 28,
+      "logical_s": 405,
+      "t_s": 405.2,
+      "rows_sent": 180404,
+      "hourwing": {
+       "total": {
+        "allocated": 1540096,
+        "apparent": 1323274,
+        "files": 91
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 757760,
+         "apparent": 731057,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 278528,
+         "apparent": 240456,
+         "files": 64
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 290048,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 446464,
+        "apparent": 439585,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 1835008,
+        "apparent": 1521917,
+        "files": 120
+       },
+       "categories": {
+        "data": {
+         "allocated": 954368,
+         "apparent": 707655,
+         "files": 93
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 32,
+      "logical_s": 465,
+      "t_s": 465.2,
+      "rows_sent": 206176,
+      "hourwing": {
+       "total": {
+        "allocated": 2109440,
+        "apparent": 1606085,
+        "files": 219
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 802816,
+         "apparent": 778570,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 802816,
+         "apparent": 474804,
+         "files": 192
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 290998,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 491520,
+        "apparent": 487098,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 2199552,
+        "apparent": 1767038,
+        "files": 180
+       },
+       "categories": {
+        "data": {
+         "allocated": 1318912,
+         "apparent": 952776,
+         "files": 153
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 36,
+      "logical_s": 525,
+      "t_s": 525.2,
+      "rows_sent": 231948,
+      "hourwing": {
+       "total": {
+        "allocated": 1941504,
+        "apparent": 1606474,
+        "files": 158
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 884736,
+         "apparent": 859268,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 552960,
+         "apparent": 388523,
+         "files": 131
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 296970,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 573440,
+        "apparent": 567796,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 2068480,
+        "apparent": 1702809,
+        "files": 135
+       },
+       "categories": {
+        "data": {
+         "allocated": 1187840,
+         "apparent": 888547,
+         "files": 108
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 40,
+      "logical_s": 585,
+      "t_s": 585.2,
+      "rows_sent": 257720,
+      "hourwing": {
+       "total": {
+        "allocated": 1998848,
+        "apparent": 1693319,
+        "files": 160
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 933888,
+         "apparent": 904894,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 561152,
+         "apparent": 429742,
+         "files": 133
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 296970,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 622592,
+        "apparent": 613422,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 2433024,
+        "apparent": 1949121,
+        "files": 195
+       },
+       "categories": {
+        "data": {
+         "allocated": 1552384,
+         "apparent": 1134859,
+         "files": 168
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 44,
+      "logical_s": 645,
+      "t_s": 645.2,
+      "rows_sent": 283492,
+      "hourwing": {
+       "total": {
+        "allocated": 2252800,
+        "apparent": 1717182,
+        "files": 155
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 962560,
+         "apparent": 937705,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 786432,
+         "apparent": 420794,
+         "files": 128
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 296970,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 651264,
+        "apparent": 646233,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 2285568,
+        "apparent": 1878233,
+        "files": 150
+       },
+       "categories": {
+        "data": {
+         "allocated": 1404928,
+         "apparent": 1063971,
+         "files": 123
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 48,
+      "logical_s": 705,
+      "t_s": 705.2,
+      "rows_sent": 309264,
+      "hourwing": {
+       "total": {
+        "allocated": 2551808,
+        "apparent": 1863546,
+        "files": 226
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 970752,
+         "apparent": 944393,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 1077248,
+         "apparent": 560470,
+         "files": 199
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 296970,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 659456,
+        "apparent": 652921,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 2666496,
+        "apparent": 2129553,
+        "files": 210
+       },
+       "categories": {
+        "data": {
+         "allocated": 1785856,
+         "apparent": 1315291,
+         "files": 183
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 52,
+      "logical_s": 765,
+      "t_s": 765.2,
+      "rows_sent": 335036,
+      "hourwing": {
+       "total": {
+        "allocated": 2535424,
+        "apparent": 1877068,
+        "files": 219
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 983040,
+         "apparent": 955994,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 1048576,
+         "apparent": 562391,
+         "files": 192
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 296970,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 671744,
+        "apparent": 664522,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 1896448,
+        "apparent": 1683279,
+        "files": 90
+       },
+       "categories": {
+        "data": {
+         "allocated": 1015808,
+         "apparent": 869017,
+         "files": 63
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 56,
+      "logical_s": 825,
+      "t_s": 825.2,
+      "rows_sent": 360808,
+      "hourwing": {
+       "total": {
+        "allocated": 2502656,
+        "apparent": 1882222,
+        "files": 219
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 950272,
+         "apparent": 924230,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 1048576,
+         "apparent": 599309,
+         "files": 192
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 296970,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 638976,
+        "apparent": 632758,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 2277376,
+        "apparent": 1939891,
+        "files": 150
+       },
+       "categories": {
+        "data": {
+         "allocated": 1396736,
+         "apparent": 1125629,
+         "files": 123
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 60,
+      "logical_s": 885,
+      "t_s": 885.2,
+      "rows_sent": 386580,
+      "hourwing": {
+       "total": {
+        "allocated": 2248704,
+        "apparent": 1806861,
+        "files": 155
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 958464,
+         "apparent": 931273,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 786432,
+         "apparent": 516905,
+         "files": 128
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 296970,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 647168,
+        "apparent": 639801,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 2121728,
+        "apparent": 1861802,
+        "files": 105
+       },
+       "categories": {
+        "data": {
+         "allocated": 1241088,
+         "apparent": 1047540,
+         "files": 78
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 64,
+      "logical_s": 945,
+      "t_s": 945.2,
+      "rows_sent": 412352,
+      "hourwing": {
+       "total": {
+        "allocated": 2248704,
+        "apparent": 1790557,
+        "files": 155
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 958464,
+         "apparent": 930496,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 786432,
+         "apparent": 501378,
+         "files": 128
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 296970,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 647168,
+        "apparent": 639024,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 2490368,
+        "apparent": 2111073,
+        "files": 165
+       },
+       "categories": {
+        "data": {
+         "allocated": 1609728,
+         "apparent": 1296811,
+         "files": 138
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     }
+    ],
+    "measured": {
+     "settled": {
+      "hourwing": {
+       "total": {
+        "allocated": 1843200,
+        "apparent": 1499949,
+        "files": 155
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 958464,
+         "apparent": 929607,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 786432,
+         "apparent": 508533,
+         "files": 128
+        },
+        "wal": {
+         "allocated": 12288,
+         "apparent": 96,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 647168,
+        "apparent": 638135,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 299008,
+        "apparent": 288516,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 2080768,
+        "apparent": 1853521,
+        "files": 75
+       },
+       "categories": {
+        "data": {
+         "allocated": 1200128,
+         "apparent": 1039259,
+         "files": 48
+        },
+        "index": {
+         "allocated": 868352,
+         "apparent": 814238,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     "vm_after_force_merge": {
+      "total": {
+       "allocated": 2080768,
+       "apparent": 1853521,
+       "files": 75
+      },
+      "categories": {
+       "data": {
+        "allocated": 1200128,
+        "apparent": 1039259,
+        "files": 48
+       },
+       "index": {
+        "allocated": 868352,
+        "apparent": 814238,
+        "files": 18
+       },
+       "other": {
+        "allocated": 12288,
+        "apparent": 24,
+        "files": 9
+       }
+      }
+     },
+     "bytes_per_sample": {
+      "hourwing": {
+       "total": 4.47,
+       "per_copy": 2.235,
+       "categories": {
+        "catalog": 2.3244,
+        "control_plane": 0.149,
+        "other": 0.0596,
+        "parts": 1.9072,
+        "wal": 0.0298
+       }
+      },
+      "victoriametrics": {
+       "total": 5.0461,
+       "per_copy": 2.523,
+       "categories": {
+        "data": 2.9104,
+        "index": 2.1059,
+        "other": 0.0298
+       }
+      },
+      "victoriametrics_after_force_merge": {
+       "total": 5.0461,
+       "per_copy": 2.523,
+       "categories": {
+        "data": 2.9104,
+        "index": 2.1059,
+        "other": 0.0298
+       }
+      }
+     },
+     "catalog_per_series": {
+      "hourwing": {
+       "allocated_total": 958464,
+       "apparent_total": 929607,
+       "files": 9,
+       "allocated_per_series": 148.761,
+       "apparent_per_series": 144.282,
+       "allocated_per_series_per_copy": 74.38,
+       "apparent_per_series_per_copy": 72.141
+      },
+      "hourwing_data_packs_only": {
+       "allocated_total": 299008,
+       "apparent_total": 288516,
+       "files": 3,
+       "allocated_per_series": 46.408,
+       "apparent_per_series": 44.78,
+       "allocated_per_series_per_copy": 23.204,
+       "apparent_per_series_per_copy": 22.39
+      },
+      "victoriametrics": {
+       "allocated_total": 868352,
+       "apparent_total": 814238,
+       "files": 18,
+       "allocated_per_series": 134.774,
+       "apparent_per_series": 126.376,
+       "allocated_per_series_per_copy": 67.387,
+       "apparent_per_series_per_copy": 63.188
+      },
+      "victoriametrics_after_force_merge": {
+       "allocated_total": 868352,
+       "apparent_total": 814238,
+       "files": 18,
+       "allocated_per_series": 134.774,
+       "apparent_per_series": 126.376,
+       "allocated_per_series_per_copy": 67.387,
+       "apparent_per_series_per_copy": 63.188
+      },
+      "ratio_allocated_vs_vm_settled": 1.1038,
+      "ratio_apparent_vs_vm_settled": 1.1417,
+      "ratio_data_packs_allocated_vs_vm_settled": 0.3443,
+      "ratio_data_packs_apparent_vs_vm_settled": 0.3543,
+      "ratio_allocated_vs_vm_merged": 1.1038,
+      "ratio_apparent_vs_vm_merged": 1.1417
+     }
+    },
+    "error": null
+   },
+   "fixed_50000_15m_scale": {
+    "label": "50,000 fixed series x 60 scrapes (post-split depth=5 scale check)",
+    "hourwing_sha256": "010184a1484a6fe3bdb03898d8a3ad4d0f666aa6e089591fdf3d63b6ca1f01e1",
+    "settings": {
+     "duration_s": 14400.0,
+     "interval": "15s",
+     "count_window_s": 180.0,
+     "tablets": 32,
+     "replication_factor": 2,
+     "memory_mib": 1024,
+     "fixed_series": 50000,
+     "scrapes": 60,
+     "step_seconds": 15,
+     "batch_series": 5000,
+     "pace_seconds": 0.0
+    },
+    "versions": {
+     "hourwing": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)",
+     "vmstorage": "vmstorage-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59",
+     "vminsert": "vminsert-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59",
+     "vmselect": "vmselect-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59"
+    },
+    "counts": {
+     "hourwing_samples": 3000000.0,
+     "vm_samples": 3000000.0,
+     "hourwing_series": 50000,
+     "vm_series": 50000,
+     "series_only_in_hourwing": 0,
+     "series_only_in_vm": 0,
+     "expected_samples": 3000000,
+     "expected_series": 50000,
+     "equal": true,
+     "vm_samples_whole_run": 3000000.0,
+     "series_by_job": {
+      "api-gateway": 12500,
+      "hourwing": 6250,
+      "kubelet": 6250,
+      "node": 18750,
+      "victoriametrics": 6250
+     }
+    },
+    "timeline": [
+     {
+      "scrape": 1,
+      "logical_s": 0,
+      "t_s": 0.7,
+      "rows_sent": 50000,
+      "hourwing": {
+       "total": {
+        "allocated": 19591168,
+        "apparent": 18878090,
+        "files": 24
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 24576,
+         "apparent": 3677,
+         "files": 6
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "wal": {
+         "allocated": 19480576,
+         "apparent": 18812700,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 300,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 12288,
+        "apparent": 3377,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 0,
+        "apparent": 0,
+        "files": 0
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 36864,
+        "apparent": 93,
+        "files": 15
+       },
+       "categories": {
+        "data": {
+         "allocated": 12288,
+         "apparent": 63,
+         "files": 3
+        },
+        "index": {
+         "allocated": 12288,
+         "apparent": 6,
+         "files": 3
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 4,
+      "logical_s": 45,
+      "t_s": 2.1,
+      "rows_sent": 200000,
+      "hourwing": {
+       "total": {
+        "allocated": 30654464,
+        "apparent": 29326961,
+        "files": 51
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 6696960,
+         "apparent": 6680642,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 196608,
+         "apparent": 184890,
+         "files": 24
+        },
+        "wal": {
+         "allocated": 23674880,
+         "apparent": 22399716,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 86016,
+        "apparent": 80978,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 6598656,
+        "apparent": 6596708,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 36864,
+        "apparent": 93,
+        "files": 15
+       },
+       "categories": {
+        "data": {
+         "allocated": 12288,
+         "apparent": 63,
+         "files": 3
+        },
+        "index": {
+         "allocated": 12288,
+         "apparent": 6,
+         "files": 3
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 15,
+      "logical_s": 210,
+      "t_s": 6.7,
+      "rows_sent": 750000,
+      "hourwing": {
+       "total": {
+        "allocated": 44244992,
+        "apparent": 43395117,
+        "files": 99
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 7016448,
+         "apparent": 6996244,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 884736,
+         "apparent": 782108,
+         "files": 72
+        },
+        "wal": {
+         "allocated": 36257792,
+         "apparent": 35555052,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 405504,
+        "apparent": 396580,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 6598656,
+        "apparent": 6596708,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 36864,
+        "apparent": 93,
+        "files": 15
+       },
+       "categories": {
+        "data": {
+         "allocated": 12288,
+         "apparent": 63,
+         "files": 3
+        },
+        "index": {
+         "allocated": 12288,
+         "apparent": 6,
+         "files": 3
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 30,
+      "logical_s": 435,
+      "t_s": 13.3,
+      "rows_sent": 1500000,
+      "hourwing": {
+       "total": {
+        "allocated": 65355776,
+        "apparent": 63358120,
+        "files": 190
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 7671808,
+         "apparent": 7656857,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 2465792,
+         "apparent": 2128191,
+         "files": 163
+        },
+        "wal": {
+         "allocated": 55132160,
+         "apparent": 53511359,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 1060864,
+        "apparent": 1057193,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 6598656,
+        "apparent": 6596708,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 7663616,
+        "apparent": 7547641,
+        "files": 45
+       },
+       "categories": {
+        "data": {
+         "allocated": 1302528,
+         "apparent": 1250251,
+         "files": 18
+        },
+        "index": {
+         "allocated": 6348800,
+         "apparent": 6297366,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 45,
+      "logical_s": 660,
+      "t_s": 19.7,
+      "rows_sent": 2250000,
+      "hourwing": {
+       "total": {
+        "allocated": 85467136,
+        "apparent": 82517607,
+        "files": 191
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 8224768,
+         "apparent": 8210575,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 3149824,
+         "apparent": 2770080,
+         "files": 164
+        },
+        "wal": {
+         "allocated": 74006528,
+         "apparent": 71475239,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 1613824,
+        "apparent": 1610911,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 6598656,
+        "apparent": 6596708,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 11415552,
+        "apparent": 11217822,
+        "files": 75
+       },
+       "categories": {
+        "data": {
+         "allocated": 5054464,
+         "apparent": 4920432,
+         "files": 48
+        },
+        "index": {
+         "allocated": 6348800,
+         "apparent": 6297366,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     {
+      "scrape": 60,
+      "logical_s": 885,
+      "t_s": 26.1,
+      "rows_sent": 3000000,
+      "hourwing": {
+       "total": {
+        "allocated": 103505920,
+        "apparent": 101751481,
+        "files": 204
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 8830976,
+         "apparent": 8815356,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 3805184,
+         "apparent": 3435293,
+         "files": 177
+        },
+        "wal": {
+         "allocated": 90783744,
+         "apparent": 89439119,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 2220032,
+        "apparent": 2215692,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 6598656,
+        "apparent": 6596708,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 13242368,
+        "apparent": 13006225,
+        "files": 90
+       },
+       "categories": {
+        "data": {
+         "allocated": 6881280,
+         "apparent": 6708835,
+         "files": 63
+        },
+        "index": {
+         "allocated": 6348800,
+         "apparent": 6297366,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     }
+    ],
+    "measured": {
+     "settled": {
+      "hourwing": {
+       "total": {
+        "allocated": 12120064,
+        "apparent": 11846969,
+        "files": 141
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 8896512,
+         "apparent": 8878881,
+         "files": 9
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 24576,
+         "apparent": 606,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 3125248,
+         "apparent": 2906279,
+         "files": 114
+        },
+        "wal": {
+         "allocated": 12288,
+         "apparent": 96,
+         "files": 3
+        }
+       }
+      },
+      "hourwing_catalog_breakdown": {
+       "manifest": {
+        "allocated": 12288,
+        "apparent": 2956,
+        "files": 3
+       },
+       "metadata_pack": {
+        "allocated": 2285568,
+        "apparent": 2279217,
+        "files": 3
+       },
+       "data_packs": {
+        "allocated": 6598656,
+        "apparent": 6596708,
+        "files": 3
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 17633280,
+        "apparent": 17291821,
+        "files": 135
+       },
+       "categories": {
+        "data": {
+         "allocated": 11272192,
+         "apparent": 10994431,
+         "files": 108
+        },
+        "index": {
+         "allocated": 6348800,
+         "apparent": 6297366,
+         "files": 18
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     "vm_after_force_merge": {
+      "total": {
+       "allocated": 17633280,
+       "apparent": 17291821,
+       "files": 135
+      },
+      "categories": {
+       "data": {
+        "allocated": 11272192,
+        "apparent": 10994431,
+        "files": 108
+       },
+       "index": {
+        "allocated": 6348800,
+        "apparent": 6297366,
+        "files": 18
+       },
+       "other": {
+        "allocated": 12288,
+        "apparent": 24,
+        "files": 9
+       }
+      }
+     },
+     "bytes_per_sample": {
+      "hourwing": {
+       "total": 4.04,
+       "per_copy": 2.02,
+       "categories": {
+        "catalog": 2.9655,
+        "control_plane": 0.0205,
+        "other": 0.0082,
+        "parts": 1.0417,
+        "wal": 0.0041
+       }
+      },
+      "victoriametrics": {
+       "total": 5.8778,
+       "per_copy": 2.9389,
+       "categories": {
+        "data": 3.7574,
+        "index": 2.1163,
+        "other": 0.0041
+       }
+      },
+      "victoriametrics_after_force_merge": {
+       "total": 5.8778,
+       "per_copy": 2.9389,
+       "categories": {
+        "data": 3.7574,
+        "index": 2.1163,
+        "other": 0.0041
+       }
+      }
+     },
+     "catalog_per_series": {
+      "hourwing": {
+       "allocated_total": 8896512,
+       "apparent_total": 8878881,
+       "files": 9,
+       "allocated_per_series": 177.93,
+       "apparent_per_series": 177.578,
+       "allocated_per_series_per_copy": 88.965,
+       "apparent_per_series_per_copy": 88.789
+      },
+      "hourwing_data_packs_only": {
+       "allocated_total": 6598656,
+       "apparent_total": 6596708,
+       "files": 3,
+       "allocated_per_series": 131.973,
+       "apparent_per_series": 131.934,
+       "allocated_per_series_per_copy": 65.987,
+       "apparent_per_series_per_copy": 65.967
+      },
+      "victoriametrics": {
+       "allocated_total": 6348800,
+       "apparent_total": 6297366,
+       "files": 18,
+       "allocated_per_series": 126.976,
+       "apparent_per_series": 125.947,
+       "allocated_per_series_per_copy": 63.488,
+       "apparent_per_series_per_copy": 62.974
+      },
+      "victoriametrics_after_force_merge": {
+       "allocated_total": 6348800,
+       "apparent_total": 6297366,
+       "files": 18,
+       "allocated_per_series": 126.976,
+       "apparent_per_series": 125.947,
+       "allocated_per_series_per_copy": 63.488,
+       "apparent_per_series_per_copy": 62.974
+      },
+      "ratio_allocated_vs_vm_settled": 1.4013,
+      "ratio_apparent_vs_vm_settled": 1.4099,
+      "ratio_data_packs_allocated_vs_vm_settled": 1.0394,
+      "ratio_data_packs_apparent_vs_vm_settled": 1.0475,
+      "ratio_allocated_vs_vm_merged": 1.4013,
+      "ratio_apparent_vs_vm_merged": 1.4099
+     }
+    },
+    "error": null
+   }
+  }
+ }
 }

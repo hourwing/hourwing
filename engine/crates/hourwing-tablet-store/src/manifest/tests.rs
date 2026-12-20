@@ -1759,6 +1759,104 @@ fn adaptive_leaf_shrinks_6443_series_catalog_far_below_1_mib() {
 }
 
 #[test]
+fn adaptive_leaf_keeps_realistic_multi_label_6443_series_collapsed_and_compact() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fs = RealFs::default();
+    let dir = tmp.path();
+    let tablet_count = 32u64;
+    let slots_per_tablet = 128u16;
+    let mut snap = NodeManifestSnapshot::empty();
+    snap.manifest_seq = 1;
+    snap.manifest_node_lsn = 1;
+    for t in 0..tablet_count {
+        let start = (t as u16) * slots_per_tablet;
+        let end = start + slots_per_tablet - 1;
+        snap.tablets.push(TabletManifestEntry {
+            scope_group: ScopeGroupId::SHARED,
+            fence: TabletFenceState::new(
+                TabletId(t + 1),
+                SlotRange::new(start, end).unwrap(),
+                Epoch(1),
+                TabletRole::Primary,
+            )
+            .unwrap(),
+            coverage: CoverageManifest::new_full(
+                ScopeGroupId::SHARED,
+                TabletId(t + 1),
+                SlotRange::new(start, end).unwrap(),
+                Epoch(1),
+            ),
+            series_defs: Vec::new(),
+            retry_ledger_entries: Vec::new(),
+            l0_parts: Vec::new(),
+            l1_parts: Vec::new(),
+        });
+    }
+
+    // Realistic ~155 B raw multi-label series (6,443 series across 32 tablets = ~31 KiB raw/tablet).
+    // Previously this crossed the 24 KiB adaptive cap and shattered into 128 tiny per-slot leaves.
+    let mut by_tablet: BTreeMap<TabletId, Vec<SeriesDef>> = BTreeMap::new();
+    let mut next_local: BTreeMap<u16, u64> = BTreeMap::new();
+    for i in 0..6_443u64 {
+        let slot = (i as u16) % (tablet_count as u16 * slots_per_tablet);
+        let tid = TabletId(u64::from(slot / slots_per_tablet) + 1);
+        let local = {
+            let entry = next_local.entry(slot).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let row = SeriesDef::new(
+            ScopeId(2),
+            SeriesId::encode(SlotId(slot), local).unwrap(),
+            vec![
+                CanonicalLabel::new("__name__", "http_request_duration_seconds_bucket").unwrap(),
+                CanonicalLabel::new("handler", format!("/api/v1/resource/{:02}", i % 24)).unwrap(),
+                CanonicalLabel::new(
+                    "instance",
+                    format!("10.24.{}.{}:8080", (i / 256) % 32, (i % 256) + 1),
+                )
+                .unwrap(),
+                CanonicalLabel::new("job", "api-gateway").unwrap(),
+                CanonicalLabel::new("le", format!("{:.3}", (i % 11) as f64 * 0.25)).unwrap(),
+                CanonicalLabel::new("method", "GET").unwrap(),
+                CanonicalLabel::new("series_seq", format!("{i}")).unwrap(),
+                CanonicalLabel::new("service", format!("svc-{:02}", i % 16)).unwrap(),
+            ],
+            OriginSeq::new(Epoch(1), TabletSeq::FIRST, 0),
+        )
+        .unwrap();
+        by_tablet.entry(tid).or_default().push(row);
+    }
+    for defs in by_tablet.values_mut() {
+        defs.sort_by_key(|d| d.series_id);
+    }
+
+    let edits = by_tablet
+        .iter()
+        .map(|(&tid, defs)| (tid, CatalogEdit::Replace(Box::new(defs.iter().cloned()))));
+    let published = publish_manifest_v2(&fs, dir, &snap, None, edits, &[], 1).unwrap();
+
+    // Every tablet (~31 KiB raw) stays collapsed in one adaptive root leaf (32 objects total).
+    let data_pack = published.catalog.roots[&TabletId(1)].pack;
+    assert_eq!(published.catalog.packs[&data_pack].count, tablet_count);
+    let data_pack_bytes = published.catalog.packs[&data_pack].len;
+    assert!(
+        data_pack_bytes < 200 << 10,
+        "expected realistic 6,443-series data pack < 200 KiB (< 32 B/series per copy), got {data_pack_bytes} bytes"
+    );
+
+    let reopened = read_manifest_generation(&fs, dir)
+        .unwrap()
+        .unwrap()
+        .catalog
+        .unwrap();
+    live(&fs, dir, &reopened);
+    for (&tid, expected) in &by_tablet {
+        assert_eq!(&tablet_definitions(&fs, dir, &reopened, tid), expected);
+    }
+}
+
+#[test]
 fn adaptive_leaf_splits_smoothly_across_threshold_and_reads_legacy_trees() {
     let (fs, dir) = directory();
     // 1. Start as a legacy fixed-depth tree (adaptive_leaf_bytes = 0).

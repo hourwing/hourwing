@@ -223,6 +223,10 @@ impl<'a, F: Fs> OutputFiles<'a, F> {
         }
     }
 
+    pub fn set_zstd_level(&mut self, zstd_level: i32) {
+        self.compressor.set_level(zstd_level);
+    }
+
     pub fn seal(&mut self) -> Result<()> {
         if let Some(mut pack) = self.current.take() {
             pack.flush()?;

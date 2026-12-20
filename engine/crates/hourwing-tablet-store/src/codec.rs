@@ -1903,6 +1903,14 @@ impl FramedBlockCompressor {
         }
     }
 
+    pub(crate) fn set_level(&mut self, zstd_level: i32) {
+        let normalized = normalize_zstd_level(zstd_level);
+        if self.level != normalized {
+            self.level = normalized;
+            self.compressor = None;
+        }
+    }
+
     pub(crate) fn compress_into(&mut self, raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
         if raw.len() > MAX_DECOMPRESSED_META_BYTES {
             return Err(ContractError::InvalidArgument(
