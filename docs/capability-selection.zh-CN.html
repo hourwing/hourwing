@@ -198,6 +198,70 @@ details[open] {padding-bottom:4px}
  .marks {margin:6px 0}
  .marks i {height:12px}
 }
+.walk {--old:#996120;--kept:#1461a0;--fresh:#007956;--soft:#f5f8f7;--pad:clamp(12px,2vw,24px)}
+.walk h3 {margin:32px 0 12px}
+.walk figure {margin:16px 0;padding:var(--pad);border:1px solid var(--line);border-radius:14px;background:var(--soft)}
+.walk figcaption {font-size:14px;color:var(--muted);margin-top:14px}
+.walk .chooser {flex-wrap:wrap}
+.walk .chooser button {padding:5px 11px}
+.walk .key {display:flex;align-items:center;gap:8px 18px;flex-wrap:wrap;font-size:14px;margin:12px 0}
+.walk .key span:before {content:"";display:inline-block;background:currentColor;width:10px;height:10px;border-radius:2px;margin-right:6px}
+.walk .retired {color:var(--old)}
+.walk .survive {color:var(--kept)}
+.walk .born {color:var(--fresh)}
+.cohorts {display:grid;grid-template-columns:64px minmax(0,1fr);align-items:center;gap:7px 10px;font-size:14px}
+.cohorts>span {font-weight:600;line-height:1.35}
+.cohorts>div {display:grid;grid-template-columns:9fr 1fr 9fr;gap:3px;text-align:center;font-variant-numeric:tabular-nums}
+.cohorts b {display:grid;place-items:center;height:39px;color:white;border-radius:5px;background:var(--old)}
+.cohorts b:nth-child(2) {background:var(--kept)}
+.cohorts b:nth-child(3) {background:var(--fresh)}
+.cohorts b.absent {background:repeating-linear-gradient(135deg,#f7faf8 0 5px,#e2ebe6 5px 7px);color:#546c60;font-weight:400}
+.cohorts small {font-size:12px}
+.cohorts i {font-style:normal;color:var(--muted)}
+.walk .lanes {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin:15px 0}
+.walk .lane {--accent:var(--green);--wash:#e8f5ef;padding:15px;border-radius:12px;border:1px solid var(--line);background:#fff;line-height:1.53;font-size:15px;min-width:0}
+.walk .lane+.lane {--accent:var(--vm);--wash:#efeffb}
+.lane h4 {font-size:17px;color:var(--accent);margin:0 0 12px}
+.station {background:var(--wash);border-radius:7px;padding:10px 12px;overflow-wrap:anywhere}
+.station strong {display:block;color:var(--accent);margin-bottom:3px}
+.station+.station {margin-top:26px;position:relative}
+.station+.station:before {content:"↓";position:absolute;bottom:100%;left:calc(50% - 9px);line-height:26px;font-size:20px;color:var(--accent)}
+.station .lookup {display:grid;grid-template-columns:1fr auto 1.35fr;gap:4px 10px;align-items:center;margin-top:8px;font-size:14px}
+.lookup span:nth-child(3n+2) {color:var(--accent)}
+.lookup b {padding:4px 7px;background:white;border-radius:5px;font-size:14px;font-weight:550}
+.lane p {font-size:14px;margin:10px 2px 0}
+.walk .formula {text-align:center;font-size:clamp(15px,1.35vw,19px);font-weight:600;color:var(--ink);line-height:1.5;margin:14px 0 0}
+.walk .reading {font-variant-numeric:tabular-nums;font-size:20px;font-weight:650}
+.walk .memLine {display:grid;grid-template-columns:5.7em 1fr 5.7em;gap:10px;align-items:center;font-size:14px;margin:5px 0}
+.memLine>span {background:#e2ebe7;border-radius:4px;overflow:hidden}
+.memLine i {display:block;background:var(--green);height:15px}
+.memLine+.memLine i {background:var(--vm)}
+.memLine b {font-size:14px;text-align:right;font-variant-numeric:tabular-nums}
+.memGroup {padding:7px 0}
+.memGroup+.memGroup {border-top:1px solid var(--line)}
+.memGroup strong {font-size:15px}
+.walk .dualHint {font-size:14px;color:var(--muted);margin-top:6px}
+@media (max-width:760px) {
+ .walk .lanes {grid-template-columns:minmax(0,1fr);gap:10px}
+ .walk .lane {padding:11px;font-size:14px}
+ .walk .key {gap:4px 10px;font-size:12px}
+ .cohorts {grid-template-columns:43px 1fr;gap:6px;font-size:13px}
+ .cohorts b {height:32px}
+ .walk .memLine {grid-template-columns:5em 1fr 5.6em;gap:5px;font-size:13px}
+ .memLine b {font-size:13px}
+}
+@media print {
+ .walk figure,.walk .lanes,.walk .memGroup {break-inside:avoid}
+ .walk .lanes {grid-template-columns:1fr 1fr;gap:10px}
+ .walk .lane,.walk .lane p,.walk .lookup b,.walk .lookup {font-size:9pt}
+ .walk .lane {padding:9px}
+ .walk figure {padding:10px}
+}
+
+.cohorts .fixedBatch {grid-column:1/3;background:var(--kept)}
+.cohorts .fixedBatch+b.absent {grid-column:3}
+.placement {display:flex;gap:2px;background:#c2cdda;height:14px;border-radius:3px;overflow:hidden;margin-top:10px}
+.placement i {background:var(--accent)}
 </style>
 </head>
 <body id="top">
@@ -217,7 +281,8 @@ details[open] {padding-bottom:4px}
 <nav aria-label="章节">
 <small>从一条数据说起</small>
 <a href="#tablet"><span>01</span>一条数据与 Tablet</a>
-<a href="#churn"><span>02</span>为什么越存越多</a>
+<a href="#churn"><span>02A</span>为什么越存越多</a>
+<a href="#million"><span>02B</span>百万序列换九成</a>
 <a href="#paths"><span>03</span>同一输入实测</a>
 <a href="#evidence"><span>04</span>实测谁更快</a>
 <a href="#choice"><span>05</span>如何选型</a>
@@ -238,7 +303,7 @@ details[open] {padding-bottom:4px}
 <h1>一条指标写进 Hourwing 之后</h1>
 <p class="lead">Hourwing 是用来保存监控数据的时序数据库。假设支付服务每 15 秒上报一次累计请求数。刚才是 100，这次是 130。数据库怎么知道这两个数属于同一条线？这条线放在哪台机器上？</p>
 <p>把图表上的一条线叫作<strong>序列</strong>，线上的每个点叫作<strong>样本</strong>。Hourwing 把许多条线分成一组来存、复制和搬迁。这样的一组叫作 <strong>Tablet（分片）</strong>。集群里负责存储的进程叫作<strong>节点</strong>，一个节点可以管理很多个 Tablet。</p>
-<p class="note">想直接看两边的差异？试试<a href="#paths">切换旧 Pod 的上报日期</a>，或者<a href="#rateExample">改一个告警窗口外的数</a>。</p>
+<p class="note"><strong><a href="#million">图解 · 100 万条序列换掉 90 万条</a></strong>　也可以试试<a href="#paths">切换旧 Pod 的上报日期</a>，或者<a href="#rateExample">改一个告警窗口外的数</a>。</p>
 <div class="lab" id="routeDemo">
 <div class="between"><h2>一条序列存在哪儿？</h2><span class="tag">集群示例</span></div>
 <p class="note">支付服务的一个运行实例叫 Pod A。切换情形，绿色标出和第一次上报相比发生的变化。</p>
@@ -275,7 +340,7 @@ details[open] {padding-bottom:4px}
 <p class="note">接下来看看，为什么换 Pod 比多报一个点更费资源。也可以直接看<a href="#evidence">两套数据库的实测</a>或<a href="#choice">选型建议</a>。</p>
 </div>
 <section id="churn">
-<h2>02　机器没变多，为什么内存涨了？</h2>
+<h2>02A　机器没变多，为什么内存涨了？</h2>
 <p>同一个 Pod 再报一次，旧线上多一个点。服务重新发布后，Pod A 换成了 Pod B，标签变了，就要新建一条线。旧线仍然得留着，因为有人会查昨天的数据。</p>
 <p><strong>基数</strong>回答“这段时间出现过多少条不同的线”。<strong>Churn（序列更替）</strong>回答“旧线退出、新线出现得有多快”。一百万条线一直不换，基数高但更替少。只有一百个 Pod 却每分钟全部换一遍，也会产生大量新线。</p>
 <div class="lab">
@@ -292,6 +357,160 @@ details[open] {padding-bottom:4px}
 </div>
 <p><strong>把滑块从 0% 拖到 100%。</strong>无论怎样调，正在上报的始终是 2,000 条。区别是当天一共见过 2,000 条，还是 24,000 条。即使每秒收到的数据点一样多，后者也要额外登记 22,000 条序列的名字和标签。</p>
 <p class="note">这里数的是当下仍在上报的序列。数据库统计“活跃”会看一段时间，例如 Hourwing 看最近两小时，刚刚退出的 Pod 也可能被算进去。</p>
+</section>
+<section class="walk" id="million">
+<h2>02B　100 万条线，换掉 90 万条</h2>
+<p class="lead"><strong>两个库都要记住 190 万条线。</strong>差别在于，写入时怎样从名字找到编号，读的时候怎样从标签找回编号，以及哪些查找表要一直留在内存里。</p>
+<p>做一次支付服务发布。假设一个 Pod 只上报一条指标。02:00，100 万个 Pod 各写一个值 100。05:00，留下 10 万个，换上 90 万个新名字，各写一个值 130。两轮在同一个 UTC 日，旧数据都还在保留期内。</p>
+<figure>
+<div class="between"><strong>两轮各写 100 万个点</strong><div class="chooser" role="group" aria-label="比较第二轮是否更换 Pod" id="swapMode"><button type="button" aria-pressed="true">换 90 万条</button><button type="button" aria-pressed="false">名字都不换</button></div></div>
+<div id="cohortView" aria-live="polite">
+<div class="key"><span class="retired">退出</span><span class="survive">沿用</span><span class="born">新建</span>单位为万条序列</div>
+<div class="cohorts">
+<span>02:00</span><div><b>90</b><b>10</b><b class="absent">还没出现</b></div>
+<span>05:00</span><div><b class="absent">停止上报</b><b>10</b><b>90</b></div>
+<span>累计</span><div><b>90</b><b>10</b><b>90</b></div>
+</div>
+<div class="formula">90 万退出 + 10 万沿用 + 90 万新建 = 190 万条线</div>
+</div>
+<figcaption>同一列代表同一批名字。两轮都出现的名字只登记一次。切换到不换名的对照组，写入仍是 200 万个点，累计只有 100 万条线。</figcaption>
+</figure>
+<p><strong>高基数</strong>是第一轮就有 100 万个名字要记。<strong>Churn</strong>是第二轮明明只多写了同样数量的点，却要再登记 90 万个名字。下面的四步都看替换组，最后再跟不换名的组对照。</p>
+<h3>① 写入时，先认出这是谁，再保存读数</h3>
+<p>从两百万个点里抽出三个 Pod。A、B、C 代表真实标签 <code>0000000</code>、<code>0900000</code>、<code>1000000</code>。两边保存的逻辑内容相同。</p>
+<div class="scroll" role="region" tabindex="0" aria-label="三个 Pod 的样本"><table>
+<thead><tr><th scope="col">Pod</th><th scope="col">02:00</th><th scope="col">05:00</th><th scope="col">第二轮的动作</th></tr></thead>
+<tbody>
+<tr><td class="retired">A　退出</td><td>100</td><td>无</td><td>不再写，保留旧点和编号</td></tr>
+<tr><td class="survive">B　沿用</td><td>100</td><td>130</td><td>复用编号，多存一个点</td></tr>
+<tr><td class="born">C　新建</td><td>无</td><td>130</td><td>分配编号，登记标签，存第一个点</td></tr>
+</tbody></table></div>
+<p>把 C 的完整名字送进两套系统。<code>bucket="00"</code> 是实验加的分组标签，方便稍后抽出百分之一的序列查询。</p>
+<pre><code>requests_demo{service="pay", bucket="00", pod="1000000"} 130</code></pre>
+<div class="lanes">
+<div class="lane"><h4>Hourwing · 先定位 Tablet</h4>
+<div class="station"><strong>网关 → 槽 → Tablet 主副本</strong>用完整名字找到负责这条线的分片。一个分片管许多条线。</div>
+<div class="station"><strong>在分片里找 SeriesId</strong>先用名字的短指纹缩小范围，再比对完整标签。B 找到了。C 没找到，主副本给它分配“槽号 + 槽内递增号”。</div>
+<div class="station"><strong>记录定义和样本</strong>新名字要记录定义。采样点使用编号、时间和值。主备同步日志，后台整理成数据块。</div>
+</div>
+<div class="lane"><h4>VM · 先定位存储节点</h4>
+<div class="station"><strong>vminsert → vmstorage</strong>写入端按指标和标签分流。本例每个点发给两个存储节点。</div>
+<div class="station"><strong>在每个节点找 TSID</strong>先查“完整名字 → 编号”缓存。没命中再查 IndexDB。C 两处都没有，才生成 TSID，并把映射放进缓存。</div>
+<div class="station"><strong>索引和样本分开存</strong>新名字登记到 IndexDB。采样点带 TSID 进入缓冲区，后台按序列和时间整理成数据块。</div>
+</div>
+</div>
+<p class="dualHint">编号只在各自的存储体系内解释。VM 用 TSID 定位序列，其中的 MetricID 用于标签查找。图中 A、B、C 都是别名，实际编号由各系统分配。</p>
+<h3>② 为什么都叫倒排索引，存法却不一样？</h3>
+<p>写入要从名字找编号。查询常常反过来问，<strong>哪些编号带有 <code>service="pay"</code>？</strong>提前把每个标签对应的编号列出来，就叫倒排索引。下面只画 A、B、C，假设三者在同一个局部索引里。为演示编号复用，假设写 C 前刚好封存一批。</p>
+<div class="lanes">
+<div class="lane"><h4>Hourwing · 每批从 0 开始编号</h4>
+<div class="station"><strong>第一批 · 两条线</strong>
+<div class="lookup"><span>批内序号</span><span>→</span><b>0 对应 A，1 对应 B</b><span>service=pay</span><span>→</span><b>[0, 1]</b><span>pod=A</span><span>→</span><b>[0]</b></div></div>
+<div class="station"><strong>下一批 · 只加入新线 C</strong>
+<div class="lookup"><span>批内序号</span><span>→</span><b>0 对应 C</b><span>service=pay</span><span>→</span><b>[0]</b><span>pod=C</span><span>→</span><b>[0]</b></div></div>
+<p>两个 0 各查各的映射表，就能还原不同的永久编号。B 再报一个点，沿用原有定义。</p>
+</div>
+<div class="lane"><h4>VM · 按日期和标签找编号</h4>
+<div class="station"><strong>当天 · 加入 A 和 B</strong>
+<div class="lookup"><span>service=pay</span><span>→</span><b>[A, B]</b><span>pod=A</span><span>→</span><b>[A]</b><span>pod=B</span><span>→</span><b>[B]</b></div></div>
+<div class="station"><strong>仍是当天 · 追加 C 后的逻辑结果</strong>
+<div class="lookup"><span>service=pay</span><span>→</span><b>[A, B, C]</b><span>pod=A</span><span>→</span><b>[A]</b><span>pod=C</span><span>→</span><b>[C]</b></div></div>
+<p>日期相同，A 仍能从当天的标签查到。底层会把多条索引记录合并，图里只列关系，实际无须每次重写整个列表。</p>
+</div>
+</div>
+<p><strong>Hourwing 省在哪？</strong>每条线可能出现在很多张名单里。永久编号只在批内映射表里存一份，名单可以写较短的序号。写入时，只有一个成员的 <code>pod</code> 能直接记一个序号，常见的 <code>service</code> 可以改用位图，用某一位是否为 1 来表示这条线是否属于该服务。封存为临时索引页后，至多 65,536 条的批次用 2 字节序号，更大的合并批次用 4 字节。代价是查询时要跨批次还原编号。</p>
+<details><summary>算一笔账 · 90 万个新名字会新增多少索引记录？</summary>
+<p>先看一个副本。指标名加三个标签，Hourwing 每条线有 4 个“标签与序列”的对应关系。90 万条新线增加 360 万个关系。实测双副本指标 <code>hourwing_label_index_entries</code> 从 800 万增到 1,520 万。</p>
+<p>按 VM v1.158.0 默认的按日索引代码，本例指标名不含点号。每个新名字登记 4 项日期和编号映射、1 项指标名、3 项普通标签、3 项“指标名 + 标签”组合，共 11 项。组合项让按指标名加标签的查询可以直接定位。90 万条在单副本上对应 990 万个初始索引项，后续会合并压缩。</p>
+<p>这两种计数包括的内容不同。Hourwing 也要另外存序列目录。不能用 11 ÷ 4 推导内存或磁盘差距。封存发生在分片内部，取决于累计条数、预算和后台进度，和发布时间没有一一对应关系。</p></details>
+<h3>③ 查最近五分钟，两边各自排除了什么？</h3>
+<p>只查 <code>bucket="00"</code>，也就是 Pod 编号末两位为 00 的那组。它有 9,000 条已退出、1,000 条沿用、9,000 条新建。查询先找出窗口内有样本的序列，再数有几条。切换时间范围，看实际读了些什么。</p>
+<figure id="readReplay">
+<div class="between"><strong>05:00 时，分组 00 有多少条线报过数？</strong>
+<div class="chooser" role="group" aria-label="选择实测查询"><button type="button" aria-pressed="true">最近 5 分钟</button><button type="button" aria-pressed="false">最近 4 小时</button><button type="button" aria-pressed="false">只查旧 Pod A · 5 分钟</button></div></div>
+<div aria-live="polite">
+<div class="lanes">
+<div class="lane"><h4>Hourwing</h4>
+<div class="station"><strong>用时间和标签缩小范围</strong>索引页组探查 <b id="numProbes">64</b> 次，按编号范围整组跳过 <b>0</b> 次。</div>
+<div class="station"><strong>核对候选，再取样本</strong>检查候选 <b id="numExam">1,000,000</b> 次<br>数据页读取 <b id="numPages">563</b> 次</div>
+<div class="station"><strong>查询返回</strong><span class="reading" id="hwResult">10,000</span></div>
+</div>
+<div class="lane"><h4>VictoriaMetrics</h4>
+<div class="station"><strong>查当天的标签索引</strong>三个节点找到的 TSID 合计 <b id="numIds">38,000</b> 个，含双副本。</div>
+<div class="station"><strong>按时间排除无关数据块</strong>发往查询节点的数据块共 <b id="numBlocks">20,000</b> 个，含双副本。</div>
+<div class="station"><strong>查询返回</strong><span class="reading" id="vmResult">10,000</span></div>
+</div>
+</div>
+<p id="readExplain">9,000 个旧 Pod 仍在当天索引中，但五分钟内都没报数。两边最终都数到 1,000 个沿用的和 9,000 个新的。</p>
+</div>
+<figcaption>来自同一组输入的实测回放。两列内部数字统计的是不同步骤。候选检查次数、发出的块数、物理读盘次数不能互换，只有最后一行能直接比较答案。</figcaption>
+</figure>
+<p><strong>这里能看到 VM 的长处。</strong>本次跟踪显示，它先用指标名和 <code>bucket</code> 的组合索引查编号。同一天的历史也会被选中，但查 A 时，两个副本虽然都找到了编号，发出的数据块却是 0。</p>
+<p><strong>也能看到 Hourwing 的代价。</strong>查询分组 00 时，五分钟只匹配 1 万条线，候选检查却有 100 万次。它能按窗口找编号，但在这次查询中未能把前面的检查量压到 1 万。指定 A 时才降到 0。这说明具体标签和查询方式很重要。这里没有测谁的响应更快。</p>
+<details><summary>为什么旧索引有时跳得过，有时还得读？</summary>
+<p>在同一个槽里，若旧索引涉及 1–100 号，窗口只可能涉及 401–500 号，两段没有交集，Hourwing 可以跳过整批。若 42 号也还在上报，窗口范围就可能扩到 42–500，便不能排除整批。即便只有一条老线续报，也可能改变这个判断。</p>
+<p>这是解释条件的示意。此次五分钟查询记录了 64 次探查、0 次跳过，没有逐批记录内部范围，无法断定是哪条序列或哪次合并影响了选择。<a href="#paths">下一节</a>给出另一组实际跳过旧索引的例子。</p>
+</details>
+<h3>④ 190 万条线都还在，为什么这次 Hourwing 用的内存更少？</h3>
+<p><strong>关键是如何保存“名字和编号”的对应关系。</strong>Hourwing 可以把已经填满的索引批次写成紧凑的临时页，只在查找时访问。VM 在本次预算下缓存了大量名字到 TSID 的映射，方便下一次写入直接查到。假如 A 再次上报，先看两边怎么找回它的编号。这两种方式都保留了历史。</p>
+<figure>
+<div class="between"><strong>替换组 · 双副本合计 380 万条序列记录</strong><span class="tag">查询前实测</span></div>
+<div class="lanes">
+<div class="lane"><h4>Hourwing · 先排除不可能的批次</h4>
+<div class="station"><strong>序列目录分页</strong>380 万条记录中，约 361 万条定义已转入只读页。新名字先写在可修改的区域。<div class="placement"><i style="width:95.04%"></i></div><small>已分页约 361 万　其余约 19 万</small></div>
+<div class="station"><strong>先问“这批里可能有 A 吗？”</strong>用一小张位图做初筛，叫布隆过滤器。若能确定没有，就跳过这批。若可能有，就读对应的页，核对完整标签。</div>
+<div class="station"><strong>旧名字回来，可能要多读页</strong>本次目录相关的过滤器指标约 6.9 MiB，另有堆缓冲约 42.4 MiB。还要保留原始定义、可写区等结构。</div>
+<p>过滤器只能帮忙排除。它偶尔会把没出现过的 C 也判为“可能有”，此时会多查一次，最终仍按完整名字分配编号。</p>
+</div>
+<div class="lane"><h4>VM · 尽量直接取回编号</h4>
+<div class="station"><strong>名字 → TSID 缓存</strong>第一轮 200 万项，约 287.8 MiB。第二轮 380 万项，约 470.9 MiB。<div class="placement"><i style="width:52.63%"></i></div><small>首轮 200 万　新增 180 万</small></div>
+<div class="station"><strong>先问“A 的编号是多少？”</strong>缓存命中就能拿到编号。没命中时还可以查 IndexDB，确认不存在才登记新序列。</div>
+<div class="station"><strong>旧名字回来，有机会省去查索引</strong>本次缓存多占约 183.1 MiB。旧 Pod 停止上报时，名字没有立刻从缓存中消失。</div>
+<p>VM 同样把索引写进文件。缓存有容量限制，随着淘汰发生，缓存项数不会一直跟历史序列数同步增长。</p>
+</div>
+</div>
+<figcaption>这里用“假如 A 再次上报”解释写入路径，实验只写了两轮。两边都能找回旧编号。过滤器只回答是否可能存在，完整缓存还存有答案。两种结构的字节数都只覆盖部分内存。</figcaption>
+</figure>
+<p><strong>再看反向查找的标签索引。</strong>Hourwing 的 380 万条记录中，约 367 万条的标签索引已分页，占 96.6%。这部分临时页的逻辑长度从 42.2 增至 98.1 MiB，标签索引的估算堆内存却从 18.6 降至 12.9 MiB。这次更多批次完成了封存，留在堆里的部分反而变小。</p>
+<p class="note">目录和标签索引记录的是同一批线，不能把 361 万与 367 万相加。分页也有代价，操作系统会把常用页留在内存中，冷页再次使用时可能要读盘，重启后临时索引还要重建。</p>
+<figure id="rssChart">
+<div class="between"><strong>存储进程的常驻内存合计</strong><span class="tag">同一刻度 · MiB</span></div>
+<div class="memGroup"><strong>首轮 · 只写入 100 万条线</strong>
+<div class="memLine">Hourwing<span><i style="width:11.22%"></i></span><b>281 MiB</b></div>
+<div class="memLine">VM<span><i style="width:86.61%"></i></span><b>2,165 MiB</b></div>
+</div>
+<div class="memGroup"><strong>次轮 · 沿用全部 100 万个名字</strong>
+<div class="memLine">Hourwing<span><i style="width:11.89%"></i></span><b>297 MiB</b></div>
+<div class="memLine">VM<span><i style="width:92.22%"></i></span><b>2,305 MiB</b></div>
+</div>
+<div class="memGroup"><strong>次轮 · 换掉 90 万个名字</strong>
+<div class="memLine">Hourwing<span><i style="width:13.56%"></i></span><b>339 MiB</b></div>
+<div class="memLine">VM<span><i style="width:96.38%"></i></span><b>2,409 MiB</b></div>
+</div>
+<figcaption>每条横线都是三个存储进程 RSS 之和，取查询前连续 7 次采样的中位数，四舍五入到 1 MiB。第一行取自替换组，后两行是独立空库的第二轮结果。每种情形只跑了一次。</figcaption>
+</figure>
+<p><strong>先看第一行。</strong>还没发生替换，两个库的内存已经相差约 1,885 MiB。所以不能把换名后的全部差距，都算成 Hourwing 处理 Churn 省下来的内存。</p>
+<p><strong>再看后两行。</strong>同样写 200 万个点，换名组比不换名组，Hourwing 多用约 42 MiB，VM 多用约 104 MiB。但首轮输入完全相同，VM 两次读数就相差约 125 MiB，Hourwing 相差约 15 MiB。单次测量不足以确定替换带来的净增量。这里能说明本次读数和缓存行为，不能当成每多一条序列必然增加的字节数。</p>
+<p class="callout"><strong>怎么选？</strong>大量 Pod 换名且内存紧张时，值得先测 Hourwing 的分页效果，同时检查常用查询到底要核对多少候选。名字稳定、重复写入多时，VM 把名字留在缓存里更容易复用。若要看历史持续增长的影响，再看<a href="#evidence">固定活跃数、历史增至十倍的多轮对照</a>。</p>
+<details><summary>复核这组实测的输入、计数、配置和源码</summary>
+<p>2026-12-21，48 GiB Apple Silicon 单机，依次运行 VM 替换组、Hourwing 替换组、Hourwing 不换名组、VM 不换名组。每次使用空库，三存储进程、双副本、30 天保留期，每个存储进程设置 4,096 MiB 内存预算，预算含义因产品不同而异。Hourwing 为 32 个 Tablet、4 线程，<a href="evidence/2026-12-13-product-path-disk-bytes.md">可执行文件 SHA-256 前缀 010184a1</a>。VM 为 v1.158.0-cluster，按日索引，查询结果缓存关闭。没有计入独立的 vminsert 和 vmselect，Hourwing 节点内含网关等职责。</p>
+<p>用<a href="../bench/product-path/churn-bench.py">仓内基准的集群封装</a>启动，另构造 Remote Write 输入。每批 5,000 个点，串行发 200 批为一轮。第一轮时间戳为 1797818400 秒，第二轮为 1797829200 秒。指标名 <code>requests_demo</code>，标签 <code>service="pay"</code>、<code>pod</code> 为七位十进制序号，<code>bucket</code> 取末两位。第一轮从 0000000 到 0999999，替换组第二轮从 0900000 到 1899999，对照组重复第一轮的序号。两边逐轮核对请求体串联后的 SHA-256，以及两份副本的序列计数。</p>
+<p>Hourwing 等待暂存行数清零、合并次数不变，VM 等待副本接收全部点并主动刷新，等待合并空闲。安静期为 12 秒，之后每秒采样一次，共 7 次。未强制垃圾回收，未校正文件页驻留、分配器保留和进程基础内存。VM 替换组第二轮 Go 运行时报告的已分配堆约 881.5 MiB，和进程 RSS 也不同。不能把整个 RSS 差额都归因于某一种索引。</p>
+<div class="scroll" role="region" tabindex="0" aria-label="四组原始内存和查询结果"><table class="wide" id="sampleResults"><thead><tr><th scope="col">实验组</th><th scope="col">首轮 MiB</th><th scope="col">次轮 MiB</th><th scope="col">5 分钟</th><th scope="col">4 小时</th><th scope="col">A · 5 分钟</th></tr></thead><tbody>
+<tr><td>Hourwing 不换名</td><td>265.5</td><td>297.2</td><td>10,000</td><td>10,000</td><td>1</td></tr>
+<tr><td>VM 不换名</td><td>2,289.9</td><td>2,305.5</td><td>10,000</td><td>10,000</td><td>1</td></tr>
+<tr><td>Hourwing 换名</td><td>280.6</td><td>339.1</td><td>10,000</td><td>19,000</td><td>空</td></tr>
+<tr><td>VM 换名</td><td>2,165.2</td><td>2,409.4</td><td>10,000</td><td>19,000</td><td>空</td></tr>
+</tbody></table></div>
+<p>表中后三列对应下面三个查询。用 05:00 为求值时间。四小时结果按序列计数，B 在窗口内有两个点也只算一条。只查 A 没有返回序列，和返回一个数值 0 有区别。另点查 B、C，替换组两边都各返回 1。此处抽查一个分组和三个名字，未逐点回读所有数据。</p>
+<pre><code>count(max_over_time(requests_demo{service="pay",bucket="00"}[5m]))
+count(max_over_time(requests_demo{service="pay",bucket="00"}[4h]))
+count(max_over_time(requests_demo{service="pay",bucket="00",pod="0000000"}[5m]))</code></pre>
+<p>Hourwing 读取 <code>hourwing_identity_filter_bytes</code> 和 <code>hourwing_identity_heap_buffer_bytes</code>，另汇总 <code>hourwing_label_index_</code> 下的 <code>series</code>、<code>entries</code>、<code>paged_series</code>、<code>page_bytes</code>、<code>heap_bytes</code> 和 <code>hourwing_identity_directory_paged_series</code>。查询读数是 <code>hourwing_query_</code> 下候选检查、读页、探查和跳过计数的增量。不同分片或扫描步骤可能重复计数。VM 汇总 <code>vm_new_timeseries_created_total</code>、<code>vm_cache_entries</code> 和 <code>vm_cache_size_bytes</code>，后两项选 <code>type="storage/tsid"</code>。查询用 <code>trace=1</code>，累加存储节点找出的 TSID 和发送的块数。</p>
+<ul>
+<li>Hourwing 源码快照　<a href="https://github.com/hourwing/hourwing/blob/fb5f701b4dcdba8b84bfc2f058d7048f277eb774/engine/crates/hourwing-tablet-contract/src/series.rs#L2263-L2287">复用或分配</a> · <a href="https://github.com/hourwing/hourwing/blob/fb5f701b4dcdba8b84bfc2f058d7048f277eb774/engine/crates/hourwing-tablet-contract/src/series/pages.rs#L521-L575">布隆过滤器</a> · <a href="https://github.com/hourwing/hourwing/blob/fb5f701b4dcdba8b84bfc2f058d7048f277eb774/engine/crates/hourwing-tablet-contract/src/series/pages.rs#L658-L694">按指纹排除批次</a> · <a href="https://github.com/hourwing/hourwing/blob/fb5f701b4dcdba8b84bfc2f058d7048f277eb774/engine/crates/hourwing-tablet-contract/src/series.rs#L2453-L2474">分配槽内编号</a> · <a href="https://github.com/hourwing/hourwing/blob/fb5f701b4dcdba8b84bfc2f058d7048f277eb774/engine/crates/hourwing-tablet-contract/src/label_index.rs#L2-L21">批内序号和位图</a> · <a href="https://github.com/hourwing/hourwing/blob/fb5f701b4dcdba8b84bfc2f058d7048f277eb774/engine/crates/hourwing-tablet-contract/src/label_index/pages.rs#L2-L29">临时页布局</a> · <a href="https://github.com/hourwing/hourwing/blob/fb5f701b4dcdba8b84bfc2f058d7048f277eb774/engine/crates/hourwing-tablet-store/src/store_pool/selected_read.rs#L396-L441">候选检查</a></li>
+<li>VM 对应版本　<a href="https://github.com/VictoriaMetrics/VictoriaMetrics/blob/508475fa59e5cba3439396bdf485c520ee0dc2bf/lib/storage/storage.go#L2115-L2190">缓存命中与建新序列</a> · <a href="https://github.com/VictoriaMetrics/VictoriaMetrics/blob/508475fa59e5cba3439396bdf485c520ee0dc2bf/lib/storage/index_db.go#L3316-L3400">按日索引与组合标签</a> · <a href="https://github.com/VictoriaMetrics/VictoriaMetrics/blob/508475fa59e5cba3439396bdf485c520ee0dc2bf/lib/storage/index_db.go#L3868-L3893">合并同标签记录</a> · <a href="https://github.com/VictoriaMetrics/VictoriaMetrics/blob/508475fa59e5cba3439396bdf485c520ee0dc2bf/lib/storage/part_search.go#L279-L298">过滤时间范围</a> · <a href="https://docs.victoriametrics.com/victoriametrics/#indexdb">官方索引说明</a></li>
+</ul></details>
 </section>
 <section id="paths">
 <h2>03　同一批数据，两边查出来一样吗？</h2>
@@ -631,7 +850,7 @@ rate(edge_total[60s])</code></pre>
 <section id="matrix">
 <h2>06　四款数据库分别适合什么场景？</h2>
 <p><strong>先看哪类查询最常用。</strong> 现有 Prometheus 告警首先对照 VictoriaMetrics（下文简称 VM）。要把指标与业务表一起用 SQL 分析，重点看 GreptimeDB。设备上报多字段、经常取每台设备的最新读数，重点看 InfluxDB 3。讨论 Hourwing 时，最值得展开的是短命序列的成本、写入成功的含义、告警数据是否完整。</p>
-<p>比较范围为 Hourwing 集群、VM Cluster、GreptimeDB 分布式部署和 <strong>InfluxDB 3 Core（v3.12.4）</strong>。Core 是单节点开源版，涉及高可用时另标 Enterprise。GreptimeDB 和 InfluxDB 依据官方资料说明，未参加第 03、04 节的实测。</p>
+<p>比较范围为 Hourwing 集群、VM Cluster、GreptimeDB 分布式部署和 <strong>InfluxDB 3 Core（v3.12.4）</strong>。Core 是单节点开源版，涉及高可用时另标 Enterprise。GreptimeDB 和 InfluxDB 依据官方资料说明，未参加第 02B、03、04 节的实测。</p>
 <h3>同一个故障，下一批数据由谁接？</h3>
 <p>假设存着支付服务数据的一台机器突然断电，采集器还在上报。下面按各自的部署条件推演。重点看新点能否写入，以及谁负责找回旧点。</p>
 <ul>
@@ -1192,6 +1411,59 @@ function replay(id, show) {
   buttons.forEach((b, i) => b.addEventListener("click", () => select(i)));
   select(0);
 }
+// The two cohorts are measured inputs. Only the 90% replacement case drives the query replay.
+const swappedView = byId("cohortView").innerHTML;
+replay("swapMode", index => {
+  byId("cohortView").innerHTML = index === 0 ? swappedView : `
+<div class="key"><span class="survive">沿用</span>单位为万条序列</div>
+<div class="cohorts">
+<span>02:00</span><div><b class="fixedBatch">100</b><b class="absent">无新名字</b></div>
+<span>05:00</span><div><b class="fixedBatch">100</b><b class="absent">无新名字</b></div>
+<span>并集</span><div><b class="fixedBatch">100</b><b class="absent">无新名字</b></div>
+</div>
+<div class="formula">100 万沿用 + 0 条新建 = 100 万条线</div>`;
+});
+const millionQueries = [
+  {
+    "numProbes": 64,
+    "numExam": 1000000,
+    "numPages": 563,
+    "numIds": 38000,
+    "numBlocks": 20000,
+    "hwResult": 10000,
+    "vmResult": 10000
+  },
+  {
+    "numProbes": 64,
+    "numExam": 1981242,
+    "numPages": 1056,
+    "numIds": 38000,
+    "numBlocks": 40000,
+    "hwResult": 19000,
+    "vmResult": 19000
+  },
+  {
+    "numProbes": 64,
+    "numExam": 0,
+    "numPages": 0,
+    "numIds": 2,
+    "numBlocks": 0,
+    "hwResult": null,
+    "vmResult": null
+  }
+];
+replay("readReplay", index => {
+  const values = millionQueries[index];
+  for (const [id,value] of Object.entries(values)) {
+    byId(id).textContent = value === null ? "空结果" : value.toLocaleString("en-US");
+  }
+  byId("readExplain").textContent = [
+    "9,000 个旧 Pod 仍在当天索引中，但五分钟内都没报数。两边最终都数到 1,000 个沿用的和 9,000 个新的。",
+    "拉长到四小时，两个时刻都算在内。多出的 9,000 条正是旧 Pod。沿用的 1,000 条各有两个点，每条只计一次。",
+    "指定旧 Pod A，Hourwing 的候选检查和数据页读取都降到 0。VM 找到了两个副本上的编号，但没有发出任何数据块。两边都返回空结果。"
+  ][index];
+});
+
 replay("podReplay", index => {
   const row = byId("observations").tBodies[0].rows[index];
   const counts = row.cells[1].textContent.split("/").map(Number);
