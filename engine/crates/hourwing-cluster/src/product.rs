@@ -511,6 +511,13 @@ impl ProductNode {
                                     .map_err(|e| e.to_string())
                             })
                             .await?,
+                        peer_rpc::BACKUP_SNAPSHOT => scheduler
+                            .run_control(move || {
+                                runtime
+                                    .handle_backup_snapshot_rpc(&body)
+                                    .map(bytes::Bytes::from)
+                            })
+                            .await?,
                         peer_rpc::REPLICATE | peer_rpc::VERIFY | peer_rpc::VERIFY_BATCH => {
                             scheduler
                                 .run_replication(move || {

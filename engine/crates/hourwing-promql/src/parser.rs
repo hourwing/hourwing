@@ -1766,4 +1766,51 @@ mod tests {
         assert!(parse("metric[5m] @ start() offset 1m").is_ok());
         assert!(parse("metric offset 1m[5m:]").is_ok());
     }
+
+    #[test]
+    fn alerting_guide_promql_expressions_parse_cleanly() {
+        let guide = include_str!("../../../../docs/alerting.md");
+        let mut exprs = Vec::new();
+        let mut lines = guide.lines().peekable();
+        while let Some(line) = lines.next() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("expr:") {
+                let rest = rest.trim();
+                if rest == "|" || rest == ">" {
+                    let mut block = Vec::new();
+                    let base_indent = line.len() - line.trim_start().len();
+                    while let Some(next_line) = lines.peek() {
+                        if next_line.trim().is_empty() {
+                            lines.next();
+                            continue;
+                        }
+                        let indent = next_line.len() - next_line.trim_start().len();
+                        if indent <= base_indent {
+                            break;
+                        }
+                        block.push(next_line.trim());
+                        lines.next();
+                    }
+                    exprs.push(block.join(" "));
+                } else if !rest.is_empty() {
+                    let unquoted = rest
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .or_else(|| rest.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                        .unwrap_or(rest);
+                    exprs.push(unquoted.to_owned());
+                }
+            }
+        }
+        assert!(
+            exprs.len() >= 15,
+            "expected >= 15 alerting PromQL rules in docs/alerting.md, extracted {}",
+            exprs.len()
+        );
+        for expr in &exprs {
+            parse(expr).unwrap_or_else(|err| {
+                panic!("docs/alerting.md PromQL failed to parse: {expr}\nerror: {err}")
+            });
+        }
+    }
 }

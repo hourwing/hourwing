@@ -44,11 +44,12 @@ pub use part_pages::{query_work_stats, QueryWorkStats};
 pub use store_pool::{
     decode_logical_slice, encode_logical_slice, parse_retention_duration_ms, rejoin_keep,
     CatalogChange, CompactFloatSamples, DiskCommittedReadView, Enrollment, ExemplarReadView,
-    OnlineMaintenance, OnlineMaintenanceStep, PersistentTabletPool, PreVerifiedPrimaryFloats,
-    PreVerifiedSecondaryFrame, PreparedCommitAdvance, PreparedReplicateBatch, PreparedWalFlush,
-    PreparedWriteBatch, Rejoin, ReplicateSamples, RoleChange, SharedPoolLock, SliceExport,
-    SlicePartWriter, StagedSliceParts, TabletFenceSnapshot, TabletFenceSnapshotEntry,
-    TabletPoolConfig, COMPACT_FLOAT_MAX_BATCH, COMPACT_FLOAT_MIN_BATCH,
+    OnlineMaintenance, OnlineMaintenanceStep, OnlineSnapshotSummary, OnlineTabletSnapshotEntry,
+    PersistentTabletPool, PreVerifiedPrimaryFloats, PreVerifiedSecondaryFrame,
+    PreparedCommitAdvance, PreparedReplicateBatch, PreparedWalFlush, PreparedWriteBatch, Rejoin,
+    ReplicateSamples, RoleChange, SharedPoolLock, SliceExport, SlicePartWriter, StagedSliceParts,
+    TabletFenceSnapshot, TabletFenceSnapshotEntry, TabletPoolConfig, COMPACT_FLOAT_MAX_BATCH,
+    COMPACT_FLOAT_MIN_BATCH,
 };
 pub use wal::{
     encode_wal_batch, scan_wal_segment, wal_segment_filename, ClosedWalSegmentMeta,

@@ -6,7 +6,7 @@
 - **[能力选型与技术权衡](capability-selection.zh-CN.html)** — Hourwing and VictoriaMetrics under high cardinality and series churn, with an interactive example and benchmark caveats (中文). Open the HTML file locally in a browser. The file is self-contained and editable without a build step.
 - **[Configuration reference](configuration.md)** — CLI flags, `cluster.json`, Bearer RBAC, cardinality quotas, `RouteKey` routing and Docker variables.
 - **[Docker Compose quickstart](../deploy/docker-compose/README.md)** and **[Helm chart](../deploy/helm/hourwing/README.md)** ([kind test](../deploy/helm/test/README.md)).
-- **[Roadmap](../ROADMAP.md)** · **[Product design (中文)](product-design.md)** · **[Changelog](../CHANGELOG.md)** · **[Compatibility policy](compatibility.md)** · **[Offline backup](offline-backup.md)** · **[Glossary](GLOSSARY.md)**
+- **[Roadmap](../ROADMAP.md)** · **[Product design (中文)](product-design.md)** · **[Changelog](../CHANGELOG.md)** · **[Compatibility policy](compatibility.md)** · **[Alerting guide](alerting.md)** · **[Online backup](online-backup.md)** · **[Offline backup](offline-backup.md)** · **[Glossary](GLOSSARY.md)**
 
 ## Design
 

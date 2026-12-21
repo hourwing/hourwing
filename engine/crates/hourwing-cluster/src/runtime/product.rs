@@ -14,6 +14,7 @@ use hourwing_tablet_store::{
 };
 use std::fmt::Write as _;
 
+pub(crate) mod backup;
 pub(crate) mod cardinality;
 mod fanout;
 mod partial_rate;

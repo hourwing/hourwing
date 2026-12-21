@@ -1,0 +1,270 @@
+# Hourwing Alerting Guide (`vmalert` & Grafana)
+
+Hourwing implements the standard Prometheus HTTP query API (`/api/v1/query`, `/api/v1/query_range`) both globally (relaxed single-tenant mode) and per tenant (`/r/<route_key>/api/v1/query`). Any Prometheus-compatible alerting evaluator — including **`vmalert`** and **Grafana-managed alerting** — can evaluate alert rules directly against Hourwing with zero external adapter.
+
+---
+
+## 1. Choosing the Query Endpoint
+
+| Target | Endpoint URL | Auth & Routing |
+| --- | --- | --- |
+| Built-in self-monitoring | `http://<gateway>:9201/r/hourwing-internal` | Enable `"self_monitoring": true` in `cluster.json` (or `--self-monitoring`). Emits `hourwing_self_*` series every `self_monitoring_interval` (default `15s`). |
+| Strict multi-tenant scope | `http://<gateway>:9201/r/<tenant>` (or `X-Scope-OrgID: <tenant>`) | Send `Authorization: Bearer <token>` matching `auth_tokens_file` with read permission for `<tenant>`. |
+| External Prometheus scrape of `/metrics` | `http://<node>:9201/metrics` | Every storage node and gateway exposes raw node counters/gauges (`hourwing_*`, `process_resident_memory_bytes`). |
+
+> **Freshness guarantee**: Every acknowledged Remote Write sample in Hourwing is immediately visible to subsequent `/api/v1/query` evaluations on the serving primary (`write -> query` visibility in single-digit milliseconds without memory-flush lag).
+
+---
+
+## 2. Writing High-Churn Alert Rules for Storage Pushdown
+
+Hourwing's distributed query planner pushes strong-reduction alert expressions down to storage nodes (`READ_WINDOW_NODE` RPC 33) before returning compact grouped state to the coordinator. To stay on the pushdown fast path under high Pod/instance churn:
+
+- Prefer **`rate(metric[5m])`** or **`increase(metric[5m])`** wrapped in **`sum by (...)`**, **`count by (...)`**, **`min by (...)`**, **`max by (...)`**, or **`histogram_quantile(q, sum by (le, ...) (rate(..._bucket[5m])))`**.
+- Keep grouping keys bounded (`<= 8` labels in `by (...)`, avoiding high-cardinality ephemeral labels such as `pod` or `instance` in the final aggregation key).
+- When a query exceeds the per-query pushdown group budget, Hourwing falls back cleanly to exact series evaluation within the configured memory budget (`hourwing_memory_query_limit_bytes`).
+
+Example application SLO alert rule that executes on the pushdown path:
+
+```yaml
+groups:
+  - name: app.slo
+    interval: 30s
+    rules:
+      - alert: ServiceLatencyP99High
+        expr: histogram_quantile(0.99, sum by (le, service) (rate(http_request_duration_seconds_bucket[5m]))) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High p99 latency on {{ $labels.service }}"
+          description: "p99 latency exceeded 500ms for 5m."
+
+      - alert: ServiceErrorRateHigh
+        expr: sum by (service) (rate(http_requests_total{status=~"5.."}[5m])) / clamp_min(sum by (service) (rate(http_requests_total[5m])), 1) > 0.05
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "5xx error rate > 5% on {{ $labels.service }}"
+```
+
+---
+
+## 3. Ready-to-Use Hourwing Cluster Alert Rules
+
+Save the rules below as `hourwing-alerts.yml`. Rules using `hourwing_self_*` query `/r/hourwing-internal` directly; rules using scraped node metrics (`hourwing_disk_*`, `hourwing_governance_*`, `hourwing_peer_*`, `hourwing_memory_*`, `hourwing_promql_*`, `hourwing_identity_*`) assume Prometheus/`vmagent` scrapes each node's `/metrics` endpoint into the same cluster (or your monitoring scope).
+
+```yaml
+groups:
+  - name: hourwing.availability
+    interval: 15s
+    rules:
+      - alert: HourwingStoragePoisoned
+        expr: max by (node, instance) (hourwing_self_storage_poisoned) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Hourwing storage pool fail-stop poisoned on {{ $labels.node }}"
+          description: "A durable WAL or manifest sync failed and poisoned local storage. Drain or replace the disk immediately; never delete markers on an enrolled directory."
+
+      - alert: HourwingSelfMonitoringMissing
+        expr: absent(hourwing_self_up)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No hourwing_self_up series in hourwing-internal"
+          description: "Cluster self-monitoring stopped emitting samples for 2m."
+
+      - alert: HourwingFrequentRestarts
+        expr: changes(hourwing_self_uptime_seconds[10m]) > 2
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Hourwing process restarting repeatedly on {{ $labels.node }}"
+
+  - name: hourwing.disk_and_membership
+    interval: 15s
+    rules:
+      - alert: HourwingDiskHighWatermark
+        expr: max by (node) (hourwing_self_disk_watermark_state) >= 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Storage node {{ $labels.node }} crossed high disk watermark"
+          description: "New tablet placements are refused on this node. Expand storage, shorten retention, or add a node before reaching the critical watermark."
+
+      - alert: HourwingDiskCriticalWatermark
+        expr: max by (node) (hourwing_self_disk_watermark_state) >= 2
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Storage node {{ $labels.node }} crossed critical disk watermark"
+          description: "Writes are rejected fail-closed (HTTP 503) to prevent ENOSPC pool poisoning and automatic bounded evacuation is active."
+
+      - alert: HourwingNodeDrainingLong
+        expr: max by (node) (hourwing_self_node_draining) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Storage node {{ $labels.node }} has remained in draining state for >30m"
+          description: "Inspect `hourwing status` and complete removal (`hourwing remove --node ID`) or resume placement (`hourwing undrain --node ID`)."
+
+  - name: hourwing.ingestion_and_queries
+    interval: 30s
+    rules:
+      - alert: HourwingWriteErrorRatioHigh
+        expr: sum by (node) (rate(hourwing_self_write_errors_total[5m])) / clamp_min(sum by (node) (rate(hourwing_self_write_requests_total[5m])), 1) > 0.01
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Write error ratio > 1% on {{ $labels.node }}"
+
+      - alert: HourwingQueryErrorRatioHigh
+        expr: sum by (node) (rate(hourwing_self_query_errors_total[5m])) / clamp_min(sum by (node) (rate(hourwing_self_query_requests_total[5m])), 1) > 0.05
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Query error ratio > 5% on {{ $labels.node }}"
+
+      - alert: HourwingQueryMemoryRejections
+        expr: sum by (instance) (increase(hourwing_memory_query_rejections_total[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Queries rejected for exceeding memory budget on {{ $labels.instance }}"
+
+      - alert: HourwingQueryCancellationSpike
+        expr: sum by (instance) (rate(hourwing_promql_cancelled_total[5m])) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated client-disconnected PromQL cancellations on {{ $labels.instance }}"
+
+  - name: hourwing.churn_and_governance
+    interval: 30s
+    rules:
+      - alert: HourwingCardinalityQuotaRejected
+        expr: sum by (instance) (increase(hourwing_governance_quota_rejections_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cardinality quota rejected writes (HTTP 429) on {{ $labels.instance }}"
+          description: "Inspect GET /api/v1/status/cardinality (or Console #governance) to identify the offending metric and changing label."
+
+      - alert: HourwingWalBacklogHigh
+        expr: max by (node) (hourwing_self_closed_wal_segments) > 32
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Closed WAL segment backlog > 32 on {{ $labels.node }}"
+          description: "Check disk sync health and checkpoint throughput via `hourwing status`."
+
+  - name: hourwing.security_and_storage
+    interval: 30s
+    rules:
+      - alert: HourwingIdentityPageFailures
+        expr: sum by (instance) (increase(hourwing_identity_page_failures_total[10m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Temporary identity page build failure on {{ $labels.instance }}"
+
+      - alert: HourwingPeerCertificateRevoked
+        expr: max by (instance) (hourwing_peer_certificate_revoked) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Local peer TLS certificate is revoked on {{ $labels.instance }}"
+
+      - alert: HourwingPeerCrlRefused
+        expr: sum by (instance) (increase(hourwing_peer_crl_refused_total[10m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Node refused an invalid or truncated peer CRL update on {{ $labels.instance }}"
+```
+
+---
+
+## 4. Running `vmalert` Against Hourwing
+
+### Built-in self-monitoring (`hourwing-internal`)
+
+```bash
+vmalert \
+  -rule=/etc/hourwing/hourwing-alerts.yml \
+  -datasource.url=http://127.0.0.1:9201/r/hourwing-internal \
+  -notifier.url=http://127.0.0.1:9093 \
+  -remoteWrite.url=http://127.0.0.1:9201/r/hourwing-internal/api/v1/write \
+  -remoteRead.url=http://127.0.0.1:9201/r/hourwing-internal \
+  -evaluationInterval=15s
+```
+
+### Strict multi-tenant mode (`require_route_key: true`)
+
+Pass a scoped read/write token in the `Authorization` header (never expose tokens in command-line process listings in production; use `-datasource.bearerTokenFile` / `-remoteWrite.bearerTokenFile`):
+
+```bash
+vmalert \
+  -rule=/etc/hourwing/checkout-alerts.yml \
+  -datasource.url=https://hourwing.internal/r/checkout:prod \
+  -datasource.bearerTokenFile=/etc/hourwing/checkout-alert.token \
+  -remoteWrite.url=https://hourwing.internal/r/checkout:prod/api/v1/write \
+  -remoteWrite.bearerTokenFile=/etc/hourwing/checkout-alert.token \
+  -notifier.url=http://alertmanager.internal:9093 \
+  -evaluationInterval=30s
+```
+
+---
+
+## 5. Grafana-Managed Alerting Provisioning
+
+Configure a standard Prometheus datasource in Grafana (`provisioning/datasources/hourwing.yaml`):
+
+```yaml
+apiVersion: 1
+datasources:
+  - name: Hourwing Internal
+    type: prometheus
+    access: proxy
+    url: http://127.0.0.1:9201/r/hourwing-internal
+    isDefault: false
+    jsonData:
+      httpMethod: POST
+      timeInterval: 15s
+
+  - name: Hourwing Checkout Prod
+    type: prometheus
+    access: proxy
+    url: http://127.0.0.1:9201/r/checkout:prod
+    jsonData:
+      httpMethod: POST
+      timeInterval: 15s
+      httpHeaderName1: Authorization
+    secureJsonData:
+      httpHeaderValue1: "Bearer ${HOURWING_CHECKOUT_TOKEN}"
+```
+
+Point Grafana Alert Rules at the datasource UID using standard PromQL expressions (such as the rules in §2 and §3). Because Hourwing supports `/api/v1/query`, `/api/v1/query_range`, `/api/v1/labels`, `/api/v1/label/<name>/values`, and `/api/v1/series`, both Grafana Explore autocomplete and Grafana Alerting work out of the box.
+
+---
+
+## 6. Automated Rule Verification
+
+Every PromQL `expr:` in this guide is verified in CI by `hourwing-promql`'s unit test suite (`alerting_guide_promql_expressions_parse_cleanly`), ensuring every documented expression parses cleanly with Hourwing's PromQL parser.

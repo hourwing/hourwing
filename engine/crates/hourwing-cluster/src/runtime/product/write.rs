@@ -93,6 +93,7 @@ struct WriteQueueState {
     scope_stats: HashMap<ScopeId, ScopeWriteStats>,
     collecting: usize,
     pacing_dominant: bool,
+    backup_freeze: Option<(String, Instant)>,
     closed: bool,
 }
 
@@ -182,6 +183,7 @@ impl WriteQueue {
                 scope_stats: HashMap::new(),
                 collecting: 0,
                 pacing_dominant: false,
+                backup_freeze: None,
                 closed: false,
             }),
             idle_ready: Condvar::new(),
@@ -403,6 +405,77 @@ impl PrimaryWrites {
         })
     }
 
+    /// Briefly freezes admission of new primary write groups for an online consistent backup cut
+    /// and waits until all currently executing primary groups finish their WAL + RF=2 replication
+    /// + commit cycle. Incoming client writes remain queued without returning 503.
+    pub(super) fn freeze_for_backup(
+        &self,
+        cut_id: &str,
+        lease: Duration,
+    ) -> Result<(), ClusterHttpError> {
+        let Some(queue) = self.queue.get() else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + lease;
+        let mut state = queue.state.lock();
+        if state.closed {
+            return Err(ClusterHttpError::unavailable(
+                "primary write worker unavailable",
+            ));
+        }
+        let now = Instant::now();
+        if let Some((active_cut, until)) = &state.backup_freeze {
+            if now < *until && active_cut != cut_id {
+                return Err(ClusterHttpError::unavailable(format!(
+                    "another online backup cut '{active_cut}' is already in progress"
+                )));
+            }
+        }
+        state.backup_freeze = Some((cut_id.to_owned(), deadline));
+        queue.collect_ready.notify_all();
+        while !state.active_tablets.is_empty() && !state.closed {
+            let now = Instant::now();
+            if now >= deadline {
+                if state
+                    .backup_freeze
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == cut_id)
+                {
+                    state.backup_freeze = None;
+                    queue.idle_ready.notify_all();
+                    queue.collect_ready.notify_all();
+                }
+                return Err(ClusterHttpError::unavailable(
+                    "timed out waiting for in-flight primary writes to quiesce for backup cut",
+                ));
+            }
+            let _ = queue.idle_ready.wait_until(&mut state, deadline);
+        }
+        if state.closed {
+            return Err(ClusterHttpError::unavailable(
+                "primary write worker closed during backup cut",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Releases a backup write freeze matching `cut_id` and wakes queued primary write workers.
+    pub(super) fn unfreeze_for_backup(&self, cut_id: &str) {
+        let Some(queue) = self.queue.get() else {
+            return;
+        };
+        let mut state = queue.state.lock();
+        if state
+            .backup_freeze
+            .as_ref()
+            .is_some_and(|(id, _)| id == cut_id)
+        {
+            state.backup_freeze = None;
+            queue.idle_ready.notify_all();
+            queue.collect_ready.notify_all();
+        }
+    }
+
     pub(super) fn start(&self, runtime: &Arc<ClusterRuntime>) -> Result<(), String> {
         let queue = Arc::new(WriteQueue::new(runtime.config.memory.primary_bytes()));
         if self.queue.set(Arc::clone(&queue)).is_err() {
@@ -526,6 +599,47 @@ impl PrimaryWrites {
             let mut state = queue.state.lock();
             loop {
                 let now = Instant::now();
+                if let Some((_, until)) = state.backup_freeze {
+                    if now >= until {
+                        state.backup_freeze = None;
+                    } else {
+                        if state.closed {
+                            return None;
+                        }
+                        let mut idx = 0usize;
+                        while idx < state.pending.len() {
+                            if state.pending[idx].reply.is_closed() {
+                                state.pending[idx].record_wait(now);
+                                state.pending.remove(idx);
+                                continue;
+                            }
+                            if now >= state.pending[idx].start_by {
+                                if let Some(item) = state.pending.remove(idx) {
+                                    item.record_wait(now);
+                                    expired.push(item);
+                                }
+                                continue;
+                            }
+                            idx += 1;
+                        }
+                        if !expired.is_empty() {
+                            drop(state);
+                            for item in expired.drain(..) {
+                                item.reply_expired();
+                            }
+                            state = queue.state.lock();
+                            continue;
+                        }
+                        let wake = state
+                            .pending
+                            .iter()
+                            .map(|item| item.start_by)
+                            .min()
+                            .map_or(until, |d| d.min(until));
+                        let _ = queue.idle_ready.wait_until(&mut state, wake);
+                        continue;
+                    }
+                }
                 state.prune_scopes(now);
                 let mut blocked_by_scope: HashMap<ScopeId, BTreeSet<TabletId>> = HashMap::new();
                 let mut runnable: Vec<(usize, ScopeId, bool, u64, Instant, Instant, usize)> =
@@ -734,6 +848,7 @@ impl PrimaryWrites {
                 if requests.len() >= max_requests
                     || amount >= max_bytes
                     || state.closed
+                    || state.backup_freeze.is_some()
                     || Instant::now() >= until
                 {
                     break;

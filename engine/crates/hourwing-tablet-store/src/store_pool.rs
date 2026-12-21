@@ -94,6 +94,79 @@ pub use repair::{
 pub use selected_read::{ExemplarReadView, InspectionRead, SelectedReadView};
 use staging::StagingRows;
 
+/// Per-tablet sequence and role receipt captured during an online consistent backup snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnlineTabletSnapshotEntry {
+    pub tablet_id: u64,
+    pub epoch: u64,
+    pub role: &'static str,
+    pub durable_seq: u64,
+    pub committed_seq: u64,
+    pub checkpoint_cut_seq: u64,
+}
+
+/// Summary of an online consistent snapshot captured from [`PersistentTabletPool`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnlineSnapshotSummary {
+    pub files: usize,
+    pub bytes: u64,
+    pub tablets: Vec<OnlineTabletSnapshotEntry>,
+}
+
+fn create_private_dir_strict(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .map_err(|e| {
+                ContractError::StorageIo(format!("create snapshot dir {}: {e}", path.display()))
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path).map_err(|e| {
+            ContractError::StorageIo(format!("create snapshot dir {}: {e}", path.display()))
+        })
+    }
+}
+
+fn copy_private_file(src: &Path, dst: &Path) -> Result<u64> {
+    let mut reader = std::fs::File::open(src).map_err(|e| {
+        ContractError::StorageIo(format!("open snapshot source {}: {e}", src.display()))
+    })?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut writer = opts.open(dst).map_err(|e| {
+        ContractError::StorageIo(format!("create snapshot file {}: {e}", dst.display()))
+    })?;
+    let copied = std::io::copy(&mut reader, &mut writer).map_err(|e| {
+        ContractError::StorageIo(format!("copy snapshot file {}: {e}", dst.display()))
+    })?;
+    writer.sync_all().map_err(|e| {
+        ContractError::StorageIo(format!("fsync snapshot file {}: {e}", dst.display()))
+    })?;
+    Ok(copied)
+}
+
+fn hard_link_or_copy_private(src: &Path, dst: &Path) -> Result<u64> {
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => {
+            let meta = std::fs::symlink_metadata(dst).map_err(|e| {
+                ContractError::StorageIo(format!("stat snapshot link {}: {e}", dst.display()))
+            })?;
+            Ok(meta.len())
+        }
+        Err(_) => copy_private_file(src, dst),
+    }
+}
+
 /// Minimum and maximum row counts eligible for the zero-copy compact float staging/replication path.
 pub const COMPACT_FLOAT_MIN_BATCH: usize = staging::MIN_FLOAT_BATCH;
 pub const COMPACT_FLOAT_MAX_BATCH: usize = staging::STAGING_CHUNK_CAP;
@@ -4267,6 +4340,143 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     /// Whether an online maintenance step is between its capture and its install.
     pub fn maintenance_running(&self) -> bool {
         self.online_maintenance
+    }
+
+    /// Returns `(tablet_id, epoch, committed_seq)` for every tablet currently serving as a local
+    /// `Primary` in this pool. Used by Phase 2a of online consistent backup cuts to align RF=2
+    /// secondaries up to their primaries' committed watermarks before checkpointing.
+    pub fn primary_commit_watermarks(&self) -> Vec<(u64, u64, u64)> {
+        self.tablets
+            .iter()
+            .filter_map(|(&tid, state)| {
+                (state.fence.role == TabletRole::Primary
+                    && state.fence.installed_epoch == state.fence.fenced_epoch)
+                    .then_some((
+                        tid.0,
+                        state.fence.installed_epoch.0,
+                        state.fence.committed_seq.0,
+                    ))
+            })
+            .collect()
+    }
+
+    /// Warm-up checkpoint executed during Phase 1 (`Prepare`) of an online backup cut so staging
+    /// rows are mostly flushed before primary writes are briefly frozen in Phase 2.
+    pub fn checkpoint_for_backup_prepare(&mut self) -> Result<()> {
+        let _ = self.sim_step_checkpoint_l0()?;
+        Ok(())
+    }
+
+    /// Captures a self-contained, consistent on-disk snapshot of this tablet pool into `dest_dir`
+    /// (`Stage 2 S5-3`).
+    ///
+    /// Must be called under exclusive WAL + pool locks with primary writes frozen:
+    /// 1. Advances any matching local `Secondary` tablets whose `durable_seq` already covers the
+    ///    primary's `committed_seq` in a single batched WAL sync so RF=2 pairs align cleanly.
+    /// 2. Checkpoints committed staging rows to immutable `l0-*.part` files, rotates the active WAL
+    ///    segment, and atomically publishes `MANIFEST` (+ V2 `catalog-*.hwc` packs).
+    /// 3. Copies mutable metadata (`MANIFEST`, live `wal-*.log`) with owner-only `0600` mode and
+    ///    hard-links immutable `l0-*.part`, `l1-*.part`, and `catalog-*.hwc` files (falling back to
+    ///    copy on cross-device links) into a freshly created `0700` `dest_dir`, then fsyncs.
+    pub fn capture_online_snapshot(
+        &mut self,
+        dest_dir: &Path,
+        secondary_commit_hints: &[(TabletId, Epoch, TabletSeq)],
+    ) -> Result<OnlineSnapshotSummary> {
+        self.check_exclusive_storage()?;
+
+        let mut advances = Vec::new();
+        for &(tid, epoch, target_seq) in secondary_commit_hints {
+            if let Some(state) = self.tablets.get(&tid) {
+                if state.fence.role == TabletRole::Secondary
+                    && state.fence.installed_epoch == epoch
+                    && state.fence.fenced_epoch == epoch
+                    && state.fence.durable_seq >= target_seq
+                    && target_seq > state.fence.committed_seq
+                {
+                    advances.push((tid, epoch, target_seq));
+                }
+            }
+        }
+        if !advances.is_empty() {
+            self.advance_committed_batch(&advances)?;
+        }
+
+        let _ = self.sim_step_checkpoint_l0()?;
+
+        create_private_dir_strict(dest_dir)?;
+
+        let mut copy_names = BTreeSet::new();
+        copy_names.insert(crate::manifest::MANIFEST_FILENAME.to_string());
+        copy_names.insert(wal_segment_filename(self.published_active_segment_seq));
+        for seg in &self.published_closed_segments {
+            copy_names.insert(wal_segment_filename(seg.span.segment_seq));
+        }
+
+        let mut link_names = BTreeSet::new();
+        for t in self.tablets.values() {
+            for &id in t.l0_parts.keys() {
+                link_names.insert(l0_part_filename(id));
+            }
+            for &id in t.l1_parts.keys() {
+                link_names.insert(l1_part_filename(id));
+            }
+        }
+        if let Some(catalog) = self.catalog_root.as_deref() {
+            catalog.visit_live_files(self.fs.as_ref(), &self.root, |path| {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or(ContractError::CorruptFormat("invalid catalog file name"))?;
+                link_names.insert(name.to_owned());
+                Ok(())
+            })?;
+        }
+
+        let mut files = 0usize;
+        let mut bytes = 0u64;
+        for name in &copy_names {
+            let src = self.root.join(name);
+            let dst = dest_dir.join(name);
+            let copied = copy_private_file(&src, &dst)?;
+            files = files.saturating_add(1);
+            bytes = bytes.saturating_add(copied);
+        }
+        for name in &link_names {
+            let src = self.root.join(name);
+            let dst = dest_dir.join(name);
+            let linked = hard_link_or_copy_private(&src, &dst)?;
+            files = files.saturating_add(1);
+            bytes = bytes.saturating_add(linked);
+        }
+        self.fs.sync_dir(dest_dir).map_err(|e| {
+            ContractError::StorageIo(format!("sync snapshot dir {}: {e}", dest_dir.display()))
+        })?;
+
+        let tablets = self
+            .tablets
+            .iter()
+            .map(|(&tid, state)| OnlineTabletSnapshotEntry {
+                tablet_id: tid.0,
+                epoch: state.fence.installed_epoch.0,
+                role: match state.fence.role {
+                    TabletRole::Primary => "primary",
+                    TabletRole::Secondary => "secondary",
+                    TabletRole::Learner => "learner",
+                    TabletRole::RetainedSource => "retained_source",
+                    TabletRole::FencedIsolate => "fenced_isolate",
+                },
+                durable_seq: state.fence.durable_seq.0,
+                committed_seq: state.fence.committed_seq.0,
+                checkpoint_cut_seq: state.fence.checkpoint_cut_seq.0,
+            })
+            .collect();
+
+        Ok(OnlineSnapshotSummary {
+            files,
+            bytes,
+            tablets,
+        })
     }
 
     fn check_exclusive_storage(&self) -> Result<()> {

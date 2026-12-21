@@ -541,7 +541,7 @@ impl Drop for Waiting<'_> {
 }
 
 /// The pool write lock and the WAL gate, held together. The pool lock is released first.
-struct ExclusivePool<'a> {
+pub(super) struct ExclusivePool<'a> {
     pool: PoolGuard<'a>,
     _gate: parking_lot::RwLockWriteGuard<'a, ()>,
     _waiting: Waiting<'a>,
@@ -1611,7 +1611,10 @@ impl ClusterRuntime {
     /// The pool write lock with no WAL group or maintenance step in flight, for role and catalog
     /// changes, which publish state the WAL path would otherwise overwrite. New WAL groups wait
     /// while it is held, and online maintenance skips its steps while it is wanted.
-    fn exclusive_pool<'a>(&self, node: &'a StorageNode) -> Result<ExclusivePool<'a>, String> {
+    pub(super) fn exclusive_pool<'a>(
+        &self,
+        node: &'a StorageNode,
+    ) -> Result<ExclusivePool<'a>, String> {
         let _waiting_time = crate::latency::REPAIR_WAIT.timer();
         let waiting = Waiting::new(&node.exclusive_waiting);
         let deadline = Instant::now() + EXCLUSIVE_WAIT;

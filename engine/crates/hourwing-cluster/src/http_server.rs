@@ -246,6 +246,165 @@ impl ClusterHttpApp {
         }
     }
 
+    async fn handle_backup_cut<B: ClusterRequestBody>(
+        &self,
+        req: Request<B>,
+    ) -> Response<Full<Bytes>> {
+        let Ok(permit) = Arc::clone(&self.inspection_slots).try_acquire_owned() else {
+            return api_error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many concurrent admin requests",
+            );
+        };
+        const MAX_ADMIN_BODY_BYTES: usize = 4096;
+        let body = match tokio::time::timeout(
+            BODY_DEADLINE,
+            Limited::new(req.into_body(), MAX_ADMIN_BODY_BYTES).collect(),
+        )
+        .await
+        {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(e)) if e.is::<LengthLimitError>() => {
+                return api_error_json(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "bad_data",
+                    "admin request body exceeds 4 KiB",
+                );
+            }
+            Ok(Err(e)) => {
+                return api_error_json(
+                    StatusCode::BAD_REQUEST,
+                    "bad_data",
+                    &format!("read admin request body: {e}"),
+                );
+            }
+            Err(_) => {
+                return api_error_json(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "timeout",
+                    "admin request body timed out",
+                );
+            }
+        };
+        #[derive(Default, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct BackupCutBody {
+            #[serde(default)]
+            cut_id: Option<String>,
+        }
+        let parsed: BackupCutBody = if body.iter().all(|b| b.is_ascii_whitespace()) {
+            BackupCutBody::default()
+        } else {
+            match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return api_error_json(
+                        StatusCode::BAD_REQUEST,
+                        "bad_data",
+                        &format!("invalid backup cut payload (expected optional {{\"cut_id\": \"...\"}}): {e}"),
+                    );
+                }
+            }
+        };
+        let rt = Arc::clone(&self.runtime);
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            rt.execute_online_backup_cut(parsed.cut_id)
+        })
+        .await
+        {
+            Ok(Ok(data)) => {
+                let body = json!({ "status": "success", "data": data }).to_string();
+                json_bytes_response(StatusCode::OK, body)
+            }
+            Ok(Err(err)) => json_error_response(&err),
+            Err(err) => api_error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                &format!("online backup cut task: {err}"),
+            ),
+        }
+    }
+
+    async fn handle_backup_cleanup<B: ClusterRequestBody>(
+        &self,
+        req: Request<B>,
+    ) -> Response<Full<Bytes>> {
+        let Ok(permit) = Arc::clone(&self.inspection_slots).try_acquire_owned() else {
+            return api_error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many concurrent admin requests",
+            );
+        };
+        const MAX_ADMIN_BODY_BYTES: usize = 4096;
+        let body = match tokio::time::timeout(
+            BODY_DEADLINE,
+            Limited::new(req.into_body(), MAX_ADMIN_BODY_BYTES).collect(),
+        )
+        .await
+        {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(e)) if e.is::<LengthLimitError>() => {
+                return api_error_json(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "bad_data",
+                    "admin request body exceeds 4 KiB",
+                );
+            }
+            Ok(Err(e)) => {
+                return api_error_json(
+                    StatusCode::BAD_REQUEST,
+                    "bad_data",
+                    &format!("read admin request body: {e}"),
+                );
+            }
+            Err(_) => {
+                return api_error_json(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "timeout",
+                    "admin request body timed out",
+                );
+            }
+        };
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct BackupCleanupBody {
+            cut_id: String,
+        }
+        let parsed: BackupCleanupBody = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return api_error_json(
+                    StatusCode::BAD_REQUEST,
+                    "bad_data",
+                    &format!(
+                        "invalid backup cleanup payload (expected {{\"cut_id\": \"...\"}}): {e}"
+                    ),
+                );
+            }
+        };
+        let rt = Arc::clone(&self.runtime);
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            rt.cleanup_online_backup(parsed.cut_id)
+        })
+        .await
+        {
+            Ok(Ok(data)) => {
+                let body = json!({ "status": "success", "data": data }).to_string();
+                json_bytes_response(StatusCode::OK, body)
+            }
+            Ok(Err(err)) => json_error_response(&err),
+            Err(err) => api_error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                &format!("online backup cleanup task: {err}"),
+            ),
+        }
+    }
+
     async fn cluster_status(&self) -> Response<Full<Bytes>> {
         let Ok(permit) = Arc::clone(&self.inspection_slots).try_acquire_owned() else {
             return api_error_json(
@@ -391,6 +550,8 @@ impl ClusterHttpApp {
                     self.handle_node_remove(node_id).await
                 }
                 ClusterAdminAction::RelocateVoter => self.handle_voter_relocate(req).await,
+                ClusterAdminAction::BackupCut => self.handle_backup_cut(req).await,
+                ClusterAdminAction::BackupCleanup => self.handle_backup_cleanup(req).await,
             };
         }
 
@@ -1465,11 +1626,19 @@ enum ClusterAdminAction {
     SetDrain { node_id: u64, draining: bool },
     RemoveNode { node_id: u64 },
     RelocateVoter,
+    BackupCut,
+    BackupCleanup,
 }
 
 fn parse_cluster_admin_path(path: &str) -> Option<ClusterAdminAction> {
     if path == "/api/v1/cluster/voters/relocate" {
         return Some(ClusterAdminAction::RelocateVoter);
+    }
+    if path == "/api/v1/cluster/backup/cut" {
+        return Some(ClusterAdminAction::BackupCut);
+    }
+    if path == "/api/v1/cluster/backup/cleanup" {
+        return Some(ClusterAdminAction::BackupCleanup);
     }
     let rest = path.strip_prefix("/api/v1/cluster/nodes/")?;
     let (id_str, action) = rest.split_once('/')?;

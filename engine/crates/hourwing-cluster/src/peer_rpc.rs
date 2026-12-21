@@ -92,6 +92,8 @@ pub(crate) const CARDINALITY_STATUS: u8 = 34;
 pub(crate) const PRE_VOTE: u8 = 35;
 /// Authenticated cluster node administration (drain / undrain / membership ops, Stage 2 S5-1/S5-2).
 pub(crate) const NODE_ADMIN: u8 = 36;
+/// Authenticated two-phase online consistent backup cut coordination (Stage 2 S5-3).
+pub(crate) const BACKUP_SNAPSHOT: u8 = 37;
 
 /// Sender ID of stateless gateways (`--role=gateway`). Gateways prove the shared gateway
 /// certificate and may call only client-coordinator and status RPCs (never Raft or replication).
@@ -228,6 +230,7 @@ fn is_known_method(method: u8) -> bool {
             | CARDINALITY_STATUS
             | PRE_VOTE
             | NODE_ADMIN
+            | BACKUP_SNAPSHOT
     )
 }
 
@@ -256,6 +259,7 @@ fn is_control_method(method: u8) -> bool {
             | PRESENCE
             | EXPANSION_PROBE
             | NODE_ADMIN
+            | BACKUP_SNAPSHOT
     )
 }
 
@@ -276,6 +280,7 @@ pub(crate) fn is_gateway_method(method: u8) -> bool {
             | STATUS
             | CARDINALITY_STATUS
             | NODE_ADMIN
+            | BACKUP_SNAPSHOT
     )
 }
 
@@ -304,6 +309,8 @@ fn needs_grant(method: u8) -> bool {
 fn client_timeout(method: u8) -> Duration {
     if method == PRIMARY_WRITE {
         PRIMARY_CLIENT_TIMEOUT
+    } else if method == BACKUP_SNAPSHOT {
+        Duration::from_secs(30)
     } else if method == NODE_ADMIN {
         Duration::from_secs(12)
     } else if is_control_method(method) {
@@ -2216,7 +2223,7 @@ fn body_limit(method: u8) -> usize {
         // Each lists at most every tablet of the cluster.
         ENROLL | BACKFILL | DEPART | COVERAGE => 1 << 20,
         READ_WINDOW_NODE => 128 << 10,
-        CARDINALITY_STATUS | NODE_ADMIN => 64 << 10,
+        CARDINALITY_STATUS | NODE_ADMIN | BACKUP_SNAPSHOT => 64 << 10,
         READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
         // A Raft snapshot travels whole, so it shares the largest data limit.
         SNAPSHOT | PRIMARY_WRITE | REPLICATE | READ => MAX_BODY,
@@ -2227,7 +2234,8 @@ fn body_limit(method: u8) -> usize {
 pub(crate) fn reply_limit(method: u8) -> usize {
     match method {
         KNOWN_SERIES => 4096,
-        READ_PARTIAL_RATE | READ_WINDOW_NODE | CARDINALITY_STATUS | NODE_ADMIN => MAX_RATE_RPC_BODY,
+        READ_PARTIAL_RATE | READ_WINDOW_NODE | CARDINALITY_STATUS | NODE_ADMIN
+        | BACKUP_SNAPSHOT => MAX_RATE_RPC_BODY,
         _ => MAX_BODY,
     }
 }
