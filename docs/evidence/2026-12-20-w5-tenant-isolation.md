@@ -1,6 +1,6 @@
 # W5 Multi-Tenant, Cross-Product Isolation & Storage Weighted Scheduler Evidence (2026-12-20)
 
-> **2026-12-21 correction — W5 open.** All four original Cand3 isolation scenarios failed the single-host criterion. The reserved-lane test passed independently. See §4 for the replay and §6 for the coalesced WAL experiment. Both admission modes passed 2/4 scenarios and reserved lanes. Both 10× write cases remain open. No formal multi-host verdict is implied.
+> **2026-12-21 update — W5 open.** The experimental maintenance-aware admission build passed 4/4 single-host isolation cells and reserved lanes with the switch enabled (§8). The same build passed 1/4 and reserved lanes with it disabled. B write p99 rose in both write workloads. The separate 2M deadline failed in both modes. The default path remains unqualified. See §§4, 6 and 7 for earlier failures. Independent review and formal multi-host testing remain outstanding.
 
 - **Plan scope**: `W5` — tenant and product isolation under noisy-neighbor 10× writes or wide scans, plus storage-side weighted scheduling reserving dedicated capacity for heartbeats, replication, and WAL writes.
 - **Design comparison**: [availability-and-workload-isolation.md#w5-storage-weighted-scheduler--multi-tenant-isolation-comparison-2026-12-20](../design-proposals/availability-and-workload-isolation.md#w5-storage-weighted-scheduler--multi-tenant-isolation-comparison-2026-12-20)
@@ -243,3 +243,131 @@ With admission enabled, the 12-round churn and dashboard run passed including ex
 The separate 2M-series capacity test failed the original 5 s deadline in both modes (exit 1). Timed waves ran 34.45 and 106.44 ms late with admission off, and 3.68 and 0 ms late with admission on. Both modes verified 8,000,000 points live and after restart. These individual runs in separate time slots do not establish a causal speedup or regression. Retain the deadline failures independently of the W5 matrix.
 
 On the pinned worktree, `./tools/check.sh` passed (format, Clippy, 1,329 tests passed, one manual cache comparison ignored). The two isolation-filtered `tablet_product` tests also passed with admission enabled. All 174 Python product-path tests passed. These checks cover correctness and do not override the isolation and capacity failures. The prototype stays in the experimental worktree. This is a single-host investigation with no formal G7 verdict.
+
+## 7. Immediate write admission on the coalesced WAL (2026-12-21)
+
+**W5 remains open.** The default path passed two of four cells. The new prototype passed three. Both passed reserved lanes. Cross-tenant 10× writes still fail both A limits with admission enabled. Keep admission off.
+
+### 7.1 What changed and how to reproduce
+
+Use a clean checkout of `d693bff522ee72a1e5b13a1a8842bf41a6e03875` with the archived `w5-budget.patch` (SHA-256 `2c0931856103144c33d3a0aed90e1c1aac50d38c83c8b5c851d5491bd58fabbe`). The archive contains the trace tools and implementation required for this experiment. Apply this patch alone, build as in §6.2 and run the commands from §4.4 and §6.3 with tracing unset. The comparison used one release executable (SHA-256 `29500ca6c4040d8ea4dfb7e152e5dfd462d4bc45c3639134d84c350bc61ebdce`). Alternate which mode runs first across scopes. Leave `HOURWING_WRITE_ADMISSION` unset for off and set it to `1` for on.
+
+The optional scheduler detects overlapping demand at enqueue using pending work, active groups and measured service time. With a live light peer, it gates heavy groups before tablet ownership and WAL assignment. It keeps scopes separate, permits one heavy group at a time and consumes a completion credit once. It estimates the gap to the next arrival and reserves time for a remote primary to finish after a replica receipt. A timed fallback allows progress under sustained pressure, subject to active groups, tablet conflicts and the original request deadline. Replication never waits for a credit. A missing nonblocking feedback update can delay the next grant. No changes to wire or disk formats, WAL ordering, synchronous barriers, RF=2, fences or commit rules.
+
+### 7.2 Untraced decision runs
+
+All 30 windows per mode completed with 3,360 A writes, 1,848 verified queries and 3,960 B writes per mode. The 10× windows included the initial burst. Every offered B write finished and all primary committed and secondary durable advances matched. All scans succeeded. A cell requires **both** p99 ratios at or below 1.10× and the original workload and correctness checks. The separate verifier also compared the saved per-window medians before rounding the final ratios; these legacy receipts were captured before the raw-nanosecond probe fix, so per-window `p99_ms`, `elapsed_s` and `b_confirmed_sps` were already rounded at collection time ("unrounded" refers only to the ratio comparison over those saved medians). It returned exit 1.
+
+| Interference | Scope | Admission | A write p99, ms (ratio) | A query p99, ms (ratio) | B work | Result |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| 10× write | Tenants | off | 56.443 → 107.920 (1.9120×) | 14.049 → 13.846 (0.9856×) | 9.942× | Fail |
+| 10× write | Tenants | on | 44.855 → 57.843 (1.2896×) | 7.798 → 21.952 (2.8151×) | 9.845× | Fail |
+| 10× write | Products | off | 53.142 → 112.384 (2.1148×) | 7.956 → 12.573 (1.5803×) | 9.934× | Fail |
+| 10× write | Products | on | 52.780 → 57.110 (1.0820×) | 10.359 → 9.591 (0.9259×) | 9.867× | Pass |
+| Wide scan | Tenants | off | 53.428 → 38.877 (0.7277×) | 7.520 → 4.361 (0.5799×) | 643 scans | Pass |
+| Wide scan | Tenants | on | 44.396 → 39.658 (0.8933×) | 9.604 → 5.396 (0.5618×) | 637 scans | Pass |
+| Wide scan | Products | off | 47.566 → 41.858 (0.8800×) | 8.550 → 4.769 (0.5578×) | 503 scans | Pass |
+| Wide scan | Products | on | 52.847 → 42.895 (0.8117×) | 8.305 → 6.168 (0.7427×) | 503 scans | Pass |
+
+With admission off, reserved lanes passed with 3.647 ms status p99, 579 scans and 150 successful RF=2 writes. Primary committed and secondary durable progress was 600/600.
+With admission on, reserved lanes passed with 5.035 ms status p99, 575 scans and 150 successful RF=2 writes. Primary committed and secondary durable progress was 600/600.
+
+Six 12-second A-alone windows (off) yielded median write/query p99 of 49.253/9.467 ms and range divided by median of 65.36%/77.71%.
+Six 12-second A-alone windows (on) yielded median write/query p99 of 47.554/8.402 ms and range divided by median of 17.67%/103.6%.
+
+The cross-tenant write and query limits were 49.341 and 8.578 ms with admission on. Loaded medians exceeded them by 8.503 and 13.374 ms. Cross-product writes passed by just 0.948 ms. The two loaded write medians differ by less than 1 ms. Different A-alone medians matter to the verdict. Neither the A/A spread nor the faster scan runs offset a failure.
+
+| Median per B10 window | Tenants, off → on | Products, off → on |
+| --- | ---: | ---: |
+| Heavy grants | 0 → 363 | 0 → 362 |
+| Primary groups | 934 → 609 | 933 → 609 |
+| WAL prefix wait observations | 1,153 → 354 | 1,170 → 353 |
+| Total prefix wait across workers, s | 9.610 → 1.930 | 10.086 → 1.820 |
+| Total session sync wait across workers, s | 2.210 → 0.841 | 2.392 → 0.793 |
+| B confirmed samples/s | 4,955.0 → 4,907.6 | 4,952.1 → 4,919.6 |
+| B write p99, ms | 160.883 → 159.415 | 167.492 → 157.141 |
+
+No heavy grants occurred in the A-alone or wide-scan windows. The A query p99 values in the enabled cross-tenant B10 windows were 22.461, 11.995 and 21.952 ms. Each window had 36 verified queries and zero queued or throttled storage reads. These counters cannot identify a slow individual query.
+
+### 7.3 Burst and steady-state diagnostics
+
+Each cross-tenant diagnostic joined 1,080/1,080 A writes end to end. The first version issued a credit on local completion without protecting the remaining primary cycle. Its write/query ratios were 1.2415×/0.9751× at 9.865× B. The final build measured 2.1617×/0.7560× at 9.939× B off and 1.3279×/0.8221× at 9.853× B on. All had zero errors and matching progress. The enabled diagnostic query result differs materially from the untraced failure. Diagnostic results never replace the matrix.
+
+For each A request use the last primary branch to finish and its corresponding replica. Count a collision when a B-only primary was already running on each respective node at both branch starts. The three-second split follows §6.4. The last column includes any overlapping B primary, replica or mixed group on either branch during execution.
+
+| Mode and portion | A writes | Both starts | Any overlap |
+| --- | ---: | ---: | ---: |
+| Off, first 3 s | 91 | 78 | 91 |
+| Off, remainder | 269 | 119 | 269 |
+| First version, first 3 s | 92 | 3 | 39 |
+| First version, remainder | 268 | 2 | 121 |
+| Final, first 3 s | 91 | 3 | 10 |
+| Final, remainder | 269 | 2 | 17 |
+
+Among the 19 slowest B10 writes the last primary's median prefix wait fell from 21.769 ms off to 8.815 ms in the first version and 0 ms in the final version. Median session sync wait was 11.630, 12.462 and 10.713 ms respectively. An observed WAL head LSN identifies the start of the pending prefix, which can be part of the current flush. It does not establish which operation caused a delay.
+
+In the final trace B replicas arrived during 12 of those 19 last primary spans. All 12 came from credit-based grants. In six cases the sender's last local A operation was a replica and in six it was a primary. Local completion cannot establish that all branches have finished. A longer A request also has more opportunity to overlap. The timing alone cannot establish cause.
+
+### 7.4 Identifying the sync lock holder
+
+A separate diagnostic added `w5-barriers.patch` (SHA-256 `ecebbb0f4cc7e1206fcb4283338046ef9732d2f4b76827259b4ac1eddb3ae48b`) on top of the budget patch. It recorded each real filesystem sync attempt, acquisition and return with an opaque process-local session number and the issuing span. Intersect an A wait only with exclusive holds in that process and session. Leave gaps unattributed. The observer emits after unlocking. The trace is bounded and can drop events.
+
+With the immediate budget enabled, the diagnostic recorded 15,016 barriers. The B10 last primaries spent 550.773 ms waiting across 360 requests. Maintenance held the same session for 371.985 ms of those waits, compared with 167.908 ms of 246.198 ms alone. For the slowest 19 B10 requests, maintenance occupied 149.560 ms of 232.876 ms, with at least 1 ms of overlap on 12 requests. No B barrier directly accounted for a measured overlap on these last primary waits. B can still increase maintenance demand and device contention.
+
+In this diagnostic the write/query ratios were 1.3236×/1.0048×. In the slowest B10 gateway span, the query worker ran for 17.292 of 17.318 ms. Parsing, permit acquisition and dispatch together took 26 µs. These timings cover execution including any downstream waits. They cannot identify which query operation or resource accounted for the earlier untraced failure.
+
+## 8. Bounded maintenance yielding under contention (2026-12-21)
+
+### 8.1 Design and diagnostic comparison
+
+The next candidate extends the existing maintenance yield points to light primary writes and replica activity when another scope shows overlapping demand. A replica uses a nonblocking check. Only maintenance yields, outside pool locks. The existing limits remain 40 ms per yield and 240 ms per step, with no budget when the backlog needs draining. Bulk WAL collection rules are unchanged. The probe also retains end-of-window backlog gauges and checkpoint and yield counter deltas from the existing scrapes.
+
+Use `w5-paced.patch` (SHA-256 `274372f07f960db7f1446ac188d63ecd7ab7d75fc0dae328d0129d71193ece05`) alone on the same clean `d693bff5` base. This self-contained candidate includes the extra diagnostic hooks. Build and run as in §7.1. The release SHA-256 was `03485fe1f9c044c2b218054304425ca6a80305af18a6b2d94903a004a713f2e1`.
+
+The enabled cross-tenant diagnostic joined 1,080/1,080 writes. Ratios were 0.9507×/1.0667× at 9.867× B, zero errors and matching progress. Across 360 B10 requests, maintenance occupied 95.146 ms of 158.600 ms of sync waits. Among the slowest 19 it occupied 45.906 ms of 82.892 ms, with at least 1 ms of overlap on five requests. Median prefix wait and median session sync wait were both zero in that tail. The initial three seconds had 3/91 simultaneous collisions at both starts, the remainder 1/269. Six and fourteen requests respectively saw any overlapping B work on either branch. These are diagnostics from different runs.
+
+The same executable with admission off joined all 1,080 writes, measured 1.8396×/0.6145× at 9.928× B and showed 79/91 collisions at both starts during the burst and 114/269 thereafter. The tail median prefix and session sync waits were 19.323 and 12.805 ms.
+
+### 8.2 Untraced decision runs
+
+**The enabled experimental build passed all four single-host cells and reserved lanes.** The same binary with the switch off passed one cell and reserved lanes. Every window is included. Each mode completed 3,360 A writes, 1,848 verified A queries and 3,960 B writes without errors over 30 windows. B completed 1,132 scans off and 1,143 on. All tenfold primary and secondary advances matched. The verifier checked the original probe verdicts, exact counts, SHA-256 and unrounded ratios over the saved per-window medians. As in §7.2, these legacy receipts already rounded per-window `p99_ms`, `elapsed_s` and `b_confirmed_sps` at collection time ("unrounded" refers only to the ratio calculation, not raw nanosecond collection); the hardened strict-mode evaluator in `bench/product-path/tenant-isolation.py` rejects all 8/8 legacy receipts for lacking raw `p99_ns`/`elapsed_ns` and matches 8/8 only under explicit historical replay (`allow_legacy_rounded=True`). Subsequent validation must re-run the full original workloads with raw-nanosecond capture. It returned exit 0 for the enabled candidate.
+
+| Interference | Scope | Admission | A write p99, ms (ratio) | A query p99, ms (ratio) | B work | Result |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| 10× write | Tenants | off | 48.756 → 87.354 (1.7917×) | 9.452 → 6.058 (0.6409×) | 9.943× | Fail |
+| 10× write | Tenants | on | 45.551 → 45.590 (1.0009×) | 11.203 → 5.570 (0.4972×) | 9.859× | Pass |
+| 10× write | Products | off | 42.396 → 95.359 (2.2492×) | 5.942 → 9.885 (1.6636×) | 9.938× | Fail |
+| 10× write | Products | on | 51.290 → 50.955 (0.9935×) | 7.936 → 7.207 (0.9081×) | 9.87× | Pass |
+| Wide scan | Tenants | off | 41.840 → 47.552 (1.1365×) | 10.161 → 5.935 (0.5841×) | 643 scans | Fail |
+| Wide scan | Tenants | on | 49.675 → 41.250 (0.8304×) | 7.225 → 5.857 (0.8107×) | 641 scans | Pass |
+| Wide scan | Products | off | 43.505 → 43.005 (0.9885×) | 4.872 → 4.207 (0.8635×) | 489 scans | Pass |
+| Wide scan | Products | on | 47.603 → 43.557 (0.9150×) | 10.870 → 5.823 (0.5357×) | 502 scans | Pass |
+
+With admission off, reserved lanes passed with 5.400 ms status p99, 561 scans and 150 successful RF=2 writes. Primary committed and secondary durable progress was 600/600.
+With admission on, reserved lanes passed with 4.151 ms status p99, 552 scans and 150 successful RF=2 writes. Primary committed and secondary durable progress was 600/600.
+
+Six 12-second A-alone windows (off) yielded median write/query p99 of 46.505/9.304 ms and range divided by median of 34.8%/93.66%.
+Six 12-second A-alone windows (on) yielded median write/query p99 of 48.186/9.602 ms and range divided by median of 56.87%/45.59%.
+
+| Median per B10 window | Tenants, off → on | Products, off → on |
+| --- | ---: | ---: |
+| Primary groups | 975 → 608 | 991 → 606 |
+| Total prefix wait across workers, s | 9.012 → 1.900 | 9.358 → 1.931 |
+| Total session sync wait across workers, s | 2.125 → 0.661 | 2.191 → 0.650 |
+| Maintenance yield across workers, ms | 0 → 483.789 | 0 → 477.255 |
+| Checkpoint rows | 122,274 → 125,023 | 121,604 → 126,054 |
+| End pending durable staging rows | 9,735 → 6,977 | 10,937 → 6,277 |
+| B confirmed samples/s | 4,957.4 → 4,916.8 | 4,956.2 → 4,920.0 |
+| B write p99, ms | 134.135 → 150.654 | 140.460 → 150.494 |
+
+The six enabled B10 windows ended with 4,153 to 10,636 pending durable staging rows, no closed WAL segments and no maintenance failures. These are endpoint samples. They do not establish long-term drainage. No heavy grants or maintenance yields occurred in the loaded scan windows. Cross-tenant scan write p99 failed with the switch off in this comparison, although it passed in §7. Do not attribute variation in the scan cells to admission.
+
+**Keep the switch off by default.** Loaded A write p99 fell by 47.8% across tenants and 46.6% across products. Neither exceeds twice the observed A/A spread. B write p99 rose by 12.3% and 7.1%, both above the separate 5% regression guard for turning a feature on by default. All B writes completed, with confirmed throughput less than 1% below the control in each case. This trade-off and the independent review remain open even though the enabled isolation matrix passed. Do not change the workload, exclude outliers or relax either p99 limit.
+
+### 8.3 Separate capacity and correctness checks
+
+The two-wave 2M-series probe failed its original 5 s deadline in **both** modes. Timed waves finished 0 and 17.87 ms late off, 6.81 and 0 ms late on. Each run verified all 8,000,000 points live and after restart. The deadline was the only failure reason. The runs used different time slots and cannot establish a capacity improvement. Keep this failure separate from the W5 isolation result.
+
+The enabled 12-round churn run used 90,000 hot series, 10,000 cold series per period and 2 dashboard queries/s. All 100 dashboard calls succeeded. The tail RSS range was 17.2 MiB. Expiry, two restarts and the final audit of 1,301,000 points after late writes passed with zero page failures.
+
+The candidate passed `./tools/check.sh` with the switch off (format, Clippy, 1,343 tests passed, one manual cache comparison ignored). Both isolation-filtered `tablet_product` tests passed with the switch on. All 175 Python product-path tests passed. The experimental patch is local. W5 remains open on the default path. This single-host run does not establish a formal G7 verdict.

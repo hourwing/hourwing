@@ -90,7 +90,7 @@ Both single-node and distributed modes pass the Prometheus 3.16.0 replay (`2,434
 
 See the [workload isolation design](docs/design-proposals/availability-and-workload-isolation.md#separate-ingest-query-and-storage) and [W5 single-host report](docs/evidence/2026-12-20-w5-tenant-isolation.md).
 
-- [ ] **Tenant and product boundaries (single host, open).** The original candidate failed all four scenarios. On the coalesced WAL, both wide-scan cases passed and both 10× write cases failed with admission off and on. With experimental admission, write p99 reached `1.8444×` across tenants and `1.9666×` across products. Both write and query p99 must stay at or below `1.10×` of the quiet workload alone in each case. See §6 of the W5 report.
+- [ ] **Tenant and product boundaries (single host, open).** Both A write and query p99 must stay at or below `1.10×` of A alone in every case. The experimental admission and maintenance scheduler passed 4/4 with the switch on and 1/4 with it off. Both passed reserved lanes. B write p99 increased by 12.3% and 7.1%. The prototype stays off pending regression work and independent review. See §8 of the W5 report.
 - [x] **Isolate work inside storage.** `StorageScheduler` reserves dedicated lanes for control/heartbeats (p99 `17.70 ms` under 12-way wide-scan saturation), replication (`peer_rpc` independent `replica_bytes`), WAL decode and maintenance, plus per-`ScopeId` weighted fair read queuing.
 
 ### P0 — Recovery Under Load

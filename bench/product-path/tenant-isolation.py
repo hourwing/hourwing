@@ -17,6 +17,7 @@ import argparse
 from collections import Counter
 import concurrent.futures
 import contextlib
+from fractions import Fraction
 import hashlib
 import http.client
 import json
@@ -41,25 +42,439 @@ ALERT_METRIC = "hourwing_w5_alert_gauge"
 ALERT_COUNTER = "hourwing_w5_alert_requests_total"
 NOISY_METRIC = "hourwing_w5_noisy_gauge"
 SCAN_METRIC = "hourwing_w5_wide_scan_gauge"
+G7_7_LIMIT = Fraction(11, 10)
+TENFOLD_MIN_SCALE = Fraction(9, 1)
+NS_PER_MS = 1_000_000
+NS_PER_S = 1_000_000_000
+MIN_SCANS_PER_NOISY_WINDOW = 3
 
 
-def percentile(values, pct):
+def _to_fraction(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Fraction):
+        return value
+    if isinstance(value, int):
+        return Fraction(value)
+    return Fraction(str(value))
+
+
+def _ns_value(summary, key_ns, key_ms, *, allow_legacy_rounded=False):
+    if not summary:
+        return None
+    raw_ns = summary.get(key_ns)
+    if raw_ns is not None:
+        return _to_fraction(raw_ns)
+    if allow_legacy_rounded:
+        raw_ms = summary.get(key_ms)
+        if raw_ms is not None:
+            return _to_fraction(raw_ms) * NS_PER_MS
+    return None
+
+
+def within_ratio_limit(loaded, alone, limit=G7_7_LIMIT):
+    """Exact unrounded rational ratio check (`loaded <= alone * limit`)."""
+    loaded_f = _to_fraction(loaded)
+    alone_f = _to_fraction(alone)
+    limit_f = _to_fraction(limit)
+    if loaded_f is None or alone_f is None or limit_f is None or alone_f <= 0 or loaded_f < 0:
+        return False
+    return loaded_f <= alone_f * limit_f
+
+
+def _raw_median_ns(windows, cond, field, expected_count, key_ns="p99_ns", key_ms="p99_ms", *, allow_legacy_rounded=False):
+    selected = [w for w in windows if w.get("condition") == cond]
+    if len(selected) != expected_count or expected_count <= 0:
+        return None
+    vals = []
+    for w in selected:
+        summary = w.get(field) or {}
+        raw = _ns_value(summary, key_ns, key_ms, allow_legacy_rounded=allow_legacy_rounded)
+        if raw is None or raw < 0 or summary.get("count", 0) <= 0:
+            return None
+        vals.append(raw)
+    return statistics.median(vals)
+
+
+def _rounded_median_ms(windows, cond, field, key_ns, key_ms, *, allow_legacy_rounded=False):
+    vals = []
+    for w in windows:
+        if w.get("condition") != cond:
+            continue
+        raw = _ns_value(w.get(field) or {}, key_ns, key_ms, allow_legacy_rounded=allow_legacy_rounded)
+        if raw is not None:
+            vals.append(raw)
+    if not vals:
+        return None
+    return round(float(statistics.median(vals) / NS_PER_MS), 3)
+
+
+def _window_b_rate(w, *, allow_legacy_rounded=False):
+    samples = w.get("b_confirmed_samples")
+    elapsed_ns = w.get("elapsed_ns")
+    if samples is not None and elapsed_ns is not None:
+        if samples <= 0 or elapsed_ns <= 0:
+            return None
+        return Fraction(int(samples) * NS_PER_S, int(elapsed_ns))
+    if allow_legacy_rounded:
+        sps = w.get("b_confirmed_sps")
+        if sps is not None and sps > 0:
+            return _to_fraction(sps)
+    return None
+
+
+def evaluate_tenfold_windows(
+    windows,
+    triplets,
+    *,
+    expected_a_writes=None,
+    expected_a_queries=None,
+    expected_b1_writes=None,
+    expected_b10_writes=None,
+    allow_legacy_rounded=False,
+):
+    """Compute tenfold summary metrics and strict unrounded per-window verdict."""
+    aw_alone_ns = _raw_median_ns(windows, "alone", "a_write", triplets, allow_legacy_rounded=allow_legacy_rounded)
+    aw_b1_ns = _raw_median_ns(windows, "b1", "a_write", triplets, allow_legacy_rounded=allow_legacy_rounded)
+    aw_b10_ns = _raw_median_ns(windows, "b10", "a_write", triplets, allow_legacy_rounded=allow_legacy_rounded)
+    aq_alone_ns = _raw_median_ns(windows, "alone", "a_query", triplets, allow_legacy_rounded=allow_legacy_rounded)
+    aq_b1_ns = _raw_median_ns(windows, "b1", "a_query", triplets, allow_legacy_rounded=allow_legacy_rounded)
+    aq_b10_ns = _raw_median_ns(windows, "b10", "a_query", triplets, allow_legacy_rounded=allow_legacy_rounded)
+
+    aw_alone = round(float(aw_alone_ns / NS_PER_MS), 3) if aw_alone_ns is not None else None
+    aw_b1 = round(float(aw_b1_ns / NS_PER_MS), 3) if aw_b1_ns is not None else None
+    aw_b10 = round(float(aw_b10_ns / NS_PER_MS), 3) if aw_b10_ns is not None else None
+    aq_alone = round(float(aq_alone_ns / NS_PER_MS), 3) if aq_alone_ns is not None else None
+    aq_b1 = round(float(aq_b1_ns / NS_PER_MS), 3) if aq_b1_ns is not None else None
+    aq_b10 = round(float(aq_b10_ns / NS_PER_MS), 3) if aq_b10_ns is not None else None
+
+    aw_ratio = round(float(aw_b10_ns / aw_alone_ns), 4) if aw_alone_ns and aw_b10_ns is not None else None
+    aq_ratio = round(float(aq_b10_ns / aq_alone_ns), 4) if aq_alone_ns and aq_b10_ns is not None else None
+
+    b1_windows = [w for w in windows if w.get("condition") == "b1"]
+    b10_windows = [w for w in windows if w.get("condition") == "b10"]
+    b1_rates = [_window_b_rate(w, allow_legacy_rounded=allow_legacy_rounded) for w in b1_windows]
+    b10_rates = [_window_b_rate(w, allow_legacy_rounded=allow_legacy_rounded) for w in b10_windows]
+    b1_med_rate = (
+        statistics.median(b1_rates)
+        if len(b1_rates) == triplets and triplets > 0 and all(r is not None for r in b1_rates)
+        else None
+    )
+    b10_med_rate = (
+        statistics.median(b10_rates)
+        if len(b10_rates) == triplets and triplets > 0 and all(r is not None for r in b10_rates)
+        else None
+    )
+
+    total_errors = sum(
+        sum((w.get("a_write_errors") or {}).values())
+        + sum((w.get("a_query_errors") or {}).values())
+        + len(w.get("a_verify_errors") or ())
+        + sum((w.get("b_write_errors") or {}).values())
+        for w in windows
+    )
+
+    def _window_counts_ok(w):
+        aw_cnt = (w.get("a_write") or {}).get("count", 0)
+        aq_cnt = (w.get("a_query") or {}).get("count", 0)
+        bw_cnt = (w.get("b_write") or {}).get("count", 0)
+        if aw_cnt <= 0 or aq_cnt <= 0:
+            return False
+        if expected_a_writes is not None and aw_cnt != expected_a_writes:
+            return False
+        if expected_a_queries is not None and aq_cnt != expected_a_queries:
+            return False
+        cond = w.get("condition")
+        if cond == "alone":
+            return True
+        bw_raw = _ns_value(w.get("b_write") or {}, "p99_ns", "p99_ms", allow_legacy_rounded=allow_legacy_rounded)
+        if bw_cnt <= 0 or bw_raw is None or _window_b_rate(w, allow_legacy_rounded=allow_legacy_rounded) is None:
+            return False
+        if cond == "b1" and expected_b1_writes is not None and bw_cnt != expected_b1_writes:
+            return False
+        if cond == "b10" and expected_b10_writes is not None and bw_cnt != expected_b10_writes:
+            return False
+        return True
+
+    windows_complete = (
+        triplets > 0
+        and len(windows) == 3 * triplets
+        and all(_window_counts_ok(w) for w in windows)
+    )
+    rf2_ok = bool(windows) and all(
+        w.get("wal_primary_committed_advances", 0) > 0
+        and w.get("wal_secondary_durable_advances", 0) >= w.get("wal_primary_committed_advances", 0)
+        for w in windows
+    )
+    b_scale_ok = (
+        b1_med_rate is not None
+        and b10_med_rate is not None
+        and b1_med_rate > 0
+        and b10_med_rate >= b1_med_rate * TENFOLD_MIN_SCALE
+    )
+    b_scale_display = round(float(b10_med_rate / b1_med_rate), 3) if b1_med_rate and b10_med_rate is not None else 0.0
+    passed = (
+        total_errors == 0
+        and windows_complete
+        and rf2_ok
+        and within_ratio_limit(aw_b10_ns, aw_alone_ns)
+        and within_ratio_limit(aq_b10_ns, aq_alone_ns)
+        and b_scale_ok
+    )
+    return {
+        "a_write_p99_ms": {"alone": aw_alone, "b1": aw_b1, "b10": aw_b10},
+        "a_write_p50_ms": {
+            "alone": _rounded_median_ms(windows, "alone", "a_write", "p50_ns", "p50_ms", allow_legacy_rounded=allow_legacy_rounded),
+            "b1": _rounded_median_ms(windows, "b1", "a_write", "p50_ns", "p50_ms", allow_legacy_rounded=allow_legacy_rounded),
+            "b10": _rounded_median_ms(windows, "b10", "a_write", "p50_ns", "p50_ms", allow_legacy_rounded=allow_legacy_rounded),
+        },
+        "a_write_b10_ratio": aw_ratio,
+        "a_query_p99_ms": {"alone": aq_alone, "b1": aq_b1, "b10": aq_b10},
+        "a_query_p50_ms": {
+            "alone": _rounded_median_ms(windows, "alone", "a_query", "p50_ns", "p50_ms", allow_legacy_rounded=allow_legacy_rounded),
+            "b1": _rounded_median_ms(windows, "b1", "a_query", "p50_ns", "p50_ms", allow_legacy_rounded=allow_legacy_rounded),
+            "b10": _rounded_median_ms(windows, "b10", "a_query", "p50_ns", "p50_ms", allow_legacy_rounded=allow_legacy_rounded),
+        },
+        "a_query_b10_ratio": aq_ratio,
+        "b_scale_ratio": b_scale_display,
+        "total_errors": total_errors,
+        "rf2_watermarks_ok": rf2_ok,
+        "g7_7_limit": 1.10,
+        "passed": passed,
+    }
+
+
+def evaluate_wide_scan_windows(
+    windows,
+    pairs,
+    *,
+    expected_a_writes=None,
+    expected_a_queries=None,
+    allow_legacy_rounded=False,
+):
+    """Compute wide-scan summary metrics and strict unrounded per-window verdict."""
+    aw_alone_ns = _raw_median_ns(windows, "alone", "a_write", pairs, allow_legacy_rounded=allow_legacy_rounded)
+    aw_noisy_ns = _raw_median_ns(windows, "noisy", "a_write", pairs, allow_legacy_rounded=allow_legacy_rounded)
+    aq_alone_ns = _raw_median_ns(windows, "alone", "a_query", pairs, allow_legacy_rounded=allow_legacy_rounded)
+    aq_noisy_ns = _raw_median_ns(windows, "noisy", "a_query", pairs, allow_legacy_rounded=allow_legacy_rounded)
+
+    aw_alone = round(float(aw_alone_ns / NS_PER_MS), 3) if aw_alone_ns is not None else None
+    aw_noisy = round(float(aw_noisy_ns / NS_PER_MS), 3) if aw_noisy_ns is not None else None
+    aq_alone = round(float(aq_alone_ns / NS_PER_MS), 3) if aq_alone_ns is not None else None
+    aq_noisy = round(float(aq_noisy_ns / NS_PER_MS), 3) if aq_noisy_ns is not None else None
+
+    aw_ratio = round(float(aw_noisy_ns / aw_alone_ns), 4) if aw_alone_ns and aw_noisy_ns is not None else None
+    aq_ratio = round(float(aq_noisy_ns / aq_alone_ns), 4) if aq_alone_ns and aq_noisy_ns is not None else None
+
+    noisy_windows = [w for w in windows if w.get("condition") == "noisy"]
+    b_scans_ok = sum((w.get("b_scan") or {}).get("count", 0) for w in noisy_windows)
+    b_scan_errors = sum(
+        cnt
+        for w in noisy_windows
+        for code, cnt in (w.get("b_scan_status") or {}).items()
+        if str(code) != "200"
+    )
+    a_errors = sum(
+        sum((w.get("a_write_errors") or {}).values())
+        + sum((w.get("a_query_errors") or {}).values())
+        + len(w.get("a_verify_errors") or ())
+        for w in windows
+    )
+    ctrl_p99 = _rounded_median_ms(windows, "noisy", "control_status", "p99_ns", "p99_ms", allow_legacy_rounded=allow_legacy_rounded)
+    windows_complete = (
+        pairs > 0
+        and len(windows) == 2 * pairs
+        and len(noisy_windows) == pairs
+        and all(
+            (w.get("a_write") or {}).get("count", 0) > 0
+            and (expected_a_writes is None or (w.get("a_write") or {}).get("count", 0) == expected_a_writes)
+            and (w.get("a_query") or {}).get("count", 0) > 0
+            and (expected_a_queries is None or (w.get("a_query") or {}).get("count", 0) == expected_a_queries)
+            and (w.get("control_status") or {}).get("count", 0) > 0
+            and _ns_value(w.get("control_status") or {}, "p99_ns", "p99_ms", allow_legacy_rounded=allow_legacy_rounded) is not None
+            for w in windows
+        )
+    )
+    per_window_scans_ok = bool(noisy_windows) and all(
+        (w.get("b_scan") or {}).get("count", 0) >= MIN_SCANS_PER_NOISY_WINDOW
+        and _ns_value(w.get("b_scan") or {}, "p99_ns", "p99_ms", allow_legacy_rounded=allow_legacy_rounded) is not None
+        and sum(cnt for code, cnt in (w.get("b_scan_status") or {}).items() if str(code) == "200")
+        == (w.get("b_scan") or {}).get("count", 0)
+        and all(cnt == 0 for code, cnt in (w.get("b_scan_status") or {}).items() if str(code) != "200")
+        for w in noisy_windows
+    )
+    passed = (
+        a_errors == 0
+        and b_scan_errors == 0
+        and windows_complete
+        and per_window_scans_ok
+        and within_ratio_limit(aw_noisy_ns, aw_alone_ns)
+        and within_ratio_limit(aq_noisy_ns, aq_alone_ns)
+    )
+    return {
+        "a_write_p99_ms": {"alone": aw_alone, "noisy": aw_noisy},
+        "a_write_p50_ms": {
+            "alone": _rounded_median_ms(windows, "alone", "a_write", "p50_ns", "p50_ms", allow_legacy_rounded=allow_legacy_rounded),
+            "noisy": _rounded_median_ms(windows, "noisy", "a_write", "p50_ns", "p50_ms", allow_legacy_rounded=allow_legacy_rounded),
+        },
+        "a_write_ratio": aw_ratio,
+        "a_query_p99_ms": {"alone": aq_alone, "noisy": aq_noisy},
+        "a_query_p50_ms": {
+            "alone": _rounded_median_ms(windows, "alone", "a_query", "p50_ns", "p50_ms", allow_legacy_rounded=allow_legacy_rounded),
+            "noisy": _rounded_median_ms(windows, "noisy", "a_query", "p50_ns", "p50_ms", allow_legacy_rounded=allow_legacy_rounded),
+        },
+        "a_query_ratio": aq_ratio,
+        "b_scans_completed": b_scans_ok,
+        "b_scan_errors": b_scan_errors,
+        "control_status_p99_ms": ctrl_p99,
+        "a_errors": a_errors,
+        "g7_7_limit": 1.10,
+        "passed": passed,
+    }
+
+
+def percentile_raw(values, pct):
     if not values:
         return None
     ordered = sorted(values)
     idx = min(len(ordered) - 1, max(0, math.ceil(len(ordered) * pct) - 1))
-    return round(ordered[idx], 3)
+    return ordered[idx]
+
+
+def percentile(values, pct):
+    val = percentile_raw(values, pct)
+    return round(val, 3) if val is not None else None
+
+
+def _exact_ms_to_ns_field(value_ms):
+    exact = Fraction(str(value_ms)) * NS_PER_MS
+    return exact.numerator if exact.denominator == 1 else f"{exact.numerator}/{exact.denominator}"
+
+
+def summarize_latencies_ns(values_ns):
+    if not values_ns:
+        return {
+            "count": 0,
+            "p50_ms": None,
+            "p95_ms": None,
+            "p99_ms": None,
+            "max_ms": None,
+            "p50_ns": None,
+            "p95_ns": None,
+            "p99_ns": None,
+            "max_ns": None,
+        }
+    p50 = int(percentile_raw(values_ns, 0.50))
+    p95 = int(percentile_raw(values_ns, 0.95))
+    p99 = int(percentile_raw(values_ns, 0.99))
+    mx = int(max(values_ns))
+    return {
+        "count": len(values_ns),
+        "p50_ms": round(p50 / NS_PER_MS, 3),
+        "p95_ms": round(p95 / NS_PER_MS, 3),
+        "p99_ms": round(p99 / NS_PER_MS, 3),
+        "max_ms": round(mx / NS_PER_MS, 3),
+        "p50_ns": p50,
+        "p95_ns": p95,
+        "p99_ns": p99,
+        "max_ns": mx,
+    }
 
 
 def summarize_latencies(values_ms):
     if not values_ms:
-        return {"count": 0, "p50_ms": None, "p95_ms": None, "p99_ms": None, "max_ms": None}
+        return {
+            "count": 0,
+            "p50_ms": None,
+            "p95_ms": None,
+            "p99_ms": None,
+            "max_ms": None,
+            "p50_ns": None,
+            "p95_ns": None,
+            "p99_ns": None,
+            "max_ns": None,
+        }
+    p50 = percentile_raw(values_ms, 0.50)
+    p95 = percentile_raw(values_ms, 0.95)
+    p99 = percentile_raw(values_ms, 0.99)
+    mx = max(values_ms)
     return {
         "count": len(values_ms),
-        "p50_ms": percentile(values_ms, 0.50),
-        "p95_ms": percentile(values_ms, 0.95),
-        "p99_ms": percentile(values_ms, 0.99),
-        "max_ms": round(max(values_ms), 3),
+        "p50_ms": round(p50, 3),
+        "p95_ms": round(p95, 3),
+        "p99_ms": round(p99, 3),
+        "max_ms": round(mx, 3),
+        "p50_ns": _exact_ms_to_ns_field(p50),
+        "p95_ns": _exact_ms_to_ns_field(p95),
+        "p99_ns": _exact_ms_to_ns_field(p99),
+        "max_ns": _exact_ms_to_ns_field(mx),
+    }
+
+
+def format_tenfold_window(
+    condition,
+    elapsed_ns,
+    a_write_lat_ns,
+    a_write_err,
+    a_query_lat_ns,
+    a_query_err,
+    a_verify_err,
+    b_write_lat_ns,
+    b_write_err,
+    b_batch_size,
+    wm_primary_adv,
+    wm_secondary_adv,
+    metrics_delta,
+):
+    elapsed_ns_int = int(elapsed_ns)
+    b_confirmed_samples = len(b_write_lat_ns) * b_batch_size
+    b_confirmed_sps = (
+        round(b_confirmed_samples * NS_PER_S / elapsed_ns_int, 1) if elapsed_ns_int > 0 else 0.0
+    )
+    return {
+        "condition": condition,
+        "elapsed_ns": elapsed_ns_int,
+        "elapsed_s": round(elapsed_ns_int / NS_PER_S, 3),
+        "a_write": summarize_latencies_ns(a_write_lat_ns),
+        "a_write_errors": dict(a_write_err),
+        "a_query": summarize_latencies_ns(a_query_lat_ns),
+        "a_query_errors": dict(a_query_err),
+        "a_verify_errors": list(a_verify_err)[:5],
+        "b_write": summarize_latencies_ns(b_write_lat_ns),
+        "b_write_errors": dict(b_write_err),
+        "b_confirmed_samples": b_confirmed_samples,
+        "b_confirmed_sps": b_confirmed_sps,
+        "wal_primary_committed_advances": wm_primary_adv,
+        "wal_secondary_durable_advances": wm_secondary_adv,
+        "metrics_delta": metrics_delta,
+    }
+
+
+def format_wide_scan_window(
+    pair,
+    condition,
+    a_write_lat_ns,
+    a_write_err,
+    a_query_lat_ns,
+    a_query_err,
+    a_verify_err,
+    ctrl_lat_ns,
+    b_scan_lat_ns,
+    b_scan_status,
+    metrics_delta,
+):
+    return {
+        "pair": pair,
+        "condition": condition,
+        "a_write": summarize_latencies_ns(a_write_lat_ns),
+        "a_write_errors": dict(a_write_err),
+        "a_query": summarize_latencies_ns(a_query_lat_ns),
+        "a_query_errors": dict(a_query_err),
+        "a_verify_errors": list(a_verify_err)[:5],
+        "control_status": summarize_latencies_ns(ctrl_lat_ns),
+        "b_scan": summarize_latencies_ns(b_scan_lat_ns),
+        "b_scan_status": dict(b_scan_status),
+        "metrics_delta": metrics_delta,
     }
 
 
@@ -319,22 +734,32 @@ def build_batches(series_labels, batch_size, ts_sec, value):
     return batches
 
 
-def post_write(port, route, payload, timeout=10):
+def post_write_ns(port, route, payload, timeout=10):
     started = time.monotonic_ns()
     status, body = http_request(port, "POST", f"/r/{route}/api/v1/write", payload, timeout=timeout)
-    elapsed_ms = (time.monotonic_ns() - started) / 1e6
-    return status, elapsed_ms, body
+    elapsed_ns = time.monotonic_ns() - started
+    return status, elapsed_ns, body
 
 
-def get_promql_instant(port, route, expr, query_ts, timeout=10):
+def post_write(port, route, payload, timeout=10):
+    status, elapsed_ns, body = post_write_ns(port, route, payload, timeout=timeout)
+    return status, elapsed_ns / NS_PER_MS, body
+
+
+def get_promql_instant_ns(port, route, expr, query_ts, timeout=10):
     path = f"/r/{route}/api/v1/query?" + urlencode({"query": expr, "time": f"{query_ts:.3f}"})
     started = time.monotonic_ns()
     status, body = http_request(port, "GET", path, timeout=timeout)
-    elapsed_ms = (time.monotonic_ns() - started) / 1e6
-    return status, elapsed_ms, body
+    elapsed_ns = time.monotonic_ns() - started
+    return status, elapsed_ns, body
 
 
-def get_promql_range(port, route, expr, start_ts, end_ts, step_s, timeout=15):
+def get_promql_instant(port, route, expr, query_ts, timeout=10):
+    status, elapsed_ns, body = get_promql_instant_ns(port, route, expr, query_ts, timeout=timeout)
+    return status, elapsed_ns / NS_PER_MS, body
+
+
+def get_promql_range_ns(port, route, expr, start_ts, end_ts, step_s, timeout=15):
     path = f"/r/{route}/api/v1/query_range?" + urlencode(
         {
             "query": expr,
@@ -345,8 +770,13 @@ def get_promql_range(port, route, expr, start_ts, end_ts, step_s, timeout=15):
     )
     started = time.monotonic_ns()
     status, body = http_request(port, "GET", path, timeout=timeout)
-    elapsed_ms = (time.monotonic_ns() - started) / 1e6
-    return status, elapsed_ms, body
+    elapsed_ns = time.monotonic_ns() - started
+    return status, elapsed_ns, body
+
+
+def get_promql_range(port, route, expr, start_ts, end_ts, step_s, timeout=15):
+    status, elapsed_ns, body = get_promql_range_ns(port, route, expr, start_ts, end_ts, step_s, timeout=timeout)
+    return status, elapsed_ns / NS_PER_MS, body
 
 
 def verify_scalar_sum(body, expected, tol=1e-6):
@@ -443,9 +873,9 @@ def run_tenfold_window(
             if wait > 0:
                 time.sleep(wait)
             port = cluster.http_ports[NODES[i % 3]]
-            st, ms, _ = post_write(port, route_a, payload, timeout=10)
+            st, elapsed_ns, _ = post_write_ns(port, route_a, payload, timeout=10)
             if st == 204:
-                a_write_lat.append(ms)
+                a_write_lat.append(elapsed_ns)
             else:
                 a_write_err[str(st)] += 1
 
@@ -459,11 +889,11 @@ def run_tenfold_window(
             if wait > 0:
                 time.sleep(wait)
             port = cluster.http_ports[NODES[i % 3]]
-            st, ms, body = get_promql_instant(port, route_a, f"sum({ALERT_METRIC})", base_ts + window_s + 5, timeout=10)
+            st, elapsed_ns, body = get_promql_instant_ns(port, route_a, f"sum({ALERT_METRIC})", base_ts + window_s + 5, timeout=10)
             if st == 200:
                 ok, err = verify_scalar_sum(body, expected)
                 if ok:
-                    a_query_lat.append(ms)
+                    a_query_lat.append(elapsed_ns)
                 else:
                     a_verify_err.append(err)
             else:
@@ -480,9 +910,9 @@ def run_tenfold_window(
             if wait > 0:
                 time.sleep(wait)
             port = cluster.http_ports[NODES[(i + 1) % 3]]
-            st, ms, _ = post_write(port, route_b, b_payloads[i], timeout=10)
+            st, elapsed_ns, _ = post_write_ns(port, route_b, b_payloads[i], timeout=10)
             if st == 204:
-                local_lat.append(ms)
+                local_lat.append(elapsed_ns)
             else:
                 local_err[str(st)] += 1
         with b_lock:
@@ -506,9 +936,9 @@ def run_tenfold_window(
         for t in threads:
             t.join()
 
-    started = time.monotonic()
+    started_ns = time.monotonic_ns()
     run_all()
-    elapsed_s = round(time.monotonic() - started, 3)
+    elapsed_ns = time.monotonic_ns() - started_ns
 
     after_wm = cluster.watermarks()
     after_metrics = extract_isolation_metrics(cluster.scrape_metrics())
@@ -522,23 +952,21 @@ def run_tenfold_window(
         for k in before_wm
         if k[2] == "Secondary" and after_wm[k][1] > before_wm[k][1]
     )
-    b_confirmed_samples = len(b_write_lat) * b_batch_size
-    return {
-        "condition": condition,
-        "elapsed_s": elapsed_s,
-        "a_write": summarize_latencies(a_write_lat),
-        "a_write_errors": dict(a_write_err),
-        "a_query": summarize_latencies(a_query_lat),
-        "a_query_errors": dict(a_query_err),
-        "a_verify_errors": a_verify_err[:5],
-        "b_write": summarize_latencies(b_write_lat),
-        "b_write_errors": dict(b_write_err),
-        "b_confirmed_samples": b_confirmed_samples,
-        "b_confirmed_sps": round(b_confirmed_samples / max(0.001, elapsed_s), 1),
-        "wal_primary_committed_advances": wm_primary_adv,
-        "wal_secondary_durable_advances": wm_secondary_adv,
-        "metrics_delta": delta_metrics(before_metrics, after_metrics),
-    }
+    return format_tenfold_window(
+        condition,
+        elapsed_ns,
+        a_write_lat,
+        a_write_err,
+        a_query_lat,
+        a_query_err,
+        a_verify_err,
+        b_write_lat,
+        b_write_err,
+        b_batch_size,
+        wm_primary_adv,
+        wm_secondary_adv,
+        delta_metrics(before_metrics, after_metrics),
+    )
 
 
 def cmd_tenfold(args):
@@ -585,36 +1013,13 @@ def cmd_tenfold(args):
                     ts_cursor += args.window_seconds + 2
                     time.sleep(1.0)
 
-    def med_p99(cond, field):
-        vals = [w[field]["p99_ms"] for w in windows if w["condition"] == cond and w[field]["p99_ms"] is not None]
-        return round(statistics.median(vals), 3) if vals else None
-
-    def med_p50(cond, field):
-        vals = [w[field]["p50_ms"] for w in windows if w["condition"] == cond and w[field]["p50_ms"] is not None]
-        return round(statistics.median(vals), 3) if vals else None
-
-    aw_alone, aw_b1, aw_b10 = med_p99("alone", "a_write"), med_p99("b1", "a_write"), med_p99("b10", "a_write")
-    aq_alone, aq_b1, aq_b10 = med_p99("alone", "a_query"), med_p99("b1", "a_query"), med_p99("b10", "a_query")
-    aw_ratio = round(aw_b10 / aw_alone, 4) if aw_alone and aw_b10 else None
-    aq_ratio = round(aq_b10 / aq_alone, 4) if aq_alone and aq_b10 else None
-    b1_med_sps = statistics.median(w["b_confirmed_sps"] for w in windows if w["condition"] == "b1")
-    b10_med_sps = statistics.median(w["b_confirmed_sps"] for w in windows if w["condition"] == "b10")
-    total_errors = sum(
-        sum(w["a_write_errors"].values())
-        + sum(w["a_query_errors"].values())
-        + len(w["a_verify_errors"])
-        + sum(w["b_write_errors"].values())
-        for w in windows
-    )
-    rf2_ok = all(w["wal_secondary_durable_advances"] >= w["wal_primary_committed_advances"] for w in windows)
-    passed = (
-        total_errors == 0
-        and rf2_ok
-        and aw_ratio is not None
-        and aq_ratio is not None
-        and aw_ratio <= 1.10
-        and aq_ratio <= 1.10
-        and (b10_med_sps / max(1.0, b1_med_sps)) >= 9.0
+    summary = evaluate_tenfold_windows(
+        windows,
+        args.triplets,
+        expected_a_writes=int(args.window_seconds * args.a_write_rps),
+        expected_a_queries=int(args.window_seconds * args.a_query_rps),
+        expected_b1_writes=int(args.window_seconds * args.b1_rps),
+        expected_b10_writes=int(args.window_seconds * args.b10_rps),
     )
     return {
         "subcommand": "tenfold",
@@ -628,17 +1033,7 @@ def cmd_tenfold(args):
         "threads": args.threads,
         "window_seconds": args.window_seconds,
         "triplets": args.triplets,
-        "a_write_p99_ms": {"alone": aw_alone, "b1": aw_b1, "b10": aw_b10},
-        "a_write_p50_ms": {"alone": med_p50("alone", "a_write"), "b1": med_p50("b1", "a_write"), "b10": med_p50("b10", "a_write")},
-        "a_write_b10_ratio": aw_ratio,
-        "a_query_p99_ms": {"alone": aq_alone, "b1": aq_b1, "b10": aq_b10},
-        "a_query_p50_ms": {"alone": med_p50("alone", "a_query"), "b1": med_p50("b1", "a_query"), "b10": med_p50("b10", "a_query")},
-        "a_query_b10_ratio": aq_ratio,
-        "b_scale_ratio": round(b10_med_sps / max(1.0, b1_med_sps), 3),
-        "total_errors": total_errors,
-        "rf2_watermarks_ok": rf2_ok,
-        "g7_7_limit": 1.10,
-        "passed": passed,
+        **summary,
         "windows": windows,
     }
 
@@ -658,10 +1053,10 @@ def _run_noisy_scan_process(ports, route_b, scan_expr, start_ts, end_ts, step_s,
             port = ports[cursor % len(ports)]
             cursor += 1
             try:
-                st, ms, _ = get_promql_range(port, route_b, scan_expr, start_ts, end_ts, step_s, timeout=15)
+                st, elapsed_ns, _ = get_promql_range_ns(port, route_b, scan_expr, start_ts, end_ts, step_s, timeout=15)
                 local_st[str(st)] += 1
                 if st == 200:
-                    local_lat.append(ms)
+                    local_lat.append(elapsed_ns)
             except Exception:
                 local_st["err"] += 1
         with lock:
@@ -748,9 +1143,9 @@ def cmd_wide_scan(args):
                             # Always send A via Node 1 when testing separate-gateway storage isolation,
                             # or round-robin across nodes when --shared-gateway is set.
                             port = cluster.http_ports[NODES[i % 3] if args.shared_gateway else 1]
-                            st, ms, _ = post_write(port, route_a, payload, timeout=10)
+                            st, elapsed_ns, _ = post_write_ns(port, route_a, payload, timeout=10)
                             if st == 204:
-                                a_write_lat.append(ms)
+                                a_write_lat.append(elapsed_ns)
                             else:
                                 a_write_err[str(st)] += 1
 
@@ -761,11 +1156,11 @@ def cmd_wide_scan(args):
                             if wait > 0:
                                 time.sleep(wait)
                             port = cluster.http_ports[NODES[i % 3] if args.shared_gateway else 1]
-                            st, ms, body = get_promql_instant(port, route_a, alert_expr, end_ts, timeout=10)
+                            st, elapsed_ns, body = get_promql_instant_ns(port, route_a, alert_expr, end_ts, timeout=10)
                             if st == 200:
                                 ok, err = verify_grouped_rate(body, a_groups, expected_per_group)
                                 if ok:
-                                    a_query_lat.append(ms)
+                                    a_query_lat.append(elapsed_ns)
                                 else:
                                     a_verify_err.append(err)
                             else:
@@ -777,7 +1172,7 @@ def cmd_wide_scan(args):
                             try:
                                 st_obj = cluster.status(1)
                                 require(st_obj["raft"]["leader"] in NODES, "missing Raft leader")
-                                ctrl_lat.append((time.monotonic_ns() - started_ns) / 1e6)
+                                ctrl_lat.append(time.monotonic_ns() - started_ns)
                             except Exception as exc:
                                 a_verify_err.append(f"control probe: {exc}")
                             stop.wait(0.25)
@@ -830,48 +1225,28 @@ def cmd_wide_scan(args):
 
                     after_metrics = extract_isolation_metrics(cluster.scrape_metrics())
                     windows.append(
-                        {
-                            "pair": p_idx,
-                            "condition": cond,
-                            "a_write": summarize_latencies(a_write_lat),
-                            "a_write_errors": dict(a_write_err),
-                            "a_query": summarize_latencies(a_query_lat),
-                            "a_query_errors": dict(a_query_err),
-                            "a_verify_errors": a_verify_err[:5],
-                            "control_status": summarize_latencies(ctrl_lat),
-                            "b_scan": summarize_latencies(b_scan_lat),
-                            "b_scan_status": dict(b_scan_status),
-                            "metrics_delta": delta_metrics(before_metrics, after_metrics),
-                        }
+                        format_wide_scan_window(
+                            p_idx,
+                            cond,
+                            a_write_lat,
+                            a_write_err,
+                            a_query_lat,
+                            a_query_err,
+                            a_verify_err,
+                            ctrl_lat,
+                            b_scan_lat,
+                            b_scan_status,
+                            delta_metrics(before_metrics, after_metrics),
+                        )
                     )
                     ts_cursor += args.window_seconds + 2
                     time.sleep(1.0)
 
-    def med_p99(cond, field):
-        vals = [w[field]["p99_ms"] for w in windows if w["condition"] == cond and w[field]["p99_ms"] is not None]
-        return round(statistics.median(vals), 3) if vals else None
-
-    def med_p50(cond, field):
-        vals = [w[field]["p50_ms"] for w in windows if w["condition"] == cond and w[field]["p50_ms"] is not None]
-        return round(statistics.median(vals), 3) if vals else None
-
-    aw_alone, aw_noisy = med_p99("alone", "a_write"), med_p99("noisy", "a_write")
-    aq_alone, aq_noisy = med_p99("alone", "a_query"), med_p99("noisy", "a_query")
-    aw_ratio = round(aw_noisy / aw_alone, 4) if aw_alone and aw_noisy else None
-    aq_ratio = round(aq_noisy / aq_alone, 4) if aq_alone and aq_noisy else None
-    b_scans_ok = sum(w["b_scan"]["count"] for w in windows if w["condition"] == "noisy")
-    a_errors = sum(
-        sum(w["a_write_errors"].values()) + sum(w["a_query_errors"].values()) + len(w["a_verify_errors"])
-        for w in windows
-    )
-    ctrl_p99 = med_p99("noisy", "control_status")
-    passed = (
-        a_errors == 0
-        and b_scans_ok >= args.pairs * 3
-        and aw_ratio is not None
-        and aq_ratio is not None
-        and aw_ratio <= 1.10
-        and aq_ratio <= 1.10
+    summary = evaluate_wide_scan_windows(
+        windows,
+        args.pairs,
+        expected_a_writes=int(args.window_seconds * args.a_write_rps),
+        expected_a_queries=int(args.window_seconds * args.a_query_rps),
     )
     return {
         "subcommand": "wide-scan",
@@ -887,17 +1262,7 @@ def cmd_wide_scan(args):
         "window_seconds": args.window_seconds,
         "pairs": args.pairs,
         "b_scan_workers": args.b_scan_workers,
-        "a_write_p99_ms": {"alone": aw_alone, "noisy": aw_noisy},
-        "a_write_p50_ms": {"alone": med_p50("alone", "a_write"), "noisy": med_p50("noisy", "a_write")},
-        "a_write_ratio": aw_ratio,
-        "a_query_p99_ms": {"alone": aq_alone, "noisy": aq_noisy},
-        "a_query_p50_ms": {"alone": med_p50("alone", "a_query"), "noisy": med_p50("noisy", "a_query")},
-        "a_query_ratio": aq_ratio,
-        "b_scans_completed": b_scans_ok,
-        "control_status_p99_ms": ctrl_p99,
-        "a_errors": a_errors,
-        "g7_7_limit": 1.10,
-        "passed": passed,
+        **summary,
         "windows": windows,
     }
 
@@ -960,7 +1325,7 @@ def cmd_reserved(args):
                     try:
                         st_obj = cluster.status(node)
                         require(st_obj["raft"]["leader"] in NODES, "missing Raft leader")
-                        ctrl_lat.append((time.monotonic_ns() - started_ns) / 1e6)
+                        ctrl_lat.append(time.monotonic_ns() - started_ns)
                     except Exception:
                         ctrl_err += 1
                     stop.wait(0.1)
@@ -975,9 +1340,9 @@ def cmd_reserved(args):
                     time.sleep(wait)
                 chunk = [labels_a[(i * 50 + j) % len(labels_a)] for j in range(50)]
                 payload = write_payload([(lbl, end_ts + 10 + i // 10, 2.0) for lbl in chunk])
-                st, ms, _ = post_write(cluster.http_ports[NODES[i % 3]], route_a, payload, timeout=10)
+                st, elapsed_ns, _ = post_write_ns(cluster.http_ports[NODES[i % 3]], route_a, payload, timeout=10)
                 if st == 204:
-                    write_lat.append(ms)
+                    write_lat.append(elapsed_ns)
                 else:
                     write_err[str(st)] += 1
 
@@ -1011,8 +1376,8 @@ def cmd_reserved(args):
         for k in before_wm
         if k[2] == "Secondary" and after_wm[k][1] > before_wm[k][1]
     )
-    ctrl_summary = summarize_latencies(ctrl_lat)
-    write_summary = summarize_latencies(write_lat)
+    ctrl_summary = summarize_latencies_ns(ctrl_lat)
+    write_summary = summarize_latencies_ns(write_lat)
     passed = (
         ctrl_err == 0
         and sum(write_err.values()) == 0
@@ -1024,7 +1389,8 @@ def cmd_reserved(args):
         and delta.get("hourwing_storage_scheduler_control_executed_total", 0) > 0
         and delta.get("hourwing_storage_scheduler_replication_executed_total", 0) > 0
         and delta.get("hourwing_storage_scheduler_read_executed_total", 0) > 0
-        and (ctrl_summary["p99_ms"] or 9999.0) < 100.0
+        and ctrl_summary["p99_ns"] is not None
+        and ctrl_summary["p99_ns"] < 100 * NS_PER_MS
     )
     return {
         "subcommand": "reserved",
@@ -1076,19 +1442,23 @@ def cmd_aa(args):
                 ts_cursor += args.window_seconds + 2
                 time.sleep(0.5)
 
+    w_p99_ns = [w["a_write"]["p99_ns"] for w in windows]
+    q_p99_ns = [w["a_query"]["p99_ns"] for w in windows]
     w_p99s = [w["a_write"]["p99_ms"] for w in windows]
     q_p99s = [w["a_query"]["p99_ms"] for w in windows]
-    w_spread = round((max(w_p99s) - min(w_p99s)) / statistics.median(w_p99s) * 100.0, 2)
-    q_spread = round((max(q_p99s) - min(q_p99s)) / statistics.median(q_p99s) * 100.0, 2)
+    w_med_ns = statistics.median(w_p99_ns)
+    q_med_ns = statistics.median(q_p99_ns)
+    w_spread = round((max(w_p99_ns) - min(w_p99_ns)) / w_med_ns * 100.0, 2)
+    q_spread = round((max(q_p99_ns) - min(q_p99_ns)) / q_med_ns * 100.0, 2)
     return {
         "subcommand": "aa",
         "binary_sha256": sha256(Path(args.binary)),
         "windows": len(windows),
         "a_write_p99_ms": w_p99s,
-        "a_write_median_ms": round(statistics.median(w_p99s), 3),
+        "a_write_median_ms": round(w_med_ns / NS_PER_MS, 3),
         "a_write_aa_spread_pct": w_spread,
         "a_query_p99_ms": q_p99s,
-        "a_query_median_ms": round(statistics.median(q_p99s), 3),
+        "a_query_median_ms": round(q_med_ns / NS_PER_MS, 3),
         "a_query_aa_spread_pct": q_spread,
         "details": windows,
     }

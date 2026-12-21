@@ -151,6 +151,18 @@ Single-host results only qualify a candidate for further testing. Formal G7 requ
 
 ---
 
+### W5 follow-up on replicated writes (2026-12-21)
+
+The [single-host traces](../evidence/2026-12-20-w5-tenant-isolation.md) show that B can start replication during A's final primary branch even when the local queue was clear at dispatch. A late arrival may also be a consequence of a slow A write. Measure which operation held the same filesystem session before choosing a remedy.
+
+| Candidate | Fit and cost | Smallest useful test and risk |
+| --- | --- | --- |
+| Attribute barriers by activity, following [RocksDB I/O tagging](https://rocksdb.org/blog/2025/09/25/io-tagging.html) | High fit, low cost. Link primary, replica and maintenance spans to individual exclusive session holds. | Start here. Intersect wait and hold intervals in one process and session. Leave unobserved time unattributed. Tracing can perturb latency. |
+| Account for receiver pressure at the sender, following [CockroachDB replication flow control](https://www.cockroachlabs.com/blog/admission-control-unexpected-overload/) | Medium fit, high cost if fresh peer feedback needs a protocol extension. | Replay the observed grant times against receiver occupancy first. A slow receiver can stall unrelated work. Keep replication itself independent of admission. |
+| Coordinate foreground and background work, inspired by [HATS, FAST 2026](https://www.usenix.org/conference/fast26/presentation/ren) | Medium fit, medium cost. HATS coordinates reads and compaction. Applying bounded maintenance yields to small RF=2 writes is an unverified adaptation. | Only test this if maintenance holds explain the waits. Check backlog, memory, deadline and restart costs so that delayed work stays visible. |
+
+Keep the existing write and query limits in all four cells. Keep the original burst, offered load, reserved lanes and durability checks.
+
 ## W6 Recovery Under Sustained Load Implementation Summary (2026-12-20)
 
 Implemented without changing disk, WAL, manifest, or Raft-command formats (see [rolling-upgrade and W6 evidence](../evidence/2026-12-13-rolling-upgrade.md#6-w6-recovery-under-sustained-load-2026-12-20)):
