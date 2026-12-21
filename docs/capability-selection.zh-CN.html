@@ -1,0 +1,968 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Hourwing 能力选型与技术权衡 · 高基数与序列更替</title>
+<!-- This file is the editable offline guide. No build step or external assets.
+     Update the dated evidence links and the P99 table together. The chart reads that table.
+     Keep workload assumptions in the example separate from measurements. -->
+<style>
+:root {
+  --ink:#142f2b; --text:#304741; --muted:#56716a; --line:#d9e4df;
+  --green:#006b50; --tint:#e8f6ef; --vm:#5256ad; --paper:#fff;
+}
+* {box-sizing:border-box}
+html {scroll-padding-top:84px}
+body {margin:0;color:var(--text);background:#fff;font:16px/1.8 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft Yahei",sans-serif}
+a {color:var(--green);text-underline-offset:4px;text-decoration-thickness:1px}
+a:hover {color:#003d2b}
+button,input {font:inherit;cursor:pointer;accent-color:var(--green)}
+button {color:var(--ink);border:1px solid var(--line);background:white;border-radius:8px;padding:5px 14px;font-size:14px}
+button:hover {border-color:var(--green)}
+:focus-visible {outline:3px solid #b57209;outline-offset:3px}
+header {position:sticky;top:0;z-index:3;background:#fffffff7;border-bottom:1px solid var(--line)}
+.head,.wrap {max-width:1360px;margin:auto;padding:0 4%}
+.head,.brand,.between,.chooser {display:flex;align-items:center;gap:12px}
+.head {height:66px}
+.brand {color:var(--ink);font-size:22px;letter-spacing:-.7px;font-weight:730;text-decoration:none;gap:8px}
+.brand svg {width:33px;height:33px}
+.head small {border-left:1px solid var(--line);padding-left:17px;color:var(--muted);font-size:14px}
+.head button {margin-left:auto}
+.wrap {display:grid;grid-template-columns:210px minmax(0,1fr);gap:5%}
+nav {position:sticky;top:88px;max-height:calc(100vh - 106px);overflow:auto;align-self:start;padding:10px 0}
+nav small,.eyebrow,.tag {font:600 12px/1.6 ui-monospace,Menlo,monospace;letter-spacing:1.6px;color:var(--green)}
+nav small {display:block;color:var(--muted);margin:20px 12px 8px}
+nav a {display:flex;text-decoration:none;gap:11px;border-radius:7px;padding:6px 12px;color:#415b54;font-size:14px;align-items:center}
+nav a span {font:12px ui-monospace,Menlo,monospace;color:#637c74}
+nav a:hover {background:#f4f8f6}
+nav a[aria-current] {background:var(--tint);color:var(--green);font-weight:650}
+main {min-width:0;padding:44px 0 100px}
+section {margin-top:48px;padding-top:35px;border-top:1px solid var(--line)}
+h1,h2,h3,strong {color:var(--ink)}
+h1 {font-size:clamp(32px,3.4vw,48px);letter-spacing:-1.4px;line-height:1.23;margin:12px 0 16px}
+h2 {font-size:27px;line-height:1.4;margin:0 0 18px;letter-spacing:-.5px}
+h3 {font-size:19px;margin:26px 0 9px}
+p {margin:12px 0}
+.lead {font-size:18px;line-height:1.75;margin-bottom:24px}
+.note,.source,footer {font-size:14px;color:var(--muted)}
+.between {justify-content:space-between;flex-wrap:wrap}
+.lab {background:#f4f9f6;border:1px solid #d6e6dc;border-radius:16px;padding:22px 26px;margin:24px 0}
+.lab h2 {font-size:20px;margin:0}
+.lab label {font-size:15px;font-weight:600;color:var(--ink)}
+input[type=range] {width:100%;margin:12px 0 0}
+output {font:600 18px ui-monospace,Menlo,monospace;color:var(--green)}
+.legend {display:flex;flex-wrap:wrap;gap:18px;font-size:13px;color:var(--muted);align-items:center}
+.legend i {display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;background:var(--green)}
+.legend .old {background:#a6cebc}
+.legend .vm {background:var(--vm)}
+#timeline {display:flex;gap:2%;height:159px;margin:15px 0 24px;background:repeating-linear-gradient(to top,#d8e7e0 0 1px,transparent 1px 25%)}
+.wave {flex:1;display:flex;justify-content:end;flex-direction:column;position:relative}
+.wave b {background:var(--green);border-radius:4px 4px 0 0}
+.wave i {background:#a6cebc}
+.wave span {position:absolute;top:100%;align-self:center;font:12px/2 ui-monospace,Menlo,monospace;color:var(--muted)}
+.stats {display:grid;grid-template-columns:repeat(3,1fr);margin:24px 0 0}
+.stats div {color:var(--muted);font-size:14px}
+.stats b {display:block;color:var(--ink);font:650 clamp(21px,2.4vw,32px)/1.45 ui-monospace,Menlo,monospace;letter-spacing:-1px}
+.callout {background:#f1f8f4;border-left:3px solid var(--green);padding:14px 18px;margin:18px 0}
+.scroll {overflow:auto;margin:17px 0;border:1px solid var(--line);border-radius:11px}
+table {width:100%;border-collapse:collapse;font-size:14px;line-height:1.7;table-layout:fixed}
+td,th {padding:13px 14px;text-align:left;vertical-align:top;overflow-wrap:anywhere;border-bottom:1px solid var(--line)}
+th {color:#21483e;background:#eef5f1;font-weight:650}
+tbody tr:last-child td {border:0}
+tbody tr:hover {background:#f7fbf9}
+td:first-child {font-weight:600;color:var(--ink)}
+th:first-child {width:17%}
+.wide {min-width:810px}
+.wide th:first-child {width:16%}
+.numeric {font-variant-numeric:tabular-nums}
+.numeric td:not(:first-child),.numeric th:not(:first-child) {text-align:right}
+.numeric th:first-child {width:36%}
+pre,code {font: .91em/1.65 ui-monospace,Menlo,monospace}
+code {color:#125846;background:#edf5f1;padding:.1em .26em;border-radius:4px;overflow-wrap:anywhere}
+pre {overflow:auto;padding:17px 20px;background:#102f2a;border-radius:9px}
+pre code {color:#e0f9eb;background:none;padding:0}
+.chooser {gap:5px}
+.chooser button[aria-pressed=true] {background:var(--ink);color:white;border-color:var(--ink)}
+#bars {margin:15px 0 6px}
+.pair {margin-bottom:12px}
+.pair b {font-size:14px;color:var(--ink)}
+.bar {display:flex;align-items:center;gap:8px;font:12px/1.7 ui-monospace,Menlo,monospace;color:var(--ink)}
+.bar i {height:11px;background:var(--green);border-radius:0 3px 3px 0}
+.bar:last-child i {background:var(--vm)}
+ol,ul {padding-left:1.35em}
+li {margin-bottom:8px}
+footer {margin-top:36px;padding-top:22px;border-top:1px solid var(--line)}
+@media (max-width:1000px) {
+ .wrap {display:block}
+ nav {display:flex;top:57px;background:white;z-index:2;overflow:auto;gap:5px;border-bottom:1px solid var(--line);padding:6px 0}
+ nav small,nav span {display:none}
+ nav a {flex-shrink:0;gap:5px;padding:5px 10px;font-size:13px}
+ .head {height:56px}
+ main {padding-top:26px}
+ html {scroll-padding-top:121px}
+}
+@media (max-width:660px) {
+ .head small {display:none}
+ .lab {padding:16px}
+ .lead {font-size:16px}
+ .stats div {font-size:12px}
+ .stats b {font-size:19px}
+ .lab label,.note {font-size:13px}
+ table {min-width:575px}
+ td,th {padding:10px}
+ h2 {font-size:23px}
+ h1 {font-size:31px}
+ .scroll {border-radius:7px}
+ td:first-child,th:first-child {position:sticky;left:0;background:#f2f7f4}
+ .wide th:first-child {width:100px}
+ .numeric th:first-child {width:135px}
+ .scroll:before {content:"左右滑动查看完整表格";display:block;position:sticky;left:0;padding:5px 10px;color:var(--muted);font-size:12px}
+}
+@media print {
+ header,nav,button,input,.chooser {display:none}
+ .wrap,main,.scroll {display:block;padding:0;overflow:visible}
+ body {font-size:10pt}
+ table,.wide {min-width:0;font-size:8pt}
+ td,th {padding:5px}
+ tr,.lab,.callout,pre,p,li,h2,h3 {break-inside:avoid}
+ .scroll:before {display:none}
+ .scroll {border:0}
+ .stats b {font-size:18pt}
+ #timeline {height:105px}
+ h2,h3 {break-after:avoid}
+ section {padding-top:10px;margin-top:14px}
+ * {print-color-adjust:exact}
+ pre {white-space:pre-wrap}
+}
+</style>
+</head>
+<body id="top">
+<header><div class="head">
+<a class="brand" href="#top"><svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Hourwing">
+
+  <path class="wings" fill="#008A60" d="M2 7H15C21 7 25 10.5 25 16.5V25H17C9 25 5 18 2 7Z M62 7H49C43 7 39 10.5 39 16.5V25H47C55 25 59 18 62 7Z"/>
+  <path class="base" fill="#074B3B" d="M6 29H17L25 37V47C25 54 21 57 15 57H10V42C7 39 6 34 6 29Z M58 29H47L39 37V47C39 54 43 57 49 57H54V42C57 39 58 34 58 29Z"/>
+  <path class="sample" fill="#F4A513" d="M32 22L41 31L32 40L23 31Z"/>
+</svg>
+ Hourwing</a>
+<small>能力选型与技术权衡</small>
+<button id="print" type="button">打印 / 存为 PDF</button>
+</div></header>
+<div class="wrap">
+<nav aria-label="章节">
+<small>核心对照</small>
+<a href="#churn"><span>01</span>高基数与 Churn</a>
+<a href="#paths"><span>02</span>索引与读写路径</a>
+<a href="#evidence"><span>03</span>同场实测</a>
+<a href="#choice"><span>04</span>选型与边界</a>
+<small>技术清单</small>
+<a href="#matrix"><span>05</span>四库对照</a>
+<a href="#module-1"><span>06</span>接入与路由</a>
+<a href="#module-2"><span>07</span>高基数索引</a>
+<a href="#module-3"><span>08</span>写入与磁盘</a>
+<a href="#module-4"><span>09</span>集群与故障恢复</a>
+<a href="#module-5"><span>10</span>分布式查询</a>
+<a href="#module-6"><span>11</span>租户隔离与治理</a>
+<a href="#module-7"><span>12</span>运维与验证</a>
+<a href="#checks"><span>13</span>验证与资料</a>
+</nav>
+<main>
+<div id="churn">
+<div class="eyebrow">HOURWING &nbsp; / &nbsp; VICTORIAMETRICS</div>
+<h1>高基数与序列更替</h1>
+<p class="lead">同样是 100 个 Pod，为什么发了几次版，数据库就更吃内存？关键在于<strong>留下了多少旧序列，以及查最近五分钟还得翻多少旧数据。</strong></p>
+<p>在固定活跃集的单机对照里，Hourwing 增加历史后的常驻内存涨幅较小，重启后的短窗口查询也更快。VictoriaMetrics（VM）在高频新建序列时更早确认写入，部分固定负载的索引也更小。两边确认成功时提供的持久性保证不同。<a href="#evidence">查看同场数据 ↓</a></p>
+
+<div class="lab">
+<div class="between"><h2>模拟一天内的 12 批 Pod</h2><span class="tag">示意 · 非压测</span></div>
+<p class="note">每批运行 100 个 Pod，每个上报 20 条序列。第一批之后每小时替换一次，新 Pod 名从不复用。</p>
+<div class="between"><label for="turn">每次替换的 Pod 比例</label><output for="turn" id="pct">50%</output></div>
+<input id="turn" type="range" min="0" max="100" value="50" step="5" aria-label="每次替换的 Pod 比例">
+<div class="between legend"><span>0% · 固定</span><span>100% · 全量替换</span></div>
+<div id="timeline" aria-hidden="true"></div>
+<div class="legend"><span><i></i>当前仍在上报</span><span><i class="old"></i>已经退出</span></div>
+<div class="stats" aria-live="polite">
+<div>当前序列<b>2,000</b></div><div>每次新增<b id="new">1,000</b></div><div>当天累计<b id="total">13,000</b></div>
+</div>
+</div>
+<p><strong>基数</strong>是指定范围内有多少种不同序列。<strong>Churn</strong>描述旧序列退出、新序列出现有多快。同一产品内，<code>requests_total{pod="a"}</code> 换成 <code>pod="b"</code> 就是新序列，即便服务和请求量都没变。</p>
+<p>把滑块拉到 100%，十二批累计 24,000 条，最后一批仍只有 2,000 条。这里按正在上报的 Pod 计数。Hourwing 的两小时活跃窗口可能包含刚退出的 Pod，VM 的小时和日计数也有各自的时间范围。不能把这些数字直接当成同一指标。</p>
+</div>
+<section id="paths">
+<h2>02　同一条序列，两个引擎怎么处理</h2>
+<p>假设支付服务从 05:00 到 16:00 共上线 12 批 Pod，每批 100 个，每小时全量替换。16:55 要查各服务最近五分钟的请求速率。</p>
+<pre><code class="language-promql">sum by (service) (rate(requests_total{env="prod"}[5m]))
+</code></pre>
+<p>假设每个 Pod 对这个指标只产生一条生产环境序列。当天已经有 <strong>1,200 条</strong>匹配标签的序列，16:50 至 16:55 只有最后 <strong>100 条</strong>有数据。两边要算的都是这 100 条。差异在于引擎能在哪一步排除其余 1,100 条，以及排除它们要付出多少索引和读盘成本。</p>
+<h3>从写入到查询</h3>
+<div aria-label="环节对照表" class="scroll" role="region" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">环节</th>
+<th scope="col">VictoriaMetrics Cluster</th>
+<th scope="col">Hourwing 集群</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>旧 Pod 又发来一个点</td>
+<td>vmstorage 先查指标和标签到序列编号（TSID）的缓存，命中可复用内部编号。缓存未命中还能查 IndexDB</td>
+<td>在分片和产品范围内查序列目录，复用持久 SeriesId。可写尾部接新定义，旧定义可以从只读页找回</td>
+</tr>
+<tr>
+<td>新 Pod 首次出现</td>
+<td>缓存和索引均找不到时，分配 TSID 并登记索引。持续换名会增加缓存未命中与建索引的工作</td>
+<td>也要创建新定义。标签索引在每代内从小编号开始，稀疏标签先用短列表，常见标签可升级为 Roaring 位图</td>
+</tr>
+<tr>
+<td>先排除昨天</td>
+<td>v1.158.0 默认使用按日倒排索引，日期直接缩小要查的标签条目范围。也可在建库时选择全局索引</td>
+<td>按实际时间窗找相关文件和序列，不要求按自然日切开。小范围标签查询也能优先走倒排表</td>
+</tr>
+<tr>
+<td>再排除今天上午</td>
+<td>日期本身无法区分上午与下午。还要结合标签条件和后续数据块的时间范围过滤。同日出现过的序列数不能直接当作实际扫描量</td>
+<td>从窗口涉及的数据块和已提交缓冲数据取得完整的编号范围。与旧索引页范围不相交时，可以跳过整组旧页</td>
+</tr>
+<tr>
+<td>最后算速率</td>
+<td>vmselect 汇集存储节点返回的数据并按 MetricsQL 求值。窗口前一个采样点和边界外推规则可能让结果与 PromQL 有差异</td>
+<td>对可拆表达式，存储端逐序列算速率后分组，协调端合并。下推不适用时回到普通求值，历史覆盖不足时报错</td>
+</tr>
+<tr>
+<td>限制异常增长</td>
+<td>vmstorage 可限制小时和日内的不同序列数，超额序列可被丢弃并记录。可用 VMUI 的基数分析查看标签分布</td>
+<td>按租户、产品限制活跃数和新增速率。基数超限返回 429，携带主要指标和变化标签，便于区分正常发布与误加请求 ID</td>
+</tr>
+</tbody>
+</table></div>
+<p class="source"><strong>查证</strong>　VM 的<a href="https://victoriametrics.com/blog/vmstorage-how-it-handles-data-ingestion/">写入缓存</a>、<a href="https://docs.victoriametrics.com/victoriametrics/#indexdb">按日索引</a>、<a href="https://victoriametrics.com/blog/vmstorage-how-it-handles-query-requests/">读取过程</a>、<a href="https://docs.victoriametrics.com/victoriametrics/cluster-victoriametrics/">集群限额</a>和<a href="https://docs.victoriametrics.com/victoriametrics/#cardinality-explorer">基数分析</a>。索引版本差异以当前官方说明为准。Hourwing 见<a href="../engine/crates/hourwing-tablet-contract/src/series.rs">序列目录</a>、<a href="../engine/crates/hourwing-tablet-contract/src/label_index/pages.rs">标签页</a>与<a href="evidence/2026-12-20-w8-churn-governance.md">治理实验</a>。</p>
+<h3>为什么要同时改索引、数据合并和重试记录</h3>
+<p><strong>第一步，先让冷标签能退出堆内存。</strong> 一条常见的 <code>env="prod"</code> 会指向许多序列，适合用位图求交集。很多 <code>pod</code> 值却只指向少数序列，每个都建一张完整位图很浪费。Hourwing 根据命中数量选表示，再把封存的索引分代写入临时页。查询跨代时要还原持久编号，重启后也要重建临时页。</p>
+<p><strong>第二步，避免每次查询都翻遍旧页。</strong> 假设同一个槽里，旧页的序列编号范围是 1–100，最近五分钟出现的序列编号范围是 401–500。两个范围不重叠，可以跳过旧页。假如编号 42 的旧 Pod 重新上报，窗口范围要把 42 包进去，原来的跳过条件就失效了。槽是分片内用于路由的一个小区间。这里用的是槽内的编号范围，与每代位图内部从头分配的序号不同。</p>
+<p><strong>第三步，合并文件时保护这个条件。</strong> 如果把上午的 1–100 和下午的 401–500 混成同一块，块的范围会扩大为 1–500。只查下午也更难排除旧序列。在线合并会检查两批序列的重合度。两批各有 1,000 条、只重合 50 条时，会尽量避免把它们合进最新一块。代价是小文件更多，需要在文件数过多时优先合并旧批次。<a href="../engine/crates/hourwing-tablet-store/src/compaction.rs">合并策略及回归用例</a></p>
+<p><strong>第四步，别让其他常驻结构吃掉节省的内存。</strong> 重试回执也会占内存。Hourwing 将部分冷回执转到临时页，保留有效期与容量限制。查询可能多读一次页。封存的标签索引每个分片副本最多保留 6 组分页文件，这个上限约束文件组数量，不能推导出总共只读 6 页或内存恒定。<a href="../engine/crates/hourwing-tablet-contract/src/retry_ledger/pages.rs">回执分页</a></p>
+<div class="callout"><strong>容易忽略的反例</strong>　如果查询改成“过去 30 天所有退出 Pod 的错误率”，大量历史就是答案的一部分。裁剪能省掉的工作随之变少，反而要考虑读冷页、解压和合并的成本。下面的五分钟结果不能代表这种长查询。</div>
+</section>
+<section id="evidence">
+<h2>03　同场实测，分别看收益和代价</h2>
+<p>P99 表示约 99% 的请求在这个时间内完成，P50 是中位数。以下是同一台 48 GiB Apple Silicon 主机上不同实验的记录。两边都用三个存储进程、两份数据副本，VM 版本为 <code>v1.158.0-cluster</code>。内存是软目标，常驻内存（RSS）包含缓存和运行时开销。这里没有模拟三台独立机器的网络和故障域。</p>
+<h3>A　固定 20 万活跃序列，只把已退出序列从 20 万增加到 200 万</h3>
+<p>先保持最近窗口的输入不变。同日组把旧批次放在同一个 UTC 日的更早时段，跨日组把旧批次分散在之前的多个日期。前者能观察同一天内多次轮换的影响，后者能观察按日排除历史的效果。</p>
+<div aria-label="存储进程稳态 RSS 增幅对照表" class="scroll" role="region" tabindex="0"><table class="numeric">
+<thead>
+<tr>
+<th scope="col">存储进程稳态 RSS 增幅</th>
+<th scope="col">同日</th>
+<th scope="col">跨日</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Hourwing，12 月 20 日第 2 组</td>
+<td>−9.03%</td>
+<td>−0.11%</td>
+</tr>
+<tr>
+<td>VM，同一组输入</td>
+<td>+164.72%</td>
+<td>+137.53%</td>
+</tr>
+<tr>
+<td>Hourwing，全部三组增幅的中位数</td>
+<td>+7.06%</td>
+<td>−0.11%</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>如何读这张表？</strong> 前两行是同组对照。第三行检查 Hourwing 的波动，VM 当天只复跑第 2 组。同日三组增幅分别为 +9.68%、−9.03%、+7.06%。因此能说这组负载下增加历史对 Hourwing 稳态内存的影响较小，不能说“历史越多越省内存”。同组 Hourwing 的峰值仍增加 28.84% 和 32.59%。VM 的 RSS 涨幅也不能单独归因于按日索引，更不能当成其最低内存要求。</p>
+<p><strong>为什么相信裁剪起了作用？</strong> Hourwing 三组中位数里，固定窗口的候选量增幅为 0%，数据页读取量同日 +0.86%、跨日 −0.59%。这能说明访问量在本组实验中基本稳定。VM 没有同口径内部计数，无法据此声称 VM 扫描了全部旧序列。</p>
+<h3>B　历史为 200 万条时，短查询要多久</h3>
+<div class="lab" id="chart">
+<div class="between"><strong>重启后固定窗口 P99 · 毫秒</strong><div aria-label="选择历史分布" class="chooser" role="group"><button aria-pressed="true" type="button">同日</button><button aria-pressed="false" type="button">跨日</button></div></div>
+<div class="legend"><span><i></i>Hourwing</span><span><i class="vm"></i>VictoriaMetrics</span><span>越短越快</span></div>
+<div aria-live="polite" id="bars"></div>
+<p class="note" id="reading"></p>
+</div>
+<div aria-label="第 2 组，P99（ms）对照表" class="scroll" role="region" tabindex="0"><table class="numeric" id="p99">
+<thead>
+<tr>
+<th scope="col">第 2 组，P99（ms）</th>
+<th scope="col">同日 HW</th>
+<th scope="col">同日 VM</th>
+<th scope="col">跨日 HW</th>
+<th scope="col">跨日 VM</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Q1 · 指定实例和序列点查</td>
+<td>8.607</td>
+<td>16.673</td>
+<td>8.933</td>
+<td>9.778</td>
+</tr>
+<tr>
+<td>Q2 · 五分钟最大值，按实例归并</td>
+<td>30.725</td>
+<td>72.957</td>
+<td>30.921</td>
+<td>54.967</td>
+</tr>
+<tr>
+<td>Q3 · 五分钟速率，按实例求和</td>
+<td>30.682</td>
+<td>82.874</td>
+<td>30.702</td>
+<td>64.318</td>
+</tr>
+</tbody>
+</table></div>
+<p>第 2 组中 Q1 的跨日差距不到 1 ms。Q2、Q3 涉及更多序列，差距更大。Q3 是过去三分钟每 30 秒求值一次，每次回看五分钟。两边都经历进程重启和短预热，VM 关闭查询结果缓存，操作系统页缓存未强制清空。数据适用于这次重启后的读取，不能当作首次请求或日常缓存全开的延迟。</p>
+<p><strong>先核对结果，再比耗时。</strong> 前一轮报告记录过 Q3 跨引擎最大约 5.59% 的偏差。<a href="https://docs.victoriametrics.com/victoriametrics/metricsql/">MetricsQL 的 rate</a> 会考虑窗口前的一个采样点，且不会像 PromQL 那样做边界外推。上表对比的是同一表达式的执行耗时，迁移有阈值的告警还要对照真实采样点重放。</p>
+<p><strong>热查询有反例。</strong> 12 月 19 日三组复测中，200 万条跨日历史下，热态 Q1 的 P99 中位数为 VM <strong>7.85 ms</strong>、Hourwing（<code>8d8dd6b8</code>）<strong>9.12 ms</strong>。这组使用较早的 Hourwing 构建，不能与上表混算。VM 的按日索引可以直接缩小日期范围。精确点查、宽范围聚合和结果缓存命中应分别评估，不能用一种查询代表全部。</p>
+<p class="source"><a href="evidence/2026-12-18-w1-churn-baseline.md">同日与跨日报告，见末尾 12 月 20 日补测</a> · <a href="evidence/2026-12-18-w1-churn-baseline.json">数据记录，查找 p2_paired_hv_compare</a> · <a href="../bench/product-path/churn-bench.py">输入生成与查询表达式</a></p>
+<h3>C　每秒新建 8 万条序列，谁先写完</h3>
+<p>12 月 18 日的写入实验每 15 秒发一轮，先预热两轮，再计时八轮。最高档每轮产生 120 万条新序列，另有固定序列。下表是三次运行的中位数，Hourwing 构建为 <code>33d3d079</code>。</p>
+<div aria-label="观察项对照表" class="scroll" role="region" tabindex="0"><table class="numeric">
+<thead>
+<tr>
+<th scope="col">观察项</th>
+<th scope="col">Hourwing</th>
+<th scope="col">VM</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>每次运行最慢一轮的耗时，中位数</td>
+<td>9.57 秒</td>
+<td>2.29 秒</td>
+</tr>
+<tr>
+<td>存储进程峰值 RSS</td>
+<td>2,912.1 MiB</td>
+<td>20,903.1 MiB</td>
+</tr>
+<tr>
+<td>按时完成全部八轮的次数</td>
+<td>3 / 3</td>
+<td>3 / 3</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>VM 更早返回写入确认，Hourwing 的存储进程峰值更低。</strong> 前者在本次配置下先确认内存接收，后者等主备两份日志同步。差距包含确认策略、批处理和引擎实现等因素，无法全部归给某一种算法。双方都达到最高测试档，这不等于找到了吞吐上限。旧测试对固定序列和轮换序列各抽查 1,000 条，未逐点核对全量。<a href="evidence/2026-12-18-w1-churn-baseline.md">写入阶梯与复核范围</a></p>
+<h3>D　内存少，占盘就一定少吗</h3>
+<p>固定 6,443 条序列，每 15 秒写一轮，实际运行 16 分钟。Hourwing 的序列定义包是每条 46.4 字节，加上回执等元数据，完整目录为 <strong>148.8 字节/条</strong>。VM 强制合并后的 IndexDB 为 <strong>134.8 字节/条</strong>。这次 VM 索引更小。若看报告中计入数据文件的总量，Hourwing 为 4.47 字节/样本，VM 为 5.05 字节/样本。比较单个组件和比较总体会得到不同结论。<a href="evidence/2026-12-13-product-path-disk-bytes.md">配对磁盘报告第 6.1 节</a></p>
+</section>
+<section id="choice">
+<h2>04　把技术差异变成选型条件</h2>
+<div aria-label="业务条件对照表" class="scroll" role="region" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">业务条件</th>
+<th scope="col">优先验证</th>
+<th scope="col">最容易漏掉的成本</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>每小时批量换 Pod，告警只看最近五分钟</td>
+<td>用 Hourwing 验证内存、短窗口聚合与写后可见性</td>
+<td>需要同时测重启峰值、历史补写和慢盘拖累</td>
+</tr>
+<tr>
+<td>采集端积压，必须尽快拿到写入响应</td>
+<td>先测 VM 的连续写入和队列消退速度</td>
+<td>确认后还要多久才可查，出现故障时能接受什么数据损失</td>
+</tr>
+<tr>
+<td>标签长期不变，常用精确点查</td>
+<td>把 VM 热缓存点查和索引体积作为对照</td>
+<td>给 Hourwing 的分页、复制和回填复杂度找出可测收益</td>
+</tr>
+<tr>
+<td>老分片偶尔不可用，探索看板允许缺一部分</td>
+<td>VM 可配置是否接受标记为部分的响应</td>
+<td>缺数据可能把告警总量算小。应在告警路径明确拒绝残缺结果</td>
+</tr>
+<tr>
+<td>告警不能漏掉任一分片</td>
+<td>Hourwing 在覆盖不足时报错。VM 也可启用拒绝部分响应并核对副本设置</td>
+<td>要为查询失败本身配置监控，避免把错误当作一切正常</td>
+</tr>
+</tbody>
+</table></div>
+<h3>一次异常发布该怎么查</h3>
+<ol>
+<li><strong>先看每秒样本和新序列是否同时上升。</strong> 一百个 Pod 仍按原频率采集，点数平稳、序列突然激增，优先看标签组合。</li>
+<li><strong>对照发布记录看变化标签。</strong> 只有 <code>pod</code> 一次性跳变，随后恢复，可能是正常滚动发布。若 <code>request_id</code> 每秒产生大量不同值，优先在采集前去掉该维度，把逐请求信息留在日志或链路中。</li>
+<li><strong>不要盲删所有高基数标签。</strong> 删掉唯一能区分 Pod 的标签，会把多个独立计数器混成一条。需要总量时先对各序列求速率再相加。</li>
+<li><strong>验证治理结果。</strong> 同样采样量下，看新增速率是否回落、短查询延迟是否恢复，并检查是否发生拒写或丢弃。单靠序列数下降不能证明问题解决。</li>
+</ol>
+<h3>写入确认与告警可见性</h3>
+<p><a href="evidence/2026-12-20-w3-churn-alerts.md">实时告警实验第 3 节</a>在同一台主机上跑双副本集群，持续写入正在查询的指标，每轮更换 20% 的序列。共 3 组、每组 20 轮。下表分开两个计时起点。</p>
+<div aria-label="观察项对照表" class="scroll" role="region" tabindex="0"><table class="numeric">
+<thead>
+<tr>
+<th scope="col">观察项</th>
+<th scope="col">Hourwing 下推版 <code>72bd7033</code></th>
+<th scope="col">VM <code>v1.158.0-cluster</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>一组写入收到确认的耗时 P50（4,000 点，10 批）</td>
+<td>454.96 ms</td>
+<td>32.61 ms</td>
+</tr>
+<tr>
+<td>从收到确认到新数据可查的耗时 P50</td>
+<td>3.37 ms</td>
+<td>3,921.85 ms</td>
+</tr>
+<tr>
+<td>收到确认后，第一次读仍是旧结果的轮数</td>
+<td>0 / 60</td>
+<td>60 / 60</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>确认时间和可见时间需要分开测。</strong> 这组配置下，VM 在内存接收后较早确认，后台再刷新，实验没有主动强制刷新。Hourwing 等两份日志同步且推进可见水位后才确认，客户端等得更久，确认后很快就能读到。选型要同时问“采集器等多久”和“告警多久能看到新值”。两组 P50 不能直接相加推算端到端 P50，也不能据此推断其他配置的性能。</p>
+</section>
+<section id="matrix">
+<h2>05　四库能力对照</h2>
+<p><strong>先看业务要保留什么。</strong> 现有 Prometheus 告警首先对照 VictoriaMetrics（下文简称 VM）。要把指标与业务表一起用 SQL 分析，重点看 GreptimeDB。设备上报多字段、经常取每台设备的最新读数，重点看 InfluxDB 3。讨论 Hourwing 时，最值得展开的是短命序列的成本、写入成功的含义、告警数据是否完整。</p>
+<p>比较范围为 Hourwing 集群、VM Cluster、GreptimeDB 分布式部署和 <strong>InfluxDB 3 Core（3.12 系列）</strong>。Core 是单节点开源版，涉及高可用时另标 Enterprise。最后一行列出各方案需要承担的主要成本。</p>
+<div aria-label="比较维度对照表" class="scroll" role="region" tabindex="0"><table class="wide">
+<thead>
+<tr>
+<th scope="col">比较维度</th>
+<th scope="col">Hourwing</th>
+<th scope="col">VictoriaMetrics</th>
+<th scope="col">GreptimeDB</th>
+<th scope="col">InfluxDB 3</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>数据怎么组织</td>
+<td>指标和标签确定序列，租户与产品限定范围</td>
+<td>指标和标签映射为内部序列编号 TSID</td>
+<td>表和列，按 Region 分区。Metric 引擎可让多个逻辑指标表共用物理宽表</td>
+<td>表中用标签区分来源，字段保存观测值，一行可含多个值</td>
+</tr>
+<tr>
+<td>数据落在哪里</td>
+<td>本地 WAL、分段文件、分层合并的压缩数据块</td>
+<td>各存储节点维护自己的分区、数据块和标签倒排索引 IndexDB</td>
+<td>Mito 引擎先写日志和内存表，再写只读 Parquet 文件，可放本地或对象存储</td>
+<td>WAL 后持久化为 Parquet 列式文件，存储后端可用本地磁盘或对象存储</td>
+</tr>
+<tr>
+<td>主要优化哪种开销</td>
+<td>索引分代、旧页按需读、时间裁剪，减少查询最近数据时碰到的历史</td>
+<td>按天建立标签索引，限制检索日期。固定序列长历史也可评估全局索引</td>
+<td>大量结构相似的小指标表共用列与元数据，减少建表和文件开销</td>
+<td>用列式读处理多字段分析，最新值缓存可直接取指定序列最近的若干条记录</td>
+</tr>
+<tr>
+<td>查询怎么写</td>
+<td>PromQL，安全可拆的聚合在存储端先做</td>
+<td>MetricsQL 支持 PromQL 风格表达式，部分函数的窗口语义不同</td>
+<td>SQL 与 PromQL，Frontend 规划并分发查询</td>
+<td>SQL 与 InfluxQL，底层使用 Arrow 和 DataFusion</td>
+</tr>
+<tr>
+<td>谁负责扩展</td>
+<td>网关、分片主备和内嵌的 Raft 控制面</td>
+<td>写入、查询、存储分成 vminsert、vmselect、vmstorage，可分别扩容</td>
+<td>Frontend 接入，Metasrv 协调，Datanode 管分区。共享存储时计算与数据文件可分开扩展</td>
+<td>Core 单节点。需要自管多节点高可用时评估 Enterprise</td>
+</tr>
+<tr>
+<td>什么条件下确认或接管</td>
+<td>主备 WAL 同步才确认。缺第二份拒写，无法覆盖所需历史时拒绝返回残缺结果</td>
+<td>写入副本数可配。节点不可用时可改路由，查询可能标记部分结果，也可配置拒绝</td>
+<td>选 Kafka 远程 WAL 和共享存储时，其他节点可重放日志接管。强开本地 WAL 故障转移有丢数据风险</td>
+<td>Core 默认等待 WAL 持久化再确认。开启 <code>no_sync</code> 可提前响应，进程崩溃时有丢失窗口</td>
+</tr>
+<tr>
+<td>选它要接受什么</td>
+<td>自行维护复制、恢复和 PromQL 兼容，慢副本可能拖慢写入</td>
+<td>需一起配置副本、查询去重和部分响应策略。迁移告警要复核函数语义</td>
+<td>远程恢复方案依赖消息系统和共享存储，恢复时间受待重放日志量影响</td>
+<td>迁移已有 PromQL 规则要改写并核对，Core 的单节点边界要纳入选型</td>
+</tr>
+</tbody>
+</table></div>
+<h3>三个选型问题</h3>
+<p><strong>VM 也处理高 Churn，Hourwing 的区别在哪？</strong> VM 默认按天缩小倒排索引的搜索范围。Hourwing 的分代解决编号和内存驻留问题，时间边界再缩小候选集。两者都能减少历史干扰。要分出差异，可以固定最近五分钟的数据量，把额外历史分别塞进同一天和更早的日期，对比读页数、冷查 P99 和常驻内存。迁移告警还要测 <code>rate</code>，MetricsQL 会考虑窗口前一个点，且不采用 Prometheus 相同的边界外推。</p>
+<p><strong>为什么没有直接选 GreptimeDB 的共享存储路线？</strong> 假设部署环境只有几台带本地盘的机器，Hourwing 可以把两份写入确认放在数据库内部做，代价是自己负责复制和搬数据。若已有可靠的 Kafka 和对象存储，还需要 SQL，GreptimeDB 的远程日志接管方案更值得评估。要问清楚故障后有多少日志要重放、多久能恢复。</p>
+<p><strong>InfluxDB 3 的最新值缓存能替代五分钟告警吗？</strong> “每个设备最后一次温度是多少”适合最新值缓存。“五分钟请求速率有没有突增”依赖窗口内的多个点、重置和时间边界，只保留最后一个点无法回答。选型前要列出占比最高的查询形态。</p>
+<h3>官方资料</h3>
+<ul>
+<li><strong>VM</strong> 的<a href="https://docs.victoriametrics.com/victoriametrics/#indexdb">索引说明</a>解释按天与全局索引的取舍，<a href="https://docs.victoriametrics.com/victoriametrics/cluster-victoriametrics/">集群文档</a>说明副本与部分响应，<a href="https://docs.victoriametrics.com/victoriametrics/metricsql/">MetricsQL 文档</a>列出函数语义差异。</li>
+<li><strong>GreptimeDB</strong> 的<a href="https://docs.greptime.com/user-guide/concepts/architecture/">架构说明</a>介绍节点分工，<a href="https://docs.greptime.com/reference/about-greptimedb-engines/">表引擎</a>与<a href="https://docs.greptime.com/contributor-guide/datanode/storage-engine/">存储引擎</a>说明物理表和 Parquet，<a href="https://docs.greptime.com/user-guide/deployments-administration/manage-data/region-failover/">分区故障转移</a>列出日志模式的前提。</li>
+<li><strong>InfluxDB 3</strong> 的<a href="https://docs.influxdata.com/influxdb3/core/release-notes/">版本说明</a>和<a href="https://docs.influxdata.com/influxdb3/which-influxdb-3/">产品选择指南</a>区分 Core 与 Enterprise。另见<a href="https://docs.influxdata.com/influxdb3/core/reference/internals/durability/">写入持久化</a>、<a href="https://docs.influxdata.com/influxdb3/core/get-started/write/">数据写入</a>和<a href="https://docs.influxdata.com/influxdb3/core/admin/last-value-cache/">最新值缓存</a>。</li>
+</ul>
+</section>
+<section id="module-1">
+<h2>06　接入与路由｜一个请求怎样找到数据</h2>
+<div aria-label="核心技术对照表" class="scroll" role="region" tabindex="0"><table class="wide">
+<thead>
+<tr>
+<th scope="col">核心技术</th>
+<th scope="col">解决的问题</th>
+<th scope="col">为什么选它</th>
+<th scope="col">带来的代价</th>
+<th scope="col">可替代方案与适用条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Rust + Tokio + Hyper</td>
+<td>大量连接同时收发数据，磁盘操作又可能很慢</td>
+<td>Rust 能控制缓冲区的归属和复用，异步网络任务可以在等待时让出线程</td>
+<td>借用关系增加开发难度，阻塞工作还要单独调度</td>
+<td>团队更熟 Go 时可用 goroutine，需要评估大量短命对象带来的垃圾回收开销</td>
+</tr>
+<tr>
+<td>Remote Write 1.0/2.0 与 OTLP Metrics</td>
+<td>让已有采集器直接写入</td>
+<td>Remote Write 解码时标签可借用输入缓冲区，减少逐个字符串分配。OTLP 复用同一套存储</td>
+<td>手写解码要处理坏包、版本差异和直方图等边界，借用数据不能比缓冲区活得更久</td>
+<td>用生成的 Protobuf 类型简化维护，再测分配和复制成本</td>
+</tr>
+<tr>
+<td>RouteKey → ScopeId</td>
+<td>两个客户都叫 <code>requests_total</code>，怎样避免串读</td>
+<td>用 <code>acme:pay</code> 表示租户和产品，严格模式校验令牌授权，内部按编号隔离</td>
+<td>需要维护授权、名称映射和配额。只传路由名不能证明身份</td>
+<td>强隔离客户可独立部署，代价是更多机器和运维工作</td>
+</tr>
+<tr>
+<td>标签规范化、哈希槽、按节点合批</td>
+<td>标签顺序可能不同，一批数据还可能发往许多分片</td>
+<td>先排序并拒绝重复标签名，再按槽定位分片。同一目标节点的子批次可以一起发</td>
+<td>需要维护路由表、处理过期路由，并跟踪每个子批次的结果</td>
+<td>小规模可按租户固定到一个节点，实现简单，大客户容易压满单点</td>
+</tr>
+</tbody>
+</table></div>
+<p class="source"><strong>看源码</strong>　<a href="../engine/crates/hourwing-cluster/src/http_server.rs">HTTP 入口</a> · <a href="../engine/crates/hourwing-remote/src/lib.rs">协议解码</a> · <a href="../engine/crates/hourwing-router/src/auth.rs">授权</a> · <a href="../engine/crates/hourwing-router/src/planner.rs">标签规范化与拆批</a> · <a href="../engine/crates/hourwing-router/src/topology.rs">槽位表</a></p>
+</section>
+<section id="module-2">
+<h2>07　高基数索引｜旧 Pod 下线后，怎么少占内存</h2>
+<div aria-label="核心技术对照表" class="scroll" role="region" tabindex="0"><table class="wide">
+<thead>
+<tr>
+<th scope="col">核心技术</th>
+<th scope="col">解决的问题</th>
+<th scope="col">为什么选它</th>
+<th scope="col">带来的代价</th>
+<th scope="col">可替代方案与适用条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>标签倒排索引，短列表 + Roaring 位图</td>
+<td>查 <code>service="pay"</code> 时不想遍历所有序列</td>
+<td>由标签反查序列编号。只出现一次的 Pod 名用小结构，命中很多序列的标签用位图，多个条件可求交集</td>
+<td>写入时要维护索引。候选还要核对原标签，尤其是只保留标签指纹时</td>
+<td>序列很少时直接扫描，省去索引维护</td>
+</tr>
+<tr>
+<td>分代索引与局部编号</td>
+<td>历史编号越来越大，短命序列留下大量冷索引</td>
+<td>每代从小编号开始，用紧凑编号做集合运算，跨代时转回持久的 SeriesId</td>
+<td>必须保留对应代的映射。同为 7 号的两条记录可能属于不同序列</td>
+<td>全局编号贯穿所有索引，映射更简单，但长期稀疏编号可能增加索引成本</td>
+</tr>
+<tr>
+<td>可写尾部 + 旧代只读分页</td>
+<td>冷标签长期占着堆内存，挤压新写入</td>
+<td>新序列先写可修改区域，封存后可转成进程临时页，按需读回并合并旧页</td>
+<td>冷查询会增加读盘，重启要重建临时结构，操作系统也可能缓存文件页</td>
+<td>全内存索引适合历史短、内存足的场景，冷读更稳定</td>
+</tr>
+<tr>
+<td>时间范围裁剪与候选路径选择</td>
+<td>查最近 5 分钟时，一个常见标签可能命中几个月的历史</td>
+<td>比较标签候选量和完整时间窗候选量，优先走工作少的路径。时间范围不相交的块可以跳过</td>
+<td>要维护时间边界并处理迟到数据。无法证明覆盖完整时得扩大扫描</td>
+<td>始终先查标签，适合标签很精确的点查，宽条件短窗口容易多读</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>把老索引移出去，重启后会丢数据吗？</strong> 临时页可以丢。持久目录保存序列定义，数据文件和预写日志负责恢复样本。重建要花时间，所以评估时还要看重启峰值和首次冷查延迟。内存预算也不能直接当成进程常驻内存的硬上限。</p>
+<p class="source"><strong>看源码</strong>　<a href="../engine/crates/hourwing-tablet-contract/src/label_index.rs">倒排索引与分代</a> · <a href="../engine/crates/hourwing-tablet-contract/src/label_index/pages.rs">临时页格式</a> · <a href="../engine/crates/hourwing-tablet-contract/src/series.rs">候选路径选择</a> · <a href="configuration.md">内存与恢复说明</a></p>
+</section>
+<section id="module-3">
+<h2>08　写入与磁盘｜怎样少等刷盘、少存重复数据</h2>
+<div aria-label="核心技术对照表" class="scroll" role="region" tabindex="0"><table class="wide">
+<thead>
+<tr>
+<th scope="col">核心技术</th>
+<th scope="col">解决的问题</th>
+<th scope="col">为什么选它</th>
+<th scope="col">带来的代价</th>
+<th scope="col">可替代方案与适用条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>节点共享预写日志（WAL）与组提交</td>
+<td>每个分片每批都单独等一次磁盘同步，开销大</td>
+<td>先追加可重放的记录，多笔写共用一次同步，摊薄固定成本</td>
+<td>小请求可能等同组的大请求。恢复和旧日志回收要跟踪多个分片的进度</td>
+<td>每分片独立 WAL，故障排查和回收更独立，分片多时同步次数也多</td>
+</tr>
+<tr>
+<td>RetryLedger 有界重试记录</td>
+<td>服务端已写完，客户端却在收到响应前断线</td>
+<td>对相同子批次标识和内容，命中时复用原回执，无须再次推进写入序号</td>
+<td>记录占空间，默认有效期 10 分钟，容量紧张时可更早淘汰。过期后按普通写入处理</td>
+<td>需要长期去重时可保存业务事件 ID，成本随保留时间增长</td>
+</tr>
+<tr>
+<td>列式数据页，差分、异或（XOR）与 Zstd</td>
+<td>相邻时间戳和数值常有重复规律</td>
+<td>每 15 秒采一次，固定间隔只需记录一次。数值可用无损十进制或异或编码，最后按页压缩</td>
+<td>编解码消耗 CPU，只查一个点也可能要解一页，随机数的压缩收益小</td>
+<td>低数据量可用定长记录，定位简单，磁盘和读写流量更大</td>
+</tr>
+<tr>
+<td>L0 分段与 L1 分范围合并（Compaction）</td>
+<td>持续写入会留下大量小文件，查询得反复查找</td>
+<td>L0 文件可容纳多个范围，各自分段。后台合并成单一范围的只读块，查询更容易跳过无关数据</td>
+<td>后台会重复读写数据，占磁盘带宽和临时空间，合并跟不上时读放大</td>
+<td>只按时间追加封存，适合很少补写的顺序数据，查询要处理更多碎片</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>为什么不等压缩完才返回成功？</strong> 日志已经记录了恢复所需的信息。把整理文件放到后台，可以让写请求少等一步。相应地，查询必须同时考虑已提交但尚未整理成块的数据，以及已有的数据块。</p>
+<p class="source"><strong>看源码</strong>　<a href="../engine/crates/hourwing-tablet-store/src/wal.rs">共享 WAL</a> · <a href="../engine/crates/hourwing-tablet-contract/src/retry_ledger.rs">重试记录</a> · <a href="../engine/crates/hourwing-tablet-store/src/codec/page.rs">列编码</a> · <a href="../engine/crates/hourwing-tablet-store/src/compaction.rs">后台合并</a></p>
+</section>
+<section id="module-4">
+<h2>09　集群与故障恢复｜谁说了算，写到哪一步才算成功</h2>
+<p><strong>先分清两组数字。</strong> 控制面有 3 个投票者，负责决定谁管理哪个分片。数据面每个分片有 2 份数据，负责保存样本。即使控制面还能凑齐多数票，某个分片也可能因为缺少第二份持久副本而暂时拒写。</p>
+<div aria-label="核心技术对照表" class="scroll" role="region" tabindex="0"><table class="wide">
+<thead>
+<tr>
+<th scope="col">核心技术</th>
+<th scope="col">解决的问题</th>
+<th scope="col">为什么选它</th>
+<th scope="col">带来的代价</th>
+<th scope="col">可替代方案与适用条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>控制面用 OpenRaft</td>
+<td>多个节点对主副本归属、迁移进度意见不一</td>
+<td>把分片配置和角色变更交给多数投票者确认，普通样本无须逐条写入元数据共识日志</td>
+<td>失去多数派时不能安全推进配置变更，还要处理选举和状态恢复</td>
+<td>使用外部协调服务如 etcd，减少内嵌控制面工作，增加外部依赖</td>
+</tr>
+<tr>
+<td>数据面用 PacificA 主备同步复制，RF=2</td>
+<td>主节点刚返回成功就宕机，已确认样本怎么办</td>
+<td>集群 Remote Write 返回 <code>204</code> 前，相关分片的主备都要同步各自的 WAL</td>
+<td>写延迟受慢副本影响。找不到可落盘的第二份时返回 <code>503</code></td>
+<td>能接受丢盘风险可用项目的单机模式。若要容忍一份失联仍有多数，可考虑三副本多数派，增加一份存储</td>
+</tr>
+<tr>
+<td>分片配置代号（Epoch）、读租约、提交水位</td>
+<td>旧主恢复后还以为自己能服务，或读到只写到本地的尾部</td>
+<td>编号挡住过期操作，租约限制主副本提供读服务的时间，水位标明已提交到哪个序号</td>
+<td>主切换时要撤销或等租约过期，返回前还要复核。依赖单调时钟和漂移假设</td>
+<td>每次读都向多数派确认读权限，减少租约依赖，增加通信</td>
+</tr>
+<tr>
+<td>临时日志副本与分段回填</td>
+<td>故障后，复制完几个月的历史才能接新写会等太久</td>
+<td>有合适节点时先让临时副本接新日志。原节点短停可只补缺口，长停再分段补历史</td>
+<td>新写可以恢复，旧数据却可能只剩一份可读。如果它也不可用，历史查询会失败</td>
+<td>先全量复制再接流量，恢复流程简单，停写时间随历史量增长</td>
+</tr>
+<tr>
+<td>节点间双向 TLS、控制与数据分连接</td>
+<td>大查询挤占心跳通信，还要确认对端节点身份</td>
+<td>双方校验证书，选举和心跳走独立连接，减少在同一连接上排队</td>
+<td>要管理证书、协议版本和连接，底层网卡与 CPU 仍共享</td>
+<td>用通用 RPC 框架配独立通道，少维护自定义协议，仍需规划优先级与流量限制</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>按故障顺序回答</strong></p>
+<ol>
+<li><strong>主备都已同步，成功响应在路上丢了。</strong> 客户端无法据此断定写入失败。保留租户、时间戳和原始请求体，原样重试，利用写入存储一节的有界回执。</li>
+<li><strong>备副本离线，替代者还没接上。</strong> 涉及该分片的写入可能收到 <code>503</code>。集群不会自动降成单副本。</li>
+<li><strong>替代者接上了，但只有新日志。</strong> 新写可以获得两份确认。查上周的数据还得找到覆盖该时段的完整副本，缺失时返回错误，避免把缺失误报成零。</li>
+</ol>
+<p class="source"><strong>看源码</strong>　<a href="../engine/crates/hourwing-cluster/src/runtime/product/write.rs">实际写入流程</a> · <a href="../engine/crates/hourwing-cluster/src/control_plane.rs">控制面记录哪些状态</a> · <a href="../engine/crates/hourwing-pacifica/src/protocol.rs">主备协议</a> · <a href="../engine/crates/hourwing-tablet-contract/src/lease.rs">读租约</a> · <a href="../engine/crates/hourwing-cluster/src/runtime/product/repair.rs">修复与回填</a> · <a href="../engine/crates/hourwing-cluster/src/peer_rpc.rs">节点通信</a> · <a href="../README.zh-CN.md">客户端可见错误</a></p>
+</section>
+<section id="module-5">
+<h2>10　PromQL 与分布式查询｜能不能只传计算结果</h2>
+<p>以<a href="../bench/product-path/churn-alerts.py">项目告警用例</a>为例，下面的表达式按服务和状态码统计生产环境最近五分钟的每秒请求数。</p>
+<pre><code class="language-promql">sum by (service, status) (
+  rate(alert_requests_total{env="prod"}[5m])
+)
+</code></pre>
+<div aria-label="核心技术对照表" class="scroll" role="region" tabindex="0"><table class="wide">
+<thead>
+<tr>
+<th scope="col">核心技术</th>
+<th scope="col">解决的问题</th>
+<th scope="col">为什么选它</th>
+<th scope="col">带来的代价</th>
+<th scope="col">可替代方案与适用条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>自研 PromQL 解析、时间规划和求值</td>
+<td>看板只画最近一分钟，<code>rate(...[5m])</code> 却要更早的输入</td>
+<td>读盘前根据表达式算出每个选择器需要的范围，按求值时刻处理窗口、计数器重置等语义</td>
+<td>要持续跟进上游语义，尤其是时间边界、空值和直方图</td>
+<td>由外部 Prometheus 执行查询，减少自研求值工作，但远程读取可能搬运更多原始点</td>
+</tr>
+<tr>
+<td>存储节点局部聚合，协调节点合并</td>
+<td>万条序列最后只输出几个服务，搬回所有样本很浪费</td>
+<td>各节点先对每条序列算速率，再按相同标签分组求和，只传局部结果</td>
+<td>存储节点多耗 CPU 和内存，可能干扰写入。分组接近序列数时省不了多少传输</td>
+<td>固定、高频的看板可用记录规则预计算，付出额外写入和存储，临时换维度较难</td>
+</tr>
+<tr>
+<td>下推条件检查与整次回退</td>
+<td>部分节点不支持该计划，或中间分组超出下推预算</td>
+<td>可以安全回退时整次改走普通求值，避免漏算或重复计算。总预算不足则报错</td>
+<td>已执行的局部工作可能浪费，回退后延迟增大</td>
+<td>始终集中求值，路径简单，适合数据量小或表达式很复杂的负载</td>
+</tr>
+<tr>
+<td>分片覆盖检查与返回前复核</td>
+<td>一个分片缺数据，其他分片的结果看起来仍然合理</td>
+<td>确认所需范围齐全、读权限有效、已达到要求的提交水位，降低漏报警风险</td>
+<td>一个必要分片不可用就可能让整条查询失败</td>
+<td>探索性看板可显式标注部分结果，但告警使用者必须能识别缺口</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>为什么不能先把计数器加起来，再算速率？</strong> 假设两个 Pod 在相邻采样间，A 从 100 重置到 5，B 从 100 增至 220。按各自的重置情况看，可观察到的增量是 5 + 120 = 125。提前相加只看到 200 → 225，会把 A 的重置掩盖掉，只算出 25。这个简化例子只解释增量，实际 <code>rate</code> 还会处理采样间隔和窗口边界。</p>
+<p><strong>各节点的 P99 能直接取平均吗？</strong> 不能。一个节点处理 10 次请求，另一个处理 10 万次，只拿两个分位数已经丢掉分布信息。对经典直方图，应保留桶上界 <code>le</code>，先合并相同桶的速率，再算总体分位数。</p>
+<p class="source"><strong>看源码</strong>　<a href="../engine/crates/hourwing-promql/src/plan.rs">时间范围规划</a> · <a href="../engine/crates/hourwing-promql/src/pushdown.rs">下推判定与合并</a> · <a href="../engine/crates/hourwing-cluster/src/runtime/product/partial_rate.rs">产品路径的下推和回退</a> · <a href="../engine/crates/hourwing-tablet-store/src/store_pool/rate_read.rs">存储端窗口读取</a></p>
+</section>
+<section id="module-6">
+<h2>11　租户隔离与治理｜谁制造了新序列，谁拖慢了告警</h2>
+<div aria-label="核心技术对照表" class="scroll" role="region" tabindex="0"><table class="wide">
+<thead>
+<tr>
+<th scope="col">核心技术</th>
+<th scope="col">解决的问题</th>
+<th scope="col">为什么选它</th>
+<th scope="col">带来的代价</th>
+<th scope="col">可替代方案与适用条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>按租户和产品限制活跃序列、新序列速率等</td>
+<td>某次发布把请求 ID 当标签，几分钟内就可能产生海量新序列</td>
+<td>同时限制存量和增长速度，超限用 <code>429</code> 说明触发项和主要贡献者</td>
+<td>上限过低会误伤正常扩容，被拒的样本可能丢失。需要核对采集器的重试配置</td>
+<td>在采集端删除无用标签，从源头减量，但会失去相应的查询维度</td>
+</tr>
+<tr>
+<td>分钟时间桶、Top-N 与 HyperLogLog（HLL）</td>
+<td>想找出频繁变化的标签，又不想永久记住每个 Pod 名</td>
+<td>少量不同值先精确记录哈希，超过 32 个后用 256 个寄存器估算不同值数量，控制统计内存</td>
+<td>大集合估计有误差，统计条目也有上限。变化标签是排查线索，不能单独证明故障原因</td>
+<td>离线保留全部标签值做精确去重，适合审计，但存储和计算更贵</td>
+</tr>
+<tr>
+<td>网关查询槽位、存储加权公平队列、预留工作线程</td>
+<td>一个租户扫几个月的数据，其他租户查告警也排队</td>
+<td>按范围调度读取，为心跳、复制、WAL 解码保留处理能力</td>
+<td>线程和权重要调优，已开始的刷盘无法被抢占，共享磁盘仍会造成干扰</td>
+<td>延迟要求极严时，可把重要租户放在独立节点或独立集群，降低资源利用率</td>
+</tr>
+<tr>
+<td>原生 JavaScript 控制台与基数 API</td>
+<td>收到配额拒绝后，用户需要自己定位来源</td>
+<td><code>#governance</code> 直接展示后端统计，前端无需 Node 构建即可部署</td>
+<td>后端要维护统计口径，前端需要自行管理交互状态和版本差异</td>
+<td>已有 Grafana 时可制作专用面板，需要适配数据源和权限</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>实际排查</strong>　看到 <code>429</code>，先辨认超的是活跃总量还是新增速率，再看对应产品的指标排行和变化标签。若 <code>pod</code> 持续变化，核对发布记录。若是 <code>request_id</code>，优先考虑把逐请求信息移到日志或链路系统。直接删掉 <code>pod</code> 可能使不同实例的独立计数器撞到同一条序列，破坏分布式查询一节的速率计算。</p>
+<p class="source"><strong>看源码</strong>　<a href="../engine/crates/hourwing-cluster/src/runtime/product/cardinality.rs">活跃序列计数</a> · <a href="../engine/crates/hourwing-cluster/src/runtime/product/cardinality/governance.rs">变化标签估计</a> · <a href="../engine/crates/hourwing-cluster/src/runtime/product/scheduler.rs">存储调度器</a> · <a href="../engine/crates/hourwing-cluster/src/http_server/query_slots.rs">网关查询槽位</a> · <a href="../deploy/docker-compose/console/console.js">控制台</a></p>
+</section>
+<section id="module-7">
+<h2>12　运维与验证｜怎么知道故障处理真的有效</h2>
+<div aria-label="核心技术对照表" class="scroll" role="region" tabindex="0"><table class="wide">
+<thead>
+<tr>
+<th scope="col">核心技术</th>
+<th scope="col">解决的问题</th>
+<th scope="col">为什么选它</th>
+<th scope="col">带来的代价</th>
+<th scope="col">可替代方案与适用条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>固定分片迁移与分批回填</td>
+<td>加节点时希望旧数据仍可读，迟到样本也能找到原分片</td>
+<td>保持分片身份，目标节点先接收新增数据、补齐历史，核验覆盖后再回收旧副本</td>
+<td>迁移期间多占磁盘和带宽。分片数固定，均衡粒度受初始配置限制</td>
+<td>支持动态分裂热点分片，调度更细，但要管理分裂前后的路由和历史</td>
+</tr>
+<tr>
+<td>磁盘用量双阈值</td>
+<td>写满磁盘后才处理可能连恢复空间都没有</td>
+<td>默认使用率到 85% 停止分配新副本，到 95% 拒绝新写并在条件允许时分批迁出</td>
+<td>提前牺牲可用容量，集群缺少健康节点时迁移也会受限</td>
+<td>只告警并人工扩容，适合增长慢且有人及时值守的环境</td>
+</tr>
+<tr>
+<td>TLA+ 规格与 TLC 有界模型检查</td>
+<td>主备切换、网络延迟等时序组合很难靠手写用例穷尽</td>
+<td>在有限状态范围内检查“不能同时有两个有效读主”等约束，刻意改坏规则看能否发现反例</td>
+<td>状态组合膨胀，模型也可能遗漏实现细节</td>
+<td>用随机故障测试直接跑实现，能触及真实代码，但难保证覆盖罕见交错</td>
+</tr>
+<tr>
+<td>故障注入、重启逐点核对与 PromQL 回放</td>
+<td>服务重启成功仍可能丢点，查询能返回也可能算错</td>
+<td>用独立写入记录查缺失，拿上游用例查语义偏差，分别验证持久性与计算正确性</td>
+<td>维护样本和参照结果有成本，单机故障模拟覆盖不了独立主机的全部风险</td>
+<td>生产流量镜像回放更贴近实际负载，但需要处理隐私、成本和预期结果</td>
+</tr>
+</tbody>
+</table></div>
+<p class="source"><strong>验证入口</strong>　<a href="configuration.md">迁移和磁盘阈值</a> · <a href="../engine/crates/hourwing-cluster/src/control_plane/disk_watermarks.rs">磁盘监测</a> · <a href="../specs/tla/README.md">TLA+ 模型与反例</a> · <a href="../engine/crates/hourwing-faultfs/src/lib.rs">故障文件系统</a> · <a href="../engine/bench/promql/README.md">PromQL 回放</a></p>
+</section>
+<section id="checks">
+<h2>13　验证结论与适用范围</h2>
+<div aria-label="验证问题对照表" class="scroll" role="region" tabindex="0"><table>
+<thead>
+<tr>
+<th scope="col">验证问题</th>
+<th scope="col">可以引用的结果</th>
+<th scope="col">必须一起说明的限制</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>千万序列怎么验证？</td>
+<td><a href="evidence/2026-12-18-w1-churn-baseline.md">活跃序列实验</a>在 48 GiB 主机上跑 3 个存储进程，1,000 万条序列、每条 2 点，重启前后逐点核对 2,000 万点均一致</td>
+<td>这组检查验证容量和恢复正确性，无法说明千万序列长期持续写入的吞吐</td>
+</tr>
+<tr>
+<td>历史多十倍，内存也多十倍吗？</td>
+<td><a href="evidence/2026-12-18-w1-churn-baseline.md">同一报告 12 月 20 日复测</a>固定 20 万活跃序列，历史规模从 20 万增到 200 万。三组配对的稳态 RSS 增幅中位数，同日 +7.06%，跨日 −0.11%</td>
+<td>跨日单组最高增幅 +17.73%。中位数接近零仍有波动，不能承诺内存恒定</td>
+</tr>
+<tr>
+<td>下推节省了什么？</td>
+<td><a href="evidence/2026-12-20-w3-churn-alerts.md">告警实验第 1 节</a>每轮 60 次即时查询，节点间响应正文从 52,127,390 B 降至 482,400 B，减少 99.07%</td>
+<td>对照组是 Hourwing 自身的普通读取。统计项为响应正文大小，不能换算成相对 VM 的延迟收益</td>
+</tr>
+<tr>
+<td>PromQL 兼容性怎么证明？</td>
+<td><a href="evidence/2026-12-15-promql-p0.md">双模式回放</a>对 Prometheus 3.16.0 的求值用例均为 2,434/2,434，独立 Compliance 集合均为 539/539</td>
+<td>同报告另一套上游评分为 851/852。兼容性结论只适用于对应的版本和测试集合</td>
+</tr>
+<tr>
+<td>有了公平队列，隔离就做好了吗？</td>
+<td><a href="evidence/2026-12-20-w5-tenant-isolation.md">隔离报告第 3.3 节</a>复核原始窗口，另一租户约十倍写入时，受测租户写入 P99 为独跑的 1.936 倍，查询为 1.190 倍</td>
+<td>两项均超过 1.10 倍目标。队列能调整等待次序，已在同步的共享 WAL 和复制工作仍会互相影响</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<footer>更新于 2026-12-21 · 本文汇总不同版本的已有实验。各批次硬件、配置、样本和构建以所链接的报告为准。页面及交互可离线使用，仓内相对链接需保留目录结构，外部资料需联网。</footer>
+</main>
+</div>
+<script>
+const byId = id => document.getElementById(id);
+const pct = byId("turn");
+const format = new Intl.NumberFormat("zh-CN");
+
+function drawPods() {
+  const incoming = 2000 * Number(pct.value) / 100;
+  byId("pct").textContent = pct.value + "%";
+  byId("new").textContent = format.format(incoming);
+  byId("total").textContent = format.format(2000 + 11 * incoming);
+  const timeline = byId("timeline");
+  timeline.replaceChildren();
+  for (let batch = 0; batch < 12; batch++) {
+    const item = document.createElement("div");
+    item.className = "wave";
+    const active = document.createElement("b");
+    const retired = document.createElement("i");
+    const label = document.createElement("span");
+    active.style.height = (100 / 12) + "%";
+    retired.style.height = (100 * batch * incoming / 24000) + "%";
+    label.textContent = batch + 1;
+    item.title = "第 " + (batch + 1) + " 批，累计 " + format.format(2000 + batch * incoming) + " 条";
+    item.append(active, retired, label);
+    timeline.append(item);
+  }
+}
+pct.addEventListener("input", drawPods);
+drawPods();
+
+const rows = Array.from(byId("p99").tBodies[0].rows);
+const maxValue = Math.max(...rows.flatMap(row => Array.from(row.cells).slice(1).map(cell => Number(cell.textContent))));
+const switches = document.querySelectorAll(".chooser button");
+function showLatency(mode) {
+  switches.forEach((button, index) => button.setAttribute("aria-pressed", String(index === mode)));
+  const bars = byId("bars");
+  bars.replaceChildren();
+  for (const row of rows) {
+    const container = document.createElement("div");
+    container.className = "pair";
+    const title = document.createElement("b");
+    title.textContent = row.cells[0].textContent;
+    container.append(title);
+    for (let i = 0; i < 2; i++) {
+      const value = row.cells[1 + mode * 2 + i].textContent;
+      const bar = document.createElement("div");
+      bar.className = "bar";
+      const line = document.createElement("i");
+      line.style.width = (Number(value) / maxValue * 68) + "%";
+      bar.append(line, (i ? "VM " : "HW ") + value);
+      container.append(bar);
+    }
+    bars.append(container);
+  }
+  byId("reading").textContent = mode
+    ? "跨日历史 · 旧批次分散在更早的日期。两边的点查延迟接近。"
+    : "同日历史 · 旧批次都发生在查询当天。按日期过滤后，仍要区分日内不同时段。";
+}
+switches.forEach((button, index) => button.addEventListener("click", () => showLatency(index)));
+showLatency(0);
+
+const links = Array.from(document.querySelectorAll("nav a"));
+const nav = document.querySelector("nav");
+function syncNav() {
+  const current = links.filter(a => byId(a.hash.slice(1)).getBoundingClientRect().top < 135).pop() || links[0];
+  if (current.hasAttribute("aria-current")) return;
+  links.forEach(a => a.removeAttribute("aria-current"));
+  current.setAttribute("aria-current", "location");
+  if (nav.scrollWidth > nav.clientWidth) nav.scrollLeft = current.offsetLeft - 8;
+  else if (current.offsetTop < nav.scrollTop || current.offsetTop + current.offsetHeight > nav.scrollTop + nav.clientHeight)
+    nav.scrollTop = current.offsetTop - 12;
+}
+window.addEventListener("scroll", syncNav, {passive:true});
+syncNav();
+byId("print").addEventListener("click", () => window.print());
+</script>
+</body>
+</html>
