@@ -50,6 +50,10 @@ pub enum WalFrameKind {
     SamplesWithDefs = 4,
     /// Explicit durable commit-watermark / retry-ledger / checkpoint marker.
     CommittedWatermark = 5,
+    /// Multi-tablet coalesced super-frame sharing one 48-byte `TabletWalHeader`, CRC32C pair,
+    /// and common `(scope_id, recorded_at, timestamp_ms, start_timestamp_ms)` across `>= 2`
+    /// contiguous compact-float tablet sub-batches (`node_lsn = base_lsn + i`).
+    CoalescedBatch = 6,
 }
 
 impl WalFrameKind {
@@ -60,6 +64,7 @@ impl WalFrameKind {
             3 => Ok(Self::Fence),
             4 => Ok(Self::SamplesWithDefs),
             5 => Ok(Self::CommittedWatermark),
+            6 => Ok(Self::CoalescedBatch),
             _ => Err(ContractError::CorruptFormat("unknown WalFrameKind")),
         }
     }
@@ -68,7 +73,7 @@ impl WalFrameKind {
     pub const fn requires_nonzero_seq(self) -> bool {
         matches!(
             self,
-            Self::SeriesDef | Self::Samples | Self::SamplesWithDefs
+            Self::SeriesDef | Self::Samples | Self::SamplesWithDefs | Self::CoalescedBatch
         )
     }
 }

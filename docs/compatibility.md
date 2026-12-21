@@ -24,7 +24,7 @@ and back up the whole cluster before changing binaries. Test recovery on a
 copy first. After the first release, new commands require a cluster version
 gate.
 
-The preview builds in the [December 15 report](evidence/2026-12-15-engine-performance-and-catalog.md) can read earlier full-row WAL frames and fixed-depth V2 catalogs. Once the engine writes compact float frames or adaptive catalog leaves, older snapshots such as `616fc775` cannot read those records. Keep the pre-upgrade backup for rollback.
+The preview builds in the [December 15 report](evidence/2026-12-15-engine-performance-and-catalog.md) and the `v0.1.0` baseline can read earlier full-row WAL frames, single-tablet compact float frames, and fixed-depth V2 catalogs. Once the engine writes compact float frames, multi-tablet coalesced WAL super-frames (`WalFrameKind::CoalescedBatch = 6`), or adaptive catalog leaves, older snapshots such as `616fc775` (or builds predating `CoalescedBatch`) fail closed on those records without truncating the WAL segment. Keep the pre-upgrade backup for rollback.
 
 ### Rust callers using development snapshots
 

@@ -620,20 +620,9 @@ pub fn encode_compact_float_samples_limited<E>(
     Ok(())
 }
 
-/// Encodes homogeneous float samples into the compact WAL format (`WAL_FLAG_COMPACT_FLOATS`):
-/// one shared `(timestamp_ms, start_timestamp_ms, origin)` header followed by
-/// `(slot: u16_le, local: uvarint, value_bits: u64_le)` per row.
+/// Encodes `(slot: u16_le, local: uvarint, value_bits: u64_le)` pairs for compact WAL frames.
 #[inline]
-pub(crate) fn encode_wal_compact_float_rows(
-    out: &mut Vec<u8>,
-    timestamp_ms: i64,
-    start_timestamp_ms: i64,
-    origin: OriginSeq,
-    rows: &[(SeriesId, f64)],
-) {
-    put_varint(out, timestamp_ms);
-    put_varint(out, start_timestamp_ms);
-    encode_origin_seq(out, origin);
+pub(crate) fn encode_wal_compact_float_pairs(out: &mut Vec<u8>, rows: &[(SeriesId, f64)]) {
     out.reserve(rows.len().saturating_mul(13));
     let mut row_buf = [0u8; 20];
     for &(series_id, value) in rows {
@@ -645,19 +634,14 @@ pub(crate) fn encode_wal_compact_float_rows(
     }
 }
 
-/// Decodes `n_samples` compact WAL float rows (`WAL_FLAG_COMPACT_FLOATS`) back into lossless
-/// [`TimedSample`] entries.
-pub(crate) fn decode_wal_compact_float_rows(
+/// Decodes `n_samples` `(slot, local, f64)` pairs using shared `(timestamp_ms, start_timestamp_ms, origin)`.
+pub(crate) fn decode_wal_compact_float_pairs(
     r: &mut Reader<'_>,
     n_samples: usize,
+    timestamp_ms: i64,
+    start_timestamp_ms: i64,
+    origin: OriginSeq,
 ) -> Result<Vec<TimedSample>> {
-    let timestamp_ms = r
-        .varint()
-        .map_err(|_| ContractError::CorruptFormat("compact WAL timestamp_ms"))?;
-    let start_timestamp_ms = r
-        .varint()
-        .map_err(|_| ContractError::CorruptFormat("compact WAL start_timestamp_ms"))?;
-    let origin = decode_origin_seq(r)?;
     let mut samples = Vec::with_capacity(n_samples.min(4096));
     for _ in 0..n_samples {
         let slot_bytes = r
@@ -680,6 +664,39 @@ pub(crate) fn decode_wal_compact_float_rows(
         });
     }
     Ok(samples)
+}
+
+/// Encodes homogeneous float samples into the compact WAL format (`WAL_FLAG_COMPACT_FLOATS`):
+/// one shared `(timestamp_ms, start_timestamp_ms, origin)` header followed by
+/// `(slot: u16_le, local: uvarint, value_bits: u64_le)` per row.
+#[inline]
+pub(crate) fn encode_wal_compact_float_rows(
+    out: &mut Vec<u8>,
+    timestamp_ms: i64,
+    start_timestamp_ms: i64,
+    origin: OriginSeq,
+    rows: &[(SeriesId, f64)],
+) {
+    put_varint(out, timestamp_ms);
+    put_varint(out, start_timestamp_ms);
+    encode_origin_seq(out, origin);
+    encode_wal_compact_float_pairs(out, rows);
+}
+
+/// Decodes `n_samples` compact WAL float rows (`WAL_FLAG_COMPACT_FLOATS`) back into lossless
+/// [`TimedSample`] entries.
+pub(crate) fn decode_wal_compact_float_rows(
+    r: &mut Reader<'_>,
+    n_samples: usize,
+) -> Result<Vec<TimedSample>> {
+    let timestamp_ms = r
+        .varint()
+        .map_err(|_| ContractError::CorruptFormat("compact WAL timestamp_ms"))?;
+    let start_timestamp_ms = r
+        .varint()
+        .map_err(|_| ContractError::CorruptFormat("compact WAL start_timestamp_ms"))?;
+    let origin = decode_origin_seq(r)?;
+    decode_wal_compact_float_pairs(r, n_samples, timestamp_ms, start_timestamp_ms, origin)
 }
 
 /// Append a frame without changing its standalone sample encoding. The first

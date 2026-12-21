@@ -9733,5 +9733,6411 @@
    "data_bytes": 4296704
   },
   "issues": []
+ },
+ "w2b_linux_coalesced_wal": {
+  "date": "2026-12-21",
+  "note": "Fixed Linux 4-vCPU host while the unrelated 2.05M-series live demonstration cluster remained active (60-87% CPU busy, 2.1-3.7 ms tmpfs preemption spikes); no services were paused.",
+  "binary_sha256": {
+   "hourwing": "6168c093eb6357fe14527db358f08d650d3ec1cd70fcf7c1746c63c6145a7ce5",
+   "shared_wal_bench": "e67883c4db4ef9fb1dd0ada901994714757c2e62c06ed074e5c8fcf89f993355"
+  },
+  "m1_g3_real_disk_5runs": [
+   {
+    "engine": "product (PersistentTabletPool, WalIo)",
+    "environment": {
+     "arch": "x86_64",
+     "cpu_brand": "General Processors",
+     "git_head": "w2b-superframe",
+     "kernel": "6.8.0-138-generic",
+     "logical_cpus": 4,
+     "os": "linux"
+    },
+    "parameters": {
+     "active_series": 16384,
+     "concurrency": [
+      1,
+      8
+     ],
+     "measured_rounds": 3,
+     "requests_per_round": 256,
+     "samples_per_request": 2048,
+     "wal_segment_bytes": 33554432,
+     "warmup_requests": 64
+    },
+    "results": [
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 1.0,
+       "latency_us": {
+        "max": 5889.0,
+        "p50": 2207.0,
+        "p95": 4068.0,
+        "p99": 5059.0
+       },
+       "req_per_sec": 409.50121782302995,
+       "samples_per_sec": 838658.4941015653,
+       "wal_bytes_per_sample": 11.058353424072266
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.625150766,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 5889,
+         "p50": 2218,
+         "p95": 4068,
+         "p99": 5059
+        },
+        "req_per_sec": 409.50121782302995,
+        "requests": 256,
+        "samples_per_sec": 838658.4941015653,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.644716086,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 9659,
+         "p50": 2207,
+         "p95": 4549,
+         "p99": 6032
+        },
+        "req_per_sec": 397.07400755004585,
+        "requests": 256,
+        "samples_per_sec": 813207.5674624939,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.597194714,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 5590,
+         "p50": 2089,
+         "p95": 3783,
+         "p99": 4920
+        },
+        "req_per_sec": 428.67090749232585,
+        "requests": 256,
+        "samples_per_sec": 877918.0185442833,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       }
+      ],
+      "scenario": "1_tablet_baseline",
+      "tablets": 1,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.153730423,
+       "fsync_per_req": 1.0,
+       "fsync_total": 64,
+       "latency_us": {
+        "max": 7174,
+        "p50": 2112,
+        "p95": 3508,
+        "p99": 7174
+       },
+       "req_per_sec": 416.3131717916368,
+       "requests": 64,
+       "samples_per_sec": 852609.3758292722,
+       "verify": {
+        "frames": 65,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1449408,
+       "wal_bytes_per_sample": 11.05810546875
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 1.0,
+       "latency_us": {
+        "max": 7478.0,
+        "p50": 2122.0,
+        "p95": 3820.0,
+        "p99": 5721.0
+       },
+       "req_per_sec": 413.51880924790686,
+       "samples_per_sec": 846886.5213397132,
+       "wal_bytes_per_sample": 11.45025634765625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.596182805,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 7478,
+         "p50": 2106,
+         "p95": 3484,
+         "p99": 4507
+        },
+        "req_per_sec": 429.3984963219461,
+        "requests": 256,
+        "samples_per_sec": 879408.1204673456,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.619077039,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 7169,
+         "p50": 2122,
+         "p95": 4217,
+         "p99": 5721
+        },
+        "req_per_sec": 413.51880924790686,
+        "requests": 256,
+        "samples_per_sec": 846886.5213397132,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.622187342,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 8622,
+         "p50": 2146,
+         "p95": 3820,
+         "p99": 6070
+        },
+        "req_per_sec": 411.45163637867773,
+        "requests": 256,
+        "samples_per_sec": 842652.951303532,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       }
+      ],
+      "scenario": "shared_wal_16_coalesced",
+      "tablets": 16,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.179134616,
+       "fsync_per_req": 1.0,
+       "fsync_total": 64,
+       "latency_us": {
+        "max": 21594,
+        "p50": 2152,
+        "p95": 4865,
+        "p99": 21594
+       },
+       "req_per_sec": 357.27321401688215,
+       "requests": 64,
+       "samples_per_sec": 731695.5423065746,
+       "verify": {
+        "frames": 1040,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1500288,
+       "wal_bytes_per_sample": 11.4462890625
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 1.0,
+       "latency_us": {
+        "max": 8988.0,
+        "p50": 2193.0,
+        "p95": 3901.0,
+        "p99": 4888.0
+       },
+       "req_per_sec": 409.5516591432854,
+       "samples_per_sec": 838761.7979254485,
+       "wal_bytes_per_sample": 11.8526611328125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.625073771,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 8988,
+         "p50": 2193,
+         "p95": 3901,
+         "p99": 4888
+        },
+        "req_per_sec": 409.5516591432854,
+        "requests": 256,
+        "samples_per_sec": 838761.7979254485,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.646525852,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 9064,
+         "p50": 2251,
+         "p95": 4217,
+         "p99": 5620
+        },
+        "req_per_sec": 395.9625113335762,
+        "requests": 256,
+        "samples_per_sec": 810931.223211164,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.588025704,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 5091,
+         "p50": 2089,
+         "p95": 3415,
+         "p99": 4517
+        },
+        "req_per_sec": 435.35511842183007,
+        "requests": 256,
+        "samples_per_sec": 891607.282527908,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       }
+      ],
+      "scenario": "shared_wal_32_coalesced",
+      "tablets": 32,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.152665553,
+       "fsync_per_req": 1.0,
+       "fsync_total": 64,
+       "latency_us": {
+        "max": 5083,
+        "p50": 2129,
+        "p95": 3563,
+        "p99": 5083
+       },
+       "req_per_sec": 419.2170318866889,
+       "requests": 64,
+       "samples_per_sec": 858556.4813039389,
+       "verify": {
+        "frames": 2080,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1552512,
+       "wal_bytes_per_sample": 11.8447265625
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 16.0,
+       "latency_us": {
+        "max": 56231.0,
+        "p50": 31977.0,
+        "p95": 39901.0,
+        "p99": 44345.0
+       },
+       "req_per_sec": 30.742203099974667,
+       "samples_per_sec": 62960.03194874812,
+       "wal_bytes_per_sample": 11.93365478515625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 8.552457938,
+        "fsync_per_req": 16.0,
+        "fsync_total": 4096,
+        "latency_us": {
+         "max": 76966,
+         "p50": 32458,
+         "p95": 41785,
+         "p99": 46873
+        },
+        "req_per_sec": 29.932915409329198,
+        "requests": 256,
+        "samples_per_sec": 61302.6107583062,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 8.327314707,
+        "fsync_per_req": 16.0,
+        "fsync_total": 4096,
+        "latency_us": {
+         "max": 56231,
+         "p50": 31977,
+         "p95": 39901,
+         "p99": 44345
+        },
+        "req_per_sec": 30.742203099974667,
+        "requests": 256,
+        "samples_per_sec": 62960.03194874812,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 7.973493121,
+        "fsync_per_req": 16.0,
+        "fsync_total": 4096,
+        "latency_us": {
+         "max": 45887,
+         "p50": 30511,
+         "p95": 37580,
+         "p99": 41237
+        },
+        "req_per_sec": 32.10637999119433,
+        "requests": 256,
+        "samples_per_sec": 65753.86622196599,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       }
+      ],
+      "scenario": "16_separate_wals",
+      "tablets": 16,
+      "wals": 16,
+      "warmup": {
+       "elapsed_s": 2.233711131,
+       "fsync_per_req": 16.0,
+       "fsync_total": 1024,
+       "latency_us": {
+        "max": 53513,
+        "p50": 33717,
+        "p95": 44999,
+        "p99": 53513
+       },
+       "req_per_sec": 28.651869577848288,
+       "requests": 64,
+       "samples_per_sec": 58679.028895433294,
+       "verify": {
+        "frames": 1040,
+        "reopened": 16,
+        "samples": 147456
+       },
+       "wal_bytes": 1563648,
+       "wal_bytes_per_sample": 11.9296875
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 32.0,
+       "latency_us": {
+        "max": 104737.0,
+        "p50": 61446.0,
+        "p95": 71941.0,
+        "p99": 85188.0
+       },
+       "req_per_sec": 16.099526925287417,
+       "samples_per_sec": 32971.83114298863,
+       "wal_bytes_per_sample": 12.8516845703125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 15.901088348,
+        "fsync_per_req": 32.0,
+        "fsync_total": 8192,
+        "latency_us": {
+         "max": 97238,
+         "p50": 61446,
+         "p95": 71725,
+         "p99": 78037
+        },
+        "req_per_sec": 16.099526925287417,
+        "requests": 256,
+        "samples_per_sec": 32971.83114298863,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 16.441606417,
+        "fsync_per_req": 32.0,
+        "fsync_total": 8192,
+        "latency_us": {
+         "max": 120645,
+         "p50": 62747,
+         "p95": 77509,
+         "p99": 90343
+        },
+        "req_per_sec": 15.5702547249462,
+        "requests": 256,
+        "samples_per_sec": 31887.881676689816,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 15.715731152,
+        "fsync_per_req": 32.0,
+        "fsync_total": 8192,
+        "latency_us": {
+         "max": 104737,
+         "p50": 60122,
+         "p95": 71941,
+         "p99": 85188
+        },
+        "req_per_sec": 16.289410751813552,
+        "requests": 256,
+        "samples_per_sec": 33360.713219714155,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       }
+      ],
+      "scenario": "32_separate_wals",
+      "tablets": 32,
+      "wals": 32,
+      "warmup": {
+       "elapsed_s": 4.18002721,
+       "fsync_per_req": 32.0,
+       "fsync_total": 2048,
+       "latency_us": {
+        "max": 116937,
+        "p50": 64089,
+        "p95": 74497,
+        "p99": 116937
+       },
+       "req_per_sec": 15.310905117289893,
+       "requests": 64,
+       "samples_per_sec": 31356.7336802097,
+       "verify": {
+        "frames": 2080,
+        "reopened": 32,
+        "samples": 147456
+       },
+       "wal_bytes": 1683456,
+       "wal_bytes_per_sample": 12.84375
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 0.2265625,
+       "latency_us": {
+        "max": 11107.0,
+        "p50": 6704.0,
+        "p95": 8822.0,
+        "p99": 9633.0
+       },
+       "req_per_sec": 1227.730732963832,
+       "samples_per_sec": 2514392.541109928,
+       "wal_bytes_per_sample": 11.058353424072266
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.2042584,
+        "fsync_per_req": 0.2265625,
+        "fsync_total": 58,
+        "latency_us": {
+         "max": 11543,
+         "p50": 6258,
+         "p95": 9783,
+         "p99": 10736
+        },
+        "req_per_sec": 1253.3144291740266,
+        "requests": 256,
+        "samples_per_sec": 2566787.9509484065,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.209202606,
+        "fsync_per_req": 0.2265625,
+        "fsync_total": 58,
+        "latency_us": {
+         "max": 11107,
+         "p50": 6704,
+         "p95": 8822,
+         "p99": 9410
+        },
+        "req_per_sec": 1223.6941254928727,
+        "requests": 256,
+        "samples_per_sec": 2506125.569009403,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.208514777,
+        "fsync_per_req": 0.22265625,
+        "fsync_total": 57,
+        "latency_us": {
+         "max": 10078,
+         "p50": 6900,
+         "p95": 8497,
+         "p99": 9633
+        },
+        "req_per_sec": 1227.730732963832,
+        "requests": 256,
+        "samples_per_sec": 2514392.541109928,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       }
+      ],
+      "scenario": "1_tablet_baseline",
+      "tablets": 1,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.064866388,
+       "fsync_per_req": 0.25,
+       "fsync_total": 16,
+       "latency_us": {
+        "max": 12254,
+        "p50": 8000,
+        "p95": 10084,
+        "p99": 12254
+       },
+       "req_per_sec": 986.643498632913,
+       "requests": 64,
+       "samples_per_sec": 2020645.8852002057,
+       "verify": {
+        "frames": 65,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1449408,
+       "wal_bytes_per_sample": 11.05810546875
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 0.23046875,
+       "latency_us": {
+        "max": 11442.0,
+        "p50": 6531.0,
+        "p95": 9975.0,
+        "p99": 11297.0
+       },
+       "req_per_sec": 1209.0482716773026,
+       "samples_per_sec": 2476130.860395116,
+       "wal_bytes_per_sample": 11.45025634765625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.21088464,
+        "fsync_per_req": 0.23046875,
+        "fsync_total": 59,
+        "latency_us": {
+         "max": 10921,
+         "p50": 6531,
+         "p95": 9975,
+         "p99": 10454
+        },
+        "req_per_sec": 1213.933836053683,
+        "requests": 256,
+        "samples_per_sec": 2486136.496237943,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.21173679,
+        "fsync_per_req": 0.23046875,
+        "fsync_total": 59,
+        "latency_us": {
+         "max": 11442,
+         "p50": 6333,
+         "p95": 9608,
+         "p99": 11297
+        },
+        "req_per_sec": 1209.0482716773026,
+        "requests": 256,
+        "samples_per_sec": 2476130.860395116,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.236867637,
+        "fsync_per_req": 0.23828125,
+        "fsync_total": 61,
+        "latency_us": {
+         "max": 12967,
+         "p50": 7197,
+         "p95": 11423,
+         "p99": 12779
+        },
+        "req_per_sec": 1080.7723809057125,
+        "requests": 256,
+        "samples_per_sec": 2213421.836094899,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       }
+      ],
+      "scenario": "shared_wal_16_coalesced",
+      "tablets": 16,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.055255923,
+       "fsync_per_req": 0.234375,
+       "fsync_total": 15,
+       "latency_us": {
+        "max": 9990,
+        "p50": 6022,
+        "p95": 8046,
+        "p99": 9990
+       },
+       "req_per_sec": 1158.2468724665046,
+       "requests": 64,
+       "samples_per_sec": 2372089.5948114013,
+       "verify": {
+        "frames": 1040,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1500288,
+       "wal_bytes_per_sample": 11.4462890625
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 0.234375,
+       "latency_us": {
+        "max": 11250.0,
+        "p50": 6889.0,
+        "p95": 10168.0,
+        "p99": 11149.0
+       },
+       "req_per_sec": 1144.8449412173104,
+       "samples_per_sec": 2344642.4396130517,
+       "wal_bytes_per_sample": 11.8526611328125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.21661511,
+        "fsync_per_req": 0.234375,
+        "fsync_total": 60,
+        "latency_us": {
+         "max": 11250,
+         "p50": 6603,
+         "p95": 10168,
+         "p99": 11149
+        },
+        "req_per_sec": 1181.8196800767962,
+        "requests": 256,
+        "samples_per_sec": 2420366.7047972786,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.223611068,
+        "fsync_per_req": 0.23046875,
+        "fsync_total": 59,
+        "latency_us": {
+         "max": 10421,
+         "p50": 6889,
+         "p95": 9826,
+         "p99": 10158
+        },
+        "req_per_sec": 1144.8449412173104,
+        "requests": 256,
+        "samples_per_sec": 2344642.4396130517,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.259345455,
+        "fsync_per_req": 0.2421875,
+        "fsync_total": 62,
+        "latency_us": {
+         "max": 19604,
+         "p50": 7265,
+         "p95": 16596,
+         "p99": 19401
+        },
+        "req_per_sec": 987.1003908666917,
+        "requests": 256,
+        "samples_per_sec": 2021581.6004949845,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       }
+      ],
+      "scenario": "shared_wal_32_coalesced",
+      "tablets": 32,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.052329368,
+       "fsync_per_req": 0.25,
+       "fsync_total": 16,
+       "latency_us": {
+        "max": 7673,
+        "p50": 6382,
+        "p95": 6999,
+        "p99": 7673
+       },
+       "req_per_sec": 1223.0226055854525,
+       "requests": 64,
+       "samples_per_sec": 2504750.296239007,
+       "verify": {
+        "frames": 2080,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1552512,
+       "wal_bytes_per_sample": 11.8447265625
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 15.4609375,
+       "latency_us": {
+        "max": 69811.0,
+        "p50": 50902.0,
+        "p95": 59467.0,
+        "p99": 65279.0
+       },
+       "req_per_sec": 155.6940942554665,
+       "samples_per_sec": 318861.5050351954,
+       "wal_bytes_per_sample": 11.93365478515625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 1.6442499069999998,
+        "fsync_per_req": 15.4609375,
+        "fsync_total": 3958,
+        "latency_us": {
+         "max": 65280,
+         "p50": 50902,
+         "p95": 59467,
+         "p99": 62806
+        },
+        "req_per_sec": 155.6940942554665,
+        "requests": 256,
+        "samples_per_sec": 318861.5050351954,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 1.629545566,
+        "fsync_per_req": 15.765625,
+        "fsync_total": 4036,
+        "latency_us": {
+         "max": 69811,
+         "p50": 49485,
+         "p95": 59131,
+         "p99": 65279
+        },
+        "req_per_sec": 157.09901296494337,
+        "requests": 256,
+        "samples_per_sec": 321738.778552204,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 1.8090276589999998,
+        "fsync_per_req": 15.16796875,
+        "fsync_total": 3883,
+        "latency_us": {
+         "max": 102695,
+         "p50": 54486,
+         "p95": 69083,
+         "p99": 96932
+        },
+        "req_per_sec": 141.51248529915375,
+        "requests": 256,
+        "samples_per_sec": 289817.5698926669,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       }
+      ],
+      "scenario": "16_separate_wals",
+      "tablets": 16,
+      "wals": 16,
+      "warmup": {
+       "elapsed_s": 0.452548784,
+       "fsync_per_req": 15.234375,
+       "fsync_total": 975,
+       "latency_us": {
+        "max": 86430,
+        "p50": 50964,
+        "p95": 78465,
+        "p99": 86430
+       },
+       "req_per_sec": 141.42121747475517,
+       "requests": 64,
+       "samples_per_sec": 289630.6533882986,
+       "verify": {
+        "frames": 1040,
+        "reopened": 16,
+        "samples": 147456
+       },
+       "wal_bytes": 1563648,
+       "wal_bytes_per_sample": 11.9296875
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 31.8046875,
+       "latency_us": {
+        "max": 139215.0,
+        "p50": 91165.0,
+        "p95": 113786.0,
+        "p99": 125851.0
+       },
+       "req_per_sec": 84.99491169992835,
+       "samples_per_sec": 174069.57916145326,
+       "wal_bytes_per_sample": 12.8516845703125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 3.101180856,
+        "fsync_per_req": 31.8046875,
+        "fsync_total": 8142,
+        "latency_us": {
+         "max": 139215,
+         "p50": 93545,
+         "p95": 120972,
+         "p99": 125851
+        },
+        "req_per_sec": 82.54920041335377,
+        "requests": 256,
+        "samples_per_sec": 169060.76244654853,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 2.947710483,
+        "fsync_per_req": 31.75,
+        "fsync_total": 8128,
+        "latency_us": {
+         "max": 129227,
+         "p50": 91165,
+         "p95": 109109,
+         "p99": 124542
+        },
+        "req_per_sec": 86.84706367073703,
+        "requests": 256,
+        "samples_per_sec": 177862.78639766944,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 3.011945008,
+        "fsync_per_req": 31.85546875,
+        "fsync_total": 8155,
+        "latency_us": {
+         "max": 159146,
+         "p50": 90359,
+         "p95": 113786,
+         "p99": 151381
+        },
+        "req_per_sec": 84.99491169992835,
+        "requests": 256,
+        "samples_per_sec": 174069.57916145326,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       }
+      ],
+      "scenario": "32_separate_wals",
+      "tablets": 32,
+      "wals": 32,
+      "warmup": {
+       "elapsed_s": 0.818132547,
+       "fsync_per_req": 31.359375,
+       "fsync_total": 2007,
+       "latency_us": {
+        "max": 131869,
+        "p50": 95723,
+        "p95": 124070,
+        "p99": 131869
+       },
+       "req_per_sec": 78.2269330742076,
+       "requests": 64,
+       "samples_per_sec": 160208.75893597715,
+       "verify": {
+        "frames": 2080,
+        "reopened": 32,
+        "samples": 147456
+       },
+       "wal_bytes": 1683456,
+       "wal_bytes_per_sample": 12.84375
+      }
+     }
+    ],
+    "tool": "engine/crates/hourwing-tablet-store/examples/shared_wal_bench.rs"
+   },
+   {
+    "engine": "product (PersistentTabletPool, WalIo)",
+    "environment": {
+     "arch": "x86_64",
+     "cpu_brand": "General Processors",
+     "git_head": "w2b-superframe",
+     "kernel": "6.8.0-138-generic",
+     "logical_cpus": 4,
+     "os": "linux"
+    },
+    "parameters": {
+     "active_series": 16384,
+     "concurrency": [
+      1,
+      8
+     ],
+     "measured_rounds": 3,
+     "requests_per_round": 256,
+     "samples_per_request": 2048,
+     "wal_segment_bytes": 33554432,
+     "warmup_requests": 64
+    },
+    "results": [
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 1.0,
+       "latency_us": {
+        "max": 8814.0,
+        "p50": 2052.0,
+        "p95": 4521.0,
+        "p99": 6467.0
+       },
+       "req_per_sec": 411.7148639760832,
+       "samples_per_sec": 843192.0414230184,
+       "wal_bytes_per_sample": 11.058353424072266
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.650099609,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 8814,
+         "p50": 2182,
+         "p95": 4818,
+         "p99": 6467
+        },
+        "req_per_sec": 393.78580829141833,
+        "requests": 256,
+        "samples_per_sec": 806473.3353808247,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.587856474,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 6501,
+         "p50": 2052,
+         "p95": 3740,
+         "p99": 5110
+        },
+        "req_per_sec": 435.4804468820054,
+        "requests": 256,
+        "samples_per_sec": 891863.9552143471,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.62178955,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 11887,
+         "p50": 2022,
+         "p95": 4521,
+         "p99": 8074
+        },
+        "req_per_sec": 411.7148639760832,
+        "requests": 256,
+        "samples_per_sec": 843192.0414230184,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       }
+      ],
+      "scenario": "1_tablet_baseline",
+      "tablets": 1,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.164709472,
+       "fsync_per_req": 1.0,
+       "fsync_total": 64,
+       "latency_us": {
+        "max": 4836,
+        "p50": 2176,
+        "p95": 4301,
+        "p99": 4836
+       },
+       "req_per_sec": 388.56296011925775,
+       "requests": 64,
+       "samples_per_sec": 795776.9423242399,
+       "verify": {
+        "frames": 65,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1449408,
+       "wal_bytes_per_sample": 11.05810546875
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 1.0,
+       "latency_us": {
+        "max": 5751.0,
+        "p50": 2030.0,
+        "p95": 4117.0,
+        "p99": 4785.0
+       },
+       "req_per_sec": 434.7136495850908,
+       "samples_per_sec": 890293.554350266,
+       "wal_bytes_per_sample": 11.45025634765625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.684803651,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 11793,
+         "p50": 2100,
+         "p95": 5411,
+         "p99": 9491
+        },
+        "req_per_sec": 373.8297826335625,
+        "requests": 256,
+        "samples_per_sec": 765603.394833536,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.583264314,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 4772,
+         "p50": 2030,
+         "p95": 4117,
+         "p99": 4623
+        },
+        "req_per_sec": 438.9090740771773,
+        "requests": 256,
+        "samples_per_sec": 898885.7837100591,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.588893402,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 5751,
+         "p50": 2025,
+         "p95": 3837,
+         "p99": 4785
+        },
+        "req_per_sec": 434.7136495850908,
+        "requests": 256,
+        "samples_per_sec": 890293.554350266,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       }
+      ],
+      "scenario": "shared_wal_16_coalesced",
+      "tablets": 16,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.148695909,
+       "fsync_per_req": 1.0,
+       "fsync_total": 64,
+       "latency_us": {
+        "max": 6340,
+        "p50": 2065,
+        "p95": 3450,
+        "p99": 6340
+       },
+       "req_per_sec": 430.4086133264097,
+       "requests": 64,
+       "samples_per_sec": 881476.840092487,
+       "verify": {
+        "frames": 1040,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1500288,
+       "wal_bytes_per_sample": 11.4462890625
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 1.0,
+       "latency_us": {
+        "max": 5212.0,
+        "p50": 2017.0,
+        "p95": 3122.0,
+        "p99": 4300.0
+       },
+       "req_per_sec": 452.67519066546413,
+       "samples_per_sec": 927078.7904828705,
+       "wal_bytes_per_sample": 11.8526611328125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.545710723,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 5212,
+         "p50": 1982,
+         "p95": 2996,
+         "p99": 4300
+        },
+        "req_per_sec": 469.11301026423115,
+        "requests": 256,
+        "samples_per_sec": 960743.4450211454,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.59002018,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 9881,
+         "p50": 2017,
+         "p95": 3944,
+         "p99": 5439
+        },
+        "req_per_sec": 433.88346479945824,
+        "requests": 256,
+        "samples_per_sec": 888593.3359092905,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.565526906,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 4264,
+         "p50": 2071,
+         "p95": 3122,
+         "p99": 3650
+        },
+        "req_per_sec": 452.67519066546413,
+        "requests": 256,
+        "samples_per_sec": 927078.7904828705,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       }
+      ],
+      "scenario": "shared_wal_32_coalesced",
+      "tablets": 32,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.134478405,
+       "fsync_per_req": 1.0,
+       "fsync_total": 64,
+       "latency_us": {
+        "max": 3452,
+        "p50": 1945,
+        "p95": 2852,
+        "p99": 3452
+       },
+       "req_per_sec": 475.9128426605,
+       "requests": 64,
+       "samples_per_sec": 974669.501768704,
+       "verify": {
+        "frames": 2080,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1552512,
+       "wal_bytes_per_sample": 11.8447265625
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 16.0,
+       "latency_us": {
+        "max": 65391.0,
+        "p50": 31735.0,
+        "p95": 38609.0,
+        "p99": 46785.0
+       },
+       "req_per_sec": 31.06210898078375,
+       "samples_per_sec": 63615.19919264512,
+       "wal_bytes_per_sample": 11.93365478515625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 8.203092917,
+        "fsync_per_req": 16.0,
+        "fsync_total": 4096,
+        "latency_us": {
+         "max": 65391,
+         "p50": 31483,
+         "p95": 38609,
+         "p99": 46785
+        },
+        "req_per_sec": 31.20774110329391,
+        "requests": 256,
+        "samples_per_sec": 63913.453779545925,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 8.241552438,
+        "fsync_per_req": 16.0,
+        "fsync_total": 4096,
+        "latency_us": {
+         "max": 48145,
+         "p50": 31775,
+         "p95": 38372,
+         "p99": 42651
+        },
+        "req_per_sec": 31.06210898078375,
+        "requests": 256,
+        "samples_per_sec": 63615.19919264512,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 8.484039064,
+        "fsync_per_req": 16.0,
+        "fsync_total": 4096,
+        "latency_us": {
+         "max": 82442,
+         "p50": 31735,
+         "p95": 41796,
+         "p99": 55616
+        },
+        "req_per_sec": 30.174307080488948,
+        "requests": 256,
+        "samples_per_sec": 61796.980900841365,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       }
+      ],
+      "scenario": "16_separate_wals",
+      "tablets": 16,
+      "wals": 16,
+      "warmup": {
+       "elapsed_s": 2.028941696,
+       "fsync_per_req": 16.0,
+       "fsync_total": 1024,
+       "latency_us": {
+        "max": 43158,
+        "p50": 31243,
+        "p95": 36793,
+        "p99": 43158
+       },
+       "req_per_sec": 31.543538252564947,
+       "requests": 64,
+       "samples_per_sec": 64601.16634125301,
+       "verify": {
+        "frames": 1040,
+        "reopened": 16,
+        "samples": 147456
+       },
+       "wal_bytes": 1563648,
+       "wal_bytes_per_sample": 11.9296875
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 32.0,
+       "latency_us": {
+        "max": 100013.0,
+        "p50": 60750.0,
+        "p95": 72397.0,
+        "p99": 87147.0
+       },
+       "req_per_sec": 16.135022401396178,
+       "samples_per_sec": 33044.52587805937,
+       "wal_bytes_per_sample": 12.8516845703125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 16.071380788,
+        "fsync_per_req": 32.0,
+        "fsync_total": 8192,
+        "latency_us": {
+         "max": 83517,
+         "p50": 62069,
+         "p95": 73243,
+         "p99": 79153
+        },
+        "req_per_sec": 15.928936248660554,
+        "requests": 256,
+        "samples_per_sec": 32622.461437256814,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 15.866107504,
+        "fsync_per_req": 32.0,
+        "fsync_total": 8192,
+        "latency_us": {
+         "max": 108266,
+         "p50": 60750,
+         "p95": 72397,
+         "p99": 88434
+        },
+        "req_per_sec": 16.135022401396178,
+        "requests": 256,
+        "samples_per_sec": 33044.52587805937,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 15.691228662,
+        "fsync_per_req": 32.0,
+        "fsync_total": 8192,
+        "latency_us": {
+         "max": 100013,
+         "p50": 59934,
+         "p95": 71848,
+         "p99": 87147
+        },
+        "req_per_sec": 16.31484732740937,
+        "requests": 256,
+        "samples_per_sec": 33412.80732653439,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       }
+      ],
+      "scenario": "32_separate_wals",
+      "tablets": 32,
+      "wals": 32,
+      "warmup": {
+       "elapsed_s": 4.167223807,
+       "fsync_per_req": 32.0,
+       "fsync_total": 2048,
+       "latency_us": {
+        "max": 100241,
+        "p50": 64280,
+        "p95": 71979,
+        "p99": 100241
+       },
+       "req_per_sec": 15.357946432465273,
+       "requests": 64,
+       "samples_per_sec": 31453.07429368888,
+       "verify": {
+        "frames": 2080,
+        "reopened": 32,
+        "samples": 147456
+       },
+       "wal_bytes": 1683456,
+       "wal_bytes_per_sample": 12.84375
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 0.2265625,
+       "latency_us": {
+        "max": 11491.0,
+        "p50": 6382.0,
+        "p95": 10020.0,
+        "p99": 10612.0
+       },
+       "req_per_sec": 1214.1249897475207,
+       "samples_per_sec": 2486527.9790029223,
+       "wal_bytes_per_sample": 11.058353424072266
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.210851438,
+        "fsync_per_req": 0.23046875,
+        "fsync_total": 59,
+        "latency_us": {
+         "max": 11190,
+         "p50": 6382,
+         "p95": 10020,
+         "p99": 10612
+        },
+        "req_per_sec": 1214.1249897475207,
+        "requests": 256,
+        "samples_per_sec": 2486527.9790029223,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.201653953,
+        "fsync_per_req": 0.2265625,
+        "fsync_total": 58,
+        "latency_us": {
+         "max": 11491,
+         "p50": 6227,
+         "p95": 10280,
+         "p99": 11425
+        },
+        "req_per_sec": 1269.5015207562035,
+        "requests": 256,
+        "samples_per_sec": 2599939.1145087047,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.225482902,
+        "fsync_per_req": 0.2265625,
+        "fsync_total": 58,
+        "latency_us": {
+         "max": 12078,
+         "p50": 7113,
+         "p95": 9488,
+         "p99": 10569
+        },
+        "req_per_sec": 1135.3410734442293,
+        "requests": 256,
+        "samples_per_sec": 2325178.5184137817,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       }
+      ],
+      "scenario": "1_tablet_baseline",
+      "tablets": 1,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.054561993,
+       "fsync_per_req": 0.234375,
+       "fsync_total": 15,
+       "latency_us": {
+        "max": 11811,
+        "p50": 5719,
+        "p95": 11655,
+        "p99": 11811
+       },
+       "req_per_sec": 1172.977680635676,
+       "requests": 64,
+       "samples_per_sec": 2402258.2899418646,
+       "verify": {
+        "frames": 65,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1449408,
+       "wal_bytes_per_sample": 11.05810546875
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 0.23046875,
+       "latency_us": {
+        "max": 10835.0,
+        "p50": 6470.0,
+        "p95": 10312.0,
+        "p99": 10824.0
+       },
+       "req_per_sec": 1166.6825930993568,
+       "samples_per_sec": 2389365.950667483,
+       "wal_bytes_per_sample": 11.45025634765625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.219425576,
+        "fsync_per_req": 0.23046875,
+        "fsync_total": 59,
+        "latency_us": {
+         "max": 15761,
+         "p50": 6470,
+         "p95": 10341,
+         "p99": 11973
+        },
+        "req_per_sec": 1166.6825930993568,
+        "requests": 256,
+        "samples_per_sec": 2389365.950667483,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.234182697,
+        "fsync_per_req": 0.23046875,
+        "fsync_total": 59,
+        "latency_us": {
+         "max": 10835,
+         "p50": 7330,
+         "p95": 10312,
+         "p99": 10824
+        },
+        "req_per_sec": 1093.1635995293025,
+        "requests": 256,
+        "samples_per_sec": 2238799.0518360115,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.176485294,
+        "fsync_per_req": 0.2265625,
+        "fsync_total": 58,
+        "latency_us": {
+         "max": 7498,
+         "p50": 5771,
+         "p95": 7055,
+         "p99": 7366
+        },
+        "req_per_sec": 1450.5457888179624,
+        "requests": 256,
+        "samples_per_sec": 2970717.775499187,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       }
+      ],
+      "scenario": "shared_wal_16_coalesced",
+      "tablets": 16,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.066036086,
+       "fsync_per_req": 0.25,
+       "fsync_total": 16,
+       "latency_us": {
+        "max": 14469,
+        "p50": 6501,
+        "p95": 14006,
+        "p99": 14469
+       },
+       "req_per_sec": 969.1670702591308,
+       "requests": 64,
+       "samples_per_sec": 1984854.1598907,
+       "verify": {
+        "frames": 1040,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1500288,
+       "wal_bytes_per_sample": 11.4462890625
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 0.234375,
+       "latency_us": {
+        "max": 11789.0,
+        "p50": 6657.0,
+        "p95": 9677.0,
+        "p99": 10717.0
+       },
+       "req_per_sec": 1140.1998714255396,
+       "samples_per_sec": 2335129.336679505,
+       "wal_bytes_per_sample": 11.8526611328125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.285491679,
+        "fsync_per_req": 0.234375,
+        "fsync_total": 60,
+        "latency_us": {
+         "max": 54226,
+         "p50": 7325,
+         "p95": 22879,
+         "p99": 38356
+        },
+        "req_per_sec": 896.6986389820489,
+        "requests": 256,
+        "samples_per_sec": 1836438.8126352362,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.224522039,
+        "fsync_per_req": 0.234375,
+        "fsync_total": 60,
+        "latency_us": {
+         "max": 11789,
+         "p50": 6657,
+         "p95": 9677,
+         "p99": 10717
+        },
+        "req_per_sec": 1140.1998714255396,
+        "requests": 256,
+        "samples_per_sec": 2335129.336679505,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.202644834,
+        "fsync_per_req": 0.23046875,
+        "fsync_total": 59,
+        "latency_us": {
+         "max": 11315,
+         "p50": 6239,
+         "p95": 9016,
+         "p99": 10691
+        },
+        "req_per_sec": 1263.2939855747816,
+        "requests": 256,
+        "samples_per_sec": 2587226.0824571527,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       }
+      ],
+      "scenario": "shared_wal_32_coalesced",
+      "tablets": 32,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.057229149,
+       "fsync_per_req": 0.234375,
+       "fsync_total": 15,
+       "latency_us": {
+        "max": 11604,
+        "p50": 6395,
+        "p95": 11270,
+        "p99": 11604
+       },
+       "req_per_sec": 1118.3112298245078,
+       "requests": 64,
+       "samples_per_sec": 2290301.398680592,
+       "verify": {
+        "frames": 2080,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1552512,
+       "wal_bytes_per_sample": 11.8447265625
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 15.65625,
+       "latency_us": {
+        "max": 73430.0,
+        "p50": 52490.0,
+        "p95": 64509.0,
+        "p99": 71439.0
+       },
+       "req_per_sec": 149.24697485476707,
+       "samples_per_sec": 305657.80450256297,
+       "wal_bytes_per_sample": 11.93365478515625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 1.596992696,
+        "fsync_per_req": 15.65625,
+        "fsync_total": 4008,
+        "latency_us": {
+         "max": 62762,
+         "p50": 49147,
+         "p95": 57907,
+         "p99": 61384
+        },
+        "req_per_sec": 160.3012967067446,
+        "requests": 256,
+        "samples_per_sec": 328297.05565541296,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 1.715277648,
+        "fsync_per_req": 15.4140625,
+        "fsync_total": 3946,
+        "latency_us": {
+         "max": 73430,
+         "p50": 52490,
+         "p95": 64509,
+         "p99": 71439
+        },
+        "req_per_sec": 149.24697485476707,
+        "requests": 256,
+        "samples_per_sec": 305657.80450256297,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 1.836005893,
+        "fsync_per_req": 15.7421875,
+        "fsync_total": 4030,
+        "latency_us": {
+         "max": 88888,
+         "p50": 54583,
+         "p95": 75845,
+         "p99": 85419
+        },
+        "req_per_sec": 139.43310366052293,
+        "requests": 256,
+        "samples_per_sec": 285558.99629675096,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       }
+      ],
+      "scenario": "16_separate_wals",
+      "tablets": 16,
+      "wals": 16,
+      "warmup": {
+       "elapsed_s": 0.387645425,
+       "fsync_per_req": 15.28125,
+       "fsync_total": 978,
+       "latency_us": {
+        "max": 68868,
+        "p50": 44551,
+        "p95": 63031,
+        "p99": 68868
+       },
+       "req_per_sec": 165.09933014171392,
+       "requests": 64,
+       "samples_per_sec": 338123.4281302301,
+       "verify": {
+        "frames": 1040,
+        "reopened": 16,
+        "samples": 147456
+       },
+       "wal_bytes": 1563648,
+       "wal_bytes_per_sample": 11.9296875
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 31.81640625,
+       "latency_us": {
+        "max": 132756.0,
+        "p50": 88547.0,
+        "p95": 109053.0,
+        "p99": 126856.0
+       },
+       "req_per_sec": 87.36563804753334,
+       "samples_per_sec": 178924.82672134828,
+       "wal_bytes_per_sample": 12.8516845703125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 2.93021382,
+        "fsync_per_req": 31.82421875,
+        "fsync_total": 8147,
+        "latency_us": {
+         "max": 134454,
+         "p50": 88547,
+         "p95": 109053,
+         "p99": 129757
+        },
+        "req_per_sec": 87.36563804753334,
+        "requests": 256,
+        "samples_per_sec": 178924.82672134828,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 3.039371419,
+        "fsync_per_req": 31.73046875,
+        "fsync_total": 8123,
+        "latency_us": {
+         "max": 132756,
+         "p50": 93612,
+         "p95": 115817,
+         "p99": 126856
+        },
+        "req_per_sec": 84.2279421329256,
+        "requests": 256,
+        "samples_per_sec": 172498.82548823164,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 2.731384707,
+        "fsync_per_req": 31.81640625,
+        "fsync_total": 8145,
+        "latency_us": {
+         "max": 115690,
+         "p50": 82044,
+         "p95": 99510,
+         "p99": 108977
+        },
+        "req_per_sec": 93.72535452216691,
+        "requests": 256,
+        "samples_per_sec": 191949.52606139783,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       }
+      ],
+      "scenario": "32_separate_wals",
+      "tablets": 32,
+      "wals": 32,
+      "warmup": {
+       "elapsed_s": 0.861118514,
+       "fsync_per_req": 30.875,
+       "fsync_total": 1976,
+       "latency_us": {
+        "max": 145202,
+        "p50": 99437,
+        "p95": 128633,
+        "p99": 145202
+       },
+       "req_per_sec": 74.32194170662089,
+       "requests": 64,
+       "samples_per_sec": 152211.33661515958,
+       "verify": {
+        "frames": 2080,
+        "reopened": 32,
+        "samples": 147456
+       },
+       "wal_bytes": 1683456,
+       "wal_bytes_per_sample": 12.84375
+      }
+     }
+    ],
+    "tool": "engine/crates/hourwing-tablet-store/examples/shared_wal_bench.rs"
+   },
+   {
+    "engine": "product (PersistentTabletPool, WalIo)",
+    "environment": {
+     "arch": "x86_64",
+     "cpu_brand": "General Processors",
+     "git_head": "w2b-superframe",
+     "kernel": "6.8.0-138-generic",
+     "logical_cpus": 4,
+     "os": "linux"
+    },
+    "parameters": {
+     "active_series": 16384,
+     "concurrency": [
+      1,
+      8
+     ],
+     "measured_rounds": 3,
+     "requests_per_round": 256,
+     "samples_per_request": 2048,
+     "wal_segment_bytes": 33554432,
+     "warmup_requests": 64
+    },
+    "results": [
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 1.0,
+       "latency_us": {
+        "max": 6866.0,
+        "p50": 1945.0,
+        "p95": 4122.0,
+        "p99": 5822.0
+       },
+       "req_per_sec": 441.8050847606075,
+       "samples_per_sec": 904816.8135897241,
+       "wal_bytes_per_sample": 11.058353424072266
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.563563609,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 6063,
+         "p50": 1945,
+         "p95": 3591,
+         "p99": 5682
+        },
+        "req_per_sec": 454.25218362529154,
+        "requests": 256,
+        "samples_per_sec": 930308.4720645971,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.599850339,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 6866,
+         "p50": 2041,
+         "p95": 4122,
+         "p99": 5822
+        },
+        "req_per_sec": 426.77311881955944,
+        "requests": 256,
+        "samples_per_sec": 874031.3473424577,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.579441045,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 7349,
+         "p50": 1939,
+         "p95": 4181,
+         "p99": 5919
+        },
+        "req_per_sec": 441.8050847606075,
+        "requests": 256,
+        "samples_per_sec": 904816.8135897241,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       }
+      ],
+      "scenario": "1_tablet_baseline",
+      "tablets": 1,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.158618131,
+       "fsync_per_req": 1.0,
+       "fsync_total": 64,
+       "latency_us": {
+        "max": 4924,
+        "p50": 2102,
+        "p95": 4319,
+        "p99": 4924
+       },
+       "req_per_sec": 403.48476934203694,
+       "requests": 64,
+       "samples_per_sec": 826336.8076124917,
+       "verify": {
+        "frames": 65,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1449408,
+       "wal_bytes_per_sample": 11.05810546875
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 1.0,
+       "latency_us": {
+        "max": 9526.0,
+        "p50": 1901.0,
+        "p95": 3707.0,
+        "p99": 4577.0
+       },
+       "req_per_sec": 465.2998569401056,
+       "samples_per_sec": 952934.1070133363,
+       "wal_bytes_per_sample": 11.45025634765625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.51504667,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 5245,
+         "p50": 1881,
+         "p95": 2825,
+         "p99": 3790
+        },
+        "req_per_sec": 497.04233598869786,
+        "requests": 256,
+        "samples_per_sec": 1017942.7041048532,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.550182847,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 11811,
+         "p50": 1901,
+         "p95": 3707,
+         "p99": 4577
+        },
+        "req_per_sec": 465.2998569401056,
+        "requests": 256,
+        "samples_per_sec": 952934.1070133363,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.595494705,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 9526,
+         "p50": 1963,
+         "p95": 4308,
+         "p99": 6294
+        },
+        "req_per_sec": 429.894670516004,
+        "requests": 256,
+        "samples_per_sec": 880424.2852167762,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       }
+      ],
+      "scenario": "shared_wal_16_coalesced",
+      "tablets": 16,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.126324751,
+       "fsync_per_req": 1.0,
+       "fsync_total": 64,
+       "latency_us": {
+        "max": 3734,
+        "p50": 1828,
+        "p95": 2857,
+        "p99": 3734
+       },
+       "req_per_sec": 506.630723538889,
+       "requests": 64,
+       "samples_per_sec": 1037579.7218076447,
+       "verify": {
+        "frames": 1040,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1500288,
+       "wal_bytes_per_sample": 11.4462890625
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 1.0,
+       "latency_us": {
+        "max": 9145.0,
+        "p50": 1992.0,
+        "p95": 3990.0,
+        "p99": 6436.0
+       },
+       "req_per_sec": 427.75978826933147,
+       "samples_per_sec": 876052.0463755908,
+       "wal_bytes_per_sample": 11.8526611328125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.610406078,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 9145,
+         "p50": 2010,
+         "p95": 4138,
+         "p99": 6505
+        },
+        "req_per_sec": 419.3929405794678,
+        "requests": 256,
+        "samples_per_sec": 858916.74230675,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.5612863,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 7146,
+         "p50": 1992,
+         "p95": 3470,
+         "p99": 4696
+        },
+        "req_per_sec": 456.0952227054179,
+        "requests": 256,
+        "samples_per_sec": 934083.0161006958,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.598466726,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 16341,
+         "p50": 1978,
+         "p95": 3990,
+         "p99": 6436
+        },
+        "req_per_sec": 427.75978826933147,
+        "requests": 256,
+        "samples_per_sec": 876052.0463755908,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       }
+      ],
+      "scenario": "shared_wal_32_coalesced",
+      "tablets": 32,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.131579844,
+       "fsync_per_req": 1.0,
+       "fsync_total": 64,
+       "latency_us": {
+        "max": 4338,
+        "p50": 1778,
+        "p95": 3787,
+        "p99": 4338
+       },
+       "req_per_sec": 486.39668549842634,
+       "requests": 64,
+       "samples_per_sec": 996140.4119007771,
+       "verify": {
+        "frames": 2080,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1552512,
+       "wal_bytes_per_sample": 11.8447265625
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 16.0,
+       "latency_us": {
+        "max": 59141.0,
+        "p50": 31652.0,
+        "p95": 40837.0,
+        "p99": 47472.0
+       },
+       "req_per_sec": 30.715764627788086,
+       "samples_per_sec": 62905.88595771,
+       "wal_bytes_per_sample": 11.93365478515625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 8.33448241,
+        "fsync_per_req": 16.0,
+        "fsync_total": 4096,
+        "latency_us": {
+         "max": 78459,
+         "p50": 31335,
+         "p95": 41780,
+         "p99": 54012
+        },
+        "req_per_sec": 30.715764627788086,
+        "requests": 256,
+        "samples_per_sec": 62905.88595771,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 8.316026675,
+        "fsync_per_req": 16.0,
+        "fsync_total": 4096,
+        "latency_us": {
+         "max": 50705,
+         "p50": 31652,
+         "p95": 40033,
+         "p99": 47472
+        },
+        "req_per_sec": 30.783932039275236,
+        "requests": 256,
+        "samples_per_sec": 63045.49281643568,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 8.530115806,
+        "fsync_per_req": 16.0,
+        "fsync_total": 4096,
+        "latency_us": {
+         "max": 59141,
+         "p50": 32316,
+         "p95": 40837,
+         "p99": 44769
+        },
+        "req_per_sec": 30.01131588623124,
+        "requests": 256,
+        "samples_per_sec": 61463.17493500158,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       }
+      ],
+      "scenario": "16_separate_wals",
+      "tablets": 16,
+      "wals": 16,
+      "warmup": {
+       "elapsed_s": 2.045075166,
+       "fsync_per_req": 16.0,
+       "fsync_total": 1024,
+       "latency_us": {
+        "max": 56092,
+        "p50": 31378,
+        "p95": 36926,
+        "p99": 56092
+       },
+       "req_per_sec": 31.294693253343233,
+       "requests": 64,
+       "samples_per_sec": 64091.53178284694,
+       "verify": {
+        "frames": 1040,
+        "reopened": 16,
+        "samples": 147456
+       },
+       "wal_bytes": 1563648,
+       "wal_bytes_per_sample": 11.9296875
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 32.0,
+       "latency_us": {
+        "max": 137530.0,
+        "p50": 64378.0,
+        "p95": 76909.0,
+        "p99": 89663.0
+       },
+       "req_per_sec": 15.40734586233638,
+       "samples_per_sec": 31554.244326064905,
+       "wal_bytes_per_sample": 12.8516845703125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 16.909056694,
+        "fsync_per_req": 32.0,
+        "fsync_total": 8192,
+        "latency_us": {
+         "max": 144618,
+         "p50": 65319,
+         "p95": 77956,
+         "p99": 89119
+        },
+        "req_per_sec": 15.139815581246403,
+        "requests": 256,
+        "samples_per_sec": 31006.342310392632,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 16.311408233,
+        "fsync_per_req": 32.0,
+        "fsync_total": 8192,
+        "latency_us": {
+         "max": 137530,
+         "p50": 62244,
+         "p95": 76909,
+         "p99": 95690
+        },
+        "req_per_sec": 15.694536997858973,
+        "requests": 256,
+        "samples_per_sec": 32142.411771615178,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 16.615450986,
+        "fsync_per_req": 32.0,
+        "fsync_total": 8192,
+        "latency_us": {
+         "max": 92708,
+         "p50": 64378,
+         "p95": 76792,
+         "p99": 89663
+        },
+        "req_per_sec": 15.40734586233638,
+        "requests": 256,
+        "samples_per_sec": 31554.244326064905,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       }
+      ],
+      "scenario": "32_separate_wals",
+      "tablets": 32,
+      "wals": 32,
+      "warmup": {
+       "elapsed_s": 4.519671309,
+       "fsync_per_req": 32.0,
+       "fsync_total": 2048,
+       "latency_us": {
+        "max": 107097,
+        "p50": 68035,
+        "p95": 88731,
+        "p99": 107097
+       },
+       "req_per_sec": 14.160321763345292,
+       "requests": 64,
+       "samples_per_sec": 29000.33897133116,
+       "verify": {
+        "frames": 2080,
+        "reopened": 32,
+        "samples": 147456
+       },
+       "wal_bytes": 1683456,
+       "wal_bytes_per_sample": 12.84375
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 0.2265625,
+       "latency_us": {
+        "max": 12873.0,
+        "p50": 6802.0,
+        "p95": 9613.0,
+        "p99": 11730.0
+       },
+       "req_per_sec": 1182.1272354666726,
+       "samples_per_sec": 2420996.5782357454,
+       "wal_bytes_per_sample": 11.058353424072266
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.208432742,
+        "fsync_per_req": 0.2265625,
+        "fsync_total": 58,
+        "latency_us": {
+         "max": 10641,
+         "p50": 6435,
+         "p95": 10198,
+         "p99": 10570
+        },
+        "req_per_sec": 1228.2139434695916,
+        "requests": 256,
+        "samples_per_sec": 2515382.1562257237,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.216558753,
+        "fsync_per_req": 0.21875,
+        "fsync_total": 56,
+        "latency_us": {
+         "max": 13009,
+         "p50": 6802,
+         "p95": 9613,
+         "p99": 11730
+        },
+        "req_per_sec": 1182.1272354666726,
+        "requests": 256,
+        "samples_per_sec": 2420996.5782357454,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.217102109,
+        "fsync_per_req": 0.2265625,
+        "fsync_total": 58,
+        "latency_us": {
+         "max": 12873,
+         "p50": 6840,
+         "p95": 9104,
+         "p99": 12646
+        },
+        "req_per_sec": 1179.1686463994693,
+        "requests": 256,
+        "samples_per_sec": 2414937.387826113,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       }
+      ],
+      "scenario": "1_tablet_baseline",
+      "tablets": 1,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.076983795,
+       "fsync_per_req": 0.234375,
+       "fsync_total": 15,
+       "latency_us": {
+        "max": 25559,
+        "p50": 7698,
+        "p95": 24563,
+        "p99": 25559
+       },
+       "req_per_sec": 831.3437912485349,
+       "requests": 64,
+       "samples_per_sec": 1702592.0844769995,
+       "verify": {
+        "frames": 65,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1449408,
+       "wal_bytes_per_sample": 11.05810546875
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 0.2265625,
+       "latency_us": {
+        "max": 10992.0,
+        "p50": 6082.0,
+        "p95": 9118.0,
+        "p99": 10921.0
+       },
+       "req_per_sec": 1180.3903684664615,
+       "samples_per_sec": 2417439.474619313,
+       "wal_bytes_per_sample": 11.45025634765625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.216877405,
+        "fsync_per_req": 0.2265625,
+        "fsync_total": 58,
+        "latency_us": {
+         "max": 27847,
+         "p50": 6082,
+         "p95": 9118,
+         "p99": 27668
+        },
+        "req_per_sec": 1180.3903684664615,
+        "requests": 256,
+        "samples_per_sec": 2417439.474619313,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.228427962,
+        "fsync_per_req": 0.234375,
+        "fsync_total": 60,
+        "latency_us": {
+         "max": 10992,
+         "p50": 7165,
+         "p95": 9847,
+         "p99": 10921
+        },
+        "req_per_sec": 1120.7034277178377,
+        "requests": 256,
+        "samples_per_sec": 2295200.6199661316,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.17545517,
+        "fsync_per_req": 0.2265625,
+        "fsync_total": 58,
+        "latency_us": {
+         "max": 8369,
+         "p50": 5659,
+         "p95": 7080,
+         "p99": 8289
+        },
+        "req_per_sec": 1459.0621638564428,
+        "requests": 256,
+        "samples_per_sec": 2988159.311577995,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       }
+      ],
+      "scenario": "shared_wal_16_coalesced",
+      "tablets": 16,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.058520728,
+       "fsync_per_req": 0.234375,
+       "fsync_total": 15,
+       "latency_us": {
+        "max": 10545,
+        "p50": 7340,
+        "p95": 8506,
+        "p99": 10545
+       },
+       "req_per_sec": 1093.629593944901,
+       "requests": 64,
+       "samples_per_sec": 2239753.408399157,
+       "verify": {
+        "frames": 1040,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1500288,
+       "wal_bytes_per_sample": 11.4462890625
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 0.234375,
+       "latency_us": {
+        "max": 10958.0,
+        "p50": 6133.0,
+        "p95": 8883.0,
+        "p99": 10789.0
+       },
+       "req_per_sec": 1237.6165167001773,
+       "samples_per_sec": 2534638.626201963,
+       "wal_bytes_per_sample": 11.8526611328125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.229352618,
+        "fsync_per_req": 0.23828125,
+        "fsync_total": 61,
+        "latency_us": {
+         "max": 14678,
+         "p50": 6590,
+         "p95": 11585,
+         "p99": 14485
+        },
+        "req_per_sec": 1116.1852096233756,
+        "requests": 256,
+        "samples_per_sec": 2285947.3093086733,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.199076817,
+        "fsync_per_req": 0.234375,
+        "fsync_total": 60,
+        "latency_us": {
+         "max": 10095,
+         "p50": 6057,
+         "p95": 8706,
+         "p99": 9778
+        },
+        "req_per_sec": 1285.9357702107525,
+        "requests": 256,
+        "samples_per_sec": 2633596.457391621,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.206849211,
+        "fsync_per_req": 0.234375,
+        "fsync_total": 60,
+        "latency_us": {
+         "max": 10958,
+         "p50": 6133,
+         "p95": 8883,
+         "p99": 10789
+        },
+        "req_per_sec": 1237.6165167001773,
+        "requests": 256,
+        "samples_per_sec": 2534638.626201963,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       }
+      ],
+      "scenario": "shared_wal_32_coalesced",
+      "tablets": 32,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.05665825,
+       "fsync_per_req": 0.25,
+       "fsync_total": 16,
+       "latency_us": {
+        "max": 8353,
+        "p50": 6951,
+        "p95": 8192,
+        "p99": 8353
+       },
+       "req_per_sec": 1129.5795404905728,
+       "requests": 64,
+       "samples_per_sec": 2313378.898924693,
+       "verify": {
+        "frames": 2080,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1552512,
+       "wal_bytes_per_sample": 11.8447265625
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 15.6953125,
+       "latency_us": {
+        "max": 69278.0,
+        "p50": 47723.0,
+        "p95": 59725.0,
+        "p99": 66696.0
+       },
+       "req_per_sec": 161.25390898529795,
+       "samples_per_sec": 330248.0056018902,
+       "wal_bytes_per_sample": 11.93365478515625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 1.587558414,
+        "fsync_per_req": 15.7578125,
+        "fsync_total": 4034,
+        "latency_us": {
+         "max": 71028,
+         "p50": 47723,
+         "p95": 60293,
+         "p99": 63955
+        },
+        "req_per_sec": 161.25390898529795,
+        "requests": 256,
+        "samples_per_sec": 330248.0056018902,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 1.578586976,
+        "fsync_per_req": 15.68359375,
+        "fsync_total": 4015,
+        "latency_us": {
+         "max": 69278,
+         "p50": 47710,
+         "p95": 58376,
+         "p99": 66696
+        },
+        "req_per_sec": 162.17034847752348,
+        "requests": 256,
+        "samples_per_sec": 332124.8736819681,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 1.597591466,
+        "fsync_per_req": 15.6953125,
+        "fsync_total": 4018,
+        "latency_us": {
+         "max": 69200,
+         "p50": 48322,
+         "p95": 59725,
+         "p99": 67101
+        },
+        "req_per_sec": 160.24121651135562,
+        "requests": 256,
+        "samples_per_sec": 328174.0114152563,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       }
+      ],
+      "scenario": "16_separate_wals",
+      "tablets": 16,
+      "wals": 16,
+      "warmup": {
+       "elapsed_s": 0.393512463,
+       "fsync_per_req": 15.046875,
+       "fsync_total": 963,
+       "latency_us": {
+        "max": 56067,
+        "p50": 46846,
+        "p95": 55109,
+        "p99": 56067
+       },
+       "req_per_sec": 162.63779681102503,
+       "requests": 64,
+       "samples_per_sec": 333082.20786897925,
+       "verify": {
+        "frames": 1040,
+        "reopened": 16,
+        "samples": 147456
+       },
+       "wal_bytes": 1563648,
+       "wal_bytes_per_sample": 11.9296875
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 31.7578125,
+       "latency_us": {
+        "max": 133909.0,
+        "p50": 90264.0,
+        "p95": 110409.0,
+        "p99": 123815.0
+       },
+       "req_per_sec": 85.50957446646936,
+       "samples_per_sec": 175123.60850732925,
+       "wal_bytes_per_sample": 12.8516845703125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 2.8365317279999998,
+        "fsync_per_req": 31.80859375,
+        "fsync_total": 8143,
+        "latency_us": {
+         "max": 139038,
+         "p50": 85946,
+         "p95": 110409,
+         "p99": 123815
+        },
+        "req_per_sec": 90.2510617007983,
+        "requests": 256,
+        "samples_per_sec": 184834.17436323492,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 2.993816793,
+        "fsync_per_req": 31.703125,
+        "fsync_total": 8116,
+        "latency_us": {
+         "max": 133909,
+         "p50": 90264,
+         "p95": 113106,
+         "p99": 129227
+        },
+        "req_per_sec": 85.50957446646936,
+        "requests": 256,
+        "samples_per_sec": 175123.60850732925,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 3.024361481,
+        "fsync_per_req": 31.7578125,
+        "fsync_total": 8130,
+        "latency_us": {
+         "max": 125655,
+         "p50": 92385,
+         "p95": 108291,
+         "p99": 120173
+        },
+        "req_per_sec": 84.64596630008461,
+        "requests": 256,
+        "samples_per_sec": 173354.93898257328,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       }
+      ],
+      "scenario": "32_separate_wals",
+      "tablets": 32,
+      "wals": 32,
+      "warmup": {
+       "elapsed_s": 0.714268401,
+       "fsync_per_req": 31.546875,
+       "fsync_total": 2019,
+       "latency_us": {
+        "max": 110189,
+        "p50": 84806,
+        "p95": 105280,
+        "p99": 110189
+       },
+       "req_per_sec": 89.60217183120214,
+       "requests": 64,
+       "samples_per_sec": 183505.247910302,
+       "verify": {
+        "frames": 2080,
+        "reopened": 32,
+        "samples": 147456
+       },
+       "wal_bytes": 1683456,
+       "wal_bytes_per_sample": 12.84375
+      }
+     }
+    ],
+    "tool": "engine/crates/hourwing-tablet-store/examples/shared_wal_bench.rs"
+   },
+   {
+    "engine": "product (PersistentTabletPool, WalIo)",
+    "environment": {
+     "arch": "x86_64",
+     "cpu_brand": "General Processors",
+     "git_head": "w2b-superframe",
+     "kernel": "6.8.0-138-generic",
+     "logical_cpus": 4,
+     "os": "linux"
+    },
+    "parameters": {
+     "active_series": 16384,
+     "concurrency": [
+      1,
+      8
+     ],
+     "measured_rounds": 3,
+     "requests_per_round": 256,
+     "samples_per_request": 2048,
+     "wal_segment_bytes": 33554432,
+     "warmup_requests": 64
+    },
+    "results": [
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 1.0,
+       "latency_us": {
+        "max": 4749.0,
+        "p50": 2038.0,
+        "p95": 3557.0,
+        "p99": 4214.0
+       },
+       "req_per_sec": 446.90669238372607,
+       "samples_per_sec": 915264.906001871,
+       "wal_bytes_per_sample": 11.058353424072266
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.615973018,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 7232,
+         "p50": 2111,
+         "p95": 4478,
+         "p99": 5476
+        },
+        "req_per_sec": 415.6026197887778,
+        "requests": 256,
+        "samples_per_sec": 851154.165327417,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.565180732,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 4516,
+         "p50": 2038,
+         "p95": 3259,
+         "p99": 4152
+        },
+        "req_per_sec": 452.9524548618193,
+        "requests": 256,
+        "samples_per_sec": 927646.627557006,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.572826508,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 4749,
+         "p50": 2032,
+         "p95": 3557,
+         "p99": 4214
+        },
+        "req_per_sec": 446.90669238372607,
+        "requests": 256,
+        "samples_per_sec": 915264.906001871,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       }
+      ],
+      "scenario": "1_tablet_baseline",
+      "tablets": 1,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.157652509,
+       "fsync_per_req": 1.0,
+       "fsync_total": 64,
+       "latency_us": {
+        "max": 6908,
+        "p50": 2100,
+        "p95": 4896,
+        "p99": 6908
+       },
+       "req_per_sec": 405.9561145328807,
+       "requests": 64,
+       "samples_per_sec": 831398.1225633397,
+       "verify": {
+        "frames": 65,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1449408,
+       "wal_bytes_per_sample": 11.05810546875
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 1.0,
+       "latency_us": {
+        "max": 6408.0,
+        "p50": 1993.0,
+        "p95": 3719.0,
+        "p99": 5005.0
+       },
+       "req_per_sec": 451.74988077994186,
+       "samples_per_sec": 925183.7558373209,
+       "wal_bytes_per_sample": 11.45025634765625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.56550799,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 5026,
+         "p50": 1993,
+         "p95": 3525,
+         "p99": 4552
+        },
+        "req_per_sec": 452.69033245666435,
+        "requests": 256,
+        "samples_per_sec": 927109.8008712486,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.566685263,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 6500,
+         "p50": 1935,
+         "p95": 3807,
+         "p99": 5005
+        },
+        "req_per_sec": 451.74988077994186,
+        "requests": 256,
+        "samples_per_sec": 925183.7558373209,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.594666121,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 6408,
+         "p50": 2075,
+         "p95": 3719,
+         "p99": 5665
+        },
+        "req_per_sec": 430.4936685639772,
+        "requests": 256,
+        "samples_per_sec": 881651.0332190254,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       }
+      ],
+      "scenario": "shared_wal_16_coalesced",
+      "tablets": 16,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.157244047,
+       "fsync_per_req": 1.0,
+       "fsync_total": 64,
+       "latency_us": {
+        "max": 5081,
+        "p50": 2207,
+        "p95": 3803,
+        "p99": 5081
+       },
+       "req_per_sec": 407.0106386920962,
+       "requests": 64,
+       "samples_per_sec": 833557.7880414131,
+       "verify": {
+        "frames": 1040,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1500288,
+       "wal_bytes_per_sample": 11.4462890625
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 1.0,
+       "latency_us": {
+        "max": 6778.0,
+        "p50": 1945.0,
+        "p95": 3267.0,
+        "p99": 5173.0
+       },
+       "req_per_sec": 453.0675140449735,
+       "samples_per_sec": 927882.2687641057,
+       "wal_bytes_per_sample": 11.8526611328125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.52573067,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 4223,
+         "p50": 1945,
+         "p95": 2887,
+         "p99": 3610
+        },
+        "req_per_sec": 486.9413458415885,
+        "requests": 256,
+        "samples_per_sec": 997255.8762835732,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.566232328,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 6778,
+         "p50": 2039,
+         "p95": 3267,
+         "p99": 5173
+        },
+        "req_per_sec": 452.11124010566914,
+        "requests": 256,
+        "samples_per_sec": 925923.8197364104,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.565037201,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 15039,
+         "p50": 1908,
+         "p95": 3746,
+         "p99": 5290
+        },
+        "req_per_sec": 453.0675140449735,
+        "requests": 256,
+        "samples_per_sec": 927882.2687641057,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       }
+      ],
+      "scenario": "shared_wal_32_coalesced",
+      "tablets": 32,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.148147132,
+       "fsync_per_req": 1.0,
+       "fsync_total": 64,
+       "latency_us": {
+        "max": 7152,
+        "p50": 2081,
+        "p95": 3667,
+        "p99": 7152
+       },
+       "req_per_sec": 432.002963108324,
+       "requests": 64,
+       "samples_per_sec": 884742.0684458476,
+       "verify": {
+        "frames": 2080,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1552512,
+       "wal_bytes_per_sample": 11.8447265625
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 16.0,
+       "latency_us": {
+        "max": 56101.0,
+        "p50": 31898.0,
+        "p95": 41082.0,
+        "p99": 47931.0
+       },
+       "req_per_sec": 30.46758375736963,
+       "samples_per_sec": 62397.611535093005,
+       "wal_bytes_per_sample": 11.93365478515625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 8.220150367,
+        "fsync_per_req": 16.0,
+        "fsync_total": 4096,
+        "latency_us": {
+         "max": 56101,
+         "p50": 31396,
+         "p95": 39938,
+         "p99": 42053
+        },
+        "req_per_sec": 31.14298261838596,
+        "requests": 256,
+        "samples_per_sec": 63780.82840245445,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 8.402372897,
+        "fsync_per_req": 16.0,
+        "fsync_total": 4096,
+        "latency_us": {
+         "max": 50384,
+         "p50": 31898,
+         "p95": 41082,
+         "p99": 47931
+        },
+        "req_per_sec": 30.46758375736963,
+        "requests": 256,
+        "samples_per_sec": 62397.611535093005,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 8.591580853,
+        "fsync_per_req": 16.0,
+        "fsync_total": 4096,
+        "latency_us": {
+         "max": 75280,
+         "p50": 32459,
+         "p95": 42426,
+         "p99": 52372
+        },
+        "req_per_sec": 29.796611866908076,
+        "requests": 256,
+        "samples_per_sec": 61023.46110342774,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       }
+      ],
+      "scenario": "16_separate_wals",
+      "tablets": 16,
+      "wals": 16,
+      "warmup": {
+       "elapsed_s": 2.009003382,
+       "fsync_per_req": 16.0,
+       "fsync_total": 1024,
+       "latency_us": {
+        "max": 39926,
+        "p50": 30542,
+        "p95": 36438,
+        "p99": 39926
+       },
+       "req_per_sec": 31.856591468893804,
+       "requests": 64,
+       "samples_per_sec": 65242.29932829451,
+       "verify": {
+        "frames": 1040,
+        "reopened": 16,
+        "samples": 147456
+       },
+       "wal_bytes": 1563648,
+       "wal_bytes_per_sample": 11.9296875
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 32.0,
+       "latency_us": {
+        "max": 92533.0,
+        "p50": 61456.0,
+        "p95": 73403.0,
+        "p99": 82228.0
+       },
+       "req_per_sec": 16.092866285756447,
+       "samples_per_sec": 32958.1901532292,
+       "wal_bytes_per_sample": 12.8516845703125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 15.504988009,
+        "fsync_per_req": 32.0,
+        "fsync_total": 8192,
+        "latency_us": {
+         "max": 92533,
+         "p50": 59549,
+         "p95": 71614,
+         "p99": 82228
+        },
+        "req_per_sec": 16.510815735646016,
+        "requests": 256,
+        "samples_per_sec": 33814.15062660304,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 15.907669613,
+        "fsync_per_req": 32.0,
+        "fsync_total": 8192,
+        "latency_us": {
+         "max": 99231,
+         "p50": 61456,
+         "p95": 73403,
+         "p99": 88921
+        },
+        "req_per_sec": 16.092866285756447,
+        "requests": 256,
+        "samples_per_sec": 32958.1901532292,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 16.13332996,
+        "fsync_per_req": 32.0,
+        "fsync_total": 8192,
+        "latency_us": {
+         "max": 84036,
+         "p50": 62312,
+         "p95": 75904,
+         "p99": 80965
+        },
+        "req_per_sec": 15.867771912848175,
+        "requests": 256,
+        "samples_per_sec": 32497.196877513063,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       }
+      ],
+      "scenario": "32_separate_wals",
+      "tablets": 32,
+      "wals": 32,
+      "warmup": {
+       "elapsed_s": 3.983410537,
+       "fsync_per_req": 32.0,
+       "fsync_total": 2048,
+       "latency_us": {
+        "max": 85315,
+        "p50": 61049,
+        "p95": 72770,
+        "p99": 85315
+       },
+       "req_per_sec": 16.066634208433836,
+       "requests": 64,
+       "samples_per_sec": 32904.466858872496,
+       "verify": {
+        "frames": 2080,
+        "reopened": 32,
+        "samples": 147456
+       },
+       "wal_bytes": 1683456,
+       "wal_bytes_per_sample": 12.84375
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 0.2265625,
+       "latency_us": {
+        "max": 11560.0,
+        "p50": 6344.0,
+        "p95": 8910.0,
+        "p99": 11542.0
+       },
+       "req_per_sec": 1275.2710335769348,
+       "samples_per_sec": 2611755.0767655624,
+       "wal_bytes_per_sample": 11.058353424072266
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.199160516,
+        "fsync_per_req": 0.2265625,
+        "fsync_total": 58,
+        "latency_us": {
+         "max": 10213,
+         "p50": 6344,
+         "p95": 8423,
+         "p99": 9726
+        },
+        "req_per_sec": 1285.3953441253386,
+        "requests": 256,
+        "samples_per_sec": 2632489.6647686935,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.200741641,
+        "fsync_per_req": 0.2265625,
+        "fsync_total": 58,
+        "latency_us": {
+         "max": 11560,
+         "p50": 6306,
+         "p95": 8910,
+         "p99": 11542
+        },
+        "req_per_sec": 1275.2710335769348,
+        "requests": 256,
+        "samples_per_sec": 2611755.0767655624,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.234488385,
+        "fsync_per_req": 0.2265625,
+        "fsync_total": 58,
+        "latency_us": {
+         "max": 14184,
+         "p50": 6929,
+         "p95": 11183,
+         "p99": 14061
+        },
+        "req_per_sec": 1091.7385097773606,
+        "requests": 256,
+        "samples_per_sec": 2235880.4680240345,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       }
+      ],
+      "scenario": "1_tablet_baseline",
+      "tablets": 1,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.050601886,
+       "fsync_per_req": 0.234375,
+       "fsync_total": 15,
+       "latency_us": {
+        "max": 8759,
+        "p50": 6349,
+        "p95": 8618,
+        "p99": 8759
+       },
+       "req_per_sec": 1264.7749927739849,
+       "requests": 64,
+       "samples_per_sec": 2590259.185201121,
+       "verify": {
+        "frames": 65,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1449408,
+       "wal_bytes_per_sample": 11.05810546875
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 0.23046875,
+       "latency_us": {
+        "max": 11659.0,
+        "p50": 6653.0,
+        "p95": 9511.0,
+        "p99": 10564.0
+       },
+       "req_per_sec": 1162.2574350005373,
+       "samples_per_sec": 2380303.2268811003,
+       "wal_bytes_per_sample": 11.45025634765625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.220261013,
+        "fsync_per_req": 0.23828125,
+        "fsync_total": 61,
+        "latency_us": {
+         "max": 14829,
+         "p50": 6653,
+         "p95": 9511,
+         "p99": 10564
+        },
+        "req_per_sec": 1162.2574350005373,
+        "requests": 256,
+        "samples_per_sec": 2380303.2268811003,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.210295738,
+        "fsync_per_req": 0.23046875,
+        "fsync_total": 59,
+        "latency_us": {
+         "max": 10324,
+         "p50": 6492,
+         "p95": 9433,
+         "p99": 10152
+        },
+        "req_per_sec": 1217.3332775769331,
+        "requests": 256,
+        "samples_per_sec": 2493098.552477559,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.226974208,
+        "fsync_per_req": 0.23046875,
+        "fsync_total": 59,
+        "latency_us": {
+         "max": 11659,
+         "p50": 6962,
+         "p95": 9938,
+         "p99": 10861
+        },
+        "req_per_sec": 1127.8814551475382,
+        "requests": 256,
+        "samples_per_sec": 2309901.220142158,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       }
+      ],
+      "scenario": "shared_wal_16_coalesced",
+      "tablets": 16,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.060301429,
+       "fsync_per_req": 0.25,
+       "fsync_total": 16,
+       "latency_us": {
+        "max": 11354,
+        "p50": 6999,
+        "p95": 9718,
+        "p99": 11354
+       },
+       "req_per_sec": 1061.334715633356,
+       "requests": 64,
+       "samples_per_sec": 2173613.497617113,
+       "verify": {
+        "frames": 1040,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1500288,
+       "wal_bytes_per_sample": 11.4462890625
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 0.2421875,
+       "latency_us": {
+        "max": 11227.0,
+        "p50": 6907.0,
+        "p95": 9433.0,
+        "p99": 11034.0
+       },
+       "req_per_sec": 1145.3493360886382,
+       "samples_per_sec": 2345675.440309531,
+       "wal_bytes_per_sample": 11.8526611328125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.230241286,
+        "fsync_per_req": 0.2421875,
+        "fsync_total": 62,
+        "latency_us": {
+         "max": 11227,
+         "p50": 7354,
+         "p95": 10072,
+         "p99": 11034
+        },
+        "req_per_sec": 1111.8770418959527,
+        "requests": 256,
+        "samples_per_sec": 2277124.181802911,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.223512593,
+        "fsync_per_req": 0.24609375,
+        "fsync_total": 63,
+        "latency_us": {
+         "max": 11145,
+         "p50": 6907,
+         "p95": 9108,
+         "p99": 10757
+        },
+        "req_per_sec": 1145.3493360886382,
+        "requests": 256,
+        "samples_per_sec": 2345675.440309531,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.213527701,
+        "fsync_per_req": 0.23828125,
+        "fsync_total": 61,
+        "latency_us": {
+         "max": 11923,
+         "p50": 6273,
+         "p95": 9433,
+         "p99": 11732
+        },
+        "req_per_sec": 1198.9076770886977,
+        "requests": 256,
+        "samples_per_sec": 2455362.922677653,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       }
+      ],
+      "scenario": "shared_wal_32_coalesced",
+      "tablets": 32,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.048825262,
+       "fsync_per_req": 0.25,
+       "fsync_total": 16,
+       "latency_us": {
+        "max": 7115,
+        "p50": 5726,
+        "p95": 6642,
+        "p99": 7115
+       },
+       "req_per_sec": 1310.7968575775385,
+       "requests": 64,
+       "samples_per_sec": 2684511.964318799,
+       "verify": {
+        "frames": 2080,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1552512,
+       "wal_bytes_per_sample": 11.8447265625
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 15.6640625,
+       "latency_us": {
+        "max": 72318.0,
+        "p50": 50018.0,
+        "p95": 59803.0,
+        "p99": 67494.0
+       },
+       "req_per_sec": 156.16207829082705,
+       "samples_per_sec": 319819.9363396138,
+       "wal_bytes_per_sample": 11.93365478515625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 1.517084429,
+        "fsync_per_req": 15.7109375,
+        "fsync_total": 4022,
+        "latency_us": {
+         "max": 69679,
+         "p50": 46267,
+         "p95": 55132,
+         "p99": 64687
+        },
+        "req_per_sec": 168.74472844516947,
+        "requests": 256,
+        "samples_per_sec": 345589.2038557071,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 1.639322445,
+        "fsync_per_req": 15.61328125,
+        "fsync_total": 3997,
+        "latency_us": {
+         "max": 72318,
+         "p50": 50106,
+         "p95": 59803,
+         "p99": 67494
+        },
+        "req_per_sec": 156.16207829082705,
+        "requests": 256,
+        "samples_per_sec": 319819.9363396138,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 1.664233126,
+        "fsync_per_req": 15.6640625,
+        "fsync_total": 4010,
+        "latency_us": {
+         "max": 76771,
+         "p50": 50018,
+         "p95": 67029,
+         "p99": 71698
+        },
+        "req_per_sec": 153.82460305624272,
+        "requests": 256,
+        "samples_per_sec": 315032.7870591851,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       }
+      ],
+      "scenario": "16_separate_wals",
+      "tablets": 16,
+      "wals": 16,
+      "warmup": {
+       "elapsed_s": 0.416149451,
+       "fsync_per_req": 15.296875,
+       "fsync_total": 979,
+       "latency_us": {
+        "max": 71576,
+        "p50": 48139,
+        "p95": 65027,
+        "p99": 71576
+       },
+       "req_per_sec": 153.79090335505452,
+       "requests": 64,
+       "samples_per_sec": 314963.77007115167,
+       "verify": {
+        "frames": 1040,
+        "reopened": 16,
+        "samples": 147456
+       },
+       "wal_bytes": 1563648,
+       "wal_bytes_per_sample": 11.9296875
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 31.82421875,
+       "latency_us": {
+        "max": 121844.0,
+        "p50": 82804.0,
+        "p95": 103312.0,
+        "p99": 115537.0
+       },
+       "req_per_sec": 92.69378837405388,
+       "samples_per_sec": 189836.87859006235,
+       "wal_bytes_per_sample": 12.8516845703125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 2.761781609,
+        "fsync_per_req": 31.74609375,
+        "fsync_total": 8127,
+        "latency_us": {
+         "max": 121844,
+         "p50": 82804,
+         "p95": 103312,
+         "p99": 115537
+        },
+        "req_per_sec": 92.69378837405388,
+        "requests": 256,
+        "samples_per_sec": 189836.87859006235,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 2.684518566,
+        "fsync_per_req": 31.82421875,
+        "fsync_total": 8147,
+        "latency_us": {
+         "max": 110830,
+         "p50": 82339,
+         "p95": 98341,
+         "p99": 105996
+        },
+        "req_per_sec": 95.36160533299885,
+        "requests": 256,
+        "samples_per_sec": 195300.56772198164,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 2.83975854,
+        "fsync_per_req": 31.8515625,
+        "fsync_total": 8154,
+        "latency_us": {
+         "max": 133694,
+         "p50": 84283,
+         "p95": 112139,
+         "p99": 130403
+        },
+        "req_per_sec": 90.14850959828436,
+        "requests": 256,
+        "samples_per_sec": 184624.14765728638,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       }
+      ],
+      "scenario": "32_separate_wals",
+      "tablets": 32,
+      "wals": 32,
+      "warmup": {
+       "elapsed_s": 0.72547029,
+       "fsync_per_req": 31.3125,
+       "fsync_total": 2004,
+       "latency_us": {
+        "max": 117900,
+        "p50": 84266,
+        "p95": 102652,
+        "p99": 117900
+       },
+       "req_per_sec": 88.21863676870903,
+       "requests": 64,
+       "samples_per_sec": 180671.7681023161,
+       "verify": {
+        "frames": 2080,
+        "reopened": 32,
+        "samples": 147456
+       },
+       "wal_bytes": 1683456,
+       "wal_bytes_per_sample": 12.84375
+      }
+     }
+    ],
+    "tool": "engine/crates/hourwing-tablet-store/examples/shared_wal_bench.rs"
+   },
+   {
+    "engine": "product (PersistentTabletPool, WalIo)",
+    "environment": {
+     "arch": "x86_64",
+     "cpu_brand": "General Processors",
+     "git_head": "w2b-superframe",
+     "kernel": "6.8.0-138-generic",
+     "logical_cpus": 4,
+     "os": "linux"
+    },
+    "parameters": {
+     "active_series": 16384,
+     "concurrency": [
+      1,
+      8
+     ],
+     "measured_rounds": 3,
+     "requests_per_round": 256,
+     "samples_per_request": 2048,
+     "wal_segment_bytes": 33554432,
+     "warmup_requests": 64
+    },
+    "results": [
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 1.0,
+       "latency_us": {
+        "max": 5692.0,
+        "p50": 1992.0,
+        "p95": 3247.0,
+        "p99": 4773.0
+       },
+       "req_per_sec": 449.91126862262485,
+       "samples_per_sec": 921418.2781391357,
+       "wal_bytes_per_sample": 11.058353424072266
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.571674703,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 6407,
+         "p50": 1985,
+         "p95": 3487,
+         "p99": 4940
+        },
+        "req_per_sec": 447.8071159290041,
+        "requests": 256,
+        "samples_per_sec": 917108.9734226004,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.55331495,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 5692,
+         "p50": 1992,
+         "p95": 3247,
+         "p99": 4241
+        },
+        "req_per_sec": 462.66597351110795,
+        "requests": 256,
+        "samples_per_sec": 947539.9137507491,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.569001085,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 4971,
+         "p50": 2040,
+         "p95": 3178,
+         "p99": 4773
+        },
+        "req_per_sec": 449.91126862262485,
+        "requests": 256,
+        "samples_per_sec": 921418.2781391357,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       }
+      ],
+      "scenario": "1_tablet_baseline",
+      "tablets": 1,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.137761925,
+       "fsync_per_req": 1.0,
+       "fsync_total": 64,
+       "latency_us": {
+        "max": 4082,
+        "p50": 2067,
+        "p95": 2659,
+        "p99": 4082
+       },
+       "req_per_sec": 464.5695826332275,
+       "requests": 64,
+       "samples_per_sec": 951438.50523285,
+       "verify": {
+        "frames": 65,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1449408,
+       "wal_bytes_per_sample": 11.05810546875
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 1.0,
+       "latency_us": {
+        "max": 4751.0,
+        "p50": 2020.0,
+        "p95": 3151.0,
+        "p99": 3951.0
+       },
+       "req_per_sec": 459.2057388835412,
+       "samples_per_sec": 940453.3532334924,
+       "wal_bytes_per_sample": 11.45025634765625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.557484322,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 4743,
+         "p50": 2025,
+         "p95": 3151,
+         "p99": 3951
+        },
+        "req_per_sec": 459.2057388835412,
+        "requests": 256,
+        "samples_per_sec": 940453.3532334924,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.632721399,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 23735,
+         "p50": 2020,
+         "p95": 4050,
+         "p99": 14089
+        },
+        "req_per_sec": 404.60145714148666,
+        "requests": 256,
+        "samples_per_sec": 828623.7842257647,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.545696436,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 4751,
+         "p50": 1996,
+         "p95": 3074,
+         "p99": 3565
+        },
+        "req_per_sec": 469.12529221649527,
+        "requests": 256,
+        "samples_per_sec": 960768.5984593823,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       }
+      ],
+      "scenario": "shared_wal_16_coalesced",
+      "tablets": 16,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.124329524,
+       "fsync_per_req": 1.0,
+       "fsync_total": 64,
+       "latency_us": {
+        "max": 4212,
+        "p50": 1776,
+        "p95": 2319,
+        "p99": 4212
+       },
+       "req_per_sec": 514.7610795968301,
+       "requests": 64,
+       "samples_per_sec": 1054230.691014308,
+       "verify": {
+        "frames": 1040,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1500288,
+       "wal_bytes_per_sample": 11.4462890625
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 1.0,
+       "latency_us": {
+        "max": 6812.0,
+        "p50": 2169.0,
+        "p95": 4340.0,
+        "p99": 6189.0
+       },
+       "req_per_sec": 406.8905458026444,
+       "samples_per_sec": 833311.8378038157,
+       "wal_bytes_per_sample": 11.8526611328125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.629161829,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 14854,
+         "p50": 2071,
+         "p95": 3949,
+         "p99": 9899
+        },
+        "req_per_sec": 406.8905458026444,
+        "requests": 256,
+        "samples_per_sec": 833311.8378038157,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.651631281,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 6377,
+         "p50": 2238,
+         "p95": 4403,
+         "p99": 5556
+        },
+        "req_per_sec": 392.86020709002764,
+        "requests": 256,
+        "samples_per_sec": 804577.7041203766,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.625231609,
+        "fsync_per_req": 1.0,
+        "fsync_total": 256,
+        "latency_us": {
+         "max": 6812,
+         "p50": 2169,
+         "p95": 4340,
+         "p99": 6189
+        },
+        "req_per_sec": 409.44826895340157,
+        "requests": 256,
+        "samples_per_sec": 838550.0548165664,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       }
+      ],
+      "scenario": "shared_wal_32_coalesced",
+      "tablets": 32,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.161937167,
+       "fsync_per_req": 1.0,
+       "fsync_total": 64,
+       "latency_us": {
+        "max": 6036,
+        "p50": 2233,
+        "p95": 3806,
+        "p99": 6036
+       },
+       "req_per_sec": 395.2150157103835,
+       "requests": 64,
+       "samples_per_sec": 809400.3521748654,
+       "verify": {
+        "frames": 2080,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1552512,
+       "wal_bytes_per_sample": 11.8447265625
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 16.0,
+       "latency_us": {
+        "max": 52193.0,
+        "p50": 31051.0,
+        "p95": 40000.0,
+        "p99": 46523.0
+       },
+       "req_per_sec": 31.366043940415032,
+       "samples_per_sec": 64237.65798996999,
+       "wal_bytes_per_sample": 11.93365478515625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 8.577573627,
+        "fsync_per_req": 16.0,
+        "fsync_total": 4096,
+        "latency_us": {
+         "max": 72867,
+         "p50": 32254,
+         "p95": 43187,
+         "p99": 54938
+        },
+        "req_per_sec": 29.8452699017561,
+        "requests": 256,
+        "samples_per_sec": 61123.112758796495,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 8.161692322,
+        "fsync_per_req": 16.0,
+        "fsync_total": 4096,
+        "latency_us": {
+         "max": 48556,
+         "p50": 31051,
+         "p95": 40000,
+         "p99": 46250
+        },
+        "req_per_sec": 31.366043940415032,
+        "requests": 256,
+        "samples_per_sec": 64237.65798996999,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 7.942177738,
+        "fsync_per_req": 16.0,
+        "fsync_total": 4096,
+        "latency_us": {
+         "max": 52193,
+         "p50": 30262,
+         "p95": 37725,
+         "p99": 46523
+        },
+        "req_per_sec": 32.232972925693545,
+        "requests": 256,
+        "samples_per_sec": 66013.12855182038,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       }
+      ],
+      "scenario": "16_separate_wals",
+      "tablets": 16,
+      "wals": 16,
+      "warmup": {
+       "elapsed_s": 2.137493112,
+       "fsync_per_req": 16.0,
+       "fsync_total": 1024,
+       "latency_us": {
+        "max": 44618,
+        "p50": 32467,
+        "p95": 39834,
+        "p99": 44618
+       },
+       "req_per_sec": 29.94161695338366,
+       "requests": 64,
+       "samples_per_sec": 61320.43152052974,
+       "verify": {
+        "frames": 1040,
+        "reopened": 16,
+        "samples": 147456
+       },
+       "wal_bytes": 1563648,
+       "wal_bytes_per_sample": 11.9296875
+      }
+     },
+     {
+      "concurrency": 1,
+      "median": {
+       "fsync_per_req": 32.0,
+       "latency_us": {
+        "max": 124304.0,
+        "p50": 60483.0,
+        "p95": 73555.0,
+        "p99": 87808.0
+       },
+       "req_per_sec": 16.152920095336885,
+       "samples_per_sec": 33081.18035524994,
+       "wal_bytes_per_sample": 12.8516845703125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 15.848527603,
+        "fsync_per_req": 32.0,
+        "fsync_total": 8192,
+        "latency_us": {
+         "max": 101452,
+         "p50": 60483,
+         "p95": 73555,
+         "p99": 84442
+        },
+        "req_per_sec": 16.152920095336885,
+        "requests": 256,
+        "samples_per_sec": 33081.18035524994,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 16.380310169,
+        "fsync_per_req": 32.0,
+        "fsync_total": 8192,
+        "latency_us": {
+         "max": 124304,
+         "p50": 62357,
+         "p95": 77130,
+         "p99": 87808
+        },
+        "req_per_sec": 15.62851968972383,
+        "requests": 256,
+        "samples_per_sec": 32007.208324554405,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 15.672026269,
+        "fsync_per_req": 32.0,
+        "fsync_total": 8192,
+        "latency_us": {
+         "max": 129517,
+         "p50": 59670,
+         "p95": 72061,
+         "p99": 88354
+        },
+        "req_per_sec": 16.334837346870707,
+        "requests": 256,
+        "samples_per_sec": 33453.74688639121,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       }
+      ],
+      "scenario": "32_separate_wals",
+      "tablets": 32,
+      "wals": 32,
+      "warmup": {
+       "elapsed_s": 3.987555694,
+       "fsync_per_req": 32.0,
+       "fsync_total": 2048,
+       "latency_us": {
+        "max": 87097,
+        "p50": 62157,
+        "p95": 72158,
+        "p99": 87097
+       },
+       "req_per_sec": 16.04993256803901,
+       "requests": 64,
+       "samples_per_sec": 32870.261899343895,
+       "verify": {
+        "frames": 2080,
+        "reopened": 32,
+        "samples": 147456
+       },
+       "wal_bytes": 1683456,
+       "wal_bytes_per_sample": 12.84375
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 0.23046875,
+       "latency_us": {
+        "max": 13947.0,
+        "p50": 6461.0,
+        "p95": 9579.0,
+        "p99": 11873.0
+       },
+       "req_per_sec": 1226.9659783710247,
+       "samples_per_sec": 2512826.3237038585,
+       "wal_bytes_per_sample": 11.058353424072266
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.207167613,
+        "fsync_per_req": 0.2265625,
+        "fsync_total": 58,
+        "latency_us": {
+         "max": 13947,
+         "p50": 6444,
+         "p95": 9579,
+         "p99": 11873
+        },
+        "req_per_sec": 1235.7143874607466,
+        "requests": 256,
+        "samples_per_sec": 2530743.065519609,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.214268329,
+        "fsync_per_req": 0.23046875,
+        "fsync_total": 59,
+        "latency_us": {
+         "max": 11678,
+         "p50": 6678,
+         "p95": 9949,
+         "p99": 11578
+        },
+        "req_per_sec": 1194.7635994305065,
+        "requests": 256,
+        "samples_per_sec": 2446875.8516336773,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       },
+       {
+        "elapsed_s": 0.208644742,
+        "fsync_per_req": 0.23046875,
+        "fsync_total": 59,
+        "latency_us": {
+         "max": 15486,
+         "p50": 6461,
+         "p95": 8823,
+         "p99": 15308
+        },
+        "req_per_sec": 1226.9659783710247,
+        "requests": 256,
+        "samples_per_sec": 2512826.3237038585,
+        "verify": {
+         "frames": 257,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 5797762,
+        "wal_bytes_per_sample": 11.058353424072266
+       }
+      ],
+      "scenario": "1_tablet_baseline",
+      "tablets": 1,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.061977825,
+       "fsync_per_req": 0.234375,
+       "fsync_total": 15,
+       "latency_us": {
+        "max": 14142,
+        "p50": 6472,
+        "p95": 13622,
+        "p99": 14142
+       },
+       "req_per_sec": 1032.627395362777,
+       "requests": 64,
+       "samples_per_sec": 2114820.905702967,
+       "verify": {
+        "frames": 65,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1449408,
+       "wal_bytes_per_sample": 11.05810546875
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 0.23046875,
+       "latency_us": {
+        "max": 11479.0,
+        "p50": 6686.0,
+        "p95": 9744.0,
+        "p99": 10844.0
+       },
+       "req_per_sec": 1186.8015814668843,
+       "samples_per_sec": 2430569.638844179,
+       "wal_bytes_per_sample": 11.45025634765625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.21730889,
+        "fsync_per_req": 0.234375,
+        "fsync_total": 60,
+        "latency_us": {
+         "max": 11012,
+         "p50": 6747,
+         "p95": 9744,
+         "p99": 10844
+        },
+        "req_per_sec": 1178.0466045360592,
+        "requests": 256,
+        "samples_per_sec": 2412639.4460898493,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.209244334,
+        "fsync_per_req": 0.23046875,
+        "fsync_total": 59,
+        "latency_us": {
+         "max": 11698,
+         "p50": 6530,
+         "p95": 9051,
+         "p99": 10548
+        },
+        "req_per_sec": 1223.4500935160327,
+        "requests": 256,
+        "samples_per_sec": 2505625.791520835,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       },
+       {
+        "elapsed_s": 0.215705813,
+        "fsync_per_req": 0.23046875,
+        "fsync_total": 59,
+        "latency_us": {
+         "max": 11479,
+         "p50": 6686,
+         "p95": 10134,
+         "p99": 11347
+        },
+        "req_per_sec": 1186.8015814668843,
+        "requests": 256,
+        "samples_per_sec": 2430569.638844179,
+        "verify": {
+         "frames": 4112,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6003232,
+        "wal_bytes_per_sample": 11.45025634765625
+       }
+      ],
+      "scenario": "shared_wal_16_coalesced",
+      "tablets": 16,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.05963971,
+       "fsync_per_req": 0.234375,
+       "fsync_total": 15,
+       "latency_us": {
+        "max": 10899,
+        "p50": 7432,
+        "p95": 10473,
+        "p99": 10899
+       },
+       "req_per_sec": 1073.110516466294,
+       "requests": 64,
+       "samples_per_sec": 2197730.33772297,
+       "verify": {
+        "frames": 1040,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1500288,
+       "wal_bytes_per_sample": 11.4462890625
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 0.23828125,
+       "latency_us": {
+        "max": 11943.0,
+        "p50": 6449.0,
+        "p95": 9662.0,
+        "p99": 10574.0
+       },
+       "req_per_sec": 1194.5516870849458,
+       "samples_per_sec": 2446441.855149969,
+       "wal_bytes_per_sample": 11.8526611328125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 0.21684287,
+        "fsync_per_req": 0.234375,
+        "fsync_total": 60,
+        "latency_us": {
+         "max": 10898,
+         "p50": 6505,
+         "p95": 9662,
+         "p99": 10574
+        },
+        "req_per_sec": 1180.578360727286,
+        "requests": 256,
+        "samples_per_sec": 2417824.482769482,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.21430634,
+        "fsync_per_req": 0.23828125,
+        "fsync_total": 61,
+        "latency_us": {
+         "max": 11943,
+         "p50": 6348,
+         "p95": 10409,
+         "p99": 10492
+        },
+        "req_per_sec": 1194.5516870849458,
+        "requests": 256,
+        "samples_per_sec": 2446441.855149969,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       },
+       {
+        "elapsed_s": 0.211006651,
+        "fsync_per_req": 0.23828125,
+        "fsync_total": 61,
+        "latency_us": {
+         "max": 12358,
+         "p50": 6449,
+         "p95": 9280,
+         "p99": 12295
+        },
+        "req_per_sec": 1213.2318995006467,
+        "requests": 256,
+        "samples_per_sec": 2484698.9301773245,
+        "verify": {
+         "frames": 8224,
+         "reopened": 1,
+         "samples": 540672
+        },
+        "wal_bytes": 6214208,
+        "wal_bytes_per_sample": 11.8526611328125
+       }
+      ],
+      "scenario": "shared_wal_32_coalesced",
+      "tablets": 32,
+      "wals": 1,
+      "warmup": {
+       "elapsed_s": 0.064072749,
+       "fsync_per_req": 0.265625,
+       "fsync_total": 17,
+       "latency_us": {
+        "max": 11818,
+        "p50": 7260,
+        "p95": 11067,
+        "p99": 11818
+       },
+       "req_per_sec": 998.8645875019347,
+       "requests": 64,
+       "samples_per_sec": 2045674.6752039623,
+       "verify": {
+        "frames": 2080,
+        "reopened": 1,
+        "samples": 147456
+       },
+       "wal_bytes": 1552512,
+       "wal_bytes_per_sample": 11.8447265625
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 15.59375,
+       "latency_us": {
+        "max": 71107.0,
+        "p50": 46494.0,
+        "p95": 58036.0,
+        "p99": 67736.0
+       },
+       "req_per_sec": 166.53409858527203,
+       "samples_per_sec": 341061.8339026371,
+       "wal_bytes_per_sample": 11.93365478515625
+      },
+      "rounds": [
+       {
+        "elapsed_s": 1.580022696,
+        "fsync_per_req": 15.59375,
+        "fsync_total": 3992,
+        "latency_us": {
+         "max": 66191,
+         "p50": 48198,
+         "p95": 59853,
+         "p99": 61941
+        },
+        "req_per_sec": 162.0229890672406,
+        "requests": 256,
+        "samples_per_sec": 331823.0816097087,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 1.53722272,
+        "fsync_per_req": 15.69140625,
+        "fsync_total": 4017,
+        "latency_us": {
+         "max": 71107,
+         "p50": 46494,
+         "p95": 58036,
+         "p99": 67736
+        },
+        "req_per_sec": 166.53409858527203,
+        "requests": 256,
+        "samples_per_sec": 341061.8339026371,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       },
+       {
+        "elapsed_s": 1.50876978,
+        "fsync_per_req": 15.4765625,
+        "fsync_total": 3962,
+        "latency_us": {
+         "max": 73677,
+         "p50": 45423,
+         "p95": 57664,
+         "p99": 72280
+        },
+        "req_per_sec": 169.6746603713126,
+        "requests": 256,
+        "samples_per_sec": 347493.7044404482,
+        "verify": {
+         "frames": 4112,
+         "reopened": 16,
+         "samples": 540672
+        },
+        "wal_bytes": 6256672,
+        "wal_bytes_per_sample": 11.93365478515625
+       }
+      ],
+      "scenario": "16_separate_wals",
+      "tablets": 16,
+      "wals": 16,
+      "warmup": {
+       "elapsed_s": 0.375495006,
+       "fsync_per_req": 15.546875,
+       "fsync_total": 995,
+       "latency_us": {
+        "max": 64645,
+        "p50": 42281,
+        "p95": 54806,
+        "p99": 64645
+       },
+       "req_per_sec": 170.44168092078434,
+       "requests": 64,
+       "samples_per_sec": 349064.5625257663,
+       "verify": {
+        "frames": 1040,
+        "reopened": 16,
+        "samples": 147456
+       },
+       "wal_bytes": 1563648,
+       "wal_bytes_per_sample": 11.9296875
+      }
+     },
+     {
+      "concurrency": 8,
+      "median": {
+       "fsync_per_req": 31.78125,
+       "latency_us": {
+        "max": 122147.0,
+        "p50": 85065.0,
+        "p95": 103105.0,
+        "p99": 116088.0
+       },
+       "req_per_sec": 92.5924376355581,
+       "samples_per_sec": 189629.312277623,
+       "wal_bytes_per_sample": 12.8516845703125
+      },
+      "rounds": [
+       {
+        "elapsed_s": 2.846101254,
+        "fsync_per_req": 31.75390625,
+        "fsync_total": 8129,
+        "latency_us": {
+         "max": 123826,
+         "p50": 85777,
+         "p95": 110335,
+         "p99": 117010
+        },
+        "req_per_sec": 89.94760802701926,
+        "requests": 256,
+        "samples_per_sec": 184212.70123933544,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 2.764804627,
+        "fsync_per_req": 31.8203125,
+        "fsync_total": 8146,
+        "latency_us": {
+         "max": 110447,
+         "p50": 85065,
+         "p95": 103105,
+         "p99": 107381
+        },
+        "req_per_sec": 92.5924376355581,
+        "requests": 256,
+        "samples_per_sec": 189629.312277623,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       },
+       {
+        "elapsed_s": 2.7322918830000003,
+        "fsync_per_req": 31.78125,
+        "fsync_total": 8136,
+        "latency_us": {
+         "max": 122147,
+         "p50": 82775,
+         "p95": 99472,
+         "p99": 116088
+        },
+        "req_per_sec": 93.69423581455627,
+        "requests": 256,
+        "samples_per_sec": 191885.79494821123,
+        "verify": {
+         "frames": 8224,
+         "reopened": 32,
+         "samples": 540672
+        },
+        "wal_bytes": 6737984,
+        "wal_bytes_per_sample": 12.8516845703125
+       }
+      ],
+      "scenario": "32_separate_wals",
+      "tablets": 32,
+      "wals": 32,
+      "warmup": {
+       "elapsed_s": 0.654923988,
+       "fsync_per_req": 31.390625,
+       "fsync_total": 2009,
+       "latency_us": {
+        "max": 108130,
+        "p50": 75615,
+        "p95": 91591,
+        "p99": 108130
+       },
+       "req_per_sec": 97.72126410492695,
+       "requests": 64,
+       "samples_per_sec": 200133.14888689038,
+       "verify": {
+        "frames": 2080,
+        "reopened": 32,
+        "samples": 147456
+       },
+       "wal_bytes": 1683456,
+       "wal_bytes_per_sample": 12.84375
+      }
+     }
+    ],
+    "tool": "engine/crates/hourwing-tablet-store/examples/shared_wal_bench.rs"
+   }
+  ],
+  "m1_g3_tmpfs": {
+   "engine": "product (PersistentTabletPool, WalIo)",
+   "environment": {
+    "arch": "x86_64",
+    "cpu_brand": "General Processors",
+    "git_head": "w2b-superframe",
+    "kernel": "6.8.0-138-generic",
+    "logical_cpus": 4,
+    "os": "linux"
+   },
+   "parameters": {
+    "active_series": 16384,
+    "concurrency": [
+     1,
+     8
+    ],
+    "measured_rounds": 3,
+    "requests_per_round": 256,
+    "samples_per_request": 2048,
+    "wal_segment_bytes": 33554432,
+    "warmup_requests": 64
+   },
+   "results": [
+    {
+     "concurrency": 1,
+     "median": {
+      "fsync_per_req": 1.0,
+      "latency_us": {
+       "max": 76.0,
+       "p50": 43.0,
+       "p95": 51.0,
+       "p99": 64.0
+      },
+      "req_per_sec": 16578.41681818217,
+      "samples_per_sec": 33952597.64363708,
+      "wal_bytes_per_sample": 11.058353424072266
+     },
+     "rounds": [
+      {
+       "elapsed_s": 0.015441764,
+       "fsync_per_req": 1.0,
+       "fsync_total": 256,
+       "latency_us": {
+        "max": 66,
+        "p50": 43,
+        "p95": 51,
+        "p99": 64
+       },
+       "req_per_sec": 16578.41681818217,
+       "requests": 256,
+       "samples_per_sec": 33952597.64363708,
+       "verify": {
+        "frames": 257,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 5797762,
+       "wal_bytes_per_sample": 11.058353424072266
+      },
+      {
+       "elapsed_s": 0.013228746,
+       "fsync_per_req": 1.0,
+       "fsync_total": 256,
+       "latency_us": {
+        "max": 82,
+        "p50": 32,
+        "p95": 39,
+        "p99": 52
+       },
+       "req_per_sec": 19351.79645901433,
+       "requests": 256,
+       "samples_per_sec": 39632479.14806135,
+       "verify": {
+        "frames": 257,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 5797762,
+       "wal_bytes_per_sample": 11.058353424072266
+      },
+      {
+       "elapsed_s": 0.018478848,
+       "fsync_per_req": 1.0,
+       "fsync_total": 256,
+       "latency_us": {
+        "max": 76,
+        "p50": 45,
+        "p95": 61,
+        "p99": 74
+       },
+       "req_per_sec": 13853.677458681408,
+       "requests": 256,
+       "samples_per_sec": 28372331.435379524,
+       "verify": {
+        "frames": 257,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 5797762,
+       "wal_bytes_per_sample": 11.058353424072266
+      }
+     ],
+     "scenario": "1_tablet_baseline",
+     "tablets": 1,
+     "wals": 1,
+     "warmup": {
+      "elapsed_s": 0.0043697,
+      "fsync_per_req": 1.0,
+      "fsync_total": 64,
+      "latency_us": {
+       "max": 86,
+       "p50": 43,
+       "p95": 70,
+       "p99": 86
+      },
+      "req_per_sec": 14646.314392292377,
+      "requests": 64,
+      "samples_per_sec": 29995651.87541479,
+      "verify": {
+       "frames": 65,
+       "reopened": 1,
+       "samples": 147456
+      },
+      "wal_bytes": 1449408,
+      "wal_bytes_per_sample": 11.05810546875
+     }
+    },
+    {
+     "concurrency": 1,
+     "median": {
+      "fsync_per_req": 1.0,
+      "latency_us": {
+       "max": 3091.0,
+       "p50": 63.0,
+       "p95": 80.0,
+       "p99": 2115.0
+      },
+      "req_per_sec": 7437.071769195126,
+      "samples_per_sec": 15231122.983311618,
+      "wal_bytes_per_sample": 11.45025634765625
+     },
+     "rounds": [
+      {
+       "elapsed_s": 0.034921772,
+       "fsync_per_req": 1.0,
+       "fsync_total": 256,
+       "latency_us": {
+        "max": 2098,
+        "p50": 63,
+        "p95": 101,
+        "p99": 525
+       },
+       "req_per_sec": 7330.6703909526705,
+       "requests": 256,
+       "samples_per_sec": 15013212.96067107,
+       "verify": {
+        "frames": 4112,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 6003232,
+       "wal_bytes_per_sample": 11.45025634765625
+      },
+      {
+       "elapsed_s": 0.034167899,
+       "fsync_per_req": 1.0,
+       "fsync_total": 256,
+       "latency_us": {
+        "max": 3091,
+        "p50": 62,
+        "p95": 78,
+        "p99": 3022
+       },
+       "req_per_sec": 7492.412688295525,
+       "requests": 256,
+       "samples_per_sec": 15344461.185629236,
+       "verify": {
+        "frames": 4112,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 6003232,
+       "wal_bytes_per_sample": 11.45025634765625
+      },
+      {
+       "elapsed_s": 0.03442215,
+       "fsync_per_req": 1.0,
+       "fsync_total": 256,
+       "latency_us": {
+        "max": 3116,
+        "p50": 64,
+        "p95": 80,
+        "p99": 2115
+       },
+       "req_per_sec": 7437.071769195126,
+       "requests": 256,
+       "samples_per_sec": 15231122.983311618,
+       "verify": {
+        "frames": 4112,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 6003232,
+       "wal_bytes_per_sample": 11.45025634765625
+      }
+     ],
+     "scenario": "shared_wal_16_coalesced",
+     "tablets": 16,
+     "wals": 1,
+     "warmup": {
+      "elapsed_s": 0.010484886,
+      "fsync_per_req": 1.0,
+      "fsync_total": 64,
+      "latency_us": {
+       "max": 119,
+       "p50": 63,
+       "p95": 78,
+       "p99": 119
+      },
+      "req_per_sec": 6104.024402363554,
+      "requests": 64,
+      "samples_per_sec": 12501041.976040559,
+      "verify": {
+       "frames": 1040,
+       "reopened": 1,
+       "samples": 147456
+      },
+      "wal_bytes": 1500288,
+      "wal_bytes_per_sample": 11.4462890625
+     }
+    },
+    {
+     "concurrency": 1,
+     "median": {
+      "fsync_per_req": 1.0,
+      "latency_us": {
+       "max": 222.0,
+       "p50": 75.0,
+       "p95": 93.0,
+       "p99": 151.0
+      },
+      "req_per_sec": 9429.473742912101,
+      "samples_per_sec": 19311562.225483984,
+      "wal_bytes_per_sample": 11.8526611328125
+     },
+     "rounds": [
+      {
+       "elapsed_s": 0.027148917,
+       "fsync_per_req": 1.0,
+       "fsync_total": 256,
+       "latency_us": {
+        "max": 296,
+        "p50": 75,
+        "p95": 98,
+        "p99": 155
+       },
+       "req_per_sec": 9429.473742912101,
+       "requests": 256,
+       "samples_per_sec": 19311562.225483984,
+       "verify": {
+        "frames": 8224,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 6214208,
+       "wal_bytes_per_sample": 11.8526611328125
+      },
+      {
+       "elapsed_s": 0.021994656,
+       "fsync_per_req": 1.0,
+       "fsync_total": 256,
+       "latency_us": {
+        "max": 222,
+        "p50": 51,
+        "p95": 90,
+        "p99": 135
+       },
+       "req_per_sec": 11639.190901644472,
+       "requests": 256,
+       "samples_per_sec": 23837062.966567878,
+       "verify": {
+        "frames": 8224,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 6214208,
+       "wal_bytes_per_sample": 11.8526611328125
+      },
+      {
+       "elapsed_s": 0.02724053,
+       "fsync_per_req": 1.0,
+       "fsync_total": 256,
+       "latency_us": {
+        "max": 199,
+        "p50": 77,
+        "p95": 93,
+        "p99": 151
+       },
+       "req_per_sec": 9397.761350458306,
+       "requests": 256,
+       "samples_per_sec": 19246615.24573861,
+       "verify": {
+        "frames": 8224,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 6214208,
+       "wal_bytes_per_sample": 11.8526611328125
+      }
+     ],
+     "scenario": "shared_wal_32_coalesced",
+     "tablets": 32,
+     "wals": 1,
+     "warmup": {
+      "elapsed_s": 0.006521522,
+      "fsync_per_req": 1.0,
+      "fsync_total": 64,
+      "latency_us": {
+       "max": 235,
+       "p50": 52,
+       "p95": 134,
+       "p99": 235
+      },
+      "req_per_sec": 9813.660062789024,
+      "requests": 64,
+      "samples_per_sec": 20098375.80859192,
+      "verify": {
+       "frames": 2080,
+       "reopened": 1,
+       "samples": 147456
+      },
+      "wal_bytes": 1552512,
+      "wal_bytes_per_sample": 11.8447265625
+     }
+    },
+    {
+     "concurrency": 1,
+     "median": {
+      "fsync_per_req": 16.0,
+      "latency_us": {
+       "max": 2323.0,
+       "p50": 108.0,
+       "p95": 141.0,
+       "p99": 194.0
+      },
+      "req_per_sec": 7131.661985631317,
+      "samples_per_sec": 14605643.746572938,
+      "wal_bytes_per_sample": 11.93365478515625
+     },
+     "rounds": [
+      {
+       "elapsed_s": 0.035815248,
+       "fsync_per_req": 16.0,
+       "fsync_total": 4096,
+       "latency_us": {
+        "max": 2323,
+        "p50": 107,
+        "p95": 141,
+        "p99": 194
+       },
+       "req_per_sec": 7147.79358780372,
+       "requests": 256,
+       "samples_per_sec": 14638681.267822018,
+       "verify": {
+        "frames": 4112,
+        "reopened": 16,
+        "samples": 540672
+       },
+       "wal_bytes": 6256672,
+       "wal_bytes_per_sample": 11.93365478515625
+      },
+      {
+       "elapsed_s": 0.047337763,
+       "fsync_per_req": 16.0,
+       "fsync_total": 4096,
+       "latency_us": {
+        "max": 3171,
+        "p50": 124,
+        "p95": 152,
+        "p99": 350
+       },
+       "req_per_sec": 5407.944604395439,
+       "requests": 256,
+       "samples_per_sec": 11075470.549801858,
+       "verify": {
+        "frames": 4112,
+        "reopened": 16,
+        "samples": 540672
+       },
+       "wal_bytes": 6256672,
+       "wal_bytes_per_sample": 11.93365478515625
+      },
+      {
+       "elapsed_s": 0.035896261,
+       "fsync_per_req": 16.0,
+       "fsync_total": 4096,
+       "latency_us": {
+        "max": 183,
+        "p50": 108,
+        "p95": 139,
+        "p99": 170
+       },
+       "req_per_sec": 7131.661985631317,
+       "requests": 256,
+       "samples_per_sec": 14605643.746572938,
+       "verify": {
+        "frames": 4112,
+        "reopened": 16,
+        "samples": 540672
+       },
+       "wal_bytes": 6256672,
+       "wal_bytes_per_sample": 11.93365478515625
+      }
+     ],
+     "scenario": "16_separate_wals",
+     "tablets": 16,
+     "wals": 16,
+     "warmup": {
+      "elapsed_s": 0.014803298,
+      "fsync_per_req": 16.0,
+      "fsync_total": 1024,
+      "latency_us": {
+       "max": 2142,
+       "p50": 123,
+       "p95": 153,
+       "p99": 2142
+      },
+      "req_per_sec": 4323.360915925627,
+      "requests": 64,
+      "samples_per_sec": 8854243.155815683,
+      "verify": {
+       "frames": 1040,
+       "reopened": 16,
+       "samples": 147456
+      },
+      "wal_bytes": 1563648,
+      "wal_bytes_per_sample": 11.9296875
+     }
+    },
+    {
+     "concurrency": 1,
+     "median": {
+      "fsync_per_req": 32.0,
+      "latency_us": {
+       "max": 348.0,
+       "p50": 133.0,
+       "p95": 238.0,
+       "p99": 267.0
+      },
+      "req_per_sec": 5641.030387084861,
+      "samples_per_sec": 11552830.232749796,
+      "wal_bytes_per_sample": 12.8516845703125
+     },
+     "rounds": [
+      {
+       "elapsed_s": 0.045643463,
+       "fsync_per_req": 32.0,
+       "fsync_total": 8192,
+       "latency_us": {
+        "max": 339,
+        "p50": 147,
+        "p95": 235,
+        "p99": 249
+       },
+       "req_per_sec": 5608.689244284554,
+       "requests": 256,
+       "samples_per_sec": 11486595.572294766,
+       "verify": {
+        "frames": 8224,
+        "reopened": 32,
+        "samples": 540672
+       },
+       "wal_bytes": 6737984,
+       "wal_bytes_per_sample": 12.8516845703125
+      },
+      {
+       "elapsed_s": 0.04538178,
+       "fsync_per_req": 32.0,
+       "fsync_total": 8192,
+       "latency_us": {
+        "max": 818,
+        "p50": 122,
+        "p95": 238,
+        "p99": 319
+       },
+       "req_per_sec": 5641.030387084861,
+       "requests": 256,
+       "samples_per_sec": 11552830.232749796,
+       "verify": {
+        "frames": 8224,
+        "reopened": 32,
+        "samples": 540672
+       },
+       "wal_bytes": 6737984,
+       "wal_bytes_per_sample": 12.8516845703125
+      },
+      {
+       "elapsed_s": 0.045254921,
+       "fsync_per_req": 32.0,
+       "fsync_total": 8192,
+       "latency_us": {
+        "max": 348,
+        "p50": 133,
+        "p95": 242,
+        "p99": 267
+       },
+       "req_per_sec": 5656.843374005669,
+       "requests": 256,
+       "samples_per_sec": 11585215.22996361,
+       "verify": {
+        "frames": 8224,
+        "reopened": 32,
+        "samples": 540672
+       },
+       "wal_bytes": 6737984,
+       "wal_bytes_per_sample": 12.8516845703125
+      }
+     ],
+     "scenario": "32_separate_wals",
+     "tablets": 32,
+     "wals": 32,
+     "warmup": {
+      "elapsed_s": 0.008303627,
+      "fsync_per_req": 32.0,
+      "fsync_total": 2048,
+      "latency_us": {
+       "max": 225,
+       "p50": 94,
+       "p95": 125,
+       "p99": 225
+      },
+      "req_per_sec": 7707.475299649178,
+      "requests": 64,
+      "samples_per_sec": 15784909.413681516,
+      "verify": {
+       "frames": 2080,
+       "reopened": 32,
+       "samples": 147456
+      },
+      "wal_bytes": 1683456,
+      "wal_bytes_per_sample": 12.84375
+     }
+    },
+    {
+     "concurrency": 8,
+     "median": {
+      "fsync_per_req": 0.89453125,
+      "latency_us": {
+       "max": 2491.0,
+       "p50": 136.0,
+       "p95": 1134.0,
+       "p99": 1891.0
+      },
+      "req_per_sec": 21511.505966753968,
+      "samples_per_sec": 44055564.21991213,
+      "wal_bytes_per_sample": 11.058353424072266
+     },
+     "rounds": [
+      {
+       "elapsed_s": 0.013119179,
+       "fsync_per_req": 0.94140625,
+       "fsync_total": 241,
+       "latency_us": {
+        "max": 3433,
+        "p50": 120,
+        "p95": 1134,
+        "p99": 1777
+       },
+       "req_per_sec": 19513.416197766644,
+       "requests": 256,
+       "samples_per_sec": 39963476.37302609,
+       "verify": {
+        "frames": 257,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 5797762,
+       "wal_bytes_per_sample": 11.058353424072266
+      },
+      {
+       "elapsed_s": 0.011900608,
+       "fsync_per_req": 0.77734375,
+       "fsync_total": 199,
+       "latency_us": {
+        "max": 2491,
+        "p50": 137,
+        "p95": 1253,
+        "p99": 1891
+       },
+       "req_per_sec": 21511.505966753968,
+       "requests": 256,
+       "samples_per_sec": 44055564.21991213,
+       "verify": {
+        "frames": 257,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 5797762,
+       "wal_bytes_per_sample": 11.058353424072266
+      },
+      {
+       "elapsed_s": 0.01130817,
+       "fsync_per_req": 0.89453125,
+       "fsync_total": 229,
+       "latency_us": {
+        "max": 2112,
+        "p50": 136,
+        "p95": 1005,
+        "p99": 1985
+       },
+       "req_per_sec": 22638.49942121493,
+       "requests": 256,
+       "samples_per_sec": 46363646.814648174,
+       "verify": {
+        "frames": 257,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 5797762,
+       "wal_bytes_per_sample": 11.058353424072266
+      }
+     ],
+     "scenario": "1_tablet_baseline",
+     "tablets": 1,
+     "wals": 1,
+     "warmup": {
+      "elapsed_s": 0.004510325,
+      "fsync_per_req": 0.8125,
+      "fsync_total": 52,
+      "latency_us": {
+       "max": 2007,
+       "p50": 106,
+       "p95": 1496,
+       "p99": 2007
+      },
+      "req_per_sec": 14189.664824596897,
+      "requests": 64,
+      "samples_per_sec": 29060433.560774446,
+      "verify": {
+       "frames": 65,
+       "reopened": 1,
+       "samples": 147456
+      },
+      "wal_bytes": 1449408,
+      "wal_bytes_per_sample": 11.05810546875
+     }
+    },
+    {
+     "concurrency": 8,
+     "median": {
+      "fsync_per_req": 0.9140625,
+      "latency_us": {
+       "max": 3843.0,
+       "p50": 101.0,
+       "p95": 2323.0,
+       "p99": 3712.0
+      },
+      "req_per_sec": 12617.285306293965,
+      "samples_per_sec": 25840200.30729004,
+      "wal_bytes_per_sample": 11.45025634765625
+     },
+     "rounds": [
+      {
+       "elapsed_s": 0.01415821,
+       "fsync_per_req": 0.8359375,
+       "fsync_total": 214,
+       "latency_us": {
+        "max": 3428,
+        "p50": 278,
+        "p95": 1072,
+        "p99": 2738
+       },
+       "req_per_sec": 18081.381756592113,
+       "requests": 256,
+       "samples_per_sec": 37030669.83750065,
+       "verify": {
+        "frames": 4112,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 6003232,
+       "wal_bytes_per_sample": 11.45025634765625
+      },
+      {
+       "elapsed_s": 0.020289626,
+       "fsync_per_req": 0.9140625,
+       "fsync_total": 234,
+       "latency_us": {
+        "max": 7872,
+        "p50": 64,
+        "p95": 2647,
+        "p99": 5002
+       },
+       "req_per_sec": 12617.285306293965,
+       "requests": 256,
+       "samples_per_sec": 25840200.30729004,
+       "verify": {
+        "frames": 4112,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 6003232,
+       "wal_bytes_per_sample": 11.45025634765625
+      },
+      {
+       "elapsed_s": 0.021000649,
+       "fsync_per_req": 0.96875,
+       "fsync_total": 248,
+       "latency_us": {
+        "max": 3843,
+        "p50": 101,
+        "p95": 2323,
+        "p99": 3712
+       },
+       "req_per_sec": 12190.099458354834,
+       "requests": 256,
+       "samples_per_sec": 24965323.6907107,
+       "verify": {
+        "frames": 4112,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 6003232,
+       "wal_bytes_per_sample": 11.45025634765625
+      }
+     ],
+     "scenario": "shared_wal_16_coalesced",
+     "tablets": 16,
+     "wals": 1,
+     "warmup": {
+      "elapsed_s": 0.004356645,
+      "fsync_per_req": 0.890625,
+      "fsync_total": 57,
+      "latency_us": {
+       "max": 1830,
+       "p50": 284,
+       "p95": 1172,
+       "p99": 1830
+      },
+      "req_per_sec": 14690.203126488386,
+      "requests": 64,
+      "samples_per_sec": 30085536.003048215,
+      "verify": {
+       "frames": 1040,
+       "reopened": 1,
+       "samples": 147456
+      },
+      "wal_bytes": 1500288,
+      "wal_bytes_per_sample": 11.4462890625
+     }
+    },
+    {
+     "concurrency": 8,
+     "median": {
+      "fsync_per_req": 0.78125,
+      "latency_us": {
+       "max": 3208.0,
+       "p50": 403.0,
+       "p95": 1513.0,
+       "p99": 2315.0
+      },
+      "req_per_sec": 12831.226071768255,
+      "samples_per_sec": 26278350.994981386,
+      "wal_bytes_per_sample": 11.8526611328125
+     },
+     "rounds": [
+      {
+       "elapsed_s": 0.023214057,
+       "fsync_per_req": 0.78125,
+       "fsync_total": 200,
+       "latency_us": {
+        "max": 3971,
+        "p50": 395,
+        "p95": 1983,
+        "p99": 3573
+       },
+       "req_per_sec": 11027.800956980505,
+       "requests": 256,
+       "samples_per_sec": 22584936.359896075,
+       "verify": {
+        "frames": 8224,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 6214208,
+       "wal_bytes_per_sample": 11.8526611328125
+      },
+      {
+       "elapsed_s": 0.019331337,
+       "fsync_per_req": 0.78125,
+       "fsync_total": 200,
+       "latency_us": {
+        "max": 2771,
+        "p50": 403,
+        "p95": 1455,
+        "p99": 2315
+       },
+       "req_per_sec": 13242.746738107147,
+       "requests": 256,
+       "samples_per_sec": 27121145.319643438,
+       "verify": {
+        "frames": 8224,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 6214208,
+       "wal_bytes_per_sample": 11.8526611328125
+      },
+      {
+       "elapsed_s": 0.019951328,
+       "fsync_per_req": 0.80078125,
+       "fsync_total": 205,
+       "latency_us": {
+        "max": 3208,
+        "p50": 437,
+        "p95": 1513,
+        "p99": 2100
+       },
+       "req_per_sec": 12831.226071768255,
+       "requests": 256,
+       "samples_per_sec": 26278350.994981386,
+       "verify": {
+        "frames": 8224,
+        "reopened": 1,
+        "samples": 540672
+       },
+       "wal_bytes": 6214208,
+       "wal_bytes_per_sample": 11.8526611328125
+      }
+     ],
+     "scenario": "shared_wal_32_coalesced",
+     "tablets": 32,
+     "wals": 1,
+     "warmup": {
+      "elapsed_s": 0.005819577,
+      "fsync_per_req": 0.796875,
+      "fsync_total": 51,
+      "latency_us": {
+       "max": 2513,
+       "p50": 373,
+       "p95": 1887,
+       "p99": 2513
+      },
+      "req_per_sec": 10997.362866751311,
+      "requests": 64,
+      "samples_per_sec": 22522599.151106685,
+      "verify": {
+       "frames": 2080,
+       "reopened": 1,
+       "samples": 147456
+      },
+      "wal_bytes": 1552512,
+      "wal_bytes_per_sample": 11.8447265625
+     }
+    },
+    {
+     "concurrency": 8,
+     "median": {
+      "fsync_per_req": 15.76171875,
+      "latency_us": {
+       "max": 19715.0,
+       "p50": 118.0,
+       "p95": 5998.0,
+       "p99": 10198.0
+      },
+      "req_per_sec": 7468.051181121887,
+      "samples_per_sec": 15294568.818937624,
+      "wal_bytes_per_sample": 11.93365478515625
+     },
+     "rounds": [
+      {
+       "elapsed_s": 0.034279358,
+       "fsync_per_req": 15.76171875,
+       "fsync_total": 4035,
+       "latency_us": {
+        "max": 19715,
+        "p50": 117,
+        "p95": 5998,
+        "p99": 10198
+       },
+       "req_per_sec": 7468.051181121887,
+       "requests": 256,
+       "samples_per_sec": 15294568.818937624,
+       "verify": {
+        "frames": 4112,
+        "reopened": 16,
+        "samples": 540672
+       },
+       "wal_bytes": 6256672,
+       "wal_bytes_per_sample": 11.93365478515625
+      },
+      {
+       "elapsed_s": 0.051116286,
+       "fsync_per_req": 15.921875,
+       "fsync_total": 4076,
+       "latency_us": {
+        "max": 27131,
+        "p50": 118,
+        "p95": 9072,
+        "p99": 14821
+       },
+       "req_per_sec": 5008.188583967153,
+       "requests": 256,
+       "samples_per_sec": 10256770.21996473,
+       "verify": {
+        "frames": 4112,
+        "reopened": 16,
+        "samples": 540672
+       },
+       "wal_bytes": 6256672,
+       "wal_bytes_per_sample": 11.93365478515625
+      },
+      {
+       "elapsed_s": 0.03255884,
+       "fsync_per_req": 15.69140625,
+       "fsync_total": 4017,
+       "latency_us": {
+        "max": 13014,
+        "p50": 122,
+        "p95": 3904,
+        "p99": 9344
+       },
+       "req_per_sec": 7862.6879827414,
+       "requests": 256,
+       "samples_per_sec": 16102784.988654388,
+       "verify": {
+        "frames": 4112,
+        "reopened": 16,
+        "samples": 540672
+       },
+       "wal_bytes": 6256672,
+       "wal_bytes_per_sample": 11.93365478515625
+      }
+     ],
+     "scenario": "16_separate_wals",
+     "tablets": 16,
+     "wals": 16,
+     "warmup": {
+      "elapsed_s": 0.012422293,
+      "fsync_per_req": 15.359375,
+      "fsync_total": 983,
+      "latency_us": {
+       "max": 5669,
+       "p50": 613,
+       "p95": 4446,
+       "p99": 5669
+      },
+      "req_per_sec": 5152.027890502985,
+      "requests": 64,
+      "samples_per_sec": 10551353.119750114,
+      "verify": {
+       "frames": 1040,
+       "reopened": 16,
+       "samples": 147456
+      },
+      "wal_bytes": 1563648,
+      "wal_bytes_per_sample": 11.9296875
+     }
+    },
+    {
+     "concurrency": 8,
+     "median": {
+      "fsync_per_req": 31.5390625,
+      "latency_us": {
+       "max": 10313.0,
+       "p50": 207.0,
+       "p95": 5402.0,
+       "p99": 7297.0
+      },
+      "req_per_sec": 7372.461173480406,
+      "samples_per_sec": 15098800.48328787,
+      "wal_bytes_per_sample": 12.8516845703125
+     },
+     "rounds": [
+      {
+       "elapsed_s": 0.034723818,
+       "fsync_per_req": 31.5390625,
+       "fsync_total": 8074,
+       "latency_us": {
+        "max": 6593,
+        "p50": 207,
+        "p95": 5402,
+        "p99": 6490
+       },
+       "req_per_sec": 7372.461173480406,
+       "requests": 256,
+       "samples_per_sec": 15098800.48328787,
+       "verify": {
+        "frames": 8224,
+        "reopened": 32,
+        "samples": 540672
+       },
+       "wal_bytes": 6737984,
+       "wal_bytes_per_sample": 12.8516845703125
+      },
+      {
+       "elapsed_s": 0.035301638,
+       "fsync_per_req": 31.5234375,
+       "fsync_total": 8070,
+       "latency_us": {
+        "max": 10313,
+        "p50": 231,
+        "p95": 4431,
+        "p99": 7306
+       },
+       "req_per_sec": 7251.788146487706,
+       "requests": 256,
+       "samples_per_sec": 14851662.124006823,
+       "verify": {
+        "frames": 8224,
+        "reopened": 32,
+        "samples": 540672
+       },
+       "wal_bytes": 6737984,
+       "wal_bytes_per_sample": 12.8516845703125
+      },
+      {
+       "elapsed_s": 0.034596197,
+       "fsync_per_req": 31.609375,
+       "fsync_total": 8092,
+       "latency_us": {
+        "max": 12152,
+        "p50": 200,
+        "p95": 5467,
+        "p99": 7297
+       },
+       "req_per_sec": 7399.657251344706,
+       "requests": 256,
+       "samples_per_sec": 15154498.050753959,
+       "verify": {
+        "frames": 8224,
+        "reopened": 32,
+        "samples": 540672
+       },
+       "wal_bytes": 6737984,
+       "wal_bytes_per_sample": 12.8516845703125
+      }
+     ],
+     "scenario": "32_separate_wals",
+     "tablets": 32,
+     "wals": 32,
+     "warmup": {
+      "elapsed_s": 0.010455109,
+      "fsync_per_req": 30.9375,
+      "fsync_total": 1980,
+      "latency_us": {
+       "max": 5492,
+       "p50": 717,
+       "p95": 3244,
+       "p99": 5492
+      },
+      "req_per_sec": 6121.409159866243,
+      "requests": 64,
+      "samples_per_sec": 12536645.959406065,
+      "verify": {
+       "frames": 2080,
+       "reopened": 32,
+       "samples": 147456
+      },
+      "wal_bytes": 1683456,
+      "wal_bytes_per_sample": 12.84375
+     }
+    }
+   ],
+   "tool": "engine/crates/hourwing-tablet-store/examples/shared_wal_bench.rs"
+  }
  }
 }

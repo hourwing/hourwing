@@ -213,4 +213,33 @@ Three alternating pairs (`Base -> Cand`, `Cand -> Base`, `Base -> Cand`) of `cap
 
 - **3-receipt APFS baseline (`6a2caef1`, `g3_gate.py`)**: `c=1` passed 6/6 (`16_wal` `1.067×`, `32_wal` `1.002×`, `p99` `0.578/0.791×`, `fsync` `−0.004`); `c=8` missed on APFS (`16_wal`: `throughput 0.953`, `p99 1.240`, `fsync +0.004`; `32_wal`: `throughput 0.927`, `p99 1.156`, `fsync +0.008`, `59–60` vs `57` fsyncs) due to APFS `F_FULLFSYNC` jitter and `+16.2%` WAL bytes (`12.85` vs `11.06 B/sample`).
 - **Pure-CPU phase profile (release mode, 2,048 samples/req)**: `prepare + finish` is `6.61 µs` (`1_tablet`) vs `16.25 µs` (`16_tablets`) vs `18.23 µs` (`32_tablets`) — only `+11.6 µs` pure CPU difference.
-- **Pruned WAL experiments**: `WalIo` sibling waits (`350 µs` / `1 ms`) and multi-late-batch loops improved absolute `c=8` throughput (`+25%` to `+48%`) but benefited `1_tablet` disproportionately, regressing the `32_wal / 1_tablet` ratio (`0.927 -> 0.801 / 0.667`), and were reverted so `WalIo` retains the exact `6a2caef1` coalescing profile. Closing the remaining Linux `c=1 32_wal` `0.948 vs 0.950` gap structurally requires Candidate A (multi-tablet coalesced WAL super-frame format change, pending §6 approval).
+- **Pruned WAL experiments**: `WalIo` sibling waits (`350 µs` / `1 ms`) and multi-late-batch loops improved absolute `c=8` throughput (`+25%` to `+48%`) but benefited `1_tablet` disproportionately, regressing the `32_wal / 1_tablet` ratio (`0.927 -> 0.801 / 0.667`), and were reverted so `WalIo` retains the exact `6a2caef1` coalescing profile. Closing the remaining Linux `c=1 32_wal` `0.948 vs 0.950` gap structurally required Candidate A (multi-tablet coalesced WAL super-frame format change), implemented in §9 below.
+
+---
+
+## 9. Multi-Tablet WAL Super-Frame (`WalFrameKind::CoalescedBatch = 6`) & Fixed Linux Host Re-Test (2026-12-21)
+
+- **Design & format change** (`hourwing-tablet-contract/src/format.rs`, `hourwing-tablet-store/src/{codec,wal,store_pool}.rs`):
+  - Added `WalFrameKind::CoalescedBatch = 6` (backward-compatible on read; older builds fail closed on the intact header without truncating the WAL segment).
+  - Contiguous runs of `>= 2` homogeneous `CompactPrimaryFloats` or `CompactSecondaryFloats` sub-batches sharing `(scope_id, recorded_at, timestamp_ms, start_timestamp_ms)` inside one `encode_prepared_wal_batch` batch (bounded to `<= 256` entries and `<= 4 MiB` per frame) now serialize under **one** 48-byte `TabletWalHeader` and **two** CRC32C passes instead of 32 headers and 64 CRC32C passes, preserving lossless per-tablet `(tablet_id, epoch, tablet_seq, sub_batch_id, payload_sha256, rows)` and contiguous `node_lsn = base_node_lsn + i`.
+  - Verified with CrashFs power-loss, torn-tail truncation, and `RetryLedger` idempotency tests for both primary and secondary paths (`wal_recovery_barrier.rs` 12/12, `wal::wait_tests::coalesced_*` 2/2).
+- **Linux release binaries**:
+  - `hourwing`: SHA-256 `6168c093eb6357fe14527db358f08d650d3ec1cd70fcf7c1746c63c6145a7ce5`
+  - `shared_wal_bench`: SHA-256 `e67883c4db4ef9fb1dd0ada901994714757c2e62c06ed074e5c8fcf89f993355`
+- **Receipts**: [`2026-12-15-engine-performance-and-catalog.json`](2026-12-15-engine-performance-and-catalog.json) (`w2b_linux_coalesced_wal`).
+- **Host condition note (important)**: Unlike §2 (Dec 15, where the live demonstration feeder was paused), the unrelated 2.05M-series live demonstration cluster remained **active** throughout these measurements (`60–87%` CPU utilization across all 4 vCPUs; pure-CPU `tmpfs` diagnostic showed `2.1–3.7 ms` CFS preemption spikes vs `73 µs` on a quiet host). No live services were paused, and `CAPACITY 2M` was not co-scheduled against the active 2.05M demo cluster to avoid starving live traffic.
+
+### 9.1 Five Consecutive Real-Disk Runs (`shared_wal_bench`, Linux ext4, Active Background Demo)
+
+| `c` | Scenario | Median samples/s (5-run range) | p50 (ms) | p99 (ms) | Syncs/req | WAL B/sample (vs `c649f37c`) | `g3_gate.py` Median Ratio (Throughput / p99 / Fsync) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | `1_tablet_baseline` | 904.8k (838.7k–921.4k) | 2.04 | 5.06 | 1.000 | 11.06 (unchanged) | baseline |
+| 1 | **`shared_wal_16_coalesced`** | **925.2k** (846.9k–952.9k) | **2.02** | **4.79** | 1.000 | **11.45** (`11.93`, overhead halved `+7.9% -> +3.5%`) | **`1.021` PASS / `0.828` PASS / `-0.004` PASS** |
+| 1 | **`shared_wal_32_coalesced`** | **876.1k** (833.3k–927.9k) | **2.02** | 5.17 | 1.000 | **11.85** (`12.85`, overhead halved `+16.2% -> +7.1%`) | **`1.000` PASS** (`0.948 -> 1.000`) / `1.105` (noisy) / `-0.004` PASS |
+| 8 | `1_tablet_baseline` | 2,512.8k (2,421.0k–2,611.8k) | 6.46 | 11.54 | 0.227 | 11.06 | baseline |
+| 8 | **`shared_wal_16_coalesced`** | **2,417.4k** (2,380.3k–2,476.1k) | 6.53 | **10.84** | 0.230 | **11.45** | **`0.967` PASS / `0.931` PASS / `0.000` PASS** |
+| 8 | **`shared_wal_32_coalesced`** | **2,345.7k** (2,335.1k–2,534.6k) | 6.66 | **10.79** | 0.234 | **11.85** | `0.939` (noisy) / **`0.956` PASS** / `+0.004` (1 fsync/256) |
+
+- **What this establishes**:
+  1. The structural WAL overhead that caused Dec 15's single-writer 32-tablet failure (`0.948×`) is closed: WAL bytes dropped from `12.85` to **`11.85 B/sample`**, `c=1` p50 matched/beat `1_tablet_baseline` (`2.02` vs `2.04 ms`), and `c=1 shared_wal_32_coalesced` throughput jumped from `0.948×` to **`1.000×` PASS** (`1.000, 1.099, 0.968, 1.014, 0.904`) even under heavy background CPU contention.
+  2. **Formal 12/12 `M1-G3` & Linux `CAPACITY 2M` acceptance** remains pending a quiet-host replay (either on an idle Linux box or after explicitly authorizing a brief pause of the unrelated demo feeder on the fixed host) and independent-session verification (`hourwing-verify`).

@@ -556,3 +556,334 @@ fn only_segments_with_post_manifest_records_and_the_tip_are_synced() {
         .iter()
         .any(|s| s.op == Op::SyncDir && s.path == Path::new(ROOT)));
 }
+
+#[test]
+fn multi_tablet_primary_batch_persists_coalesced_super_frame_and_survives_power_loss_and_torn_tail()
+{
+    let fs = CrashFs::new();
+    let open_big_wal = |f: CrashFs| {
+        PersistentTabletPool::open(
+            f,
+            ROOT,
+            Arc::new(SimClock::new(1_000)),
+            TabletPoolConfig {
+                max_wal_segment_bytes: 1024 * 1024,
+                ..TabletPoolConfig::default()
+            },
+        )
+    };
+    let mut pool = open_big_wal(fs.clone()).unwrap();
+    let tablet_count = 4u64;
+    let rows_per_tablet = 64u64;
+    for t in 1..=tablet_count {
+        let lo = ((t - 1) * 16) as u16;
+        let hi = lo + 15;
+        let slots = SlotRange::new(lo, hi).unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            TabletId(t),
+            slots,
+            EPOCH,
+            TabletRole::Primary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, TabletId(t), slots, EPOCH),
+        ))
+        .unwrap();
+    }
+
+    // Define 64 series per tablet first.
+    let define_batch = NodeWriteBatch {
+        sub_batches: (1..=tablet_count)
+            .map(|t| {
+                let mut defs = Vec::new();
+                let mut samples = Vec::new();
+                for j in 0..rows_per_tablet {
+                    let slot = SlotId(((t - 1) * 16 + (j / 4)) as u16);
+                    let sid = SeriesId::encode(slot, (j % 4) + 1).unwrap();
+                    defs.push(
+                        SeriesDef::new(
+                            SCOPE,
+                            sid,
+                            vec![
+                                CanonicalLabel::new("__name__", "coalesced_metric").unwrap(),
+                                CanonicalLabel::new("j", j.to_string()).unwrap(),
+                                CanonicalLabel::new("t", t.to_string()).unwrap(),
+                            ],
+                            OriginSeq::ZERO,
+                        )
+                        .unwrap(),
+                    );
+                    samples.push((sid, 1_000, SampleValue::Float((t * 100 + j) as f64)));
+                }
+                TabletWriteSubBatch {
+                    tablet_id: TabletId(t),
+                    epoch: EPOCH,
+                    scope_id: SCOPE,
+                    sub_batch_id: SubBatchId(u128::from(t)),
+                    payload_sha256: [t as u8; 32],
+                    series_defs: defs,
+                    samples,
+                    exemplars: Vec::new(),
+                }
+            })
+            .collect(),
+    };
+    let define_out = pool.submit_node_write_batch(define_batch);
+    assert!(define_out.results.iter().all(Result::is_ok));
+
+    // Steady-state multi-tablet float batch: must coalesce into a single CoalescedBatch super-frame.
+    let steady_batch = NodeWriteBatch {
+        sub_batches: (1..=tablet_count)
+            .map(|t| {
+                let samples = (0..rows_per_tablet)
+                    .map(|j| {
+                        let slot = SlotId(((t - 1) * 16 + (j / 4)) as u16);
+                        let sid = SeriesId::encode(slot, (j % 4) + 1).unwrap();
+                        (sid, 2_000, SampleValue::Float((t * 1000 + j) as f64 + 0.5))
+                    })
+                    .collect();
+                TabletWriteSubBatch {
+                    tablet_id: TabletId(t),
+                    epoch: EPOCH,
+                    scope_id: SCOPE,
+                    sub_batch_id: SubBatchId(1_000 + u128::from(t)),
+                    payload_sha256: [(t + 10) as u8; 32],
+                    series_defs: Vec::new(),
+                    samples,
+                    exemplars: Vec::new(),
+                }
+            })
+            .collect(),
+    };
+    let steady_out = pool.submit_node_write_batch(steady_batch.clone());
+    assert!(steady_out.results.iter().all(Result::is_ok));
+    for t in 1..=tablet_count {
+        pool.advance_committed_seq(TabletId(t), EPOCH, TabletSeq(2))
+            .unwrap();
+    }
+    drop(pool);
+
+    // Inspect raw WAL segment on disk: assert at least one WalFrameKind::CoalescedBatch header exists!
+    let seg_path = wal(1);
+    let raw_file = fs.open(&seg_path, Open::READ).unwrap();
+    let raw_len = raw_file.metadata().unwrap().len as usize;
+    let mut raw_bytes = vec![0u8; raw_len];
+    hourwing_faultfs::read_exact_at(&raw_file, &mut raw_bytes, 0).unwrap();
+    drop(raw_file);
+    let mut cursor = hourwing_tablet_contract::WAL_SEGMENT_HEADER_LEN;
+    let mut coalesced_frames = 0usize;
+    while cursor < raw_bytes.len() {
+        let (hdr, _, consumed) = TabletWalHeader::decode_frame(&raw_bytes[cursor..]).unwrap();
+        if hdr.kind == WalFrameKind::CoalescedBatch {
+            coalesced_frames += 1;
+            assert_eq!(hdr.ordinal_count, (tablet_count * rows_per_tablet) as u32);
+        }
+        cursor += consumed;
+    }
+    assert_eq!(
+        coalesced_frames, 1,
+        "expected 1 CoalescedBatch super-frame on disk"
+    );
+
+    // Append a torn tail after the durable bytes and simulate sudden power loss.
+    let rw = fs.open(&seg_path, Open::RW).unwrap();
+    write_all_at(&rw, &[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02], raw_len as u64).unwrap();
+    rw.sync_data().unwrap();
+    drop(rw);
+
+    let cold = fs.crash_image().recover();
+    let mut recovered = open_big_wal(cold).unwrap();
+    for t in 1..=tablet_count {
+        let fence = recovered.tablet_fence_state(TabletId(t)).unwrap();
+        assert_eq!(fence.durable_seq, TabletSeq(2));
+        assert_eq!(fence.committed_seq, TabletSeq(2));
+        let view = recovered
+            .open_read_view(TabletId(t), SCOPE, ReadWatermark::new(EPOCH, TabletSeq(2)))
+            .unwrap();
+        for j in 0..rows_per_tablet {
+            let slot = SlotId(((t - 1) * 16 + (j / 4)) as u16);
+            let sid = SeriesId::encode(slot, (j % 4) + 1).unwrap();
+            let rows = view
+                .query_series_samples(sid, CoverageManifest::ALL_TIME)
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].timestamp_ms, 2_000);
+            assert_eq!(
+                rows[1].value,
+                SampleValue::Float((t * 1000 + j) as f64 + 0.5)
+            );
+        }
+    }
+
+    // RetryLedger idempotency after cold recovery from CoalescedBatch super-frame.
+    let replay_out = recovered.submit_node_write_batch(steady_batch);
+    for (idx, res) in replay_out.results.into_iter().enumerate() {
+        let ack = res.unwrap();
+        assert!(
+            ack.deduplicated_from_ledger,
+            "tablet {} should dedup from ledger",
+            idx + 1
+        );
+        assert_eq!(ack.receipt.tablet_seq, TabletSeq(2));
+    }
+}
+
+#[test]
+fn multi_tablet_secondary_batch_persists_coalesced_super_frame_and_recovers_cleanly() {
+    let fs = CrashFs::new();
+    let open_big_wal = |f: CrashFs| {
+        PersistentTabletPool::open(
+            f,
+            ROOT,
+            Arc::new(SimClock::new(1_000)),
+            TabletPoolConfig {
+                max_wal_segment_bytes: 1024 * 1024,
+                ..TabletPoolConfig::default()
+            },
+        )
+    };
+    let mut pool = open_big_wal(fs.clone()).unwrap();
+    let tablet_count = 4u64;
+    let rows_per_tablet = 64u64;
+    for t in 1..=tablet_count {
+        let lo = ((t - 1) * 16) as u16;
+        let hi = lo + 15;
+        let slots = SlotRange::new(lo, hi).unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            TabletId(t),
+            slots,
+            EPOCH,
+            TabletRole::Secondary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, TabletId(t), slots, EPOCH),
+        ))
+        .unwrap();
+    }
+
+    // Seq 1: register series definitions on each secondary tablet.
+    let seq1 = NodeReplicateBatch {
+        frames: (1..=tablet_count)
+            .map(|t| {
+                let origin = OriginSeq::new(EPOCH, TabletSeq(1), 0);
+                let mut defs = Vec::new();
+                let mut samples = Vec::new();
+                for j in 0..rows_per_tablet {
+                    let slot = SlotId(((t - 1) * 16 + (j / 4)) as u16);
+                    let sid = SeriesId::encode(slot, (j % 4) + 1).unwrap();
+                    defs.push(
+                        SeriesDef::new(
+                            SCOPE,
+                            sid,
+                            vec![
+                                CanonicalLabel::new("__name__", "sec_coalesced").unwrap(),
+                                CanonicalLabel::new("j", j.to_string()).unwrap(),
+                                CanonicalLabel::new("t", t.to_string()).unwrap(),
+                            ],
+                            origin,
+                        )
+                        .unwrap(),
+                    );
+                    samples.push(TimedSample {
+                        series_id: sid,
+                        timestamp_ms: 1_000,
+                        start_timestamp_ms: 0,
+                        value: SampleValue::Float((t * 100 + j) as f64),
+                        origin,
+                    });
+                }
+                TabletReplicateFrame {
+                    tablet_id: TabletId(t),
+                    epoch: EPOCH,
+                    tablet_seq: TabletSeq(1),
+                    scope_id: SCOPE,
+                    sub_batch_id: SubBatchId(u128::from(t)),
+                    payload_sha256: [t as u8; 32],
+                    piggybacked_committed_seq: TabletSeq(1),
+                    inline_series_defs: defs,
+                    samples,
+                    exemplars: Vec::new(),
+                }
+            })
+            .collect(),
+    };
+    assert!(pool
+        .apply_node_replicate_batch(seq1)
+        .results
+        .iter()
+        .all(Result::is_ok));
+
+    // Seq 2: homogeneous float replication across 4 tablets -> must coalesce into 1 super-frame.
+    let seq2 = NodeReplicateBatch {
+        frames: (1..=tablet_count)
+            .map(|t| {
+                let origin = OriginSeq::new(EPOCH, TabletSeq(2), 0);
+                let samples = (0..rows_per_tablet)
+                    .map(|j| {
+                        let slot = SlotId(((t - 1) * 16 + (j / 4)) as u16);
+                        let sid = SeriesId::encode(slot, (j % 4) + 1).unwrap();
+                        TimedSample {
+                            series_id: sid,
+                            timestamp_ms: 2_000,
+                            start_timestamp_ms: 0,
+                            value: SampleValue::Float((t * 2000 + j) as f64 + 0.25),
+                            origin,
+                        }
+                    })
+                    .collect();
+                TabletReplicateFrame {
+                    tablet_id: TabletId(t),
+                    epoch: EPOCH,
+                    tablet_seq: TabletSeq(2),
+                    scope_id: SCOPE,
+                    sub_batch_id: SubBatchId(2_000 + u128::from(t)),
+                    payload_sha256: [(t + 20) as u8; 32],
+                    piggybacked_committed_seq: TabletSeq(2),
+                    inline_series_defs: Vec::new(),
+                    samples,
+                    exemplars: Vec::new(),
+                }
+            })
+            .collect(),
+    };
+    assert!(pool
+        .apply_node_replicate_batch(seq2)
+        .results
+        .iter()
+        .all(Result::is_ok));
+    drop(pool);
+
+    // Assert 1 CoalescedBatch super-frame on disk.
+    let seg_path = wal(1);
+    let raw_file = fs.open(&seg_path, Open::READ).unwrap();
+    let raw_len = raw_file.metadata().unwrap().len as usize;
+    let mut raw_bytes = vec![0u8; raw_len];
+    hourwing_faultfs::read_exact_at(&raw_file, &mut raw_bytes, 0).unwrap();
+    drop(raw_file);
+    let mut cursor = hourwing_tablet_contract::WAL_SEGMENT_HEADER_LEN;
+    let mut coalesced_frames = 0usize;
+    while cursor < raw_bytes.len() {
+        let (hdr, _, consumed) = TabletWalHeader::decode_frame(&raw_bytes[cursor..]).unwrap();
+        if hdr.kind == WalFrameKind::CoalescedBatch {
+            coalesced_frames += 1;
+            assert_eq!(hdr.ordinal_count, (tablet_count * rows_per_tablet) as u32);
+        }
+        cursor += consumed;
+    }
+    assert_eq!(coalesced_frames, 1);
+
+    let cold = fs.crash_image().recover();
+    let recovered = open_big_wal(cold).unwrap();
+    for t in 1..=tablet_count {
+        let fence = recovered.tablet_fence_state(TabletId(t)).unwrap();
+        assert_eq!(fence.durable_seq, TabletSeq(2));
+        assert_eq!(fence.committed_seq, TabletSeq(2));
+        let view = recovered
+            .open_read_view(TabletId(t), SCOPE, ReadWatermark::new(EPOCH, TabletSeq(2)))
+            .unwrap();
+        let sid = SeriesId::encode(SlotId(((t - 1) * 16) as u16), 1).unwrap();
+        let rows = view
+            .query_series_samples(sid, CoverageManifest::ALL_TIME)
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].value, SampleValue::Float((t * 2000) as f64 + 0.25));
+    }
+}

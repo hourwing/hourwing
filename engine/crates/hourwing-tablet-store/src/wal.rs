@@ -4,10 +4,11 @@
 //! (Contract Item 1, D11, D12, H3).
 
 use crate::codec::{
-    check_stored_value, decode_timed_exemplar, decode_timed_sample, decode_wal_compact_float_rows,
-    encode_timed_exemplar, encode_timed_samples, encode_wal_compact_float_rows,
+    check_stored_value, decode_timed_exemplar, decode_timed_sample, decode_wal_compact_float_pairs,
+    decode_wal_compact_float_rows, encode_timed_exemplar, encode_timed_samples,
+    encode_wal_compact_float_pairs, encode_wal_compact_float_rows,
 };
-use hourwing_encoding::varint::{put_uvarint, Reader};
+use hourwing_encoding::varint::{put_uvarint, put_varint, Reader};
 use hourwing_faultfs::latency::Histogram;
 use hourwing_faultfs::{read_exact_at, write_all_at, File, Fs, Open};
 use hourwing_tablet_contract::engine::{TimedExemplar, TimedSample};
@@ -404,6 +405,11 @@ impl WalRecordPayload {
         header: TabletWalHeader,
         payload_bytes: &[u8],
     ) -> Result<DecodedWalRecord> {
+        if header.kind == WalFrameKind::CoalescedBatch {
+            return Err(ContractError::CorruptFormat(
+                "coalesced WAL batch requires multi-record decoder",
+            ));
+        }
         let mut r = Reader::new(payload_bytes);
         let node_lsn = r
             .u64_le()
@@ -676,6 +682,200 @@ impl WalRecordPayload {
             payload,
         })
     }
+
+    /// Decodes either a single WAL frame or a multi-tablet [`WalFrameKind::CoalescedBatch`]
+    /// super-frame starting at `expected_lsn`, pushing all logical [`DecodedWalRecord`]s in
+    /// contiguous `node_lsn` order into `out` and returning the count of records decoded.
+    pub fn decode_records_with_lsn(
+        header: TabletWalHeader,
+        payload_bytes: &[u8],
+        expected_lsn: u64,
+        out: &mut Vec<DecodedWalRecord>,
+    ) -> Result<u64> {
+        if header.kind != WalFrameKind::CoalescedBatch {
+            let rec = Self::decode_with_lsn(header, payload_bytes)?;
+            if rec.node_lsn != expected_lsn {
+                return Err(ContractError::CorruptFormat(
+                    "non-contiguous node_lsn inside WAL segment",
+                ));
+            }
+            out.push(rec);
+            return Ok(1);
+        }
+        if header.flags != WAL_FLAG_COMPACT_FLOATS {
+            return Err(ContractError::CorruptFormat(
+                "coalesced WAL batch requires WAL_FLAG_COMPACT_FLOATS",
+            ));
+        }
+        let mut r = Reader::new(payload_bytes);
+        let base_lsn = r
+            .u64_le()
+            .map_err(|_| ContractError::CorruptFormat("coalesced WAL base_node_lsn"))?;
+        if base_lsn != expected_lsn {
+            return Err(ContractError::CorruptFormat(
+                "non-contiguous node_lsn inside WAL segment",
+            ));
+        }
+        let subkind = r
+            .u8()
+            .map_err(|_| ContractError::CorruptFormat("coalesced WAL subkind"))?;
+        if !matches!(subkind, 1 | 2) {
+            return Err(ContractError::CorruptFormat(
+                "unknown coalesced WAL subkind",
+            ));
+        }
+        let record_count = usize::try_from(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("coalesced WAL record_count"))?,
+        )
+        .map_err(|_| ContractError::CorruptFormat("coalesced WAL record_count overflow"))?;
+        if !(2..=MAX_WAL_ITEMS).contains(&record_count) {
+            return Err(ContractError::CorruptFormat(
+                "coalesced WAL record_count out of bounds",
+            ));
+        }
+        let recorded_at = MonoMillis(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("coalesced WAL recorded_at"))?,
+        );
+        let timestamp_ms = r
+            .varint()
+            .map_err(|_| ContractError::CorruptFormat("coalesced WAL timestamp_ms"))?;
+        let start_timestamp_ms = r
+            .varint()
+            .map_err(|_| ContractError::CorruptFormat("coalesced WAL start_timestamp_ms"))?;
+
+        let mut decoded = Vec::with_capacity(record_count.min(256));
+        let mut total_samples: usize = 0;
+        for idx in 0..record_count {
+            let node_lsn = base_lsn
+                .checked_add(idx as u64)
+                .ok_or(ContractError::CorruptFormat("WAL node_lsn overflow"))?;
+            let tablet_id = TabletId(
+                r.uvarint()
+                    .map_err(|_| ContractError::CorruptFormat("coalesced WAL tablet_id"))?,
+            );
+            let epoch = Epoch(
+                r.uvarint()
+                    .map_err(|_| ContractError::CorruptFormat("coalesced WAL epoch"))?,
+            );
+            let tablet_seq = TabletSeq(
+                r.uvarint()
+                    .map_err(|_| ContractError::CorruptFormat("coalesced WAL tablet_seq"))?,
+            );
+            if !tablet_id.is_valid() || !epoch.is_nonzero() || tablet_seq == TabletSeq::ZERO {
+                return Err(ContractError::CorruptFormat(
+                    "invalid tablet/epoch/seq in coalesced WAL sub-record",
+                ));
+            }
+            if idx == 0
+                && (tablet_id != header.tablet_id
+                    || epoch != header.epoch
+                    || tablet_seq != header.tablet_seq)
+            {
+                return Err(ContractError::CorruptFormat(
+                    "coalesced WAL first sub-record disagrees with outer header",
+                ));
+            }
+            let (piggybacked_committed_seq, origin) = if subkind == 2 {
+                let committed = TabletSeq(r.uvarint().map_err(|_| {
+                    ContractError::CorruptFormat("coalesced WAL piggybacked_committed_seq")
+                })?);
+                let orig_epoch = Epoch(
+                    r.uvarint()
+                        .map_err(|_| ContractError::CorruptFormat("coalesced WAL origin epoch"))?,
+                );
+                let orig_seq = TabletSeq(
+                    r.uvarint()
+                        .map_err(|_| ContractError::CorruptFormat("coalesced WAL origin seq"))?,
+                );
+                (committed, OriginSeq::new(orig_epoch, orig_seq, 0))
+            } else {
+                (TabletSeq::ZERO, OriginSeq::new(epoch, tablet_seq, 0))
+            };
+            let sb_raw = r
+                .bytes(16)
+                .map_err(|_| ContractError::CorruptFormat("coalesced WAL sub_batch_id"))?;
+            let mut sb = [0u8; 16];
+            sb.copy_from_slice(sb_raw);
+            let dig_raw = r
+                .bytes(32)
+                .map_err(|_| ContractError::CorruptFormat("coalesced WAL payload_sha256"))?;
+            let mut payload_sha256 = [0u8; 32];
+            payload_sha256.copy_from_slice(dig_raw);
+            let n_samples = usize::try_from(
+                r.uvarint()
+                    .map_err(|_| ContractError::CorruptFormat("coalesced WAL n_samples"))?,
+            )
+            .map_err(|_| ContractError::CorruptFormat("coalesced WAL n_samples overflow"))?;
+            if n_samples == 0 || n_samples > MAX_WAL_ITEMS {
+                return Err(ContractError::CorruptFormat(
+                    "coalesced WAL n_samples out of bounds",
+                ));
+            }
+            total_samples =
+                total_samples
+                    .checked_add(n_samples)
+                    .ok_or(ContractError::CorruptFormat(
+                        "coalesced WAL total_samples overflow",
+                    ))?;
+            let samples = decode_wal_compact_float_pairs(
+                &mut r,
+                n_samples,
+                timestamp_ms,
+                start_timestamp_ms,
+                origin,
+            )?;
+            let sub_header = TabletWalHeader {
+                tablet_id,
+                epoch,
+                tablet_seq,
+                scope_id: header.scope_id,
+                kind: WalFrameKind::Samples,
+                flags: WAL_FLAG_COMPACT_FLOATS,
+                ordinal_count: n_samples as u32,
+                payload_len: 0,
+                payload_crc32c: 0,
+            };
+            let payload = if subkind == 1 {
+                WalRecordPayload::PrimaryWrite {
+                    recorded_at,
+                    sub_batch_id: SubBatchId::from_le_bytes(sb),
+                    payload_sha256,
+                    series_defs: Vec::new(),
+                    samples,
+                    exemplars: Vec::new(),
+                }
+            } else {
+                WalRecordPayload::SecondaryReplicate {
+                    recorded_at,
+                    sub_batch_id: SubBatchId::from_le_bytes(sb),
+                    payload_sha256,
+                    piggybacked_committed_seq,
+                    inline_series_defs: Vec::new(),
+                    samples,
+                    exemplars: Vec::new(),
+                }
+            };
+            decoded.push(DecodedWalRecord {
+                node_lsn,
+                header: sub_header,
+                payload,
+            });
+        }
+        if total_samples != header.ordinal_count as usize {
+            return Err(ContractError::CorruptFormat(
+                "coalesced WAL ordinal_count mismatch",
+            ));
+        }
+        if !r.is_empty() {
+            return Err(ContractError::CorruptFormat(
+                "trailing bytes in coalesced WAL payload",
+            ));
+        }
+        out.extend(decoded);
+        Ok(record_count as u64)
+    }
 }
 
 /// Metadata of one closed shared-WAL segment tracking both per-tablet data sequences and
@@ -749,16 +949,15 @@ pub fn scan_wal_segment<F: Fs>(fs: &F, path: &Path) -> Result<SegmentScanOutcome
             Ok((hdr, payload_slice, consumed)) => {
                 // Both CRCs passed. An unsupported payload can precede acknowledged
                 // records. Fail the open without truncating any of this segment.
-                let rec = WalRecordPayload::decode_with_lsn(hdr, payload_slice)?;
-                if rec.node_lsn != expected_lsn {
-                    return Err(ContractError::CorruptFormat(
-                        "non-contiguous node_lsn inside WAL segment",
-                    ));
-                }
+                let decoded_count = WalRecordPayload::decode_records_with_lsn(
+                    hdr,
+                    payload_slice,
+                    expected_lsn,
+                    &mut records,
+                )?;
                 expected_lsn = expected_lsn
-                    .checked_add(1)
+                    .checked_add(decoded_count)
                     .ok_or(ContractError::CorruptFormat("WAL node_lsn overflow"))?;
-                records.push(rec);
                 cursor += consumed;
             }
             Err(_) => {
@@ -1258,6 +1457,192 @@ pub(crate) fn append_compact_secondary_floats_frame_into(
         WalFrameKind::Samples,
         WAL_FLAG_COMPACT_FLOATS,
         rows.len() as u32,
+        &out[body_start..],
+    )?;
+    let hdr_dst: &mut [u8; TABLET_WAL_HEADER_LEN] = (&mut out[frame_start..body_start])
+        .try_into()
+        .expect("WAL header slice length");
+    hdr.encode_validated_into(hdr_dst);
+    Ok(())
+}
+
+/// One primary tablet sub-batch encoded inside a [`WalFrameKind::CoalescedBatch`] super-frame.
+pub(crate) struct CompactPrimaryEntry<'a> {
+    pub tablet_id: TabletId,
+    pub epoch: Epoch,
+    pub tablet_seq: TabletSeq,
+    pub sub_batch_id: SubBatchId,
+    pub payload_sha256: &'a [u8; 32],
+    pub rows: &'a [(SeriesId, f64)],
+}
+
+/// One secondary tablet sub-batch encoded inside a [`WalFrameKind::CoalescedBatch`] super-frame.
+pub(crate) struct CompactSecondaryEntry<'a> {
+    pub tablet_id: TabletId,
+    pub epoch: Epoch,
+    pub tablet_seq: TabletSeq,
+    pub piggybacked_committed_seq: TabletSeq,
+    pub origin_epoch: Epoch,
+    pub origin_seq: TabletSeq,
+    pub sub_batch_id: SubBatchId,
+    pub payload_sha256: &'a [u8; 32],
+    pub rows: &'a [(SeriesId, f64)],
+}
+
+/// Appends one multi-tablet [`WalFrameKind::CoalescedBatch`] super-frame carrying `>= 2`
+/// contiguous primary compact-float records (`node_lsn = base_node_lsn + i`) under one
+/// 48-byte `TabletWalHeader` and CRC32C pair.
+pub(crate) fn append_coalesced_primary_floats_super_frame_into(
+    out: &mut Vec<u8>,
+    base_node_lsn: u64,
+    scope_id: ScopeId,
+    recorded_at: MonoMillis,
+    timestamp_ms: i64,
+    start_timestamp_ms: i64,
+    entries: &[CompactPrimaryEntry<'_>],
+) -> Result<()> {
+    if entries.len() < 2 {
+        return Err(ContractError::InvalidArgument(
+            "coalesced WAL super-frame requires at least two entries",
+        ));
+    }
+    check_item_count(entries.len())?;
+    base_node_lsn
+        .checked_add((entries.len() - 1) as u64)
+        .ok_or(ContractError::InvalidArgument("WAL node_lsn overflow"))?;
+    let frame_start = out.len();
+    let body_start = frame_start + TABLET_WAL_HEADER_LEN;
+    out.resize(body_start, 0);
+    out.extend_from_slice(&base_node_lsn.to_le_bytes());
+    out.push(1u8);
+    put_uvarint(out, entries.len() as u64);
+    put_uvarint(out, recorded_at.0);
+    put_varint(out, timestamp_ms);
+    put_varint(out, start_timestamp_ms);
+    let mut total_samples: usize = 0;
+    for entry in entries {
+        if !entry.tablet_id.is_valid()
+            || !entry.epoch.is_nonzero()
+            || entry.tablet_seq == TabletSeq::ZERO
+        {
+            return Err(ContractError::InvalidArgument(
+                "coalesced primary float entry requires valid tablet_id, epoch, and seq",
+            ));
+        }
+        if entry.rows.is_empty() {
+            return Err(ContractError::InvalidArgument(
+                "coalesced primary float entry requires at least one row",
+            ));
+        }
+        check_item_count(entry.rows.len())?;
+        total_samples =
+            total_samples
+                .checked_add(entry.rows.len())
+                .ok_or(ContractError::InvalidArgument(
+                    "coalesced WAL sample count overflow",
+                ))?;
+        put_uvarint(out, entry.tablet_id.0);
+        put_uvarint(out, entry.epoch.0);
+        put_uvarint(out, entry.tablet_seq.0);
+        out.extend_from_slice(&entry.sub_batch_id.to_le_bytes());
+        out.extend_from_slice(entry.payload_sha256);
+        put_uvarint(out, entry.rows.len() as u64);
+        encode_wal_compact_float_pairs(out, entry.rows);
+    }
+    let total_samples_u32 = u32::try_from(total_samples)
+        .map_err(|_| ContractError::InvalidArgument("coalesced WAL sample count exceeds u32"))?;
+    let first = &entries[0];
+    let hdr = TabletWalHeader::for_payload(
+        first.tablet_id,
+        first.epoch,
+        first.tablet_seq,
+        scope_id,
+        WalFrameKind::CoalescedBatch,
+        WAL_FLAG_COMPACT_FLOATS,
+        total_samples_u32,
+        &out[body_start..],
+    )?;
+    let hdr_dst: &mut [u8; TABLET_WAL_HEADER_LEN] = (&mut out[frame_start..body_start])
+        .try_into()
+        .expect("WAL header slice length");
+    hdr.encode_validated_into(hdr_dst);
+    Ok(())
+}
+
+/// Appends one multi-tablet [`WalFrameKind::CoalescedBatch`] super-frame carrying `>= 2`
+/// contiguous secondary compact-float records (`node_lsn = base_node_lsn + i`) under one
+/// 48-byte `TabletWalHeader` and CRC32C pair.
+pub(crate) fn append_coalesced_secondary_floats_super_frame_into(
+    out: &mut Vec<u8>,
+    base_node_lsn: u64,
+    scope_id: ScopeId,
+    recorded_at: MonoMillis,
+    timestamp_ms: i64,
+    start_timestamp_ms: i64,
+    entries: &[CompactSecondaryEntry<'_>],
+) -> Result<()> {
+    if entries.len() < 2 {
+        return Err(ContractError::InvalidArgument(
+            "coalesced WAL super-frame requires at least two entries",
+        ));
+    }
+    check_item_count(entries.len())?;
+    base_node_lsn
+        .checked_add((entries.len() - 1) as u64)
+        .ok_or(ContractError::InvalidArgument("WAL node_lsn overflow"))?;
+    let frame_start = out.len();
+    let body_start = frame_start + TABLET_WAL_HEADER_LEN;
+    out.resize(body_start, 0);
+    out.extend_from_slice(&base_node_lsn.to_le_bytes());
+    out.push(2u8);
+    put_uvarint(out, entries.len() as u64);
+    put_uvarint(out, recorded_at.0);
+    put_varint(out, timestamp_ms);
+    put_varint(out, start_timestamp_ms);
+    let mut total_samples: usize = 0;
+    for entry in entries {
+        if !entry.tablet_id.is_valid()
+            || !entry.epoch.is_nonzero()
+            || entry.tablet_seq == TabletSeq::ZERO
+        {
+            return Err(ContractError::InvalidArgument(
+                "coalesced secondary float entry requires valid tablet_id, epoch, and seq",
+            ));
+        }
+        if entry.rows.is_empty() {
+            return Err(ContractError::InvalidArgument(
+                "coalesced secondary float entry requires at least one row",
+            ));
+        }
+        check_item_count(entry.rows.len())?;
+        total_samples =
+            total_samples
+                .checked_add(entry.rows.len())
+                .ok_or(ContractError::InvalidArgument(
+                    "coalesced WAL sample count overflow",
+                ))?;
+        put_uvarint(out, entry.tablet_id.0);
+        put_uvarint(out, entry.epoch.0);
+        put_uvarint(out, entry.tablet_seq.0);
+        put_uvarint(out, entry.piggybacked_committed_seq.0);
+        put_uvarint(out, entry.origin_epoch.0);
+        put_uvarint(out, entry.origin_seq.0);
+        out.extend_from_slice(&entry.sub_batch_id.to_le_bytes());
+        out.extend_from_slice(entry.payload_sha256);
+        put_uvarint(out, entry.rows.len() as u64);
+        encode_wal_compact_float_pairs(out, entry.rows);
+    }
+    let total_samples_u32 = u32::try_from(total_samples)
+        .map_err(|_| ContractError::InvalidArgument("coalesced WAL sample count exceeds u32"))?;
+    let first = &entries[0];
+    let hdr = TabletWalHeader::for_payload(
+        first.tablet_id,
+        first.epoch,
+        first.tablet_seq,
+        scope_id,
+        WalFrameKind::CoalescedBatch,
+        WAL_FLAG_COMPACT_FLOATS,
+        total_samples_u32,
         &out[body_start..],
     )?;
     let hdr_dst: &mut [u8; TABLET_WAL_HEADER_LEN] = (&mut out[frame_start..body_start])
@@ -2352,5 +2737,333 @@ mod wait_tests {
         let decoded = WalRecordPayload::decode_with_lsn(hdr, body).unwrap();
         assert_eq!(decoded.node_lsn, 105);
         assert_eq!(decoded.payload, payload);
+    }
+
+    #[test]
+    fn coalesced_primary_floats_super_frame_roundtrips_and_shrinks_32_tablets() {
+        let scope = ScopeId(2);
+        let now = MonoMillis(55_000);
+        let ts = 1_700_000_000_000i64;
+        let start_ts = 0i64;
+        type TabletBatchSpec = (
+            TabletId,
+            Epoch,
+            TabletSeq,
+            SubBatchId,
+            [u8; 32],
+            Vec<(SeriesId, f64)>,
+        );
+        let tablet_rows: Vec<TabletBatchSpec> = (1..=32u64)
+            .map(|t| {
+                let rows = (0..64u64)
+                    .map(|j| {
+                        let slot = ((t - 1) * 16 + (j / 4)) as u16;
+                        let sid =
+                            SeriesId::encode(hourwing_tablet_contract::SlotId(slot), (j % 4) + 1)
+                                .unwrap();
+                        (sid, (t * 100 + j) as f64 * 0.25)
+                    })
+                    .collect();
+                let sb = SubBatchId(u128::from(t) | (1u128 << 96));
+                let sha = [t as u8; 32];
+                (TabletId(t), Epoch(1), TabletSeq(t + 10), sb, sha, rows)
+            })
+            .collect();
+
+        let mut single_frames = Vec::new();
+        for (i, (tid, ep, seq, sb, sha, rows)) in tablet_rows.iter().enumerate() {
+            append_compact_primary_floats_frame_into(
+                &mut single_frames,
+                100 + i as u64,
+                *tid,
+                *ep,
+                *seq,
+                scope,
+                now,
+                *sb,
+                sha,
+                ts,
+                start_ts,
+                OriginSeq::new(*ep, *seq, 0),
+                rows,
+            )
+            .unwrap();
+        }
+
+        let entries: Vec<CompactPrimaryEntry<'_>> = tablet_rows
+            .iter()
+            .map(|(tid, ep, seq, sb, sha, rows)| CompactPrimaryEntry {
+                tablet_id: *tid,
+                epoch: *ep,
+                tablet_seq: *seq,
+                sub_batch_id: *sb,
+                payload_sha256: sha,
+                rows,
+            })
+            .collect();
+        let mut super_frame = Vec::new();
+        append_coalesced_primary_floats_super_frame_into(
+            &mut super_frame,
+            100,
+            scope,
+            now,
+            ts,
+            start_ts,
+            &entries,
+        )
+        .unwrap();
+
+        // 32 tablets x 64 samples = 2,048 samples: super-frame drops 31 headers & CRCs (>2 KiB).
+        assert!(
+            super_frame.len() + 2000 < single_frames.len(),
+            "expected >2 KiB savings: super={} single={}",
+            super_frame.len(),
+            single_frames.len()
+        );
+        assert!(
+            (super_frame.len() as f64 / 2048.0) < 12.0,
+            "expected <12.0 B/sample, got {:.2}",
+            super_frame.len() as f64 / 2048.0
+        );
+
+        let (hdr, body, consumed) = TabletWalHeader::decode_frame(&super_frame).unwrap();
+        assert_eq!(consumed, super_frame.len());
+        assert_eq!(hdr.kind, WalFrameKind::CoalescedBatch);
+        assert_eq!(hdr.flags, WAL_FLAG_COMPACT_FLOATS);
+        assert_eq!(hdr.ordinal_count, 2048);
+
+        // Single-record decoder rejects CoalescedBatch fail-closed.
+        assert!(WalRecordPayload::decode_with_lsn(hdr, body).is_err());
+
+        let mut decoded = Vec::new();
+        let count =
+            WalRecordPayload::decode_records_with_lsn(hdr, body, 100, &mut decoded).unwrap();
+        assert_eq!(count, 32);
+        assert_eq!(decoded.len(), 32);
+        for (i, (rec, (tid, ep, seq, sb, sha, rows))) in
+            decoded.iter().zip(&tablet_rows).enumerate()
+        {
+            assert_eq!(rec.node_lsn, 100 + i as u64);
+            assert_eq!(rec.header.tablet_id, *tid);
+            assert_eq!(rec.header.epoch, *ep);
+            assert_eq!(rec.header.tablet_seq, *seq);
+            assert_eq!(rec.header.scope_id, scope);
+            assert_eq!(rec.header.kind, WalFrameKind::Samples);
+            assert_eq!(rec.header.ordinal_count, 64);
+            let WalRecordPayload::PrimaryWrite {
+                recorded_at,
+                sub_batch_id,
+                payload_sha256,
+                series_defs,
+                samples,
+                exemplars,
+            } = &rec.payload
+            else {
+                panic!("expected PrimaryWrite");
+            };
+            assert_eq!(*recorded_at, now);
+            assert_eq!(*sub_batch_id, *sb);
+            assert_eq!(payload_sha256, sha);
+            assert!(series_defs.is_empty());
+            assert!(exemplars.is_empty());
+            assert_eq!(samples.len(), rows.len());
+            for (sample, &(sid, val)) in samples.iter().zip(rows) {
+                assert_eq!(sample.series_id, sid);
+                assert_eq!(sample.timestamp_ms, ts);
+                assert_eq!(sample.start_timestamp_ms, start_ts);
+                assert_eq!(sample.origin, OriginSeq::new(*ep, *seq, 0));
+                assert_eq!(
+                    sample.value,
+                    hourwing_tablet_contract::SampleValue::Float(val)
+                );
+            }
+        }
+
+        // Fail-closed checks: wrong expected_lsn, trailing byte, ordinal_count mismatch leave `out` untouched.
+        let mut scratch = Vec::new();
+        assert!(WalRecordPayload::decode_records_with_lsn(hdr, body, 101, &mut scratch).is_err());
+        assert!(scratch.is_empty());
+
+        let mut with_trailing = body.to_vec();
+        with_trailing.push(0xAA);
+        assert!(
+            WalRecordPayload::decode_records_with_lsn(hdr, &with_trailing, 100, &mut scratch)
+                .is_err()
+        );
+        assert!(scratch.is_empty());
+
+        let mut bad_hdr = hdr;
+        bad_hdr.ordinal_count -= 1;
+        assert!(
+            WalRecordPayload::decode_records_with_lsn(bad_hdr, body, 100, &mut scratch).is_err()
+        );
+        assert!(scratch.is_empty());
+    }
+
+    #[test]
+    fn coalesced_secondary_floats_super_frame_and_segment_scan_handle_interleaving_and_torn_tail() {
+        let fs = CrashFs::new();
+        let dir = Path::new("/wal-coalesced-scan");
+        hourwing_faultfs::protocol::ensure_dir_durable(&fs, dir).unwrap();
+        let seg_path = dir.join(wal_segment_filename(1));
+        let f = fs.open(&seg_path, Open::NEW).unwrap();
+        let seg_hdr = TabletWalSegmentHeader {
+            segment_seq: 1,
+            first_node_lsn: 1,
+            format_version: TabletWalSegmentHeader::CURRENT_VERSION,
+        };
+        seg_hdr.write_durable(&f).unwrap();
+
+        let scope = ScopeId(3);
+        let now = MonoMillis(9_000);
+        let ts = 1_700_001_000_000i64;
+        let start_ts = 1_700_000_000_000i64;
+        let mut bytes = Vec::new();
+        // LSN 1: regular control frame.
+        append_wal_frame_into(
+            &mut bytes,
+            1,
+            TabletId(1),
+            Epoch(2),
+            TabletSeq::ZERO,
+            ScopeId::DEFAULT,
+            &WalRecordPayload::Fence {
+                min_epoch: Epoch(2),
+            },
+        )
+        .unwrap();
+
+        // LSN 2..=3: coalesced secondary super-frame across 2 tablets with distinct piggyback/origin.
+        let rows_a = vec![
+            (
+                SeriesId::encode(hourwing_tablet_contract::SlotId(0), 1).unwrap(),
+                1.5,
+            ),
+            (
+                SeriesId::encode(hourwing_tablet_contract::SlotId(0), 2).unwrap(),
+                2.5,
+            ),
+        ];
+        let rows_b = vec![
+            (
+                SeriesId::encode(hourwing_tablet_contract::SlotId(1), 1).unwrap(),
+                3.5,
+            ),
+            (
+                SeriesId::encode(hourwing_tablet_contract::SlotId(1), 2).unwrap(),
+                4.5,
+            ),
+        ];
+        let sha_a = [0x11u8; 32];
+        let sha_b = [0x22u8; 32];
+        let sec_entries = [
+            CompactSecondaryEntry {
+                tablet_id: TabletId(1),
+                epoch: Epoch(2),
+                tablet_seq: TabletSeq(5),
+                piggybacked_committed_seq: TabletSeq(4),
+                origin_epoch: Epoch(1),
+                origin_seq: TabletSeq(9),
+                sub_batch_id: SubBatchId(101),
+                payload_sha256: &sha_a,
+                rows: &rows_a,
+            },
+            CompactSecondaryEntry {
+                tablet_id: TabletId(2),
+                epoch: Epoch(2),
+                tablet_seq: TabletSeq(6),
+                piggybacked_committed_seq: TabletSeq(6),
+                origin_epoch: Epoch(2),
+                origin_seq: TabletSeq(6),
+                sub_batch_id: SubBatchId(102),
+                payload_sha256: &sha_b,
+                rows: &rows_b,
+            },
+        ];
+        append_coalesced_secondary_floats_super_frame_into(
+            &mut bytes,
+            2,
+            scope,
+            now,
+            ts,
+            start_ts,
+            &sec_entries,
+        )
+        .unwrap();
+
+        // LSN 4: regular control frame following the super-frame.
+        append_wal_frame_into(
+            &mut bytes,
+            4,
+            TabletId(2),
+            Epoch(2),
+            TabletSeq::ZERO,
+            ScopeId::DEFAULT,
+            &WalRecordPayload::AdvanceCommitted {
+                committed_seq: TabletSeq(6),
+            },
+        )
+        .unwrap();
+        let valid_end = WAL_SEGMENT_HEADER_LEN as u64 + bytes.len() as u64;
+
+        // Append a torn second super-frame (truncated halfway through body) as tail.
+        let mut torn = Vec::new();
+        append_coalesced_secondary_floats_super_frame_into(
+            &mut torn,
+            5,
+            scope,
+            now,
+            ts + 1000,
+            start_ts,
+            &sec_entries,
+        )
+        .unwrap();
+        bytes.extend_from_slice(&torn[..torn.len() / 2]);
+
+        write_all_at(&f, &bytes, WAL_SEGMENT_HEADER_LEN as u64).unwrap();
+        f.sync_data().unwrap();
+
+        let SegmentScanOutcome::Valid {
+            records,
+            valid_byte_len,
+            had_torn_tail,
+            ..
+        } = scan_wal_segment(&fs, &seg_path).unwrap()
+        else {
+            panic!("expected Valid segment");
+        };
+        assert!(had_torn_tail);
+        assert_eq!(valid_byte_len, valid_end);
+        assert_eq!(records.len(), 4);
+        assert_eq!(
+            records.iter().map(|r| r.node_lsn).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        match &records[1].payload {
+            WalRecordPayload::SecondaryReplicate {
+                piggybacked_committed_seq,
+                samples,
+                ..
+            } => {
+                assert_eq!(*piggybacked_committed_seq, TabletSeq(4));
+                assert_eq!(samples[0].origin, OriginSeq::new(Epoch(1), TabletSeq(9), 0));
+                assert_eq!(samples[0].start_timestamp_ms, start_ts);
+            }
+            other => panic!("unexpected record 1: {other:?}"),
+        }
+        match &records[2].payload {
+            WalRecordPayload::SecondaryReplicate {
+                piggybacked_committed_seq,
+                samples,
+                ..
+            } => {
+                assert_eq!(*piggybacked_committed_seq, TabletSeq(6));
+                assert_eq!(
+                    samples[1].value,
+                    hourwing_tablet_contract::SampleValue::Float(4.5)
+                );
+            }
+            other => panic!("unexpected record 2: {other:?}"),
+        }
     }
 }

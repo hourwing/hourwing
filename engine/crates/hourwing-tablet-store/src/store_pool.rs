@@ -24,9 +24,11 @@ use crate::manifest::{
 };
 use crate::part_pages::{PartPagesCache, PartPagesCacheStats, DEFAULT_PART_PAGES_CACHE_BYTES};
 use crate::wal::{
-    append_compact_primary_floats_frame_into, append_compact_secondary_floats_frame_into,
-    append_wal_frame_into, parse_wal_segment_filename, scan_wal_segment, stabilize_recovered_wal,
-    wal_segment_filename, ClosedWalSegmentMeta, DecodedWalRecord, EncodedWalBatch,
+    append_coalesced_primary_floats_super_frame_into,
+    append_coalesced_secondary_floats_super_frame_into, append_compact_primary_floats_frame_into,
+    append_compact_secondary_floats_frame_into, append_wal_frame_into, parse_wal_segment_filename,
+    scan_wal_segment, stabilize_recovered_wal, wal_segment_filename, ClosedWalSegmentMeta,
+    CompactPrimaryEntry, CompactSecondaryEntry, DecodedWalRecord, EncodedWalBatch,
     SegmentScanOutcome, SharedWalWriter, WalFlushMeta, WalIo, WalRecordPayload,
 };
 use hourwing_faultfs::protocol::ensure_dir_durable;
@@ -425,12 +427,17 @@ fn encode_prepared_wal_batch(
             }
         })
         .sum();
+    const MAX_COALESCED_ENTRIES: usize = 256;
+    const MAX_COALESCED_EST_BYTES: usize = 4 * 1024 * 1024;
     let mut encoded_batch = Vec::with_capacity(approx_bytes);
     let mut lsn_cursor = start_lsn;
     let mut seq_updates: Vec<(TabletId, TabletSeq)> = Vec::with_capacity(records.len());
+    let mut primary_entries: Vec<CompactPrimaryEntry<'_>> = Vec::new();
+    let mut secondary_entries: Vec<CompactSecondaryEntry<'_>> = Vec::new();
 
-    for rec in records {
-        match rec {
+    let mut idx = 0usize;
+    while idx < records.len() {
+        match &records[idx] {
             PreparedWalRecord::Full(tid, ep, seq, scope, payload) => {
                 append_wal_frame_into(
                     &mut encoded_batch,
@@ -444,6 +451,10 @@ fn encode_prepared_wal_batch(
                 if seq.0 > 0 {
                     seq_updates.push((*tid, *seq));
                 }
+                lsn_cursor = lsn_cursor
+                    .checked_add(1)
+                    .ok_or(ContractError::InvalidArgument("node_lsn overflow"))?;
+                idx += 1;
             }
             PreparedWalRecord::CompactPrimaryFloats {
                 tablet_id,
@@ -458,6 +469,89 @@ fn encode_prepared_wal_batch(
                 let (header, rows) = chunk.as_floats().ok_or(ContractError::InvalidArgument(
                     "expected float staging chunk",
                 ))?;
+                let first_scope = *scope_id;
+                let first_recorded_at = *recorded_at;
+                let first_ts = header.timestamp_ms();
+                let first_start_ts = header.start_timestamp_ms();
+                let first_eligible = tablet_id.is_valid()
+                    && epoch.is_nonzero()
+                    && *tablet_seq != TabletSeq::ZERO
+                    && header.origin() == OriginSeq::new(*epoch, *tablet_seq, 0);
+                if first_eligible {
+                    primary_entries.clear();
+                    primary_entries.push(CompactPrimaryEntry {
+                        tablet_id: *tablet_id,
+                        epoch: *epoch,
+                        tablet_seq: *tablet_seq,
+                        sub_batch_id: *sub_batch_id,
+                        payload_sha256,
+                        rows,
+                    });
+                    let mut est_bytes = 96 + rows.len() * 14;
+                    let mut run_end = idx + 1;
+                    while run_end < records.len() && primary_entries.len() < MAX_COALESCED_ENTRIES {
+                        let PreparedWalRecord::CompactPrimaryFloats {
+                            tablet_id: tid,
+                            epoch: ep,
+                            tablet_seq: seq,
+                            scope_id: sc,
+                            recorded_at: rec_at,
+                            sub_batch_id: sb_id,
+                            payload_sha256: sha,
+                            chunk: next_chunk,
+                        } = &records[run_end]
+                        else {
+                            break;
+                        };
+                        let Some((next_hdr, next_rows)) = next_chunk.as_floats() else {
+                            break;
+                        };
+                        let next_est = 96 + next_rows.len() * 14;
+                        if *sc != first_scope
+                            || *rec_at != first_recorded_at
+                            || next_hdr.timestamp_ms() != first_ts
+                            || next_hdr.start_timestamp_ms() != first_start_ts
+                            || !tid.is_valid()
+                            || !ep.is_nonzero()
+                            || *seq == TabletSeq::ZERO
+                            || next_hdr.origin() != OriginSeq::new(*ep, *seq, 0)
+                            || est_bytes + next_est > MAX_COALESCED_EST_BYTES
+                        {
+                            break;
+                        }
+                        est_bytes += next_est;
+                        primary_entries.push(CompactPrimaryEntry {
+                            tablet_id: *tid,
+                            epoch: *ep,
+                            tablet_seq: *seq,
+                            sub_batch_id: *sb_id,
+                            payload_sha256: sha,
+                            rows: next_rows,
+                        });
+                        run_end += 1;
+                    }
+                    if primary_entries.len() >= 2 {
+                        append_coalesced_primary_floats_super_frame_into(
+                            &mut encoded_batch,
+                            lsn_cursor,
+                            first_scope,
+                            first_recorded_at,
+                            first_ts,
+                            first_start_ts,
+                            &primary_entries,
+                        )?;
+                        for entry in &primary_entries {
+                            if entry.tablet_seq.0 > 0 {
+                                seq_updates.push((entry.tablet_id, entry.tablet_seq));
+                            }
+                        }
+                        lsn_cursor = lsn_cursor
+                            .checked_add(primary_entries.len() as u64)
+                            .ok_or(ContractError::InvalidArgument("node_lsn overflow"))?;
+                        idx = run_end;
+                        continue;
+                    }
+                }
                 append_compact_primary_floats_frame_into(
                     &mut encoded_batch,
                     lsn_cursor,
@@ -468,14 +562,18 @@ fn encode_prepared_wal_batch(
                     *recorded_at,
                     *sub_batch_id,
                     payload_sha256,
-                    header.timestamp_ms(),
-                    header.start_timestamp_ms(),
+                    first_ts,
+                    first_start_ts,
                     header.origin(),
                     rows,
                 )?;
                 if tablet_seq.0 > 0 {
                     seq_updates.push((*tablet_id, *tablet_seq));
                 }
+                lsn_cursor = lsn_cursor
+                    .checked_add(1)
+                    .ok_or(ContractError::InvalidArgument("node_lsn overflow"))?;
+                idx += 1;
             }
             PreparedWalRecord::CompactSecondaryFloats {
                 tablet_id,
@@ -491,6 +589,99 @@ fn encode_prepared_wal_batch(
                 let (header, rows) = chunk.as_floats().ok_or(ContractError::InvalidArgument(
                     "expected float staging chunk",
                 ))?;
+                let first_scope = *scope_id;
+                let first_recorded_at = *recorded_at;
+                let first_ts = header.timestamp_ms();
+                let first_start_ts = header.start_timestamp_ms();
+                let first_origin = header.origin();
+                let first_eligible = tablet_id.is_valid()
+                    && epoch.is_nonzero()
+                    && *tablet_seq != TabletSeq::ZERO
+                    && first_origin.ordinal == 0;
+                if first_eligible {
+                    secondary_entries.clear();
+                    secondary_entries.push(CompactSecondaryEntry {
+                        tablet_id: *tablet_id,
+                        epoch: *epoch,
+                        tablet_seq: *tablet_seq,
+                        piggybacked_committed_seq: *piggybacked_committed_seq,
+                        origin_epoch: Epoch(first_origin.epoch),
+                        origin_seq: TabletSeq(first_origin.tablet_seq),
+                        sub_batch_id: *sub_batch_id,
+                        payload_sha256,
+                        rows,
+                    });
+                    let mut est_bytes = 128 + rows.len() * 14;
+                    let mut run_end = idx + 1;
+                    while run_end < records.len() && secondary_entries.len() < MAX_COALESCED_ENTRIES
+                    {
+                        let PreparedWalRecord::CompactSecondaryFloats {
+                            tablet_id: tid,
+                            epoch: ep,
+                            tablet_seq: seq,
+                            scope_id: sc,
+                            recorded_at: rec_at,
+                            sub_batch_id: sb_id,
+                            payload_sha256: sha,
+                            piggybacked_committed_seq: piggy,
+                            chunk: next_chunk,
+                        } = &records[run_end]
+                        else {
+                            break;
+                        };
+                        let Some((next_hdr, next_rows)) = next_chunk.as_floats() else {
+                            break;
+                        };
+                        let next_origin = next_hdr.origin();
+                        let next_est = 128 + next_rows.len() * 14;
+                        if *sc != first_scope
+                            || *rec_at != first_recorded_at
+                            || next_hdr.timestamp_ms() != first_ts
+                            || next_hdr.start_timestamp_ms() != first_start_ts
+                            || !tid.is_valid()
+                            || !ep.is_nonzero()
+                            || *seq == TabletSeq::ZERO
+                            || next_origin.ordinal != 0
+                            || est_bytes + next_est > MAX_COALESCED_EST_BYTES
+                        {
+                            break;
+                        }
+                        est_bytes += next_est;
+                        secondary_entries.push(CompactSecondaryEntry {
+                            tablet_id: *tid,
+                            epoch: *ep,
+                            tablet_seq: *seq,
+                            piggybacked_committed_seq: *piggy,
+                            origin_epoch: Epoch(next_origin.epoch),
+                            origin_seq: TabletSeq(next_origin.tablet_seq),
+                            sub_batch_id: *sb_id,
+                            payload_sha256: sha,
+                            rows: next_rows,
+                        });
+                        run_end += 1;
+                    }
+                    if secondary_entries.len() >= 2 {
+                        append_coalesced_secondary_floats_super_frame_into(
+                            &mut encoded_batch,
+                            lsn_cursor,
+                            first_scope,
+                            first_recorded_at,
+                            first_ts,
+                            first_start_ts,
+                            &secondary_entries,
+                        )?;
+                        for entry in &secondary_entries {
+                            if entry.tablet_seq.0 > 0 {
+                                seq_updates.push((entry.tablet_id, entry.tablet_seq));
+                            }
+                        }
+                        lsn_cursor = lsn_cursor
+                            .checked_add(secondary_entries.len() as u64)
+                            .ok_or(ContractError::InvalidArgument("node_lsn overflow"))?;
+                        idx = run_end;
+                        continue;
+                    }
+                }
                 append_compact_secondary_floats_frame_into(
                     &mut encoded_batch,
                     lsn_cursor,
@@ -502,19 +693,20 @@ fn encode_prepared_wal_batch(
                     *sub_batch_id,
                     payload_sha256,
                     *piggybacked_committed_seq,
-                    header.timestamp_ms(),
-                    header.start_timestamp_ms(),
-                    header.origin(),
+                    first_ts,
+                    first_start_ts,
+                    first_origin,
                     rows,
                 )?;
                 if tablet_seq.0 > 0 {
                     seq_updates.push((*tablet_id, *tablet_seq));
                 }
+                lsn_cursor = lsn_cursor
+                    .checked_add(1)
+                    .ok_or(ContractError::InvalidArgument("node_lsn overflow"))?;
+                idx += 1;
             }
         }
-        lsn_cursor = lsn_cursor
-            .checked_add(1)
-            .ok_or(ContractError::InvalidArgument("node_lsn overflow"))?;
     }
     Ok((encoded_batch, lsn_cursor.saturating_sub(1), seq_updates))
 }
