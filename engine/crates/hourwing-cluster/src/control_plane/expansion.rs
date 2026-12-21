@@ -138,13 +138,22 @@ impl CpReplicatedCatalog {
 
     pub(super) fn start_expansion(&mut self, version: u64, plan: StorageExpansion) -> CpResponse {
         let count = self.storage_nodes.len() + 1;
+        let next_id = self
+            .storage_nodes
+            .keys()
+            .chain(self.removed_nodes.iter())
+            .max()
+            .copied()
+            .unwrap_or(0)
+            + 1;
         let share = self.tablets.len() / count;
         if version != self.catalog_version
             || self.expansion.is_some()
             || !self.stable_pairs()
             || !(VOTERS.len() + 1..=MAX_STORAGE_NODES).contains(&count)
-            || plan.node != count as u64
-            || self.storage_nodes.keys().copied().ne(1..plan.node)
+            || plan.node != next_id
+            || self.storage_nodes.contains_key(&plan.node)
+            || self.removed_nodes.contains(&plan.node)
             || share == 0
             || plan.primaries.len() != share
             || plan.secondaries.len() != share
@@ -202,6 +211,18 @@ impl socket::SocketControlPlane {
             .any(|id| id == target)
     }
 
+    pub(crate) fn active_storage_nodes(&self) -> Vec<u64> {
+        self.voter
+            .store
+            .inner
+            .read()
+            .catalog
+            .storage_nodes
+            .keys()
+            .copied()
+            .collect()
+    }
+
     pub(crate) fn next_join(&self) -> Option<u64> {
         if !self.voter.is_raft_leader() {
             return None;
@@ -209,11 +230,19 @@ impl socket::SocketControlPlane {
         let state = self.voter.store.inner.read();
         let catalog = &state.catalog;
         let count = catalog.storage_nodes.len();
-        (count >= self.rpc.peers.len()
+        let next_id = catalog
+            .storage_nodes
+            .keys()
+            .chain(catalog.removed_nodes.iter())
+            .max()
+            .copied()
+            .unwrap_or(0)
+            + 1;
+        (count >= VOTERS.len()
             && count < MAX_STORAGE_NODES
             && catalog.expansion.is_none()
             && catalog.stable_pairs())
-        .then_some((count + 1) as u64)
+        .then_some(next_id)
     }
 
     pub(crate) fn add_storage_learner(&self, target: u64, addr: PeerAddr) -> Result<(), String> {

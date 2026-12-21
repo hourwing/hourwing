@@ -16,7 +16,7 @@
 use crate::version::BuildReport;
 use hourwing_tablet_contract::{Clock, LeaseTimingConfig, MonoInstant, NodeId};
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Contacts and reports older than this bound no lease, so they are dropped.
@@ -116,8 +116,18 @@ impl ContactLog {
     }
 
     /// The newest contact among this voter and the voters that granted its candidacy for
-    /// `term`, once they form a majority of `voters`.
-    pub(crate) fn newest_contact(&self, term: u64, me: u64, voters: &[u64]) -> Option<MonoInstant> {
+    /// `term`, once they form a majority of the single voter configuration. Across joint
+    /// consensus (`voter_configs.len() != 1`), returns `None` so the caller falls back
+    /// conservatively to the election observation instant (TLA+ `MembershipRelocation`).
+    pub(crate) fn newest_contact_configs(
+        &self,
+        term: u64,
+        me: u64,
+        voter_configs: &[BTreeSet<u64>],
+    ) -> Option<MonoInstant> {
+        let [voters] = voter_configs else {
+            return None;
+        };
         let state = self.state.lock();
         let reports = state.reports.get(&term);
         let reporters = voters
@@ -134,6 +144,12 @@ impl ContactLog {
                 .max()
                 .unwrap_or(MonoInstant::ZERO),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn newest_contact(&self, term: u64, me: u64, voters: &[u64]) -> Option<MonoInstant> {
+        let cfg: BTreeSet<u64> = voters.iter().copied().collect();
+        self.newest_contact_configs(term, me, &[cfg])
     }
 }
 

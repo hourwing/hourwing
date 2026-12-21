@@ -494,6 +494,10 @@ pub struct CpReplicatedCatalog {
     /// and evacuated in bounded batches onto healthy non-draining peers.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub draining_nodes: BTreeSet<u64>,
+    /// Storage node IDs permanently removed via `RemoveStorageNode` (Stage 2 S5-2). Prevents
+    /// automatic re-join of a retired node ID while preserving consecutive join allocation.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_nodes: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expansion: Option<StorageExpansion>,
     pub route_key_to_scope: BTreeMap<String, u32>,
@@ -529,6 +533,7 @@ impl Default for CpReplicatedCatalog {
             default_shared_k: DEFAULT_SHARED_SHUFFLE_K,
             storage_nodes: BTreeMap::new(),
             draining_nodes: BTreeSet::new(),
+            removed_nodes: BTreeSet::new(),
             expansion: None,
             route_key_to_scope: BTreeMap::new(),
             scope_to_route_key: BTreeMap::new(),
@@ -650,6 +655,11 @@ pub enum CpRequest {
         node_id: u64,
         draining: bool,
     },
+    /// Remove a drained, empty, non-voting storage node from the catalog (Stage 2 S5-2).
+    /// Checked against the active Raft voter set on apply (TLA+ `MembershipRelocation`).
+    RemoveStorageNode {
+        node_id: u64,
+    },
 }
 
 impl CpRequest {
@@ -688,6 +698,7 @@ impl std::fmt::Display for CpRequest {
             Self::RaiseClusterVersion { .. } => "RaiseClusterVersion",
             Self::CancelRebalance { .. } => "CancelRebalance",
             Self::SetNodeDrain { .. } => "SetNodeDrain",
+            Self::RemoveStorageNode { .. } => "RemoveStorageNode",
         };
         f.write_str(name)
     }
@@ -913,6 +924,56 @@ impl CpReplicatedCatalog {
         CpResponse::CatalogVersion(self.catalog_version)
     }
 
+    pub(super) fn remove_storage_node(
+        &mut self,
+        node_id: u64,
+        voters: &BTreeSet<u64>,
+    ) -> CpResponse {
+        if node_id == 0 || !self.storage_nodes.contains_key(&node_id) {
+            return CpResponse::Rejected(format!("unknown storage node {node_id}"));
+        }
+        if voters.contains(&node_id) {
+            return CpResponse::Rejected(format!(
+                "cannot remove node {node_id}: node is an active Raft voter; relocate its voter role first"
+            ));
+        }
+        if self.storage_nodes.len() <= 3 {
+            return CpResponse::Rejected(format!(
+                "cannot remove node {node_id}: at least 3 storage nodes must remain"
+            ));
+        }
+        if self.expansion.is_some() {
+            return CpResponse::Rejected(format!(
+                "cannot remove node {node_id} while an expansion or rebalance is in progress"
+            ));
+        }
+        if !self.draining_nodes.contains(&node_id) {
+            return CpResponse::Rejected(format!(
+                "cannot remove node {node_id}: node must be drained first"
+            ));
+        }
+        let still_referenced = self.tablets.values().any(|t| {
+            t.primary == node_id
+                || t.secondary == Some(node_id)
+                || t.retained_donors.contains_key(&node_id)
+                || t.active_migration.as_ref().is_some_and(|m| {
+                    m.source_node == node_id
+                        || m.target_node == node_id
+                        || m.companion_node == node_id
+                })
+        });
+        if still_referenced {
+            return CpResponse::Rejected(format!(
+                "cannot remove node {node_id}: node still holds active tablets, donors, or migrations"
+            ));
+        }
+        self.storage_nodes.remove(&node_id);
+        self.draining_nodes.remove(&node_id);
+        self.removed_nodes.insert(node_id);
+        self.catalog_version = self.catalog_version.saturating_add(1);
+        CpResponse::CatalogVersion(self.catalog_version)
+    }
+
     fn apply_request(&mut self, req: CpRequest) -> CpResponse {
         self.committed_client_mutations = self.committed_client_mutations.saturating_add(1);
         match req {
@@ -936,6 +997,10 @@ impl CpReplicatedCatalog {
             CpRequest::BeginRebalance { version, plan } => self.start_rebalance(version, plan),
             CpRequest::CancelRebalance { version, node } => self.cancel_rebalance(version, node),
             CpRequest::SetNodeDrain { node_id, draining } => self.set_node_drain(node_id, draining),
+            CpRequest::RemoveStorageNode { .. } => CpResponse::Rejected(
+                "RemoveStorageNode must be applied as a top-level entry with Raft membership"
+                    .into(),
+            ),
             CpRequest::Batch(_) => CpResponse::Rejected("nested batch".into()),
             CpRequest::RaiseClusterVersion { .. } => {
                 CpResponse::Rejected("a cluster version raise must be an entry of its own".into())
@@ -2072,6 +2137,8 @@ impl RaftStateMachine<CpTypeConfig> for CpRaftStore {
                     .nodes()
                     .map(|(&id, _)| id)
                     .collect();
+                let voters: BTreeSet<u64> =
+                    guard.last_membership.membership().voter_ids().collect();
                 if let EntryPayload::Normal(req) = &entry.payload {
                     // TLA+ `Apply`: a build stops at a raise beyond it, before applying it.
                     self.check_runs(
@@ -2084,7 +2151,9 @@ impl RaftStateMachine<CpTypeConfig> for CpRaftStore {
                     EntryPayload::Blank => {
                         CpResponse::CatalogVersion(guard.catalog.catalog_version)
                     }
-                    EntryPayload::Normal(req) => guard.catalog.apply_entry(req.clone(), &members),
+                    EntryPayload::Normal(req) => {
+                        guard.catalog.apply_entry(req.clone(), &members, &voters)
+                    }
                     EntryPayload::Membership(mem) => {
                         guard.last_membership =
                             StoredMembership::new(Some(entry.log_id), mem.clone());
@@ -2800,11 +2869,11 @@ impl Default for OpenRaftClusterConfig {
     }
 }
 
-/// Handle to a single `openraft` voter (`NodeId(1..=3)`) implementing [`ControlPlaneService`].
+/// Handle to a single `openraft` voter (`NodeId(1..=N)`) implementing [`ControlPlaneService`].
 #[derive(Clone)]
 pub struct OpenRaftVoterHandle {
     voter_id: NodeId,
-    all_voters: Vec<u64>,
+    genesis_voters: Vec<u64>,
     raft: CpRaft,
     store: CpRaftStore,
     quorum_source: QuorumSource,
@@ -2854,6 +2923,33 @@ impl OpenRaftVoterHandle {
 
     pub fn is_raft_leader(&self) -> bool {
         self.raft.metrics().borrow_watched().state == ServerState::Leader
+    }
+
+    /// Returns the active Raft voter configurations (one set in normal mode, two sets during
+    /// joint consensus; falls back to `genesis_voters` before genesis initialization).
+    pub(crate) fn voter_configs(&self) -> Vec<BTreeSet<u64>> {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        self.voter_configs_from_metrics(&metrics)
+    }
+
+    fn voter_configs_from_metrics(
+        &self,
+        metrics: &RaftMetrics<CpTypeConfig>,
+    ) -> Vec<BTreeSet<u64>> {
+        let cfgs = metrics.membership_config.membership().get_joint_config();
+        if cfgs.is_empty() || cfgs.iter().all(BTreeSet::is_empty) {
+            vec![self.genesis_voters.iter().copied().collect()]
+        } else {
+            cfgs.clone()
+        }
+    }
+
+    /// Returns the union of all voters across the active (or joint) Raft voter configurations.
+    pub(crate) fn active_voters(&self) -> BTreeSet<u64> {
+        self.voter_configs()
+            .into_iter()
+            .flat_map(BTreeSet::into_iter)
+            .collect()
     }
 
     #[cfg(test)]
@@ -2908,6 +3004,7 @@ impl OpenRaftVoterHandle {
         }
 
         let term = metrics.current_term;
+        let voter_configs = self.voter_configs_from_metrics(&metrics);
         if vol.observed_leader_term != term {
             // A request may predate the election. Only sample the observation time
             // after taking the lock and reading the leader term.
@@ -2915,11 +3012,11 @@ impl OpenRaftVoterHandle {
             vol.begin_leader_term(term, observed_at, &self.presence);
 
             // Every lease of an older term ends within one check-quorum window plus one lease of
-            // the newest contact among a majority of voters. Without reports from a majority,
-            // the election itself bounds every such contact.
+            // the newest contact among a majority of voters. Without reports from a majority
+            // (or across joint consensus), the election itself bounds every such contact.
             let newest = self
                 .contacts
-                .newest_contact(term, self.voter_id.0, &self.all_voters)
+                .newest_contact_configs(term, self.voter_id.0, &voter_configs)
                 .unwrap_or(observed_at);
             vol.epoch_gate = ControlPlaneEpochGate::after_last_contact(
                 newest,
@@ -2954,7 +3051,11 @@ impl OpenRaftVoterHandle {
         match &self.quorum_source {
             QuorumSource::Simulation { stores, hub } => {
                 let sent = self.clock.now();
-                for &peer_id in &self.all_voters {
+                let active: BTreeSet<u64> = voter_configs
+                    .iter()
+                    .flat_map(|cfg| cfg.iter().copied())
+                    .collect();
+                for peer_id in active {
                     if peer_id == self.voter_id.0 {
                         continue;
                     }
@@ -2986,23 +3087,35 @@ impl OpenRaftVoterHandle {
         let silence_rem = vol.silence_remaining_ns(now_mono);
         let applied_in_term = vol.applied_as_leader(self.voter_id, metrics.last_applied);
         (
-            applied_in_term && self.fresh_quorum(&vol, checked_at),
+            applied_in_term && self.fresh_quorum(&vol, checked_at, &voter_configs),
             term,
             silence_rem,
         )
     }
 
-    fn fresh_quorum(&self, vol: &LeaderVolatileMemory, checked_at: MonoInstant) -> bool {
+    /// TLA+ `MembershipRelocation::QuorumForAll`: check-quorum requires a fresh majority of
+    /// EVERY voter set in the active (single or joint) Raft membership configuration.
+    fn fresh_quorum(
+        &self,
+        vol: &LeaderVolatileMemory,
+        checked_at: MonoInstant,
+        voter_configs: &[BTreeSet<u64>],
+    ) -> bool {
         let lease_budget_ns = self.quorum_lease_budget_ns();
-        self.all_voters
-            .iter()
-            .filter(|&&vid| {
-                vol.quorum_ack_sent_mono
-                    .get(&vid)
-                    .is_some_and(|&ack_at| checked_at.0.saturating_sub(ack_at.0) <= lease_budget_ns)
+        !voter_configs.is_empty()
+            && voter_configs.iter().all(|cfg| {
+                !cfg.is_empty()
+                    && cfg
+                        .iter()
+                        .filter(|&&vid| {
+                            vol.quorum_ack_sent_mono.get(&vid).is_some_and(|&ack_at| {
+                                checked_at.0.saturating_sub(ack_at.0) <= lease_budget_ns
+                            })
+                        })
+                        .count()
+                        * 2
+                        > cfg.len()
             })
-            .count()
-            > self.all_voters.len() / 2
     }
 
     fn accept_heartbeat(
@@ -3033,10 +3146,11 @@ impl OpenRaftVoterHandle {
 
         // Keep the durable vote pinned through contact recording. Re-age
         // existing ACKs here without simulating another round or moving the grant.
+        let voter_configs = self.voter_configs_from_metrics(&current);
         let grant = quorum_valid
             && self.contacts.touch_if(term, || {
                 applied_by(state.last_applied_log, term, self.voter_id)
-                    && self.fresh_quorum(vol, self.clock.now().max(received))
+                    && self.fresh_quorum(vol, self.clock.now().max(received), &voter_configs)
                     && !self
                         .store
                         .disk
@@ -4178,7 +4292,7 @@ impl OpenRaftCluster {
                 nid,
                 OpenRaftVoterHandle {
                     voter_id: nid,
-                    all_voters: raw_voters.clone(),
+                    genesis_voters: raw_voters.clone(),
                     raft,
                     store,
                     quorum_source: QuorumSource::Simulation {

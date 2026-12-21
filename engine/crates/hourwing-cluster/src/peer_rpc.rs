@@ -304,6 +304,8 @@ fn needs_grant(method: u8) -> bool {
 fn client_timeout(method: u8) -> Duration {
     if method == PRIMARY_WRITE {
         PRIMARY_CLIENT_TIMEOUT
+    } else if method == NODE_ADMIN {
+        Duration::from_secs(12)
     } else if is_control_method(method) {
         TIMEOUT
     } else {

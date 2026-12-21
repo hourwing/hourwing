@@ -40,8 +40,13 @@ pub(super) fn probe_cluster_version(bytes: &[u8]) -> io::Result<u16> {
 
 impl CpReplicatedCatalog {
     /// Applies one committed entry. `members` are the Raft voters and learners at its position
-    /// in the log.
-    pub(super) fn apply_entry(&mut self, req: CpRequest, members: &BTreeSet<u64>) -> CpResponse {
+    /// in the log; `voters` are the active Raft voters at that position.
+    pub(super) fn apply_entry(
+        &mut self,
+        req: CpRequest,
+        members: &BTreeSet<u64>,
+        voters: &BTreeSet<u64>,
+    ) -> CpResponse {
         match req {
             CpRequest::RaiseClusterVersion { version, checked } => {
                 self.committed_client_mutations = self.committed_client_mutations.saturating_add(1);
@@ -53,6 +58,10 @@ impl CpReplicatedCatalog {
                         CpResponse::CatalogVersion(self.catalog_version)
                     }
                 }
+            }
+            CpRequest::RemoveStorageNode { node_id } => {
+                self.committed_client_mutations = self.committed_client_mutations.saturating_add(1);
+                self.remove_storage_node(node_id, voters)
             }
             req => self.apply_request(req),
         }
@@ -297,29 +306,193 @@ mod tests {
     fn a_raise_counts_every_storage_node_and_raft_member() {
         let mut catalog = bootstrapped();
         let members: BTreeSet<u64> = [1, 2, 3, 4].into();
+        let voters: BTreeSet<u64> = [1, 2, 3].into();
         let rejected = |response: CpResponse| matches!(response, CpResponse::Rejected(_));
-        assert!(rejected(
-            catalog.apply_entry(raise(3, &[1, 2, 3, 4]), &members)
-        ));
+        assert!(rejected(catalog.apply_entry(
+            raise(3, &[1, 2, 3, 4]),
+            &members,
+            &voters
+        )));
         // Node 4 is a learner the leader did not check.
-        assert!(rejected(
-            catalog.apply_entry(raise(2, &[1, 2, 3]), &members)
-        ));
+        assert!(rejected(catalog.apply_entry(
+            raise(2, &[1, 2, 3]),
+            &members,
+            &voters
+        )));
         assert!(matches!(
-            catalog.apply_entry(CpRequest::Batch(vec![raise(2, &[1, 2, 3, 4])]), &members),
+            catalog.apply_entry(
+                CpRequest::Batch(vec![raise(2, &[1, 2, 3, 4])]),
+                &members,
+                &voters
+            ),
             CpResponse::Batch(responses) if rejected(responses[0].clone())
         ));
         assert_eq!(catalog.cluster_version, 1);
         let before = catalog.catalog_version;
-        assert!(!rejected(
-            catalog.apply_entry(raise(2, &[1, 2, 3, 4]), &members)
-        ));
+        assert!(!rejected(catalog.apply_entry(
+            raise(2, &[1, 2, 3, 4]),
+            &members,
+            &voters
+        )));
         assert_eq!(
             (catalog.cluster_version, catalog.catalog_version),
             (2, before + 1)
         );
-        assert!(rejected(
-            catalog.apply_entry(raise(2, &[1, 2, 3, 4]), &members)
+        assert!(rejected(catalog.apply_entry(
+            raise(2, &[1, 2, 3, 4]),
+            &members,
+            &voters
+        )));
+    }
+
+    #[test]
+    fn remove_storage_node_enforces_non_voter_drain_and_empty_placement_guards() {
+        let mut catalog = CpReplicatedCatalog::default();
+        for spec in crate::runtime::build_uniform_shared_specs(4, 8).unwrap() {
+            catalog
+                .insert_tablet_spec(&SerTabletSpec::from(&spec))
+                .unwrap();
+        }
+        let members: BTreeSet<u64> = [1, 2, 3, 4].into();
+        let voters: BTreeSet<u64> = [1, 2, 3].into();
+
+        // Removing an active voter fails closed even if drained.
+        assert!(matches!(
+            catalog.apply_entry(
+                CpRequest::SetNodeDrain {
+                    node_id: 1,
+                    draining: true,
+                },
+                &members,
+                &voters
+            ),
+            CpResponse::CatalogVersion(_)
+        ));
+        assert!(matches!(
+            catalog.apply_entry(
+                CpRequest::RemoveStorageNode { node_id: 1 },
+                &members,
+                &voters
+            ),
+            CpResponse::Rejected(ref msg) if msg.contains("voter")
+        ));
+        assert!(matches!(
+            catalog.apply_entry(
+                CpRequest::SetNodeDrain {
+                    node_id: 1,
+                    draining: false,
+                },
+                &members,
+                &voters
+            ),
+            CpResponse::CatalogVersion(_)
+        ));
+
+        // Removing non-voter node 4 before draining fails closed.
+        assert!(matches!(
+            catalog.apply_entry(
+                CpRequest::RemoveStorageNode { node_id: 4 },
+                &members,
+                &voters
+            ),
+            CpResponse::Rejected(ref msg) if msg.contains("drained")
+        ));
+
+        // Draining node 4 while it still holds tablets fails closed.
+        assert!(matches!(
+            catalog.apply_entry(
+                CpRequest::SetNodeDrain {
+                    node_id: 4,
+                    draining: true,
+                },
+                &members,
+                &voters
+            ),
+            CpResponse::CatalogVersion(_)
+        ));
+        assert!(matches!(
+            catalog.apply_entry(
+                CpRequest::RemoveStorageNode { node_id: 4 },
+                &members,
+                &voters
+            ),
+            CpResponse::Rejected(ref msg) if msg.contains("tablets")
+        ));
+
+        // Evacuate all tablets off node 4 onto {1, 2, 3}, leave a retained donor -> still refused.
+        for t in catalog.tablets.values_mut() {
+            if t.primary == 4 {
+                t.primary = if t.secondary == Some(1) { 2 } else { 1 };
+            }
+            if t.secondary == Some(4) {
+                t.secondary = Some(if t.primary == 3 { 2 } else { 3 });
+            }
+        }
+        catalog
+            .tablets
+            .values_mut()
+            .next()
+            .unwrap()
+            .retained_donors
+            .insert(
+                4,
+                CpRetainedDonor {
+                    node_id: 4,
+                    max_donatable_seq: 1,
+                    covered_time_bounds: None,
+                    is_migration_source: false,
+                    from_seq: 1,
+                },
+            );
+        assert!(matches!(
+            catalog.apply_entry(
+                CpRequest::RemoveStorageNode { node_id: 4 },
+                &members,
+                &voters
+            ),
+            CpResponse::Rejected(ref msg) if msg.contains("tablets")
+        ));
+
+        // Retire donor -> removal succeeds, records node 4 in `removed_nodes`, and leaves 3 nodes.
+        catalog
+            .tablets
+            .values_mut()
+            .next()
+            .unwrap()
+            .retained_donors
+            .clear();
+        assert!(matches!(
+            catalog.apply_entry(
+                CpRequest::RemoveStorageNode { node_id: 4 },
+                &members,
+                &voters
+            ),
+            CpResponse::CatalogVersion(_)
+        ));
+        assert!(!catalog.storage_nodes.contains_key(&4));
+        assert!(!catalog.draining_nodes.contains(&4));
+        assert!(catalog.removed_nodes.contains(&4));
+
+        // Removing below 3 storage nodes fails closed even for a non-voter.
+        let voters_after: BTreeSet<u64> = [1, 2].into();
+        assert!(matches!(
+            catalog.apply_entry(
+                CpRequest::SetNodeDrain {
+                    node_id: 3,
+                    draining: true,
+                },
+                &[1, 2, 3].into(),
+                &voters_after
+            ),
+            CpResponse::CatalogVersion(_)
+        ));
+        assert!(matches!(
+            catalog.apply_entry(
+                CpRequest::RemoveStorageNode { node_id: 3 },
+                &[1, 2, 3].into(),
+                &voters_after
+            ),
+            CpResponse::Rejected(ref msg) if msg.contains("at least 3")
         ));
     }
 

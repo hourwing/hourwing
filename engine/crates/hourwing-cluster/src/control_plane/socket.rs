@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::peer_rpc::{self, PeerRpc};
-use crate::product::{genesis_voters, VOTERS};
+use crate::product::genesis_voters;
 use crate::version::cluster_versions;
 use hourwing_faultfs::{write_all_at, File as _, Fs, Open, RealFs};
 use openraft::error::Fatal;
@@ -755,6 +755,8 @@ struct StoragePresence {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum NodeAdminRequest {
     SetDrain { node_id: u64, draining: bool },
+    RemoveNode { node_id: u64 },
+    RelocateVoter { old_voter: u64, new_voter: u64 },
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -871,7 +873,7 @@ impl SocketControlPlane {
         Ok(Arc::new(Self {
             voter: OpenRaftVoterHandle {
                 voter_id: NodeId(id),
-                all_voters: voters,
+                genesis_voters: voters,
                 raft,
                 store,
                 quorum_source: QuorumSource::Socket(contacts),
@@ -923,7 +925,7 @@ impl SocketControlPlane {
                 })
                 .collect::<BTreeMap<_, _>>();
             // Extra storage nodes follow the catalog but cannot vote or extend a quorum lease.
-            let voters = self.voter.all_voters.iter().copied().collect();
+            let voters = self.voter.genesis_voters.iter().copied().collect();
             let membership = openraft::Membership::new(vec![voters], members)
                 .map_err(|e| format!("initial Raft membership: {e}"))?;
             self.voter
@@ -957,8 +959,11 @@ impl SocketControlPlane {
         method: u8,
         body: &[u8],
     ) -> Result<Vec<u8>, String> {
-        if !self.voter.all_voters.contains(&from) {
-            return Err("Raft sender must be a control-plane voter".into());
+        // Mutual TLS proves `node-<from>` (strictly excluding gateways). Allow any known
+        // cluster storage peer so newly promoted voters can immediately vote/append across
+        // joint-consensus transitions even before every peer applies the membership log entry.
+        if from == peer_rpc::GATEWAY_SENDER_ID || !self.rpc.addresses().contains_key(&from) {
+            return Err("Raft sender must be an authenticated storage peer".into());
         }
         let raft = &self.voter.raft;
         let bytes = match method {
@@ -1037,11 +1042,12 @@ impl SocketControlPlane {
         if metrics.state != ServerState::Leader {
             return None;
         }
+        let active_voters = self.voter.active_voters();
         let target = metrics
             .replication
             .as_ref()?
             .iter()
-            .filter(|(&id, _)| id != me && self.voter.all_voters.contains(&id))
+            .filter(|(&id, _)| id != me && active_voters.contains(&id))
             .max_by_key(|(&id, matched)| (matched.map(|log| log.index), std::cmp::Reverse(id)))
             .map(|(&id, _)| id)?;
         raft.trigger().transfer_leader(target).await.ok()?;
@@ -1096,12 +1102,11 @@ impl SocketControlPlane {
         );
         self.storage_presence(NodeId(self.rpc.id), presence.clone());
         let presence = &presence;
-        let calls = self
-            .voter
-            .all_voters
-            .iter()
-            .filter(|&&id| id != self.rpc.id)
-            .map(|&id| async move {
+        let voters = self.voter.active_voters();
+        let calls = voters
+            .into_iter()
+            .filter(|&id| id != self.rpc.id)
+            .map(|id| async move {
                 let Ok(frame) = self.rpc.encode_json(peer_rpc::PRESENCE, presence) else {
                     return;
                 };
@@ -1288,6 +1293,220 @@ impl SocketControlPlane {
                     ))),
                 }
             }
+            NodeAdminRequest::RemoveNode { node_id } => {
+                let voter_configs = self.voter.voter_configs();
+                if voter_configs.len() != 1 {
+                    return Err(ControlPlaneError::InvalidMutation(
+                        "cannot remove node while a Raft membership change is in progress".into(),
+                    ));
+                }
+                if voter_configs[0].contains(&node_id) {
+                    return Err(ControlPlaneError::InvalidMutation(format!(
+                        "cannot remove node {node_id}: node is an active Raft voter; relocate its voter role first"
+                    )));
+                }
+                let reply = self
+                    .voter
+                    .propose(CpRequest::RemoveStorageNode { node_id })?;
+                let catalog_version = match reply {
+                    CpResponse::CatalogVersion(v) => v,
+                    CpResponse::Rejected(reason) => {
+                        return Err(ControlPlaneError::InvalidMutation(reason))
+                    }
+                    other => {
+                        return Err(ControlPlaneError::Internal(format!(
+                            "unexpected RemoveStorageNode response: {other:?}"
+                        )))
+                    }
+                };
+                // Remove the node from OpenRaft learners (preserving all active voters and any
+                // other learners).
+                let is_raft_member = self
+                    .voter
+                    .raft_metrics()
+                    .membership_config
+                    .membership()
+                    .nodes()
+                    .any(|(&id, _)| id == node_id);
+                if is_raft_member {
+                    let raft = self.voter.raft.clone();
+                    let change = openraft::ChangeMembers::RemoveNodes(BTreeSet::from([node_id]));
+                    self.voter
+                        .executor
+                        .run_sync(async move {
+                            tokio::time::timeout(
+                                Duration::from_secs(8),
+                                raft.change_membership(change, false),
+                            )
+                            .await
+                        })?
+                        .map_err(|_| {
+                            ControlPlaneError::QuorumUnavailable(
+                                "timed out removing learner from Raft membership".into(),
+                            )
+                        })?
+                        .map_err(|e| ControlPlaneError::QuorumUnavailable(e.to_string()))?;
+                }
+                let metrics = self.voter.raft_metrics();
+                let mem = metrics.membership_config.membership();
+                let state = self.voter.store.inner.read();
+                Ok(serde_json::json!({
+                    "node_id": node_id,
+                    "removed": true,
+                    "catalog_version": catalog_version,
+                    "storage_nodes": state.catalog.storage_nodes.keys().copied().collect::<Vec<_>>(),
+                    "removed_nodes": state.catalog.removed_nodes.iter().copied().collect::<Vec<_>>(),
+                    "members": mem.voter_ids().collect::<Vec<_>>(),
+                    "learners": mem.non_write_voter_ids().collect::<Vec<_>>(),
+                }))
+            }
+            NodeAdminRequest::RelocateVoter {
+                old_voter,
+                new_voter,
+            } => {
+                if old_voter == 0 || new_voter == 0 || old_voter == new_voter {
+                    return Err(ControlPlaneError::InvalidMutation(
+                        "old_voter and new_voter must be distinct node IDs >= 1".into(),
+                    ));
+                }
+                let voter_configs = self.voter.voter_configs();
+                if voter_configs.len() != 1 {
+                    return Err(ControlPlaneError::InvalidMutation(
+                        "cannot relocate voter while another Raft membership change is in progress"
+                            .into(),
+                    ));
+                }
+                let current_voters = &voter_configs[0];
+                if current_voters.len() < 3 {
+                    return Err(ControlPlaneError::InvalidMutation(
+                        "voter relocation requires a multi-voter cluster (>= 3 voters)".into(),
+                    ));
+                }
+                if !current_voters.contains(&old_voter) {
+                    return Err(ControlPlaneError::InvalidMutation(format!(
+                        "old_voter {old_voter} is not an active Raft voter (voters={current_voters:?})"
+                    )));
+                }
+                if current_voters.contains(&new_voter) {
+                    return Err(ControlPlaneError::InvalidMutation(format!(
+                        "new_voter {new_voter} is already an active Raft voter"
+                    )));
+                }
+                {
+                    let metrics = self.voter.raft_metrics();
+                    let is_learner = metrics
+                        .membership_config
+                        .membership()
+                        .non_write_voter_ids()
+                        .any(|id| id == new_voter);
+                    if !is_learner {
+                        return Err(ControlPlaneError::InvalidMutation(format!(
+                            "new_voter {new_voter} must already be an enrolled Raft learner"
+                        )));
+                    }
+                    let state = self.voter.store.inner.read();
+                    if !state.catalog.storage_nodes.contains_key(&new_voter) {
+                        return Err(ControlPlaneError::InvalidMutation(format!(
+                            "new_voter {new_voter} is not an active storage node"
+                        )));
+                    }
+                    if state.catalog.draining_nodes.contains(&new_voter) {
+                        return Err(ControlPlaneError::InvalidMutation(format!(
+                            "cannot promote draining node {new_voter} to Raft voter"
+                        )));
+                    }
+                }
+                let mut target_voters = current_voters.clone();
+                target_voters.remove(&old_voter);
+                target_voters.insert(new_voter);
+                // Guard against concurrent cluster-version raise and verify `new_voter` is live
+                // and runs the cluster version in force before committing joint consensus.
+                let raft = self.voter.raft.clone();
+                let exec = self.voter.executor.clone();
+                let target_clone = target_voters.clone();
+                self.voter
+                    .join_learner(NodeId(new_voter), move || {
+                        exec.run_sync(async move {
+                            tokio::time::timeout(
+                                Duration::from_secs(10),
+                                raft.change_membership(target_clone, true),
+                            )
+                            .await
+                        })
+                        .map_err(|e| e.to_string())?
+                        .map_err(|_| "voter relocation timed out".to_owned())?
+                        .map_err(|e| e.to_string())
+                    })
+                    .map_err(|msg| {
+                        if msg.contains("cluster version") || msg.contains("applied its whole log")
+                        {
+                            ControlPlaneError::InvalidMutation(msg)
+                        } else {
+                            ControlPlaneError::QuorumUnavailable(msg)
+                        }
+                    })?;
+                // If the departing voter was also the Raft leader, OpenRaft may keep it leading
+                // as a retained learner until leadership moves. Immediately hand off leadership
+                // to an up-to-date voter in `target_voters` so the departing node can be drained,
+                // removed, and stopped without an election-timeout stall.
+                if old_voter == self.rpc.id {
+                    let raft = self.voter.raft.clone();
+                    let me = self.rpc.id;
+                    let voters_after = target_voters.clone();
+                    let _ = self.voter.executor.run_sync(async move {
+                        let metrics = raft.metrics().borrow_watched().clone();
+                        if metrics.state == ServerState::Leader {
+                            let target = metrics
+                                .replication
+                                .as_ref()
+                                .and_then(|rep| {
+                                    rep.iter()
+                                        .filter(|(&id, _)| id != me && voters_after.contains(&id))
+                                        .max_by_key(|(&id, matched)| {
+                                            (matched.map(|log| log.index), std::cmp::Reverse(id))
+                                        })
+                                        .map(|(&id, _)| id)
+                                })
+                                .or_else(|| voters_after.iter().copied().find(|&id| id != me));
+                            if let Some(target) = target {
+                                if raft.trigger().transfer_leader(target).await.is_ok() {
+                                    let _ = raft
+                                        .wait(Some(Duration::from_secs(5)))
+                                        .metrics(
+                                            |m| {
+                                                m.current_leader.is_some_and(|l| {
+                                                    voters_after.contains(&l)
+                                                        && m.last_applied.is_some_and(|log| {
+                                                            log.leader_id.term == m.current_term
+                                                                && log.leader_id.node_id == l
+                                                        })
+                                                })
+                                            },
+                                            "leadership transferred and committed in relocated voter set",
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                    });
+                }
+                let metrics = self.voter.raft_metrics();
+                let mem = metrics.membership_config.membership();
+                tracing::info!(
+                    old_voter,
+                    new_voter,
+                    leader = ?metrics.current_leader,
+                    voters = ?target_voters,
+                    "relocated Raft voter role via joint consensus"
+                );
+                Ok(serde_json::json!({
+                    "old_voter": old_voter,
+                    "new_voter": new_voter,
+                    "leader": metrics.current_leader,
+                    "members": mem.voter_ids().collect::<Vec<_>>(),
+                    "learners": mem.non_write_voter_ids().collect::<Vec<_>>(),
+                }))
+            }
         }
     }
 
@@ -1343,6 +1562,7 @@ impl SocketControlPlane {
         let slow_disk = self.voter.slow_disk.status_json(&live_nodes, now);
         let disk_watermarks = self.voter.disk_watermarks.status_json(&live_nodes, now);
         let draining_nodes: Vec<u64> = state.catalog.draining_nodes.iter().copied().collect();
+        let removed_nodes: Vec<u64> = state.catalog.removed_nodes.iter().copied().collect();
         serde_json::json!({
             "leader": m.current_leader, "term": m.current_term, "applied": state.last_applied_log,
             "committed": state.committed, "vote": state.vote, "snapshot": state.current_snapshot.as_ref().map(|(m, _)| m),
@@ -1352,6 +1572,7 @@ impl SocketControlPlane {
             "slow_disk": slow_disk,
             "disk_watermarks": disk_watermarks,
             "draining_nodes": draining_nodes,
+            "removed_nodes": removed_nodes,
             "members": state.last_membership.membership().voter_ids().collect::<Vec<_>>(),
             "storage_nodes": state.catalog.storage_nodes.keys().collect::<Vec<_>>(),
             "expansion": state.catalog.expansion.as_ref().map(StorageExpansion::status),
@@ -1525,15 +1746,16 @@ impl GatewayControlPlane {
     }
 
     fn peer_order(&self) -> Vec<u64> {
+        let addresses = self.rpc.addresses();
         let preferred = *self.cached_leader.lock();
-        let mut order = Vec::with_capacity(VOTERS.len());
+        let mut order = Vec::with_capacity(addresses.len());
         if let Some(id) = preferred {
-            if VOTERS.contains(&id) && self.rpc.peers.contains_key(&id) {
+            if addresses.contains_key(&id) {
                 order.push(id);
             }
         }
-        for &id in self.rpc.peers.keys() {
-            if VOTERS.contains(&id) && Some(id) != preferred {
+        for id in addresses.into_keys() {
+            if Some(id) != preferred {
                 order.push(id);
             }
         }
@@ -1561,10 +1783,7 @@ impl GatewayControlPlane {
                 Err(ControlPlaneError::NotLeader { leader_hint }) => {
                     last_err = ControlPlaneError::NotLeader { leader_hint };
                     if let Some(NodeId(hint)) = leader_hint {
-                        if VOTERS.contains(&hint)
-                            && self.rpc.peers.contains_key(&hint)
-                            && !visited.contains(&hint)
-                        {
+                        if self.rpc.addresses().contains_key(&hint) && !visited.contains(&hint) {
                             *self.cached_leader.lock() = Some(hint);
                             next_target = Some(hint);
                             continue;

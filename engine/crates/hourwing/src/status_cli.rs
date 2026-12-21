@@ -11,7 +11,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 const DEFAULT_URL: &str = "http://127.0.0.1:9201";
-const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_STATUS_BYTES: usize = 8 << 20;
 const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 120;
 
@@ -148,6 +148,145 @@ pub fn run_drain(mut args: impl Iterator<Item = String>, draining: bool) -> Resu
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+pub fn run_remove(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut url = DEFAULT_URL.to_owned();
+    let mut node_id: Option<u64> = None;
+    let mut token_file = None;
+
+    while let Some(arg) = args.next() {
+        let (key, val_opt) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v.to_owned())),
+            None => (arg.as_str(), None),
+        };
+        match key {
+            "--node" => {
+                let raw = val_opt
+                    .or_else(|| args.next())
+                    .ok_or_else(|| "missing value for --node".to_owned())?;
+                node_id = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --node '{raw}': expected integer >= 1"))?,
+                );
+            }
+            "--url" => {
+                url = val_opt
+                    .or_else(|| args.next())
+                    .ok_or_else(|| "missing value for --url".to_owned())?;
+            }
+            "--bearer-token-file" => {
+                token_file = Some(
+                    val_opt
+                        .or_else(|| args.next())
+                        .ok_or_else(|| "missing value for --bearer-token-file".to_owned())?,
+                );
+            }
+            "-h" | "--help" => {
+                eprintln!("usage: hourwing remove --node ID [--url http://127.0.0.1:9201] [--bearer-token-file PATH]");
+                return Ok(());
+            }
+            other => return Err(format!("unknown remove flag '{other}'")),
+        }
+    }
+
+    let node_id = node_id
+        .filter(|&id| id >= 1)
+        .ok_or_else(|| "hourwing remove requires --node ID (>= 1)".to_owned())?;
+    let token = load_bearer_token(token_file)?;
+    let endpoint = format!("/api/v1/cluster/nodes/{node_id}/remove");
+    let (status_code, body) = http_request("POST", &url, &endpoint, token.as_deref(), b"")?;
+    if status_code != 200 {
+        let snippet = String::from_utf8_lossy(&body);
+        return Err(format!(
+            "POST {url}{endpoint} returned HTTP {status_code}: {}",
+            snippet.trim()
+        ));
+    }
+    let doc: Value =
+        serde_json::from_slice(&body).map_err(|e| format!("parse remove response JSON: {e}"))?;
+    let catalog_ver = doc["data"]["catalog_version"].as_u64().unwrap_or(0);
+    println!(
+        "node-{node_id}: removed from storage and Raft membership (catalog_version={catalog_ver})"
+    );
+    Ok(())
+}
+
+pub fn run_relocate_voter(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut url = DEFAULT_URL.to_owned();
+    let mut old_voter: Option<u64> = None;
+    let mut new_voter: Option<u64> = None;
+    let mut token_file = None;
+
+    while let Some(arg) = args.next() {
+        let (key, val_opt) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v.to_owned())),
+            None => (arg.as_str(), None),
+        };
+        match key {
+            "--from" => {
+                let raw = val_opt
+                    .or_else(|| args.next())
+                    .ok_or_else(|| "missing value for --from".to_owned())?;
+                old_voter = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --from '{raw}': expected integer >= 1"))?,
+                );
+            }
+            "--to" => {
+                let raw = val_opt
+                    .or_else(|| args.next())
+                    .ok_or_else(|| "missing value for --to".to_owned())?;
+                new_voter = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --to '{raw}': expected integer >= 1"))?,
+                );
+            }
+            "--url" => {
+                url = val_opt
+                    .or_else(|| args.next())
+                    .ok_or_else(|| "missing value for --url".to_owned())?;
+            }
+            "--bearer-token-file" => {
+                token_file = Some(
+                    val_opt
+                        .or_else(|| args.next())
+                        .ok_or_else(|| "missing value for --bearer-token-file".to_owned())?,
+                );
+            }
+            "-h" | "--help" => {
+                eprintln!("usage: hourwing relocate-voter --from OLD_ID --to NEW_ID [--url http://127.0.0.1:9201] [--bearer-token-file PATH]");
+                return Ok(());
+            }
+            other => return Err(format!("unknown relocate-voter flag '{other}'")),
+        }
+    }
+
+    let old_voter = old_voter
+        .filter(|&id| id >= 1)
+        .ok_or_else(|| "hourwing relocate-voter requires --from OLD_ID (>= 1)".to_owned())?;
+    let new_voter = new_voter
+        .filter(|&id| id >= 1)
+        .ok_or_else(|| "hourwing relocate-voter requires --to NEW_ID (>= 1)".to_owned())?;
+    let token = load_bearer_token(token_file)?;
+    let endpoint = "/api/v1/cluster/voters/relocate";
+    let payload = serde_json::json!({ "old_voter": old_voter, "new_voter": new_voter }).to_string();
+    let (status_code, body) =
+        http_request("POST", &url, endpoint, token.as_deref(), payload.as_bytes())?;
+    if status_code != 200 {
+        let snippet = String::from_utf8_lossy(&body);
+        return Err(format!(
+            "POST {url}{endpoint} returned HTTP {status_code}: {}",
+            snippet.trim()
+        ));
+    }
+    let doc: Value = serde_json::from_slice(&body)
+        .map_err(|e| format!("parse relocate-voter response JSON: {e}"))?;
+    println!(
+        "relocated Raft voter node-{old_voter} -> node-{new_voter} (voters={})",
+        doc["data"]["members"]
+    );
+    Ok(())
 }
 
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {

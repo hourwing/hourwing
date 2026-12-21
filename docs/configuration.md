@@ -158,13 +158,17 @@ hourwing --tablet-cluster-dir /tmp/hourwing-dev --listen 127.0.0.1:9201 --thread
 
 Runs three in-process storage nodes (`--tablet-nodes`, default `3`) and `--tablet-count` tablets (default `8`) under one directory. Use it for local development and PromQL conformance replays; it is not a production topology. The removed single-node engine's `--data-dir` flag is rejected with an error that points to [single-node mode](#single-node-mode).
 
-### Operator Inspection CLI
+### Operator Inspection & Cluster Membership CLI
 
 ```bash
 hourwing status [--url http://127.0.0.1:9201] [--json] [--bearer-token-file /etc/hourwing/admin.token]
+hourwing drain --node ID [--url http://127.0.0.1:9201] [--wait] [--timeout 120] [--bearer-token-file PATH]
+hourwing undrain --node ID [--url http://127.0.0.1:9201] [--bearer-token-file PATH]
+hourwing remove --node ID [--url http://127.0.0.1:9201] [--bearer-token-file PATH]
+hourwing relocate-voter --from OLD_ID --to NEW_ID [--url http://127.0.0.1:9201] [--bearer-token-file PATH]
 ```
 
-> **Note**: `hourwing status` connects over plain HTTP to the node's local listener and returns a non-zero exit code if the cluster reports unhealthy or fail-stop poisoned storage.
+> **Note**: Operator CLIs connect over plain HTTP to a node or gateway listener (`POST /api/v1/cluster/nodes/<id>/{drain,undrain,remove}` and `POST /api/v1/cluster/voters/relocate`). `hourwing status` returns a non-zero exit code if the cluster reports unhealthy or fail-stop poisoned storage. `remove` fails closed unless the node is a non-voter, marked draining, and holds zero primaries, zero secondaries, and zero retained donors (`>= 3` storage nodes remain). `relocate-voter` transitions Raft voting membership online via OpenRaft two-phase joint consensus (`retain = true`, keeping the old voter as a learner until drained and removed).
 
 ```bash
 hourwing --version

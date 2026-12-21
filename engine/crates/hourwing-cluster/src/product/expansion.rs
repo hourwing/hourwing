@@ -136,11 +136,12 @@ impl PeerExpansion {
     fn confirm_extension(
         &self,
         rpc: &PeerRpc,
+        voters: &BTreeSet<u64>,
         sender: u64,
         proposal: &Proposal,
     ) -> Result<(), String> {
         let enabled = self.0.follow_voters.lock();
-        if !*enabled || VOTERS.contains(&rpc.id) || !proposal.additions.contains_key(&rpc.id) {
+        if !*enabled || voters.contains(&rpc.id) || !proposal.additions.contains_key(&rpc.id) {
             return Err("waiting for identical join configuration".into());
         }
         let mut manifest: Manifest = serde_json::from_slice(
@@ -161,19 +162,23 @@ impl PeerExpansion {
         {
             return Err("waiting for matching append-only topology".into());
         }
-        let confirmed = VOTERS.into_iter().filter(|id| *id != sender).any(|voter| {
-            rpc.call_with_timeout::<_, serde_json::Value>(
-                voter,
-                peer_rpc::STATUS,
-                &(),
-                Duration::from_millis(350),
-            )
-            .ok()
-            .and_then(|mut status| {
-                serde_json::from_value::<Proposal>(status["topology"].take()).ok()
-            })
-            .is_some_and(|other| other == *proposal)
-        });
+        let confirmed = voters
+            .iter()
+            .copied()
+            .filter(|id| *id != sender)
+            .any(|voter| {
+                rpc.call_with_timeout::<_, serde_json::Value>(
+                    voter,
+                    peer_rpc::STATUS,
+                    &(),
+                    Duration::from_millis(350),
+                )
+                .ok()
+                .and_then(|mut status| {
+                    serde_json::from_value::<Proposal>(status["topology"].take()).ok()
+                })
+                .is_some_and(|other| other == *proposal)
+            });
         if !confirmed {
             return Err("waiting for two voters to agree on the next learner".into());
         }
@@ -193,7 +198,8 @@ impl PeerExpansion {
         sender: u64,
         body: &[u8],
     ) -> Result<Vec<u8>, String> {
-        if !VOTERS.contains(&sender) {
+        let voters = control.voter.active_voters();
+        if !voters.contains(&sender) {
             return Err("expansion probe requires a voter".into());
         }
         let proposal: Proposal = serde_json::from_slice(body).map_err(|error| error.to_string())?;
@@ -204,7 +210,7 @@ impl PeerExpansion {
             .copied()
             .unwrap_or(control.peer_rpc().peers.len() as u64);
         if proposal != self.proposal(control.peer_rpc(), target) {
-            self.confirm_extension(control.peer_rpc(), sender, &proposal)?;
+            self.confirm_extension(control.peer_rpc(), &voters, sender, &proposal)?;
             return Err("waiting for identical join configuration".into());
         }
         peer_rpc::reply(Ok(Ready {
@@ -252,10 +258,15 @@ impl PeerExpansion {
             }
             expected.storage_nodes as u64
         };
-        let proposal = self.proposal(rpc, target);
+        let mut probe_ids: BTreeSet<u64> = control.active_storage_nodes().into_iter().collect();
+        if let Some((join_id, _)) = &joining {
+            probe_ids.insert(*join_id);
+        }
+        let proposal_target = probe_ids.iter().copied().max().unwrap_or(target);
+        let proposal = self.proposal(rpc, proposal_target);
         let mut loads = runtime.expansion_loads()?;
         let mut applied = control.has_learner(target);
-        for id in (1..=target).filter(|&id| id != rpc.id) {
+        for id in probe_ids.into_iter().filter(|&id| id != rpc.id) {
             let ready: Ready = rpc
                 .call_with_timeout(
                     id,

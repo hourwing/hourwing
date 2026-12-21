@@ -1985,3 +1985,6 @@ mod recovery;
 
 #[path = "tablet_product/drain.rs"]
 mod drain;
+
+#[path = "tablet_product/membership.rs"]
+mod membership;

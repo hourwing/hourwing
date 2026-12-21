@@ -141,6 +141,111 @@ impl ClusterHttpApp {
         }
     }
 
+    async fn handle_node_remove(&self, node_id: u64) -> Response<Full<Bytes>> {
+        let Ok(permit) = Arc::clone(&self.inspection_slots).try_acquire_owned() else {
+            return api_error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many concurrent admin requests",
+            );
+        };
+        let rt = Arc::clone(&self.runtime);
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            rt.remove_storage_node(node_id)
+        })
+        .await
+        {
+            Ok(Ok(data)) => {
+                let body = json!({ "status": "success", "data": data }).to_string();
+                json_bytes_response(StatusCode::OK, body)
+            }
+            Ok(Err(err)) => json_error_response(&err),
+            Err(err) => api_error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                &format!("node remove task: {err}"),
+            ),
+        }
+    }
+
+    async fn handle_voter_relocate<B: ClusterRequestBody>(
+        &self,
+        req: Request<B>,
+    ) -> Response<Full<Bytes>> {
+        let Ok(permit) = Arc::clone(&self.inspection_slots).try_acquire_owned() else {
+            return api_error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many concurrent admin requests",
+            );
+        };
+        const MAX_ADMIN_BODY_BYTES: usize = 4096;
+        let body = match tokio::time::timeout(
+            BODY_DEADLINE,
+            Limited::new(req.into_body(), MAX_ADMIN_BODY_BYTES).collect(),
+        )
+        .await
+        {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(e)) if e.is::<LengthLimitError>() => {
+                return api_error_json(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "bad_data",
+                    "admin request body exceeds 4 KiB",
+                );
+            }
+            Ok(Err(e)) => {
+                return api_error_json(
+                    StatusCode::BAD_REQUEST,
+                    "bad_data",
+                    &format!("read admin request body: {e}"),
+                );
+            }
+            Err(_) => {
+                return api_error_json(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "timeout",
+                    "admin request body timed out",
+                );
+            }
+        };
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RelocateBody {
+            old_voter: u64,
+            new_voter: u64,
+        }
+        let parsed: RelocateBody = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return api_error_json(
+                    StatusCode::BAD_REQUEST,
+                    "bad_data",
+                    &format!("invalid relocate payload (expected {{\"old_voter\": N, \"new_voter\": M}}): {e}"),
+                );
+            }
+        };
+        let rt = Arc::clone(&self.runtime);
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            rt.relocate_voter(parsed.old_voter, parsed.new_voter)
+        })
+        .await
+        {
+            Ok(Ok(data)) => {
+                let body = json!({ "status": "success", "data": data }).to_string();
+                json_bytes_response(StatusCode::OK, body)
+            }
+            Ok(Err(err)) => json_error_response(&err),
+            Err(err) => api_error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                &format!("voter relocate task: {err}"),
+            ),
+        }
+    }
+
     async fn cluster_status(&self) -> Response<Full<Bytes>> {
         let Ok(permit) = Arc::clone(&self.inspection_slots).try_acquire_owned() else {
             return api_error_json(
@@ -271,14 +376,22 @@ impl ClusterHttpApp {
             return plain_reply(StatusCode::NOT_FOUND, "not found");
         }
 
-        if let Some((node_id, draining)) = parse_node_drain_path(&dispatch_path) {
+        if let Some(action) = parse_cluster_admin_path(&dispatch_path) {
             if method != Method::POST {
                 return method_not_allowed("POST");
             }
             if let Err(error) = self.runtime.authorize_diagnostics(req.headers()) {
                 return json_error_response(&error);
             }
-            return self.handle_node_drain(node_id, draining).await;
+            return match action {
+                ClusterAdminAction::SetDrain { node_id, draining } => {
+                    self.handle_node_drain(node_id, draining).await
+                }
+                ClusterAdminAction::RemoveNode { node_id } => {
+                    self.handle_node_remove(node_id).await
+                }
+                ClusterAdminAction::RelocateVoter => self.handle_voter_relocate(req).await,
+            };
         }
 
         if method == Method::GET
@@ -1348,7 +1461,16 @@ where
 // HTTP Framing, Form Decoding, and Media-Type Helpers
 // ===========================================================================
 
-fn parse_node_drain_path(path: &str) -> Option<(u64, bool)> {
+enum ClusterAdminAction {
+    SetDrain { node_id: u64, draining: bool },
+    RemoveNode { node_id: u64 },
+    RelocateVoter,
+}
+
+fn parse_cluster_admin_path(path: &str) -> Option<ClusterAdminAction> {
+    if path == "/api/v1/cluster/voters/relocate" {
+        return Some(ClusterAdminAction::RelocateVoter);
+    }
     let rest = path.strip_prefix("/api/v1/cluster/nodes/")?;
     let (id_str, action) = rest.split_once('/')?;
     let node_id = id_str.parse::<u64>().ok()?;
@@ -1356,8 +1478,15 @@ fn parse_node_drain_path(path: &str) -> Option<(u64, bool)> {
         return None;
     }
     match action {
-        "drain" => Some((node_id, true)),
-        "undrain" => Some((node_id, false)),
+        "drain" => Some(ClusterAdminAction::SetDrain {
+            node_id,
+            draining: true,
+        }),
+        "undrain" => Some(ClusterAdminAction::SetDrain {
+            node_id,
+            draining: false,
+        }),
+        "remove" => Some(ClusterAdminAction::RemoveNode { node_id }),
         _ => None,
     }
 }

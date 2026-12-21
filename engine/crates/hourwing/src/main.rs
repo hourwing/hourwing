@@ -7,6 +7,8 @@
 //! hourwing status [--url URL] [--json] [--bearer-token-file PATH]
 //! hourwing drain --node ID [--url URL] [--wait] [--timeout SECS] [--bearer-token-file PATH]
 //! hourwing undrain --node ID [--url URL] [--bearer-token-file PATH]
+//! hourwing remove --node ID [--url URL] [--bearer-token-file PATH]
+//! hourwing relocate-voter --from OLD_ID --to NEW_ID [--url URL] [--bearer-token-file PATH]
 //! hourwing cert --out DIR [--nodes N]
 //! hourwing cert --out DIR --revoke node-N|gateway|CERT_FILE
 //! hourwing --version
@@ -62,6 +64,12 @@ fn usage() -> ! {
     );
     eprintln!(
         "       hourwing undrain --node ID [--url http://127.0.0.1:9201] [--bearer-token-file PATH]"
+    );
+    eprintln!(
+        "       hourwing remove --node ID [--url http://127.0.0.1:9201] [--bearer-token-file PATH]"
+    );
+    eprintln!(
+        "       hourwing relocate-voter --from OLD_ID --to NEW_ID [--url http://127.0.0.1:9201] [--bearer-token-file PATH]"
     );
     eprintln!("       hourwing cert --out DIR [--nodes N]");
     eprintln!("       hourwing cert --out DIR --revoke node-N|gateway|CERT_FILE");
@@ -141,6 +149,26 @@ fn main() -> ExitCode {
     {
         let draining = args.next().as_deref() == Some("drain");
         return match status_cli::run_drain(args, draining) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("hourwing: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.peek().is_some_and(|arg| arg == "remove") {
+        args.next();
+        return match status_cli::run_remove(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("hourwing: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.peek().is_some_and(|arg| arg == "relocate-voter") {
+        args.next();
+        return match status_cli::run_relocate_voter(args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("hourwing: {error}");

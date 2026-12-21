@@ -1996,27 +1996,58 @@ impl ClusterRuntime {
     /// Aggregates cluster topology, Raft consensus state, per-node live telemetry,
     /// RF=2 tablet placements/watermarks, registered RouteKeys, and runtime counters
     /// for `GET /api/v1/status/cluster`, `hourwing status`, and the native `/console/` UI.
+    fn execute_node_admin(
+        &self,
+        req: crate::control_plane::socket::NodeAdminRequest,
+    ) -> Result<serde_json::Value, ClusterHttpError> {
+        let Some(admin) = self.product.as_ref().and_then(|p| p.node_admin.as_ref()) else {
+            return Err(ClusterHttpError::bad_data(
+                "cluster node admin operations require multi-process product mode",
+            ));
+        };
+        admin(req).map_err(|err| match err {
+            ControlPlaneError::InvalidMutation(msg) => ClusterHttpError::bad_data(msg),
+            ControlPlaneError::NotLeader { .. }
+            | ControlPlaneError::QuorumUnavailable(_)
+            | ControlPlaneError::SilenceWindowActive { .. }
+            | ControlPlaneError::OldPrimaryLeaseActive { .. } => {
+                ClusterHttpError::unavailable(err.to_string())
+            }
+            ControlPlaneError::Internal(msg) => ClusterHttpError::internal(msg),
+        })
+    }
+
     pub(crate) fn set_node_drain(
         &self,
         node_id: u64,
         draining: bool,
     ) -> Result<serde_json::Value, ClusterHttpError> {
-        let Some(admin) = self.product.as_ref().and_then(|p| p.node_admin.as_ref()) else {
-            return Err(ClusterHttpError::bad_data(
-                "cluster node drain requires multi-process product mode",
-            ));
-        };
-        admin(crate::control_plane::socket::NodeAdminRequest::SetDrain { node_id, draining })
-            .map_err(|err| match err {
-                ControlPlaneError::InvalidMutation(msg) => ClusterHttpError::bad_data(msg),
-                ControlPlaneError::NotLeader { .. }
-                | ControlPlaneError::QuorumUnavailable(_)
-                | ControlPlaneError::SilenceWindowActive { .. }
-                | ControlPlaneError::OldPrimaryLeaseActive { .. } => {
-                    ClusterHttpError::unavailable(err.to_string())
-                }
-                ControlPlaneError::Internal(msg) => ClusterHttpError::internal(msg),
-            })
+        self.execute_node_admin(crate::control_plane::socket::NodeAdminRequest::SetDrain {
+            node_id,
+            draining,
+        })
+    }
+
+    pub(crate) fn remove_storage_node(
+        &self,
+        node_id: u64,
+    ) -> Result<serde_json::Value, ClusterHttpError> {
+        self.execute_node_admin(crate::control_plane::socket::NodeAdminRequest::RemoveNode {
+            node_id,
+        })
+    }
+
+    pub(crate) fn relocate_voter(
+        &self,
+        old_voter: u64,
+        new_voter: u64,
+    ) -> Result<serde_json::Value, ClusterHttpError> {
+        self.execute_node_admin(
+            crate::control_plane::socket::NodeAdminRequest::RelocateVoter {
+                old_voter,
+                new_voter,
+            },
+        )
     }
 
     pub fn cluster_status_json(&self) -> serde_json::Value {
@@ -2125,29 +2156,42 @@ impl ClusterRuntime {
             let mut raft_learners = Vec::<u64>::new();
             let mut expansion = json!(null);
             let mut storage_nodes = json!([]);
-            for st in peer_statuses.values().flatten() {
-                if let Some(raft) = st.get("raft") {
-                    if let Some(leader) = raft.get("leader").and_then(serde_json::Value::as_u64) {
-                        raft_leader = Some(leader);
-                        expansion = raft["expansion"].clone();
-                        storage_nodes = raft["storage_nodes"].clone();
-                        raft_term = raft.get("term").and_then(serde_json::Value::as_u64);
-                        cluster_version = raft["cluster_version"].clone();
-                        if let Some(arr) = raft.get("members").and_then(serde_json::Value::as_array)
-                        {
-                            let parsed: Vec<u64> =
-                                arr.iter().filter_map(serde_json::Value::as_u64).collect();
-                            if !parsed.is_empty() {
-                                raft_members = parsed;
-                                raft_learners = raft["learners"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(serde_json::Value::as_u64)
-                                    .collect();
-                            }
+            let mut best_rank: Option<(u64, bool, u64)> = None;
+            for (&peer_id, st_opt) in &peer_statuses {
+                let Some(raft) = st_opt.as_ref().and_then(|st| st.get("raft")) else {
+                    continue;
+                };
+                let Some(leader) = raft.get("leader").and_then(serde_json::Value::as_u64) else {
+                    continue;
+                };
+                let term = raft
+                    .get("term")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let catalog_ver = raft
+                    .get("catalog_version")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let rank = (term, leader == peer_id, catalog_ver);
+                if best_rank.is_none_or(|prev| rank > prev) {
+                    best_rank = Some(rank);
+                    raft_leader = Some(leader);
+                    expansion = raft["expansion"].clone();
+                    storage_nodes = raft["storage_nodes"].clone();
+                    raft_term = Some(term);
+                    cluster_version = raft["cluster_version"].clone();
+                    if let Some(arr) = raft.get("members").and_then(serde_json::Value::as_array) {
+                        let parsed: Vec<u64> =
+                            arr.iter().filter_map(serde_json::Value::as_u64).collect();
+                        if !parsed.is_empty() {
+                            raft_members = parsed;
+                            raft_learners = raft["learners"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(serde_json::Value::as_u64)
+                                .collect();
                         }
-                        break;
                     }
                 }
             }
@@ -2171,6 +2215,14 @@ impl ClusterRuntime {
                 .filter_map(serde_json::Value::as_u64)
                 .collect();
             let draining_set: BTreeSet<u64> = draining_nodes_vec.iter().copied().collect();
+            let removed_nodes_vec: Vec<u64> = leader_raft
+                .and_then(|raft| raft.get("removed_nodes"))
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_u64)
+                .collect();
+            let removed_set: BTreeSet<u64> = removed_nodes_vec.iter().copied().collect();
 
             let addresses = product.rpc.addresses();
             let mut nodes = Vec::with_capacity(addresses.len());
@@ -2178,6 +2230,9 @@ impl ClusterRuntime {
             let mut scope_totals: BTreeMap<u32, u64> = BTreeMap::new();
             let mut storage_host: Option<serde_json::Value> = None;
             for (&peer_id, addr) in addresses.iter() {
+                if removed_set.contains(&peer_id) {
+                    continue;
+                }
                 let live = peer_statuses.get(&peer_id).and_then(Option::as_ref);
                 let storage = live.and_then(|v| v.get("storage"));
                 let reachable = live.is_some();
@@ -2288,6 +2343,7 @@ impl ClusterRuntime {
                     "learners": raft_learners,
                     "storage_nodes": storage_nodes,
                     "draining_nodes": draining_nodes_vec,
+                    "removed_nodes": removed_nodes_vec,
                     "expansion": expansion,
                     "slow_disk": slow_disk,
                     "disk_watermarks": disk_watermarks,

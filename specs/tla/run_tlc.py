@@ -41,6 +41,20 @@ REPO_ROOT = SPEC_DIR.parents[1]
 SPEC_FILE = SPEC_DIR / "PacificATablet.tla"
 CLUSTER_VERSION_SPEC = SPEC_DIR / "ClusterVersion.tla"
 PLACEMENT_SPEC = SPEC_DIR / "PacificAPlacement.tla"
+MEMBERSHIP_SPEC = SPEC_DIR / "MembershipRelocation.tla"
+
+MEMBERSHIP_ACTIONS = [
+    "TickClock",
+    "RefreshQuorumLease",
+    "ElectLeader",
+    "StartVoterRelocation",
+    "CommitNewVoterConfig",
+    "MarkDrain",
+    "EvacuateDrainingPrimary",
+    "EvacuateDrainingSecondary",
+    "RetireDonor",
+    "RemoveStorageNode",
+]
 
 # Ghost variables of ClusterVersion.tla: written by actions, read only by invariants.
 CLUSTER_VERSION_GHOSTS: Set[str] = {"misread", "downgraded"}
@@ -291,6 +305,16 @@ POSITIVE_MODELS: List[PositiveSuiteEntry] = [
         required_actions=[],  # B1 and B2 separately require both complete paths.
         spec=PLACEMENT_SPEC,
     ),
+    PositiveSuiteEntry(
+        name="MembershipRelocation",
+        cfg_file="MembershipRelocation.cfg",
+        description=(
+            "Online Raft voter relocation ({1,2,3}->joint->{2,3,4}) with dynamic joint check-quorum "
+            "lease mutual exclusion and drained non-voter storage removal"
+        ),
+        required_actions=MEMBERSHIP_ACTIONS,
+        spec=MEMBERSHIP_SPEC,
+    ),
 ]
 
 NEGATIVE_MODELS: List[NegativeSuiteEntry] = [
@@ -431,6 +455,38 @@ NEGATIVE_MODELS: List[NegativeSuiteEntry] = [
         description="Cluster version: a join checked by a proposer that has not applied a raise",
         spec=CLUSTER_VERSION_SPEC,
     ),
+    NegativeSuiteEntry(
+        name="MutM1_StaticVoterQuorum",
+        cfg_file="MutM1_StaticVoterQuorum.cfg",
+        disabled_guard="EnableDynamicVoters = FALSE",
+        expected_invariant="InvLeaseMutualExclusion",
+        description="Membership relocation: static GenesisVoters check-quorum allows dual active leases",
+        spec=MEMBERSHIP_SPEC,
+    ),
+    NegativeSuiteEntry(
+        name="MutM2_NoElectionSilence",
+        cfg_file="MutM2_NoElectionSilence.cfg",
+        disabled_guard="EnableElectionSilence = FALSE",
+        expected_invariant="InvLeaseMutualExclusion",
+        description="Membership relocation: omitting election silence allows overlapping leases",
+        spec=MEMBERSHIP_SPEC,
+    ),
+    NegativeSuiteEntry(
+        name="MutM3_RemoveActiveVoter",
+        cfg_file="MutM3_RemoveActiveVoter.cfg",
+        disabled_guard="EnableNonVoterRemoveGuard = FALSE",
+        expected_invariant="InvQuorumAlwaysIntact",
+        description="Membership relocation: removing an active Raft voter breaks quorum membership",
+        spec=MEMBERSHIP_SPEC,
+    ),
+    NegativeSuiteEntry(
+        name="MutM4_RemoveUndrainedNode",
+        cfg_file="MutM4_RemoveUndrainedNode.cfg",
+        disabled_guard="EnableDrainedRemoveGuard = FALSE",
+        expected_invariant="InvRemovedNodeHoldsNoData",
+        description="Membership relocation: removing an undrained node leaves data or donor orphaned",
+        spec=MEMBERSHIP_SPEC,
+    ),
 ]
 
 PROBES: List[ProbeSuiteEntry] = [
@@ -461,6 +517,20 @@ PROBES: List[ProbeSuiteEntry] = [
         expected_invariant="ProbeNoRestoredPrimary",
         description="After dual coverage the former primary is rebuilt and promoted back",
         spec=PLACEMENT_SPEC,
+    ),
+    ProbeSuiteEntry(
+        name="ProbeM1_VoterRelocated",
+        cfg_file="ProbeM1_VoterRelocated.cfg",
+        expected_invariant="ProbeNoVoterRelocated",
+        description="Voter 1 relocates to learner 4 via joint consensus and 4 leads with active lease",
+        spec=MEMBERSHIP_SPEC,
+    ),
+    ProbeSuiteEntry(
+        name="ProbeM2_LearnerRemoved",
+        cfg_file="ProbeM2_LearnerRemoved.cfg",
+        expected_invariant="ProbeNoLearnerRemoved",
+        description="Learner 4 drains, evacuates all replicas/donors, and is cleanly removed",
+        spec=MEMBERSHIP_SPEC,
     ),
 ]
 
@@ -856,6 +926,11 @@ def main() -> int:
         help="Run only the placement safety schedule and probes B1 and B2.",
     )
     parser.add_argument(
+        "--membership-only",
+        action="store_true",
+        help="Run only the MembershipRelocation model, its mutations, and probes M1/M2.",
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         default=None,
@@ -864,12 +939,17 @@ def main() -> int:
     args = parser.parse_args()
 
     positives, mutations, probes = POSITIVE_MODELS, NEGATIVE_MODELS, PROBES
-    modules = [SPEC_FILE, CLUSTER_VERSION_SPEC, PLACEMENT_SPEC]
+    modules = [SPEC_FILE, CLUSTER_VERSION_SPEC, PLACEMENT_SPEC, MEMBERSHIP_SPEC]
     if args.placement_only:
         positives = [entry for entry in positives if entry.spec == PLACEMENT_SPEC]
         mutations = []
         probes = [entry for entry in probes if entry.spec == PLACEMENT_SPEC]
         modules = [SPEC_FILE, PLACEMENT_SPEC]
+    elif args.membership_only:
+        positives = [entry for entry in positives if entry.spec == MEMBERSHIP_SPEC]
+        mutations = [entry for entry in mutations if entry.spec == MEMBERSHIP_SPEC]
+        probes = [entry for entry in probes if entry.spec == MEMBERSHIP_SPEC]
+        modules = [MEMBERSHIP_SPEC]
 
     java_bin = resolve_java_bin()
     jar_path = resolve_tla2tools_jar()
@@ -877,20 +957,26 @@ def main() -> int:
     print(f"[M1-G2 TLC] Java binary : {java_bin}")
     print(f"[M1-G2 TLC] TLC jar     : {jar_path}")
     print("[M1-G2 TLC] Spec modules:", *modules)
-    verify_zero_audit_leakage(SPEC_FILE)
-    if not args.placement_only:
-        verify_cluster_version_ghosts(CLUSTER_VERSION_SPEC)
-    verify_placement_inputs()
-    print("[M1-G2 TLC] Static checks passed for audit isolation and placement configs")
-    if not args.placement_only:
-        verify_ledger_lookup_antivacuity(java_bin, jar_path)
-        print(
-            "[M1-G2 TLC] Anti-vacuity: PASS (hardcoding LedgerLookup := 0 immediately violates Inv6)"
-        )
+    if not args.membership_only:
+        verify_zero_audit_leakage(SPEC_FILE)
+        if not args.placement_only:
+            verify_cluster_version_ghosts(CLUSTER_VERSION_SPEC)
+        verify_placement_inputs()
+        print("[M1-G2 TLC] Static checks passed for audit isolation and placement configs")
+        if not args.placement_only:
+            verify_ledger_lookup_antivacuity(java_bin, jar_path)
+            print(
+                "[M1-G2 TLC] Anti-vacuity: PASS (hardcoding LedgerLookup := 0 immediately violates Inv6)"
+            )
     print("=" * 78)
 
     results: List[ModelRunResult] = []
-    all_actions = [] if args.placement_only else ALL_SPEC_ACTIONS + CLUSTER_VERSION_ACTIONS
+    if args.placement_only:
+        all_actions = []
+    elif args.membership_only:
+        all_actions = list(MEMBERSHIP_ACTIONS)
+    else:
+        all_actions = ALL_SPEC_ACTIONS + CLUSTER_VERSION_ACTIONS + MEMBERSHIP_ACTIONS
     suite_action_totals: Dict[str, int] = {a: 0 for a in all_actions}
     suite_start = time.monotonic()
 
@@ -963,7 +1049,7 @@ def main() -> int:
         raise AssertionError(
             f"Suite-wide dead actions detected (0 firings across all positive configs): {never_fired}"
         )
-    if not args.placement_only and suite_action_totals["ClientRetryWriteHit"] <= 0:
+    if not args.placement_only and not args.membership_only and suite_action_totals["ClientRetryWriteHit"] <= 0:
         raise AssertionError("ClientRetryWriteHit had 0 firings across positive suite!")
 
     print("-" * 78)
