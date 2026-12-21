@@ -480,6 +480,8 @@ write acknowledgment rule and the timeouts stay unchanged.
   "self_monitoring": true,
   "self_monitoring_interval": "15s",
   "dead_node_delay": "5m",
+  "disk_high_watermark_percent": 85,
+  "disk_critical_watermark_percent": 95,
   "require_route_key": true,
   "auth_tokens_file": "tokens.json",
   "route_key_shared_k": {
@@ -519,6 +521,8 @@ Hourwing persists topology identity in `tablet-identity.json` on first boot to p
 | `self_monitoring` | No | Boolean | **Mutable** | Default `false`. When `true`, nodes periodically emit runtime & storage metrics into `hourwing-internal`. Overridden by `--self-monitoring`. |
 | `self_monitoring_interval` | No | Duration string | **Mutable** | Default `"15s"`, minimum `"500ms"`. Overridden by `--self-monitoring-interval`. |
 | `dead_node_delay` | No | Duration string | **Mutable** | Default `"5m"`. How long a storage node may stay away before the interim replicas that replaced it copy the history it held. A node that returns sooner copies only the writes it missed and takes its tablets back. Read by the control-plane leader. |
+| `disk_high_watermark_percent` | No | Integer (`u8`) | **Mutable** | Default `85` (valid `50..=98`, strictly below `disk_critical_watermark_percent`). Once a storage node's data volume reaches this used percentage, the control plane stops assigning new primaries or secondaries to it while existing tablets keep serving (2 percentage-point clearing hysteresis). |
+| `disk_critical_watermark_percent` | No | Integer (`u8`) | **Mutable** | Default `95` (valid `51..=99`). Once reached, the storage node rejects new writes fail-closed (`503`) before `ENOSPC` can poison its pool, and the leader evacuates its primaries and secondaries in bounded batches onto healthy peers (`>= 2` non-critical peers required). |
 | `require_route_key` | No | Boolean | **Mutable** | Default `false` (relaxed mode). When `true`, strict multi-tenant mode requires a valid RouteKey and Bearer token on every tenant API call (`auth_tokens_file` becomes mandatory). |
 | `auth_tokens_file` | When strict | Path string | **Mutable** | Path to Bearer token credentials JSON (resolved relative to `cluster.json`'s parent directory). Rejected if `require_route_key` is `false`. |
 | `cardinality_quotas` | No | Object (`scopes`, `tenants`) | **Mutable** | Per-RouteKey (`scopes`) and per-namespace (`tenants`) cardinality caps enforced on the storage primary. |

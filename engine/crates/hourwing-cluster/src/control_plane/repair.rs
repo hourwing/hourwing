@@ -656,14 +656,19 @@ impl CpReplicatedCatalog {
                 .committed_seq
                 .max(wm(t.primary))
                 .max(t.secondary.map_or(0, wm));
-            // Live nodes outside the pair, nodes without a copy of this tablet first.
+            // Live nodes outside the pair, non-draining nodes first, then nodes without a copy.
             let mut spares: Vec<u64> = self
                 .storage_nodes
                 .keys()
                 .copied()
                 .filter(|&n| n != t.primary && Some(n) != t.secondary && up.contains(&n))
                 .collect();
-            spares.sort_by_key(|n| t.retained_donors.contains_key(n));
+            spares.sort_by_key(|n| {
+                (
+                    self.draining_nodes.contains(n),
+                    t.retained_donors.contains_key(n),
+                )
+            });
             let spare = spares.first().copied();
             let installed = |n: u64| vol.installed.get(&(tid, NodeId(n))) == Some(&Epoch(t.epoch));
             let change = |new_primary: u64,
@@ -816,6 +821,7 @@ impl CpReplicatedCatalog {
                 let returning = t.retained_donors.values().find(|d| {
                     d.holds_history()
                         && !d.is_migration_source
+                        && !self.draining_nodes.contains(&d.node_id)
                         && up.contains(&d.node_id)
                         && d.node_id != t.primary
                         && Some(d.node_id) != t.secondary

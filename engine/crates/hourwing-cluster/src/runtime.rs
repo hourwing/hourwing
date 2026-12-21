@@ -1927,6 +1927,22 @@ impl ClusterRuntime {
                     "hourwing_self_active_series",
                     product.maintenance_backlog.active_series() as f64,
                 ));
+                if let Some(disk) = &product.local_disk {
+                    let (_, level, report) = disk.snapshot();
+                    samples.push((
+                        "hourwing_self_disk_watermark_state",
+                        f64::from(level.as_u8()),
+                    ));
+                    if let Some(r) = report {
+                        samples.push(("hourwing_self_disk_used_percent", r.used_percent()));
+                    }
+                }
+                if let Some(draining_fn) = &product.local_draining {
+                    samples.push((
+                        "hourwing_self_node_draining",
+                        f64::from(u8::from(draining_fn())),
+                    ));
+                }
             }
             if let Some(raft_fn) = &product.raft_status {
                 let raft = raft_fn();
@@ -1980,6 +1996,29 @@ impl ClusterRuntime {
     /// Aggregates cluster topology, Raft consensus state, per-node live telemetry,
     /// RF=2 tablet placements/watermarks, registered RouteKeys, and runtime counters
     /// for `GET /api/v1/status/cluster`, `hourwing status`, and the native `/console/` UI.
+    pub(crate) fn set_node_drain(
+        &self,
+        node_id: u64,
+        draining: bool,
+    ) -> Result<serde_json::Value, ClusterHttpError> {
+        let Some(admin) = self.product.as_ref().and_then(|p| p.node_admin.as_ref()) else {
+            return Err(ClusterHttpError::bad_data(
+                "cluster node drain requires multi-process product mode",
+            ));
+        };
+        admin(crate::control_plane::socket::NodeAdminRequest::SetDrain { node_id, draining })
+            .map_err(|err| match err {
+                ControlPlaneError::InvalidMutation(msg) => ClusterHttpError::bad_data(msg),
+                ControlPlaneError::NotLeader { .. }
+                | ControlPlaneError::QuorumUnavailable(_)
+                | ControlPlaneError::SilenceWindowActive { .. }
+                | ControlPlaneError::OldPrimaryLeaseActive { .. } => {
+                    ClusterHttpError::unavailable(err.to_string())
+                }
+                ControlPlaneError::Internal(msg) => ClusterHttpError::internal(msg),
+            })
+    }
+
     pub fn cluster_status_json(&self) -> serde_json::Value {
         let snap = self.refresh_snapshot().ok();
         let self_metrics = self.metrics_snapshot();
@@ -2112,13 +2151,26 @@ impl ClusterRuntime {
                     }
                 }
             }
-            let slow_disk = raft_leader
+            let leader_raft = raft_leader
                 .and_then(|leader| peer_statuses.get(&leader).and_then(Option::as_ref))
                 .or_else(|| peer_statuses.values().flatten().next())
-                .and_then(|st| st.get("raft"))
+                .and_then(|st| st.get("raft"));
+            let slow_disk = leader_raft
                 .and_then(|raft| raft.get("slow_disk"))
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
+            let disk_watermarks = leader_raft
+                .and_then(|raft| raft.get("disk_watermarks"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let draining_nodes_vec: Vec<u64> = leader_raft
+                .and_then(|raft| raft.get("draining_nodes"))
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_u64)
+                .collect();
+            let draining_set: BTreeSet<u64> = draining_nodes_vec.iter().copied().collect();
 
             let addresses = product.rpc.addresses();
             let mut nodes = Vec::with_capacity(addresses.len());
@@ -2173,8 +2225,10 @@ impl ClusterRuntime {
                         .unwrap_or("storage"),
                     "reachable": reachable,
                     "healthy": healthy,
+                    "draining": draining_set.contains(&peer_id),
                     "is_raft_leader": raft_leader == Some(peer_id),
                     "poisoned": poisoned,
+                    "disk": storage.and_then(|s| s.get("disk")).cloned().unwrap_or(json!(null)),
                     "pid": storage.and_then(|s| s.get("pid")).and_then(serde_json::Value::as_u64),
                     "uptime_seconds": storage.and_then(|s| s.get("uptime_seconds")).and_then(serde_json::Value::as_u64),
                     "rss_bytes": storage.and_then(|s| s.get("rss_bytes")).and_then(serde_json::Value::as_u64),
@@ -2233,8 +2287,10 @@ impl ClusterRuntime {
                     "members": raft_members,
                     "learners": raft_learners,
                     "storage_nodes": storage_nodes,
+                    "draining_nodes": draining_nodes_vec,
                     "expansion": expansion,
                     "slow_disk": slow_disk,
+                    "disk_watermarks": disk_watermarks,
                 }),
                 nodes,
                 summary,

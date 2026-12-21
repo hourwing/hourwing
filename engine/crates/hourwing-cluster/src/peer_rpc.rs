@@ -90,6 +90,8 @@ pub(crate) const READ_WINDOW_NODE: u8 = 33;
 pub(crate) const CARDINALITY_STATUS: u8 = 34;
 /// Raft Pre-Vote probe (W6; older peers return `unknown peer RPC method` and fall back cleanly).
 pub(crate) const PRE_VOTE: u8 = 35;
+/// Authenticated cluster node administration (drain / undrain / membership ops, Stage 2 S5-1/S5-2).
+pub(crate) const NODE_ADMIN: u8 = 36;
 
 /// Sender ID of stateless gateways (`--role=gateway`). Gateways prove the shared gateway
 /// certificate and may call only client-coordinator and status RPCs (never Raft or replication).
@@ -225,6 +227,7 @@ fn is_known_method(method: u8) -> bool {
             | READ_WINDOW_NODE
             | CARDINALITY_STATUS
             | PRE_VOTE
+            | NODE_ADMIN
     )
 }
 
@@ -252,6 +255,7 @@ fn is_control_method(method: u8) -> bool {
             | COVERAGE
             | PRESENCE
             | EXPANSION_PROBE
+            | NODE_ADMIN
     )
 }
 
@@ -271,6 +275,7 @@ pub(crate) fn is_gateway_method(method: u8) -> bool {
             | EXEMPLAR_READ
             | STATUS
             | CARDINALITY_STATUS
+            | NODE_ADMIN
     )
 }
 
@@ -2209,7 +2214,7 @@ fn body_limit(method: u8) -> usize {
         // Each lists at most every tablet of the cluster.
         ENROLL | BACKFILL | DEPART | COVERAGE => 1 << 20,
         READ_WINDOW_NODE => 128 << 10,
-        CARDINALITY_STATUS => 64 << 10,
+        CARDINALITY_STATUS | NODE_ADMIN => 64 << 10,
         READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
         // A Raft snapshot travels whole, so it shares the largest data limit.
         SNAPSHOT | PRIMARY_WRITE | REPLICATE | READ => MAX_BODY,
@@ -2220,7 +2225,7 @@ fn body_limit(method: u8) -> usize {
 pub(crate) fn reply_limit(method: u8) -> usize {
     match method {
         KNOWN_SERIES => 4096,
-        READ_PARTIAL_RATE | READ_WINDOW_NODE | CARDINALITY_STATUS => MAX_RATE_RPC_BODY,
+        READ_PARTIAL_RATE | READ_WINDOW_NODE | CARDINALITY_STATUS | NODE_ADMIN => MAX_RATE_RPC_BODY,
         _ => MAX_BODY,
     }
 }
@@ -2974,6 +2979,7 @@ mod tests {
             EXEMPLAR_READ,
             STATUS,
             CARDINALITY_STATUS,
+            NODE_ADMIN,
         ] {
             let resp: u8 = gateway
                 .call_async(2, allowed, &(), TIMEOUT)

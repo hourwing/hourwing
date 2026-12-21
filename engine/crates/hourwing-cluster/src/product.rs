@@ -129,6 +129,10 @@ struct Manifest {
     self_monitoring_interval: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dead_node_delay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk_high_watermark_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk_critical_watermark_percent: Option<u8>,
 }
 
 // Disks written with a shared peer key also store `key_hash`; it is ignored, so they reopen
@@ -224,6 +228,7 @@ impl ProductNode {
             retention_period_ms,
             self_monitoring,
             dead_node_delay_ns,
+            disk_watermarks,
         } = load_and_validate_manifest(manifest, Some(node), &options)?;
         if manifest.peers.len() == 1 {
             tracing::warn!("single-node mode keeps one replica of every tablet: a write is acknowledged after one local fdatasync, losing this disk loses acknowledged writes, and this node can never join or become a cluster");
@@ -295,6 +300,10 @@ impl ProductNode {
         expansion.install(&rpc, &join_peers)?;
         let specs = product_specs(rpc.peers.len(), identity.manifest.tablets)?;
         let clock = Arc::new(SystemMonoClock::new());
+        let local_disk = crate::control_plane::disk_watermarks::LocalDiskState::new(
+            dir.clone(),
+            disk_watermarks,
+        );
         let control = SocketControlPlane::open(
             rpc.clone(),
             clock.clone(),
@@ -302,6 +311,7 @@ impl ProductNode {
             enrolled,
             identity.manifest.route_key_shared_k,
             dead_node_delay_ns,
+            local_disk.clone(),
         )?;
         let mut cfg = ClusterRuntimeConfig::new(dir);
         cfg.memory = options.memory;
@@ -325,6 +335,8 @@ impl ProductNode {
             enrolled.then(|| clock.now_millis()),
         );
         let control_for_status = control.clone();
+        let control_for_admin = control.clone();
+        let control_for_draining = control.clone();
         let runtime = ClusterRuntime::open_product(
             cfg,
             options.role,
@@ -343,6 +355,9 @@ impl ProductNode {
                 maintenance: Mutex::default(),
                 maintenance_backlog: Default::default(),
                 repair: Default::default(),
+                local_disk: Some(local_disk),
+                local_draining: Some(Arc::new(move || control_for_draining.is_local_draining())),
+                node_admin: Some(Arc::new(move |req| control_for_admin.node_admin(req))),
                 raft_status: Some(Arc::new(move || control_for_status.status())),
                 _dir_lock: Some(lock.clone()),
             },
@@ -457,7 +472,8 @@ impl ProductNode {
                         | peer_rpc::HEARTBEAT
                         | peer_rpc::DEPART
                         | peer_rpc::COVERAGE
-                        | peer_rpc::PRESENCE => scheduler
+                        | peer_rpc::PRESENCE
+                        | peer_rpc::NODE_ADMIN => scheduler
                             .run_control(move || {
                                 control
                                     .receive_control(peer, method, &body)
@@ -745,6 +761,7 @@ impl GatewayNode {
         let specs = product_specs(peer_count, manifest.tablets)?;
         let clock = Arc::new(SystemMonoClock::new());
         let control = GatewayControlPlane::new(rpc.clone(), clock.clone());
+        let control_for_admin = control.clone();
         let mut cfg = ClusterRuntimeConfig::new(PathBuf::new());
         cfg.memory = options.memory;
         cfg.auth_policy = auth_policy;
@@ -775,6 +792,9 @@ impl GatewayNode {
                 maintenance: Mutex::default(),
                 maintenance_backlog: Default::default(),
                 repair: Default::default(),
+                local_disk: None,
+                local_draining: None,
+                node_admin: Some(Arc::new(move |req| control_for_admin.node_admin(req))),
                 raft_status: None,
                 _dir_lock: None,
             },
@@ -867,6 +887,7 @@ struct ParsedManifest {
     retention_period_ms: Option<u64>,
     self_monitoring: SelfMonitoringConfig,
     dead_node_delay_ns: u64,
+    disk_watermarks: crate::control_plane::DiskWatermarkConfig,
 }
 
 fn load_and_validate_manifest(
@@ -918,6 +939,10 @@ fn load_and_validate_manifest(
             .saturating_mul(1_000_000),
         None => DEFAULT_DEAD_NODE_DELAY_NS,
     };
+    let disk_watermarks = crate::control_plane::DiskWatermarkConfig::from_options(
+        manifest.disk_high_watermark_percent.take(),
+        manifest.disk_critical_watermark_percent.take(),
+    )?;
     for (key, &k) in &manifest.route_key_shared_k {
         RouteKey::parse_user_key(key)
             .map_err(|e| format!("invalid route_key_shared_k key: {e}"))?;
@@ -957,6 +982,7 @@ fn load_and_validate_manifest(
             interval_ms: sm_interval_ms,
         },
         dead_node_delay_ns,
+        disk_watermarks,
     })
 }
 
@@ -1129,6 +1155,8 @@ mod tests {
                 self_monitoring: None,
                 self_monitoring_interval: None,
                 dead_node_delay: None,
+                disk_high_watermark_percent: None,
+                disk_critical_watermark_percent: None,
             })
             .unwrap(),
         )
@@ -1212,6 +1240,8 @@ mod tests {
                     self_monitoring: None,
                     self_monitoring_interval: None,
                     dead_node_delay: None,
+                    disk_high_watermark_percent: None,
+                    disk_critical_watermark_percent: None,
                 })
                 .unwrap(),
             )
@@ -1296,6 +1326,8 @@ mod tests {
                 self_monitoring: None,
                 self_monitoring_interval: None,
                 dead_node_delay: None,
+                disk_high_watermark_percent: None,
+                disk_critical_watermark_percent: None,
             })
             .unwrap(),
         )

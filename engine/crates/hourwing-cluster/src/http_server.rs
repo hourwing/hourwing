@@ -113,6 +113,34 @@ impl ClusterHttpApp {
         }
     }
 
+    async fn handle_node_drain(&self, node_id: u64, draining: bool) -> Response<Full<Bytes>> {
+        let Ok(permit) = Arc::clone(&self.inspection_slots).try_acquire_owned() else {
+            return api_error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many concurrent admin requests",
+            );
+        };
+        let rt = Arc::clone(&self.runtime);
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            rt.set_node_drain(node_id, draining)
+        })
+        .await
+        {
+            Ok(Ok(data)) => {
+                let body = json!({ "status": "success", "data": data }).to_string();
+                json_bytes_response(StatusCode::OK, body)
+            }
+            Ok(Err(err)) => json_error_response(&err),
+            Err(err) => api_error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                &format!("node drain task: {err}"),
+            ),
+        }
+    }
+
     async fn cluster_status(&self) -> Response<Full<Bytes>> {
         let Ok(permit) = Arc::clone(&self.inspection_slots).try_acquire_owned() else {
             return api_error_json(
@@ -228,18 +256,29 @@ impl ClusterHttpApp {
         // Node-global health, readiness, telemetry, cluster status, and local admin endpoints
         // must never be exposed under tenant-scoped `/r/<tenant>/...` paths.
         if has_route_prefix
-            && matches!(
-                dispatch_path.as_str(),
-                "/health"
-                    | "/-/healthy"
-                    | "/-/ready"
-                    | "/metrics"
-                    | "/api/v1/status/cluster"
-                    | "/internal/checkpoint"
-                    | "/internal/force_merge"
-            )
+            && (dispatch_path.starts_with("/api/v1/cluster/")
+                || matches!(
+                    dispatch_path.as_str(),
+                    "/health"
+                        | "/-/healthy"
+                        | "/-/ready"
+                        | "/metrics"
+                        | "/api/v1/status/cluster"
+                        | "/internal/checkpoint"
+                        | "/internal/force_merge"
+                ))
         {
             return plain_reply(StatusCode::NOT_FOUND, "not found");
+        }
+
+        if let Some((node_id, draining)) = parse_node_drain_path(&dispatch_path) {
+            if method != Method::POST {
+                return method_not_allowed("POST");
+            }
+            if let Err(error) = self.runtime.authorize_diagnostics(req.headers()) {
+                return json_error_response(&error);
+            }
+            return self.handle_node_drain(node_id, draining).await;
         }
 
         if method == Method::GET
@@ -260,18 +299,19 @@ impl ClusterHttpApp {
         }
 
         if !self.runtime.node_role().accepts_client_data() {
-            let allowed_on_storage = matches!(
-                dispatch_path.as_str(),
-                "/health"
-                    | "/-/healthy"
-                    | "/-/ready"
-                    | "/metrics"
-                    | "/api/v1/status/cluster"
-                    | "/api/v1/status/cardinality"
-                    | "/api/v1/status/tsdb"
-                    | "/api/v1/notifications"
-                    | "/api/v1/notifications/live"
-            );
+            let allowed_on_storage = dispatch_path.starts_with("/api/v1/cluster/")
+                || matches!(
+                    dispatch_path.as_str(),
+                    "/health"
+                        | "/-/healthy"
+                        | "/-/ready"
+                        | "/metrics"
+                        | "/api/v1/status/cluster"
+                        | "/api/v1/status/cardinality"
+                        | "/api/v1/status/tsdb"
+                        | "/api/v1/notifications"
+                        | "/api/v1/notifications/live"
+                );
             if !allowed_on_storage {
                 const MSG: &str = "node is running in storage-only role; send client writes and queries to a gateway or all-in-one node";
                 if matches!(dispatch_path.as_str(), "/api/v1/write" | "/api/v1/push") {
@@ -1307,6 +1347,20 @@ where
 // ===========================================================================
 // HTTP Framing, Form Decoding, and Media-Type Helpers
 // ===========================================================================
+
+fn parse_node_drain_path(path: &str) -> Option<(u64, bool)> {
+    let rest = path.strip_prefix("/api/v1/cluster/nodes/")?;
+    let (id_str, action) = rest.split_once('/')?;
+    let node_id = id_str.parse::<u64>().ok()?;
+    if node_id == 0 {
+        return None;
+    }
+    match action {
+        "drain" => Some((node_id, true)),
+        "undrain" => Some((node_id, false)),
+        _ => None,
+    }
+}
 
 fn parse_discovery_endpoint(path: &str) -> Option<DiscoveryEndpoint> {
     match path {

@@ -242,7 +242,7 @@ impl PeerExpansion {
                 *stable = Some((expected, std::time::Instant::now()));
                 return Ok(());
             }
-            let debounce = if expected.slow_evacuation {
+            let debounce = if expected.urgent_evacuation {
                 Duration::from_secs(1)
             } else {
                 Duration::from_secs(4)

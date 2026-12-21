@@ -26,6 +26,14 @@ pub(super) use partial_rate::{ProductPartialOutcome, RateReplies};
 pub(crate) use scheduler::StorageScheduler;
 pub(crate) use write::PrimaryWrites;
 
+pub(crate) type NodeAdminHandler = Arc<
+    dyn Fn(
+            crate::control_plane::socket::NodeAdminRequest,
+        ) -> Result<serde_json::Value, crate::types::ControlPlaneError>
+        + Send
+        + Sync,
+>;
+
 pub(crate) struct ProductRuntime {
     pub cluster_name: String,
     pub rpc: PeerRpc,
@@ -37,6 +45,9 @@ pub(crate) struct ProductRuntime {
     pub maintenance: Mutex<MaintenanceStatus>,
     pub maintenance_backlog: MaintenanceBacklog,
     pub repair: repair::RepairStats,
+    pub local_disk: Option<Arc<crate::control_plane::disk_watermarks::LocalDiskState>>,
+    pub local_draining: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub node_admin: Option<NodeAdminHandler>,
     pub raft_status: Option<Arc<dyn Fn() -> serde_json::Value + Send + Sync>>,
     // Every blocking disk user retains the process lock through its runtime Arc (`None` for stateless gateway).
     pub _dir_lock: Option<Arc<hourwing_faultfs::LockGuard>>,
@@ -1090,6 +1101,24 @@ impl ClusterRuntime {
             "hourwing_active_series {}",
             product.maintenance_backlog.active_series()
         );
+        if let Some(disk) = &product.local_disk {
+            let _ = disk.refresh();
+            let (_, level, report) = disk.snapshot();
+            let _ = writeln!(out, "# TYPE hourwing_disk_watermark_state gauge");
+            let _ = writeln!(out, "hourwing_disk_watermark_state {}", level.as_u8());
+            if let Some(r) = report {
+                let _ = writeln!(out, "# TYPE hourwing_disk_total_bytes gauge");
+                let _ = writeln!(out, "hourwing_disk_total_bytes {}", r.total_bytes);
+                let _ = writeln!(out, "# TYPE hourwing_disk_available_bytes gauge");
+                let _ = writeln!(out, "hourwing_disk_available_bytes {}", r.available_bytes);
+                let _ = writeln!(out, "# TYPE hourwing_disk_used_percent gauge");
+                let _ = writeln!(out, "hourwing_disk_used_percent {:.2}", r.used_percent());
+            }
+        }
+        if let Some(draining_fn) = &product.local_draining {
+            let _ = writeln!(out, "# TYPE hourwing_node_draining gauge");
+            let _ = writeln!(out, "hourwing_node_draining {}", u8::from(draining_fn()));
+        }
         if let Ok((_, node)) = self.product_node() {
             let (
                 directories,
@@ -1627,6 +1656,7 @@ impl ClusterRuntime {
             "poisoned": poisoned,
             "active_wal_segment": active_wal,
             "closed_wal_segments": closed_wals,
+            "disk": product.local_disk.as_ref().map(|d| d.status_json()),
             "inspect_pool_lock_us": inspection_us,
             "maintenance": maintenance,
             "repair": product.repair.status(),
@@ -1665,6 +1695,13 @@ impl ClusterRuntime {
         Ok(reply.at_coordinator(nid, sent))
     }
 
+    pub(crate) fn local_disk_critical(&self) -> bool {
+        self.product
+            .as_ref()
+            .and_then(|p| p.local_disk.as_ref())
+            .is_some_and(|d| d.is_critical())
+    }
+
     pub(super) fn product_write(
         &self,
         nid: NodeId,
@@ -1672,6 +1709,11 @@ impl ClusterRuntime {
     ) -> ProductWriteResult {
         let product = self.product()?;
         if nid.0 == product.rpc.id {
+            if self.local_disk_critical() {
+                return Err(ClusterHttpError::unavailable(
+                    "storage node disk usage exceeded critical watermark",
+                ));
+            }
             let sent = Instant::now();
             Ok(product.writes.submit(subs)?.at_coordinator(nid, sent))
         } else {
@@ -1702,6 +1744,11 @@ impl ClusterRuntime {
         from: NodeId,
         batch: Vec<ReplicateWrite>,
     ) -> Result<Vec<DurableReplica>, ClusterHttpError> {
+        if self.local_disk_critical() {
+            return Err(ClusterHttpError::unavailable(
+                "storage node disk usage exceeded critical watermark",
+            ));
+        }
         let (id, node) = self.product_node()?;
         // The placement of an epoch never changes, so a cached snapshot that shows the epoch
         // can confirm it. A snapshot older than a frame's epoch is refreshed once.
@@ -2582,6 +2629,12 @@ impl ClusterRuntime {
         self: Arc<Self>,
         body: peer_rpc::PeerBody,
     ) -> Result<Vec<u8>, String> {
+        if self.local_disk_critical() {
+            return peer_rpc::reply::<PrimaryReply>(Err(
+                "storage node disk usage exceeded critical watermark".into(),
+            ))
+            .map_err(|error| error.to_string());
+        }
         let deadline = Instant::now() + peer_rpc::PRIMARY_REPLY_WAIT;
         let (reply, answer) = tokio::sync::oneshot::channel();
         let scheduler = self.product_scheduler().map_err(|error| error.message)?;

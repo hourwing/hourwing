@@ -8,11 +8,147 @@
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_URL: &str = "http://127.0.0.1:9201";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STATUS_BYTES: usize = 8 << 20;
+const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 120;
+
+fn load_bearer_token(token_file: Option<String>) -> Result<Option<String>, String> {
+    let token = token_file
+        .map(std::fs::read_to_string)
+        .transpose()
+        .map_err(|e| format!("read bearer token file: {e}"))?;
+    let trimmed = token.map(|s| s.trim_end_matches(['\r', '\n']).to_owned());
+    if trimmed
+        .as_deref()
+        .is_some_and(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_graphic()))
+    {
+        return Err("invalid bearer token file".into());
+    }
+    Ok(trimmed)
+}
+
+pub fn run_drain(mut args: impl Iterator<Item = String>, draining: bool) -> Result<(), String> {
+    let cmd = if draining { "drain" } else { "undrain" };
+    let mut url = DEFAULT_URL.to_owned();
+    let mut node_id: Option<u64> = None;
+    let mut wait = false;
+    let mut timeout_secs = DEFAULT_DRAIN_TIMEOUT_SECS;
+    let mut token_file = None;
+
+    while let Some(arg) = args.next() {
+        let (key, val_opt) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v.to_owned())),
+            None => (arg.as_str(), None),
+        };
+        match key {
+            "--node" => {
+                let raw = val_opt
+                    .or_else(|| args.next())
+                    .ok_or_else(|| "missing value for --node".to_owned())?;
+                node_id = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --node '{raw}': expected integer >= 1"))?,
+                );
+            }
+            "--url" => {
+                url = val_opt
+                    .or_else(|| args.next())
+                    .ok_or_else(|| "missing value for --url".to_owned())?;
+            }
+            "--bearer-token-file" => {
+                token_file = Some(
+                    val_opt
+                        .or_else(|| args.next())
+                        .ok_or_else(|| "missing value for --bearer-token-file".to_owned())?,
+                );
+            }
+            "--wait" if draining && val_opt.is_none() => wait = true,
+            "--timeout" if draining => {
+                let raw = val_opt
+                    .or_else(|| args.next())
+                    .ok_or_else(|| "missing value for --timeout".to_owned())?;
+                timeout_secs = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --timeout '{raw}': expected seconds"))?;
+            }
+            "-h" | "--help" => {
+                if draining {
+                    eprintln!("usage: hourwing drain --node ID [--url http://127.0.0.1:9201] [--wait] [--timeout SECS] [--bearer-token-file PATH]");
+                } else {
+                    eprintln!("usage: hourwing undrain --node ID [--url http://127.0.0.1:9201] [--bearer-token-file PATH]");
+                }
+                return Ok(());
+            }
+            other => {
+                return Err(format!("unknown {cmd} flag '{other}'"));
+            }
+        }
+    }
+
+    let node_id = node_id
+        .filter(|&id| id >= 1)
+        .ok_or_else(|| format!("hourwing {cmd} requires --node ID (>= 1)"))?;
+    let token = load_bearer_token(token_file)?;
+    let endpoint = format!("/api/v1/cluster/nodes/{node_id}/{cmd}");
+    let (status_code, body) = http_request("POST", &url, &endpoint, token.as_deref(), b"")?;
+    if status_code != 200 {
+        let snippet = String::from_utf8_lossy(&body);
+        return Err(format!(
+            "POST {url}{endpoint} returned HTTP {status_code}: {}",
+            snippet.trim()
+        ));
+    }
+    let doc: Value =
+        serde_json::from_slice(&body).map_err(|e| format!("parse {cmd} response JSON: {e}"))?;
+    let catalog_ver = doc["data"]["catalog_version"].as_u64().unwrap_or(0);
+    println!("node-{node_id}: {cmd} committed (catalog_version={catalog_ver})");
+    if !wait {
+        return Ok(());
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    loop {
+        let (code, status_body) = fetch_cluster_status(&url, token.as_deref())?;
+        if code == 200 {
+            if let Ok(status_doc) = serde_json::from_slice::<Value>(&status_body) {
+                let node_entry = status_doc["data"]["nodes"].as_array().and_then(|nodes| {
+                    nodes
+                        .iter()
+                        .find(|n| n["node_id"].as_u64() == Some(node_id))
+                });
+                let pri = node_entry
+                    .and_then(|n| n["primary_tablets"].as_u64())
+                    .unwrap_or(u64::MAX);
+                let sec = node_entry
+                    .and_then(|n| n["secondary_tablets"].as_u64())
+                    .unwrap_or(u64::MAX);
+                let expansion_idle = status_doc["data"]["raft"]["expansion"].is_null();
+                let all_caught_up =
+                    status_doc["data"]["tablets"]
+                        .as_array()
+                        .is_some_and(|tablets| {
+                            tablets.iter().all(|t| {
+                                t["primary_caught_up"].as_bool().unwrap_or(false)
+                                    && t["secondary_caught_up"].as_bool().unwrap_or(false)
+                            })
+                        });
+                if pri == 0 && sec == 0 && expansion_idle && all_caught_up {
+                    println!("node-{node_id}: drained (0 primaries, 0 secondaries)");
+                    return Ok(());
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out after {timeout_secs}s waiting for node-{node_id} to finish draining"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
 
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut url = DEFAULT_URL.to_owned();
@@ -50,15 +186,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         }
     }
 
-    let token = token_file
-        .map(std::fs::read_to_string)
-        .transpose()
-        .map_err(|e| format!("read bearer token file: {e}"))?;
-    let token = token.as_deref().map(|s| s.trim_end_matches(['\r', '\n']));
-    if token.is_some_and(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_graphic())) {
-        return Err("invalid bearer token file".into());
-    }
-    let (status_code, body) = fetch_cluster_status(&url, token)?;
+    let token = load_bearer_token(token_file)?;
+    let (status_code, body) = fetch_cluster_status(&url, token.as_deref())?;
     if status_code != 200 {
         let snippet = String::from_utf8_lossy(&body);
         return Err(format!(
@@ -92,13 +221,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_http_url(raw: &str) -> Result<(String, u16, String), String> {
+fn parse_http_url(raw: &str, endpoint: &str) -> Result<(String, u16, String), String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let rest = if let Some(s) = trimmed.strip_prefix("http://") {
         s
     } else if trimmed.starts_with("https://") {
         return Err(
-            "hourwing status connects over plain HTTP; pass the node's local HTTP listener (e.g. http://127.0.0.1:9201)".into(),
+            "hourwing CLI connects over plain HTTP; pass the node's local HTTP listener (e.g. http://127.0.0.1:9201)".into(),
         );
     } else {
         trimmed
@@ -130,7 +259,7 @@ fn parse_http_url(raw: &str) -> Result<(String, u16, String), String> {
     } else {
         (authority.to_owned(), 80)
     };
-    let path = format!("{prefix}/api/v1/status/cluster");
+    let path = format!("{prefix}{endpoint}");
     Ok((host, port, path))
 }
 
@@ -138,7 +267,17 @@ pub(super) fn fetch_cluster_status(
     url: &str,
     token: Option<&str>,
 ) -> Result<(u16, Vec<u8>), String> {
-    let (host, port, path) = parse_http_url(url)?;
+    http_request("GET", url, "/api/v1/status/cluster", token, b"")
+}
+
+pub(super) fn http_request(
+    method: &str,
+    url: &str,
+    endpoint: &str,
+    token: Option<&str>,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), String> {
+    let (host, port, path) = parse_http_url(url, endpoint)?;
     let addr_str = format!("{host}:{port}");
     let addr = addr_str
         .to_socket_addrs()
@@ -152,12 +291,29 @@ pub(super) fn fetch_cluster_status(
     let authorization = token
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
         .unwrap_or_default();
+    let content_headers = if body.is_empty() {
+        if method == "POST" {
+            "Content-Length: 0\r\n".to_owned()
+        } else {
+            String::new()
+        }
+    } else {
+        format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        )
+    };
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: application/json\r\n{authorization}\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: application/json\r\n{authorization}{content_headers}\r\n"
     );
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("write request to {addr_str}: {e}"))?;
+    if !body.is_empty() {
+        stream
+            .write_all(body)
+            .map_err(|e| format!("write body to {addr_str}: {e}"))?;
+    }
     let mut raw = Vec::new();
     stream
         .take(MAX_STATUS_BYTES as u64)
@@ -332,6 +488,12 @@ fn print_human_status(url: &str, doc: &Value) {
             let nrole = n["role"].as_str().unwrap_or("-");
             let state = if n["poisoned"].as_bool().unwrap_or(false) {
                 "POISONED"
+            } else if n["draining"].as_bool().unwrap_or(false) {
+                "DRAINING"
+            } else if n["disk"]["state"].as_str() == Some("critical") {
+                "DISK-CRIT"
+            } else if n["disk"]["state"].as_str() == Some("high") {
+                "DISK-HIGH"
             } else if n["healthy"].as_bool().unwrap_or(false) {
                 "UP"
             } else if n["reachable"].as_bool().unwrap_or(false) {

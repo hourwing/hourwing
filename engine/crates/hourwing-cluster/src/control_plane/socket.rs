@@ -745,6 +745,16 @@ struct StoragePresence {
     placement: PlacementIntent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sync_health: Option<super::slow_disk::SyncHealthReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk_usage: Option<super::disk_watermarks::DiskUsageReport>,
+}
+
+/// Authenticated cluster node administration requests forwarded to the Raft leader over
+/// `peer_rpc::NODE_ADMIN`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(crate) enum NodeAdminRequest {
+    SetDrain { node_id: u64, draining: bool },
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -761,6 +771,7 @@ impl StoragePresence {
         leader_term: Option<u64>,
         leaving: bool,
         sync_health: Option<super::slow_disk::SyncHealthReport>,
+        disk_usage: Option<super::disk_watermarks::DiskUsageReport>,
     ) -> Self {
         Self {
             build,
@@ -769,6 +780,7 @@ impl StoragePresence {
                 _ => PlacementIntent::Unavailable,
             },
             sync_health,
+            disk_usage,
         }
     }
 }
@@ -795,6 +807,7 @@ impl PlacementIntent {
 pub(crate) struct SocketControlPlane {
     pub(crate) voter: OpenRaftVoterHandle,
     pub(super) rpc: PeerRpc,
+    local_disk: Arc<super::disk_watermarks::LocalDiskState>,
     leaving: AtomicBool,
     pub(super) dead_node_delay_ns: u64,
     /// Serializes planning passes on the leader and remembers what it last logged.
@@ -815,7 +828,9 @@ impl SocketControlPlane {
         enrolled: bool,
         route_key_shared_k: BTreeMap<String, u16>,
         dead_node_delay_ns: u64,
+        local_disk: Arc<super::disk_watermarks::LocalDiskState>,
     ) -> Result<Arc<Self>, String> {
+        let disk_config = local_disk.snapshot().0;
         let store = RaftDisk::open_store(path, enrolled, cluster_versions())?;
         let lease_timing = LeaseTimingConfig::default();
         let config = Arc::new(
@@ -868,9 +883,11 @@ impl SocketControlPlane {
                 contacts: reports,
                 presence: election::Presence::default(),
                 slow_disk: super::slow_disk::SlowDiskMonitor::default(),
+                disk_watermarks: super::disk_watermarks::DiskWatermarkMonitor::new(disk_config),
                 version_gate: Arc::default(),
             },
             rpc,
+            local_disk,
             leaving: AtomicBool::new(false),
             dead_node_delay_ns,
             planning: Mutex::new(Default::default()),
@@ -1053,6 +1070,9 @@ impl SocketControlPlane {
         if let Some(health) = presence.sync_health {
             self.voter.slow_disk.record(node, now, health);
         }
+        if let Some(disk) = presence.disk_usage {
+            self.voter.disk_watermarks.record(node, now, disk);
+        }
         presence.placement.record(
             &mut self.voter.volatile.lock(),
             node,
@@ -1066,11 +1086,13 @@ impl SocketControlPlane {
     /// from before departure cannot volunteer us to the successor.
     pub(crate) async fn announce_presence(&self) {
         let metrics = self.voter.raft_metrics();
+        let disk_usage = self.local_disk.refresh();
         let presence = StoragePresence::new(
             self.voter.build_report(),
             metrics.current_leader.map(|_| metrics.current_term),
             self.is_departing(),
             Some(super::slow_disk::SyncHealthReport::capture_local()),
+            disk_usage,
         );
         self.storage_presence(NodeId(self.rpc.id), presence.clone());
         let presence = &presence;
@@ -1222,8 +1244,77 @@ impl SocketControlPlane {
                 }
                 peer_rpc::reply(Ok(())).map_err(|e| e.to_string())
             }
+            peer_rpc::NODE_ADMIN => {
+                let req: NodeAdminRequest = parse(body)?;
+                peer_rpc::reply(Ok(self.leader_node_admin(req))).map_err(|e| e.to_string())
+            }
             _ => Err("unknown control-plane RPC".into()),
         }
+    }
+
+    fn leader_node_admin(
+        &self,
+        req: NodeAdminRequest,
+    ) -> Result<serde_json::Value, ControlPlaneError> {
+        self.voter
+            .require_leader_with_quorum(self.voter.clock.now())?;
+        match req {
+            NodeAdminRequest::SetDrain { node_id, draining } => {
+                let reply = self
+                    .voter
+                    .propose(CpRequest::SetNodeDrain { node_id, draining })?;
+                match reply {
+                    CpResponse::CatalogVersion(catalog_version) => {
+                        let draining_nodes: Vec<u64> = self
+                            .voter
+                            .store
+                            .inner
+                            .read()
+                            .catalog
+                            .draining_nodes
+                            .iter()
+                            .copied()
+                            .collect();
+                        Ok(serde_json::json!({
+                            "node_id": node_id,
+                            "draining": draining,
+                            "catalog_version": catalog_version,
+                            "draining_nodes": draining_nodes,
+                        }))
+                    }
+                    CpResponse::Rejected(reason) => Err(ControlPlaneError::InvalidMutation(reason)),
+                    other => Err(ControlPlaneError::Internal(format!(
+                        "unexpected SetNodeDrain response: {other:?}"
+                    ))),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn node_admin(
+        &self,
+        req: NodeAdminRequest,
+    ) -> Result<serde_json::Value, ControlPlaneError> {
+        let leader = self.leader()?;
+        let res = if leader == self.rpc.id {
+            self.leader_node_admin(req)
+        } else {
+            self.rpc
+                .call(leader, peer_rpc::NODE_ADMIN, &req)
+                .map_err(rpc_error)?
+        }?;
+        self.routing_cache.expire();
+        Ok(res)
+    }
+
+    pub(crate) fn is_local_draining(&self) -> bool {
+        self.voter
+            .store
+            .inner
+            .read()
+            .catalog
+            .draining_nodes
+            .contains(&self.rpc.id)
     }
 
     pub(crate) fn status(&self) -> serde_json::Value {
@@ -1250,6 +1341,8 @@ impl SocketControlPlane {
             .filter_map(|(&id, &up)| up.then_some(id))
             .collect();
         let slow_disk = self.voter.slow_disk.status_json(&live_nodes, now);
+        let disk_watermarks = self.voter.disk_watermarks.status_json(&live_nodes, now);
+        let draining_nodes: Vec<u64> = state.catalog.draining_nodes.iter().copied().collect();
         serde_json::json!({
             "leader": m.current_leader, "term": m.current_term, "applied": state.last_applied_log,
             "committed": state.committed, "vote": state.vote, "snapshot": state.current_snapshot.as_ref().map(|(m, _)| m),
@@ -1257,6 +1350,8 @@ impl SocketControlPlane {
             "cluster_version": state.catalog.cluster_version, "build": self.voter.build_report(),
             "builds": builds,
             "slow_disk": slow_disk,
+            "disk_watermarks": disk_watermarks,
+            "draining_nodes": draining_nodes,
             "members": state.last_membership.membership().voter_ids().collect::<Vec<_>>(),
             "storage_nodes": state.catalog.storage_nodes.keys().collect::<Vec<_>>(),
             "expansion": state.catalog.expansion.as_ref().map(StorageExpansion::status),
@@ -1500,6 +1595,19 @@ impl GatewayControlPlane {
         }
         Err(last_err)
     }
+
+    pub(crate) fn node_admin(
+        &self,
+        req: NodeAdminRequest,
+    ) -> Result<serde_json::Value, ControlPlaneError> {
+        let res = self.try_leader_op(|target| {
+            self.rpc
+                .call(target, peer_rpc::NODE_ADMIN, &req)
+                .map_err(rpc_error)?
+        })?;
+        self.routing_cache.expire();
+        Ok(res)
+    }
 }
 
 impl ControlPlaneService for GatewayControlPlane {
@@ -1701,7 +1809,7 @@ mod tests {
             (Some(5), true, false),
             (None, false, false),
         ] {
-            let message = StoragePresence::new(build.clone(), term, leaving, None);
+            let message = StoragePresence::new(build.clone(), term, leaving, None, None);
             let bytes = serde_json::to_vec(&message).unwrap();
             assert_eq!(parse::<crate::version::BuildReport>(&bytes).unwrap(), build);
             let decoded: StoragePresence = parse(&bytes).unwrap();

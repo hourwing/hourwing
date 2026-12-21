@@ -24,9 +24,11 @@
 //! introduces it is in force ([`crate::version`]), and a new field is omitted while it holds
 //! its default, so the previous release reads everything written before the raise.
 
+pub(crate) mod disk_watermarks;
 pub(crate) mod election;
 mod expansion;
 mod rebalance;
+pub use disk_watermarks::{DiskWatermarkConfig, DiskWatermarkLevel};
 pub use expansion::StorageExpansion;
 pub(crate) use rebalance::RebalanceCandidate;
 pub(crate) mod repair;
@@ -488,6 +490,10 @@ pub struct CpReplicatedCatalog {
     pub next_scope_id: u32,
     pub default_shared_k: u16,
     pub storage_nodes: BTreeMap<u64, bool>,
+    /// Storage nodes marked for graceful evacuation (Stage 2 S5-1). Excluded from new placements
+    /// and evacuated in bounded batches onto healthy non-draining peers.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub draining_nodes: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expansion: Option<StorageExpansion>,
     pub route_key_to_scope: BTreeMap<String, u32>,
@@ -522,6 +528,7 @@ impl Default for CpReplicatedCatalog {
             next_scope_id: ScopeId::FIRST_ALLOCATABLE.0,
             default_shared_k: DEFAULT_SHARED_SHUFFLE_K,
             storage_nodes: BTreeMap::new(),
+            draining_nodes: BTreeSet::new(),
             expansion: None,
             route_key_to_scope: BTreeMap::new(),
             scope_to_route_key: BTreeMap::new(),
@@ -638,6 +645,11 @@ pub enum CpRequest {
         version: u64,
         node: u64,
     },
+    /// Mark or unmark a storage node for graceful tablet evacuation (`drain` / `undrain`).
+    SetNodeDrain {
+        node_id: u64,
+        draining: bool,
+    },
 }
 
 impl CpRequest {
@@ -675,6 +687,7 @@ impl std::fmt::Display for CpRequest {
             Self::BeginRebalance { .. } => "BeginRebalance",
             Self::RaiseClusterVersion { .. } => "RaiseClusterVersion",
             Self::CancelRebalance { .. } => "CancelRebalance",
+            Self::SetNodeDrain { .. } => "SetNodeDrain",
         };
         f.write_str(name)
     }
@@ -872,6 +885,34 @@ impl CpReplicatedCatalog {
         }
     }
 
+    fn set_node_drain(&mut self, node_id: u64, draining: bool) -> CpResponse {
+        if node_id == 0 || !self.storage_nodes.contains_key(&node_id) {
+            return CpResponse::Rejected(format!("unknown storage node {node_id}"));
+        }
+        if draining {
+            if self.draining_nodes.contains(&node_id) {
+                return CpResponse::CatalogVersion(self.catalog_version);
+            }
+            let remaining = self
+                .storage_nodes
+                .keys()
+                .filter(|&&id| id != node_id && !self.draining_nodes.contains(&id))
+                .count();
+            if remaining < 2 {
+                return CpResponse::Rejected(format!(
+                    "cannot drain node {node_id}: at least 2 non-draining storage nodes must remain for RF=2"
+                ));
+            }
+            self.draining_nodes.insert(node_id);
+            self.catalog_version = self.catalog_version.saturating_add(1);
+            return CpResponse::CatalogVersion(self.catalog_version);
+        }
+        if self.draining_nodes.remove(&node_id) {
+            self.catalog_version = self.catalog_version.saturating_add(1);
+        }
+        CpResponse::CatalogVersion(self.catalog_version)
+    }
+
     fn apply_request(&mut self, req: CpRequest) -> CpResponse {
         self.committed_client_mutations = self.committed_client_mutations.saturating_add(1);
         match req {
@@ -894,6 +935,7 @@ impl CpReplicatedCatalog {
             CpRequest::FinishExpansion { node } => self.finish_expansion(node),
             CpRequest::BeginRebalance { version, plan } => self.start_rebalance(version, plan),
             CpRequest::CancelRebalance { version, node } => self.cancel_rebalance(version, node),
+            CpRequest::SetNodeDrain { node_id, draining } => self.set_node_drain(node_id, draining),
             CpRequest::Batch(_) => CpResponse::Rejected("nested batch".into()),
             CpRequest::RaiseClusterVersion { .. } => {
                 CpResponse::Rejected("a cluster version raise must be an entry of its own".into())
@@ -2779,6 +2821,8 @@ pub struct OpenRaftVoterHandle {
     presence: election::Presence,
     /// Relative slow-disk telemetry and suspicion state shared across leadership handoffs.
     pub(crate) slow_disk: slow_disk::SlowDiskMonitor,
+    /// Per-node filesystem disk-watermark telemetry and hysteresis state.
+    pub(crate) disk_watermarks: disk_watermarks::DiskWatermarkMonitor,
     /// Held while this leader raises the cluster version or adds a Raft learner, so that no
     /// raise lands between a join's check and its membership change (TLA+ `ProposeJoin`).
     version_gate: Arc<Mutex<()>>,
@@ -4149,6 +4193,7 @@ impl OpenRaftCluster {
                     contacts: Arc::clone(&contact_logs[&vid]),
                     presence: election::Presence::default(),
                     slow_disk: slow_disk::SlowDiskMonitor::default(),
+                    disk_watermarks: disk_watermarks::DiskWatermarkMonitor::default(),
                     version_gate: Arc::default(),
                 },
             );

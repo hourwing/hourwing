@@ -1982,3 +1982,6 @@ mod isolation;
 
 #[path = "tablet_product/recovery.rs"]
 mod recovery;
+
+#[path = "tablet_product/drain.rs"]
+mod drain;

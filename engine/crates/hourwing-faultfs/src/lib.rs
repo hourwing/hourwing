@@ -20,6 +20,90 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Filesystem capacity snapshot for disk-watermark admission and evacuation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilesystemSpace {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+impl FilesystemSpace {
+    /// Percentage of filesystem capacity used (in `0.0..=100.0`), using non-root available bytes.
+    pub fn used_percent(self) -> f64 {
+        if self.total_bytes == 0 {
+            return 0.0;
+        }
+        let avail = self.available_bytes.min(self.total_bytes);
+        let used = self.total_bytes - avail;
+        ((used as f64) / (self.total_bytes as f64) * 100.0).clamp(0.0, 100.0)
+    }
+}
+
+fn parse_test_disk_usage(raw: &str) -> Option<FilesystemSpace> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 2 {
+        let total = parts[0].parse::<u64>().ok()?;
+        let avail = parts[1].parse::<u64>().ok()?;
+        if total > 0 {
+            return Some(FilesystemSpace {
+                total_bytes: total,
+                available_bytes: avail.min(total),
+            });
+        }
+    } else if parts.len() == 1 {
+        let pct = parts[0].parse::<f64>().ok()?;
+        if pct.is_finite() && (0.0..=100.0).contains(&pct) {
+            const SYNTHETIC_TOTAL: u64 = 100 * 1024 * 1024 * 1024;
+            let avail = ((SYNTHETIC_TOTAL as f64) * ((100.0 - pct) / 100.0)).round() as u64;
+            return Some(FilesystemSpace {
+                total_bytes: SYNTHETIC_TOTAL,
+                available_bytes: avail.min(SYNTHETIC_TOTAL),
+            });
+        }
+    }
+    None
+}
+
+/// Queries filesystem total and unprivileged-available bytes for `path` via `fstatvfs`.
+///
+/// For deterministic integration testing without filling a host volume, setting
+/// `HOURWING_TEST_DISK_USAGE_FILE` to a file containing `<used_percent>` (e.g. `96`) or
+/// `<total_bytes> <available_bytes>` overrides the reported filesystem capacity.
+pub fn filesystem_space(path: &Path) -> io::Result<FilesystemSpace> {
+    if let Ok(override_path) = std::env::var("HOURWING_TEST_DISK_USAGE_FILE") {
+        if !override_path.is_empty() {
+            if let Ok(raw) = std::fs::read_to_string(&override_path) {
+                if let Some(space) = parse_test_disk_usage(&raw) {
+                    return Ok(space);
+                }
+            }
+        }
+    }
+    let handle = std::fs::File::open(path)?;
+    let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `handle` is an open descriptor and `info` provides valid storage for `fstatvfs`.
+    if unsafe { libc::fstatvfs(handle.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstatvfs` succeeded and initialized `info`.
+    let stat = unsafe { info.assume_init() };
+    let unit = u128::from(if stat.f_frsize > 0 {
+        stat.f_frsize
+    } else {
+        stat.f_bsize
+    });
+    let total = (u128::from(stat.f_blocks) * unit).min(u128::from(u64::MAX)) as u64;
+    let avail = (u128::from(stat.f_bavail) * unit).min(u128::from(total)) as u64;
+    Ok(FilesystemSpace {
+        total_bytes: total,
+        available_bytes: avail,
+    })
+}
+
 /// Explicit regular-file flags. `write_at` on append handles is rejected on all backends.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Open {

@@ -5,6 +5,8 @@
 //! hourwing --role gateway --tablet-config FILE --peer-tls-dir DIR
 //! hourwing --tablet-cluster-dir DIR [--tablet-nodes N] [--tablet-count M]
 //! hourwing status [--url URL] [--json] [--bearer-token-file PATH]
+//! hourwing drain --node ID [--url URL] [--wait] [--timeout SECS] [--bearer-token-file PATH]
+//! hourwing undrain --node ID [--url URL] [--bearer-token-file PATH]
 //! hourwing cert --out DIR [--nodes N]
 //! hourwing cert --out DIR --revoke node-N|gateway|CERT_FILE
 //! hourwing --version
@@ -54,6 +56,12 @@ fn usage() -> ! {
     );
     eprintln!(
         "       hourwing status [--url http://127.0.0.1:9201] [--json] [--bearer-token-file PATH]"
+    );
+    eprintln!(
+        "       hourwing drain --node ID [--url http://127.0.0.1:9201] [--wait] [--timeout SECS] [--bearer-token-file PATH]"
+    );
+    eprintln!(
+        "       hourwing undrain --node ID [--url http://127.0.0.1:9201] [--bearer-token-file PATH]"
     );
     eprintln!("       hourwing cert --out DIR [--nodes N]");
     eprintln!("       hourwing cert --out DIR --revoke node-N|gateway|CERT_FILE");
@@ -120,6 +128,19 @@ fn main() -> ExitCode {
     if args.peek().is_some_and(|arg| arg == "status") {
         args.next();
         return match status_cli::run(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("hourwing: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args
+        .peek()
+        .is_some_and(|arg| matches!(arg.as_str(), "drain" | "undrain"))
+    {
+        let draining = args.next().as_deref() == Some("drain");
+        return match status_cli::run_drain(args, draining) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("hourwing: {error}");

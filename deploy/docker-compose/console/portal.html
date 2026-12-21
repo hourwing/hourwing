@@ -48,7 +48,7 @@
   <section class="wrap scale" id="scale" aria-labelledby="scale-title">
     <div class="scale-heading">
       <h2 class="eyebrow" id="scale-title" data-zh="千万序列实测 · 2026-12-18">Scale test · 2026-12-18</h2>
-      <a class="text-link" href="https://github.com/hourwing/hourwing/blob/badcc9531343f6cc1dedb498a32fda55f2cec94b/docs/evidence/2026-12-18-w1-churn-baseline.md#w1a-10m-ascending-active-series-ladder-verified-live-and-after-restart"><span data-zh="查看校验记录">Test report</span> ↗</a>
+      <a class="text-link" href="https://github.com/hourwing/hourwing/blob/240885db28e6c7a5f6da20da67ec0b309375e7ea/docs/evidence/2026-12-18-w1-churn-baseline.md#w1a-10m-ascending-active-series-ladder-verified-live-and-after-restart"><span data-zh="查看校验记录">Test report</span> ↗</a>
     </div>
     <dl class="scale-values">
       <div>
@@ -72,7 +72,7 @@
         <div class="eyebrow" data-zh="高基数实测 · 内存">High cardinality · Memory</div>
         <h2 id="history-title"><span data-zh="历史序列增至 10 倍，">10× the history.</span> <span data-zh="内存增加多少？">How much more memory?</span></h2>
         <p data-zh="固定 20 万条活跃序列，把历史序列从 20 万条增加到 200 万条。在同一台主机上，分别测量两个系统的常驻内存。">We held 200,000 active series steady and increased retired series from 200,000 to 2 million. Both systems ran on the same host.</p>
-        <a class="text-link" href="https://github.com/hourwing/hourwing/blob/badcc9531343f6cc1dedb498a32fda55f2cec94b/docs/evidence/2026-12-18-w1-churn-baseline.md#2026-12-19-formal-3-pair-alternating-hv-b1ab1b-re-baseline-on-8d8dd6b8"><span data-zh="查看三轮对照记录">See all three pairs</span> ↗</a>
+        <a class="text-link" href="https://github.com/hourwing/hourwing/blob/240885db28e6c7a5f6da20da67ec0b309375e7ea/docs/evidence/2026-12-18-w1-churn-baseline.md#2026-12-19-formal-3-pair-alternating-hv-b1ab1b-re-baseline-on-8d8dd6b8"><span data-zh="查看三轮对照记录">See all three pairs</span> ↗</a>
       </div>
       <div class="growth-chart">
         <div class="chart-head">
@@ -107,7 +107,7 @@
         </div>
       </div>
     </div>
-    <p class="method" data-zh="2026-12-19 · Hourwing 8d8dd6b8 与 VictoriaMetrics v1.158.0 集群版，均为双副本。仅统计存储进程，默认展示三轮增幅的中位数。Hourwing 等待两份日志同步落盘后确认写入，VictoriaMetrics 可在落盘前确认。">2026-12-19 · Hourwing 8d8dd6b8 and VictoriaMetrics v1.158.0 Cluster, two replicas each. The default shows the median growth in storage-process RSS across three pairs. Hourwing waits for both logs to sync to disk. VictoriaMetrics can acknowledge before disk sync.</p>
+    <p class="method" data-zh="2026-12-19 · Hourwing 8d8dd6b8 与 VictoriaMetrics v1.158.0 集群版，均为双副本。仅统计存储进程，默认展示三轮增幅的中位数。Hourwing 等待两份日志同步落盘后确认写入，VictoriaMetrics 可在落盘前确认。2026-12-20 后续补测（s3-w1bc，分页 LSM 标签索引 + 分桶时间边界剪枝 + 可溢出 RetryLedger）在同机三轮中进一步将原始稳态 RSS 增幅降至 +7.06%（同日）/ −0.11%（跨日），144 轮持续换代稳态带宽 51.7 / 51.8 MiB（≤ 64 MiB）。">2026-12-19 · Hourwing 8d8dd6b8 and VictoriaMetrics v1.158.0 Cluster, two replicas each. The default shows the median growth in storage-process RSS across three pairs. Hourwing waits for both logs to sync to disk. VictoriaMetrics can acknowledge before disk sync. The 2026-12-20 follow-up (s3-w1bc, paged LSM label runs, slot-local bounds pruning, and spillable RetryLedger) further cut Hourwing’s raw steady RSS growth to +7.06% (same day) / −0.11% (across days), with 144-round churn tail span 51.7 / 51.8 MiB (≤ 64 MiB).</p>
   </section>
   <section class="wrap rate" aria-labelledby="rate-title">
     <div>
@@ -116,7 +116,7 @@
     </div>
     <div>
       <p data-zh="单机双副本写入测试的最高档为每秒 8 万条新序列。Hourwing 连续三轮达标，每轮 2 分钟，8 批写入均在 15 秒期限内完成。">In a separate two-replica test on one host, Hourwing cleared the highest rate tested three times. In each two-minute run, all eight batches met their 15-second deadlines.</p>
-      <a class="text-link" href="https://github.com/hourwing/hourwing/blob/badcc9531343f6cc1dedb498a32fda55f2cec94b/docs/evidence/2026-12-18-w1-churn-baseline.md#b3-sustainable-new-series-rate-8--15-s-measured--2-warm-up-25k-anchor"><span data-zh="查看各档写入记录">See all tested rates</span> ↗</a>
+      <a class="text-link" href="https://github.com/hourwing/hourwing/blob/240885db28e6c7a5f6da20da67ec0b309375e7ea/docs/evidence/2026-12-18-w1-churn-baseline.md#b3-sustainable-new-series-rate-8--15-s-measured--2-warm-up-25k-anchor"><span data-zh="查看各档写入记录">See all tested rates</span> ↗</a>
     </div>
   </section>
   <section class="wrap split comparison alerting" id="alerting" aria-labelledby="alerting-title">
@@ -128,7 +128,7 @@
         <button type="button" data-alerting="freshness" aria-pressed="true" aria-controls="alert-freshness" data-zh="新鲜度">Freshness</button>
         <button type="button" data-alerting="pushdown" aria-pressed="false" aria-controls="alert-pushdown" data-zh="聚合下推">Pushdown</button>
       </div>
-      <a class="text-link" href="https://github.com/hourwing/hourwing/blob/badcc9531343f6cc1dedb498a32fda55f2cec94b/docs/evidence/2026-12-20-w3-churn-alerts.md"><span data-zh="查看三对实测记录">See all three pairs</span> ↗</a>
+      <a class="text-link" href="https://github.com/hourwing/hourwing/blob/240885db28e6c7a5f6da20da67ec0b309375e7ea/docs/evidence/2026-12-20-w3-churn-alerts.md"><span data-zh="查看三对实测记录">See all three pairs</span> ↗</a>
     </div>
     <div class="compare-results" aria-live="polite">
       <div id="alert-freshness">
@@ -309,17 +309,17 @@ docker compose up -d --build --wait</code></pre>
       </div>
       <div id="compare-disk" hidden>
         <table>
-          <caption data-zh="连续采集 4 小时 · 两份副本合计占用">Four hours of scrapes · Disk allocated across both copies</caption>
-          <thead><tr><th scope="col" data-zh="字节/样本">Bytes/sample</th><th scope="col">Hourwing</th><th scope="col">VictoriaMetrics</th></tr></thead>
+          <caption data-zh="固定序列配对实测 · 两份副本合计占用（2026-12-20）">Fixed-series paired runs · Disk allocated across both copies (2026-12-20)</caption>
+          <thead><tr><th scope="col" data-zh="指标">Metric</th><th scope="col">Hourwing</th><th scope="col">VM v1.158</th></tr></thead>
           <tbody>
-            <tr><th scope="row" data-zh="样本数据">Sample data</th><td>1.57</td><td>1.24</td></tr>
-            <tr><th scope="row" data-zh="序列目录或索引">Catalog or index</th><td>2.22</td><td>0.33</td></tr>
-            <tr><th scope="row" data-zh="日志及其他">Logs and other files</th><td>0.04</td><td>0.002</td></tr>
-            <tr><th scope="row" data-zh="合计">Total</th><td>3.83</td><td>1.57</td></tr>
+            <tr><th scope="row" data-zh="样本分片（4 小时）· 字节/样本">Sample parts (4 h) · B/sample</th><td>1.01</td><td>2.37</td></tr>
+            <tr><th scope="row" data-zh="序列目录数据包（4 小时）· 字节/序列">Series data packs (4 h) · B/series</th><td>46.4</td><td>134.1</td></tr>
+            <tr><th scope="row" data-zh="目录总计（16 分钟实时含 10m 账本）· 字节/序列">Total catalog (16 m RT incl. 10 m ledger) · B/series</th><td>148.8</td><td>134.8</td></tr>
+            <tr><th scope="row" data-zh="总磁盘（5 万序列）· 字节/样本">Total disk (50k series) · B/sample</th><td>4.04</td><td>5.88</td></tr>
           </tbody>
         </table>
-        <p class="compare-note" data-zh="2026-12-13 · Hourwing 445a0ba 与 VM v1.158.0。两边读回相同的 6,443 条序列、6,159,264 个样本。合并完成后统计已分配空间，各项独立取整。">2026-12-13 · Hourwing 445a0ba and VM v1.158.0. Both returned the same 6,443 series and 6,159,264 samples. Allocated bytes measured after merges settled. Figures are rounded separately.</p>
-        <a class="text-link" href="https://github.com/hourwing/hourwing/blob/main/docs/evidence/2026-12-13-product-path-disk-bytes.md"><span data-zh="查看磁盘占用明细">Inspect disk usage</span> ↗</a>
+        <p class="compare-note" data-zh="2026-12-20 · Hourwing 010184a1（64 KiB 自适应叶 + Zstd 3 级数据包）与 VM v1.158.0，同机双副本配对（--fixed-series，序列与样本数 100% 一致）。4 小时 6,443 序列（6,185,280 样本）期间数据包零增长（0.346× VM），16 分钟真实 15 秒采集总目录收敛至 1.104× VM，5 万序列裂解后目录 1.401× VM。">2026-12-20 · Hourwing 010184a1 (64 KiB adaptive leaves + Zstd level 3 data packs) and VM v1.158.0, RF=2 on one host (--fixed-series, exact series and sample parity). Across 4 logical hours of 6,443 series (6,185,280 samples), data packs grew by 0 B (0.346× VM); a 16-minute real-time 15 s soak plateaued total catalog at 1.104× VM, and 50,000 series held 1.401× VM.</p>
+        <a class="text-link" href="https://github.com/hourwing/hourwing/blob/main/docs/evidence/2026-12-13-product-path-disk-bytes.md#6-w2c-paired-re-measurement-after-adaptive-leaf-catalog-fix-2026-12-20"><span data-zh="查看磁盘占用明细">Inspect disk usage</span> ↗</a>
       </div>
     </div>
   </section>
@@ -423,6 +423,10 @@ docker compose up -d --build --wait</code></pre>
       <details><summary data-zh="如何接入 Prometheus？">Can I keep using Prometheus?</summary>
         <p data-zh="把 Remote Write 指向单机版的 HTTP 入口或集群网关，并在查询 PromQL 时使用相同的租户路径。Compose 示例用 quickstart 作为租户。">Point remote write at the single node or a cluster gateway and run PromQL through the same tenant path. The Compose example uses the quickstart tenant.</p>
         <a href="https://github.com/hourwing/hourwing/tree/main/deploy/docker-compose" data-zh="接入自己的指标">Connect your metrics</a>
+      </details>
+      <details><summary data-zh="PromQL 兼容度与故障恢复已验证到什么程度？">How are PromQL compatibility and recovery verified?</summary>
+        <p data-zh="单机与双副本集群均已通过 Prometheus 3.16.0 全量回放（2,434/2,434 指令、23,312 项校验零差）及 promql-compat 539/539 合规用例。故障恢复已通过 G6 v3 确定性仿真（1,000 种子 × 30 步零违例）、Raft Pre-Vote、85 ms 慢盘相对检测与主备自动疏散（5.87 秒清空主副本、吞吐恢复 10.4×、写 P99 降 93.7%），以及持续写入下 1s/10s 滚动重启零拒写；多机独立盘门禁（G7/G8）与 v0.1.0 独立验收仍在进行中。">Both single-node and RF=2 cluster modes pass the full Prometheus 3.16.0 replay (2,434/2,434 directives, 23,312 checks, zero differences) and 539/539 promql-compat Compliance cases. Recovery is verified by G6 v3 deterministic simulation (1,000 seeds × 30 steps, zero violations), Raft Pre-Vote, relative slow-disk evacuation (5.87 s to zero primaries under 85 ms delay, 10.4× throughput recovery, −93.7% write p99), and 0-refusal 1 s / 10 s rolling restarts under load; multi-host independent-disk gates (G7/G8) and independent v0.1.0 review remain ahead.</p>
+        <a href="https://github.com/hourwing/hourwing/blob/240885db28e6c7a5f6da20da67ec0b309375e7ea/docs/evidence/2026-12-13-rolling-upgrade.md#6-w6-recovery-under-sustained-load-2026-12-20" data-zh="查看故障恢复与 PromQL 报告">Inspect recovery &amp; PromQL reports</a>
       </details>
       <details><summary data-zh="现在能做到多大规模？">How far does it scale?</summary>
         <p data-zh="目前已在单机多进程环境验证逐台从 3 个节点扩到 6 个。千万活跃序列已在一台主机上完成验证，独立多机验证仍在计划中。">Online expansion from three to six storage processes has been tested on one host. A separate test verified ten million active series on one host. Independent-host tests are still ahead.</p>
