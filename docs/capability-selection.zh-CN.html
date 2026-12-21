@@ -174,6 +174,30 @@ details[open] {padding-bottom:4px}
  .track > div:not(:last-child)::after {content:none}
  .track strong {font-size:11pt}
 }
+.lab .chooser {flex-wrap:wrap}
+#podReplay .chooser,#rateReplay .chooser {margin:14px 0}
+.duo {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.duo>div {padding:14px 18px;background:white;border:1px solid var(--line);border-radius:10px;font-variant-numeric:tabular-nums}
+.duo b,.duo strong {color:var(--green)}
+.duo>div+div b,.duo>div+div strong {color:var(--vm)}
+.duo b {font-size:18px}
+.marks {display:grid;grid-template-columns:repeat(12,1fr);gap:4px;margin:12px 0;max-width:340px}
+.marks i {height:18px;background:#edf1ef;border-radius:3px}
+.marks .included {background:var(--green)}
+.duo>div+div .included {background:var(--vm)}
+.samples {display:grid;grid-template-columns:repeat(3,1fr);text-align:center;color:var(--muted);margin:16px 0;font-size:14px}
+.samples>div {background:#dff2e9;padding:7px}
+.samples>div:first-child {background:#e9eeec;border-right:2px dashed #75827b}
+.samples>div:first-child::after {content:"窗口外"}
+.samples>div:not(:first-child)::after {content:"窗口内"}
+.samples b {display:block;font:600 20px/1.5 ui-monospace,monospace;color:var(--ink)}
+@media (max-width:720px) {
+ .duo {grid-template-columns:1fr;gap:8px}
+ .duo>div {padding:10px 14px;font-size:15px}
+ .lab .chooser button {font-size:13px;padding:5px 8px}
+ .marks {margin:6px 0}
+ .marks i {height:12px}
+}
 </style>
 </head>
 <body id="top">
@@ -194,7 +218,7 @@ details[open] {padding-bottom:4px}
 <small>从一条数据说起</small>
 <a href="#tablet"><span>01</span>一条数据与 Tablet</a>
 <a href="#churn"><span>02</span>为什么越存越多</a>
-<a href="#paths"><span>03</span>两种查找方式</a>
+<a href="#paths"><span>03</span>同一输入实测</a>
 <a href="#evidence"><span>04</span>实测谁更快</a>
 <a href="#choice"><span>05</span>如何选型</a>
 <small>按模块查阅</small>
@@ -214,6 +238,7 @@ details[open] {padding-bottom:4px}
 <h1>一条指标写进 Hourwing 之后</h1>
 <p class="lead">Hourwing 是用来保存监控数据的时序数据库。假设支付服务每 15 秒上报一次累计请求数。刚才是 100，这次是 130。数据库怎么知道这两个数属于同一条线？这条线放在哪台机器上？</p>
 <p>把图表上的一条线叫作<strong>序列</strong>，线上的每个点叫作<strong>样本</strong>。Hourwing 把许多条线分成一组来存、复制和搬迁。这样的一组叫作 <strong>Tablet（分片）</strong>。集群里负责存储的进程叫作<strong>节点</strong>，一个节点可以管理很多个 Tablet。</p>
+<p class="note">想直接看两边的差异？试试<a href="#paths">切换旧 Pod 的上报日期</a>，或者<a href="#rateExample">改一个告警窗口外的数</a>。</p>
 <div class="lab" id="routeDemo">
 <div class="between"><h2>一条序列存在哪儿？</h2><span class="tag">集群示例</span></div>
 <p class="note">支付服务的一个运行实例叫 Pod A。切换情形，绿色标出和第一次上报相比发生的变化。</p>
@@ -269,22 +294,90 @@ details[open] {padding-bottom:4px}
 <p class="note">这里数的是当下仍在上报的序列。数据库统计“活跃”会看一段时间，例如 Hourwing 看最近两小时，刚刚退出的 Pod 也可能被算进去。</p>
 </section>
 <section id="paths">
-<h2>03　查最近五分钟，怎样跳过旧数据？</h2>
-<p>假设支付服务从 05:00 到 16:00 共上线 12 批 Pod，每批 100 个，每小时全量替换。16:55 要查各服务最近五分钟的请求速率。</p>
-<details><summary>查看实际的 PromQL 查询</summary>
-<pre><code class="language-promql">sum by (service) (rate(requests_total{env="prod"}[5m]))
-</code></pre>
+<h2>03　同一批数据，两边查出来一样吗？</h2>
+<p><strong>查最大值一样，列 Pod 名单可能不同，算请求速率还可能影响告警。</strong>先看两次实测。按钮切换的是保存下来的结果，离线打开就能看。</p>
+<h3>A　发布后，为什么下拉框里还有旧 Pod？</h3>
+<p>支付服务前后用过 12 个 Pod，每个 Pod 对应一条线。现在只剩一个在上报，最近三次读数是 100、130、160。另 11 个退出前各报过一次 450。把查询时间固定在今天 03:00（UTC），只改旧数据的时间。</p>
+<div class="lab" id="podReplay">
+<div class="between"><strong>旧 Pod 最后一次上报</strong><span class="tag">空库实测 · 结果回放</span></div>
+<div class="chooser" role="group" aria-label="选择旧数据的时间">
+<button type="button" aria-pressed="true">今天 01:00</button>
+<button type="button" aria-pressed="false">昨天 03:00</button>
+<button type="button" aria-pressed="false">不写旧数据</button>
+</div>
+<div aria-live="polite">
+<div class="duo">
+<div><strong>Hourwing</strong><div class="marks" aria-hidden="true"></div>五分钟名单 <b id="hwNames">1</b> 条<br>五分钟最大值 <b>160</b></div>
+<div><strong>VictoriaMetrics</strong><div class="marks" aria-hidden="true"></div>五分钟名单 <b id="vmNames">12</b> 条<br>五分钟最大值 <b>160</b></div>
+</div>
+<p id="podResult">今天 01:00 的 11 条旧线仍在 VM 的名单里。两边算最大值时，都只返回当前 Pod 的 160。</p>
+<div class="note" id="longResult">把查询拉长到 26 小时，两边都能查到全部 12 条线，包括 11 个旧值 450。</div>
+</div>
+</div>
+<p><strong>名单和数值走了不同的路。</strong>如果下拉框直接用 <code>/series</code> 列名字，VM 在这次配置下查当天登记过的名单。Hourwing 还会核实每条线在这五分钟里有没有样本。多核实一步能滤掉旧名字，也增加了读取样本的成本。</p>
+<p><strong>画图时，两边都会看时间。</strong>VM 找到当天的序列编号后，还会按数据块的起止时间排除旧块。把名单长度当成读盘量，就会误以为 VM 多读了 11 条线的样本。查询跟踪记录能直接检验这个推断。</p>
+<details>
+<summary>对照三次请求，看 VM 找到多少编号、实际发出多少数据块</summary>
+<div class="scroll" role="region" tabindex="0" aria-label="三组实测结果及内部计数"><table id="observations">
+<thead><tr><th scope="col">旧数据</th><th scope="col">五分钟名单<br>Hourwing / VM</th><th scope="col">VM 找到的编号数</th><th scope="col">VM 发出的数据块数</th><th scope="col">Hourwing 检查的候选数</th></tr></thead>
+<tbody>
+<tr><td>今天 01:00</td><td>1 / 12</td><td>24</td><td>2</td><td>1</td></tr>
+<tr><td>昨天 03:00</td><td>1 / 1</td><td>2</td><td>2</td><td>1</td></tr>
+<tr><td>不写旧数据</td><td>1 / 1</td><td>2</td><td>2</td><td>1</td></tr>
+</tbody></table></div>
+<p>第二列来自名单接口。后三列来自另一个请求，查五分钟最大值。先竖着看 VM 的两列。旧数据挪到昨天，找到的编号从 24 减到 2，但发给查询节点的始终只有 2 个块。这说明日期影响了前面查编号的工作，后面过滤数据块也起了作用。</p>
+<p class="note">VM 的 <code>trace=1</code> 中，三个存储节点的 <code>found … unique TSID(s)</code> 和 <code>sent … blocks</code> 分别求和。双副本会重复计数，24 来自 9 + 10 + 5。发出块数也不等于磁盘读取次数。Hourwing 统计三个进程的 <code>hourwing_query_candidates_examined_total</code> 增量。两边计数的步骤不同，不能用 24 除以 1 推算性能。</p>
 </details>
-<p>假设每个 Pod 对这个指标只产生一条生产环境序列。当天已经有 <strong>1,200 条</strong>匹配标签的序列，16:50 至 16:55 只有最后 <strong>100 条</strong>有数据。两边要算的都是这 100 条。差异在于引擎能在哪一步排除其余 1,100 条，以及排除它们要付出多少索引和读盘成本。</p>
-<p><strong>VM 先按日期缩小范围。</strong>查今天的数据，可以先把昨天排除。上午和下午都属于今天，还需要看标签和数据块里的时间，才能继续缩小范围。</p>
-<p><strong>Hourwing 会看这五分钟里可能出现哪些序列。</strong>如果一整页索引只记录早已退出的 Pod，而能确定这些 Pod 在查询时间内没有数据，就连这一页也可以跳过。如果旧 Pod 又发来数据，系统必须把它重新纳入查找。</p>
-<p><strong>为什么值得做？</strong>我们的目标是让告警每次只为最近几分钟做必要的工作。这要求写入时多记一些信息，后台整理文件时也要尽量把新旧批次分开。换来的好处是每分钟执行一次的告警，有机会反复省下读盘开销。</p>
-<h3>两边在什么地方做了不同的选择？</h3>
+<h3>旧 Pod 增加到 200 万个，Hourwing 在哪里省工作？</h3>
+<p>假设旧 Pod 的编号是 1 到 100，最近五分钟的数据只涉及 401 到 500。Hourwing 把旧索引分批保存，每批记下编号范围。两个范围完全错开，就可以跳过那批索引。这样，<strong>即使上午和下午的 Pod 都叫支付服务，也有机会整批跳过上午的记录。</strong></p>
+<p>代价是写入和整理文件时要维护这些范围。假如编号 42 又上报了，或者新旧数据混到同一个文件里，两个范围重叠，就得继续检查。高基数也要分情况看。若 200 万条线现在都在上报，汇总全部线时，这个办法帮不上多少忙。</p>
+<div class="callout"><strong>真跳过了吗？</strong>上面 12 条线的小实验中，Hourwing 的旧索引跳过次数是 0。另一次<a href="evidence/2026-12-18-w1-churn-baseline.md">大规模更替实验</a>里，热态查询记录的 102,400 次旧索引检查全部满足跳过条件。这个数统计判断次数，同一批可以被反复判断。它能证明这条路径用上了，具体省了多少毫秒还需要单独关闭这项优化再测。</div>
+<h3 id="rateExample">B　同一条告警，为什么只有一边超过阈值？</h3>
+<p>现在换一个累计请求数。最近一分钟里，两边都能看到两个点，45 秒前是 30，15 秒前是 90。只改窗口以外、75 秒前的那一次读数。假设告警条件是每秒超过 1.8 次，观察一次求值。</p>
+<div class="lab" id="rateReplay">
+<div class="between"><strong>75 秒前的累计请求数</strong><span class="tag">空库实测 · 结果回放</span></div>
+<div class="chooser" role="group" aria-label="选择窗口外的值">
+<button type="button" aria-pressed="true">窗口外为 0</button>
+<button type="button" aria-pressed="false">窗口外为 30</button>
+</div>
+<div aria-live="polite">
+<div class="samples"><div>75 秒前<b id="outside">0</b></div><div>45 秒前<b>30</b></div><div>15 秒前<b>90</b></div></div>
+<div class="duo">
+<div><strong>Hourwing</strong><br>（90 − 30）÷ 30 秒<br><b>2 次/秒</b> · 超过阈值</div>
+<div><strong>VictoriaMetrics</strong><br>（90 − <span id="baseValue">0</span>）÷ 60 秒<br><b id="vmRate">1.5 次/秒</b> · 未超过</div>
+</div>
+<p class="note">同一批点再查一分钟增量 <code>increase</code>，Hourwing 估算为 120 次，VM 算出 <span id="vmIncrease">90</span> 次。</p>
+</div>
+</div>
+<p><strong>为什么 30 秒能算出一分钟的增量？</strong>Hourwing 用窗口内两个点算出每秒增加 2 次，本例按这个速度补齐两端各 15 秒。VM 在这个例子里还用到了窗口前一个点，从 75 秒前算到 15 秒前，刚好相隔 60 秒。把第一个值从 0 改成 30，VM 的结果就从 1.5 降到 1，Hourwing 仍是 2。</p>
+<p>这解释了迁移风险。同一条规则能在两边运行，也要用真实历史对照哪些时刻会越线。若计数器归零、缺点或采样间隔不齐，还要分别复测。这里没有运行告警通知流程。</p>
+<details>
+<summary>复现实验，核对输入、查询和对应源码</summary>
+<p>2026-12-21 单机，每组分别用空库，三个存储节点、两份副本。Hourwing 使用 8 个 Tablet，<a href="evidence/2026-12-13-product-path-disk-bytes.md">可执行文件 SHA-256 前缀 010184a1</a>。VM 使用 v1.158.0-cluster，默认按日索引，关闭查询缓存。每组给两边发送字节相同的 Remote Write 请求，待写入稳定后查询。这里只比较结果和计数。</p>
+<p>令 T 为 03:00 UTC（本次为 1797822000），选保留期内的日期。所有点都有 <code>service="pay"</code>。下面用相对 T 的秒数表示时间，发送时转为毫秒。A 的三组把旧点时间设为 −7200、−86400 或整批省去。B 在同日组里只替换首个计数值，另起空库重测。</p>
+<pre><code>requests_demo{pod="current"}  (−60,100) (−30,130) (0,160)
+requests_demo{pod="old0"} … {pod="old10"}  各 (旧点时间,450)
+edge_total{pod="current"}     (−75,0 或 30) (−45,30) (−15,90)</code></pre>
+<p>使用各自的 Prometheus API 前缀。表达式走 <code>/query</code>，求值时间为 T。第二行走 <code>/series</code>，把起止时间替换成实际秒数。</p>
+<pre><code>max_over_time(requests_demo{service="pay"}[5m])
+/series?match[]=requests_demo{service="pay"}&amp;start=T-300&amp;end=T
+max_over_time(requests_demo{service="pay"}[26h])
+edge_total[60s]
+increase(edge_total[60s])
+rate(edge_total[60s])</code></pre>
+<p>核对代码时，Hourwing 链接指向文档编写时的源码快照，构建标识见上方文件哈希。VM 链接固定到对应版本。</p>
+<ul>
+<li>列名单　Hourwing <a href="https://github.com/hourwing/hourwing/blob/0c39b3a35597faa79fedee1bbc1bb6ba79166079/engine/crates/hourwing-cluster/src/runtime.rs#L5011-L5057">查到样本才加入</a>。VM <a href="https://github.com/VictoriaMetrics/VictoriaMetrics/blob/508475fa59e5cba3439396bdf485c520ee0dc2bf/app/vmselect/prometheus/prometheus.go#L970-L1012">查名字</a>，再看<a href="https://github.com/VictoriaMetrics/VictoriaMetrics/blob/508475fa59e5cba3439396bdf485c520ee0dc2bf/lib/storage/index_db.go#L2443-L2457">日期如何选索引</a>。</li>
+<li>查数值　VM <a href="https://github.com/VictoriaMetrics/VictoriaMetrics/blob/508475fa59e5cba3439396bdf485c520ee0dc2bf/lib/storage/index_db.go#L2280-L2294">找编号</a>后<a href="https://github.com/VictoriaMetrics/VictoriaMetrics/blob/508475fa59e5cba3439396bdf485c520ee0dc2bf/lib/storage/part_search.go#L279-L298">过滤数据块</a>。Hourwing <a href="https://github.com/hourwing/hourwing/blob/0c39b3a35597faa79fedee1bbc1bb6ba79166079/engine/crates/hourwing-tablet-store/src/store_pool/selected_read.rs#L216-L289">汇总窗口涉及的编号范围</a>并<a href="https://github.com/hourwing/hourwing/blob/0c39b3a35597faa79fedee1bbc1bb6ba79166079/engine/crates/hourwing-tablet-contract/src/label_index/pages.rs#L987-L1005">跳过不相交的旧索引</a>。</li>
+<li>算速率　Hourwing <a href="https://github.com/hourwing/hourwing/blob/0c39b3a35597faa79fedee1bbc1bb6ba79166079/engine/crates/hourwing-promql/src/eval/range.rs#L373-L460">估算窗口两端</a>。VM <a href="https://github.com/VictoriaMetrics/VictoriaMetrics/blob/508475fa59e5cba3439396bdf485c520ee0dc2bf/app/vmselect/promql/rollup.go#L1959-L1994">读取前一个值和时间</a>，另见 <a href="https://docs.victoriametrics.com/victoriametrics/metricsql/">MetricsQL 说明</a>。</li>
+</ul>
+</details>
+<h3>哪些做法相同，哪些选择会改变成本？</h3>
 <div class="scroll" tabindex="0" role="region" aria-label="常见操作比较"><table>
 <thead><tr><th scope="col">操作</th><th scope="col">VictoriaMetrics（VM）</th><th scope="col">Hourwing</th></tr></thead>
 <tbody>
 <tr><td>记住新 Pod</td><td>先查有没有现成编号，找不到就登记新编号和标签</td><td>同样要登记。把新旧索引分批管理，让较少用到的旧批次少占内存</td></tr>
-<tr><td>查五分钟</td><td>默认按天查标签，再缩小到相关数据块</td><td>比较按标签找和按时间找哪种工作少，能排除的旧索引页就跳过</td></tr>
+<tr><td>查五分钟</td><td>默认按天查标签，再按时间筛数据块。跨日时，昨天的编号就可以先排除</td><td>也按时间筛选。额外维护编号范围，满足条件就能成批跳过旧索引</td></tr>
 <tr><td>加机器</td><td>把新写入分给更多机器，旧数据默认留在原处</td><td>按 Tablet 搬数据，新机器也能接手历史，搬迁期间要多读写磁盘</td></tr>
 <tr><td>收到写入成功</td><td>本次对照里，数据进入内存后就能先确认，稍后才可查</td><td>集群要等两份日志都写到磁盘。慢盘拖慢确认，缺一份可能暂时写不进</td></tr>
 </tbody></table></div>
@@ -538,7 +631,16 @@ details[open] {padding-bottom:4px}
 <section id="matrix">
 <h2>06　四款数据库分别适合什么场景？</h2>
 <p><strong>先看哪类查询最常用。</strong> 现有 Prometheus 告警首先对照 VictoriaMetrics（下文简称 VM）。要把指标与业务表一起用 SQL 分析，重点看 GreptimeDB。设备上报多字段、经常取每台设备的最新读数，重点看 InfluxDB 3。讨论 Hourwing 时，最值得展开的是短命序列的成本、写入成功的含义、告警数据是否完整。</p>
-<p>比较范围为 Hourwing 集群、VM Cluster、GreptimeDB 分布式部署和 <strong>InfluxDB 3 Core（3.12 系列）</strong>。Core 是单节点开源版，涉及高可用时另标 Enterprise。最后一行列出各方案需要承担的主要成本。</p>
+<p>比较范围为 Hourwing 集群、VM Cluster、GreptimeDB 分布式部署和 <strong>InfluxDB 3 Core（v3.12.4）</strong>。Core 是单节点开源版，涉及高可用时另标 Enterprise。GreptimeDB 和 InfluxDB 依据官方资料说明，未参加第 03、04 节的实测。</p>
+<h3>同一个故障，下一批数据由谁接？</h3>
+<p>假设存着支付服务数据的一台机器突然断电，采集器还在上报。下面按各自的部署条件推演。重点看新点能否写入，以及谁负责找回旧点。</p>
+<ul>
+<li><strong>Hourwing 两副本</strong>　若某个 Tablet 只剩一份可用，另一份还没补上，它就无法确认新的双副本写入。采集器需要重试。其他副本齐全的 Tablet 可以继续工作。</li>
+<li><strong>VM 集群</strong>　允许改路由且剩余节点有容量时，写入端可以把新点发给其他节点。要查断电前的旧点，还得看可用副本是否覆盖那段历史，以及查询端是否接受部分结果。</li>
+<li><strong>GreptimeDB 分布式版</strong>　启用分区故障转移、使用远程日志和共享存储时，另一个节点可以打开原来的数据文件、重放日志后接管。如果日志只在断电机器的本地盘上，就不能假定能找回尚未写入共享文件的点。</li>
+<li><strong>InfluxDB 3 Core</strong>　只有一台服务节点。即使文件放在对象存储里，也要恢复服务或另行安排接管。需要内置多节点高可用时，应另看 Enterprise。</li>
+</ul>
+<p class="note">因此，要求“掉一台仍能接收新点”和要求“已确认的点全部可查”需要分开验收。下面按模块拆开看。</p>
 <div aria-label="比较维度对照表" class="scroll" role="region" tabindex="0"><table class="wide">
 <thead>
 <tr>
@@ -567,7 +669,7 @@ details[open] {padding-bottom:4px}
 <tr>
 <td>主要优化哪种开销</td>
 <td>索引分代、旧页按需读、时间裁剪，减少查询最近数据时碰到的历史</td>
-<td>按天建立标签索引，限制检索日期。固定序列长历史也可评估全局索引</td>
+<td>默认先按天查标签，再按时间过滤数据块。固定序列长历史也可评估全局索引</td>
 <td>大量结构相似的小指标表共用列与元数据，减少建表和文件开销</td>
 <td>用列式读处理多字段分析，最新值缓存可直接取指定序列最近的若干条记录</td>
 </tr>
@@ -603,7 +705,7 @@ details[open] {padding-bottom:4px}
 </table></div>
 <details>
 <summary>比较三种常见替代方案</summary>
-<p><strong>VM 也处理高 Churn，Hourwing 的区别在哪？</strong> VM 默认按天缩小倒排索引的搜索范围。Hourwing 的分代解决编号和内存驻留问题，时间边界再缩小候选集。两者都能减少历史干扰。要分出差异，可以固定最近五分钟的数据量，把额外历史分别塞进同一天和更早的日期，对比读页数、冷查 P99 和常驻内存。迁移告警还要测 <code>rate</code>，MetricsQL 会考虑窗口前一个点，且不采用 Prometheus 相同的边界外推。</p>
+<p><strong>都有时间过滤，为何还要比较？</strong>看<a href="#paths">支付服务的例子</a>。同一天换掉 11 个 Pod，两个库画出的五分钟最大值相同，下拉名单却不同。评估容量时还要看<a href="#evidence">固定活跃数、只增加历史的实验</a>，把内存、查询延迟和写入确认分开比较。</p>
 <p><strong>为什么没有直接选 GreptimeDB 的共享存储路线？</strong> 假设部署环境只有几台带本地盘的机器，Hourwing 可以把两份写入确认放在数据库内部做，代价是自己负责复制和搬数据。若已有可靠的 Kafka 和对象存储，还需要 SQL，GreptimeDB 的远程日志接管方案更值得评估。要问清楚故障后有多少日志要重放、多久能恢复。</p>
 <p><strong>InfluxDB 3 的最新值缓存能替代五分钟告警吗？</strong> “每个设备最后一次温度是多少”适合最新值缓存。“五分钟请求速率有没有突增”依赖窗口内的多个点、重置和时间边界，只保留最后一个点无法回答。选型前要列出占比最高的查询形态。</p>
 </details>
@@ -1079,6 +1181,44 @@ function chooseSituation(index) {
 }
 situations.forEach((button, i) => button.addEventListener("click", () => chooseSituation(i)));
 chooseSituation(0);
+
+// Replay the recorded results. The first two columns in #observations drive the lists.
+function replay(id, show) {
+  const buttons = Array.from(byId(id).querySelectorAll("button"));
+  const select = index => {
+    buttons.forEach((b, i) => b.setAttribute("aria-pressed", String(i === index)));
+    show(index);
+  };
+  buttons.forEach((b, i) => b.addEventListener("click", () => select(i)));
+  select(0);
+}
+replay("podReplay", index => {
+  const row = byId("observations").tBodies[0].rows[index];
+  const counts = row.cells[1].textContent.split("/").map(Number);
+  byId("hwNames").textContent = counts[0];
+  byId("vmNames").textContent = counts[1];
+  document.querySelectorAll(".marks").forEach((strip, i) => {
+    strip.replaceChildren(...Array.from({length:12}, (_, slot) => {
+      const mark = document.createElement("i");
+      if (slot < counts[i]) mark.className = "included";
+      return mark;
+    }));
+  });
+  byId("podResult").textContent = [
+    "今天 01:00 的 11 条旧线仍在 VM 的名单里。两边算最大值时，都只返回当前 Pod 的 160。",
+    "把这 11 个点移到昨天 03:00，VM 的名单从 12 条缩到 1 条。两边的五分钟最大值都没变。",
+    "不写旧数据时，两边都只列出当前 Pod。五分钟最大值仍是 160。"
+  ][index];
+  byId("longResult").textContent = index === 2
+    ? "把查询拉长到 26 小时，两边也只有当前这一条线。"
+    : "把查询拉长到 26 小时，两边都能查到全部 12 条线，包括 11 个旧值 450。";
+});
+replay("rateReplay", index => {
+  const [outside, rate, increase] = [[0,1.5,90],[30,1,60]][index];
+  byId("outside").textContent = byId("baseValue").textContent = outside;
+  byId("vmRate").textContent = rate + " 次/秒";
+  byId("vmIncrease").textContent = increase;
+});
 
 let folded = [];
 window.addEventListener("beforeprint", () => {
