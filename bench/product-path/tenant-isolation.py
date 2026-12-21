@@ -116,18 +116,25 @@ def extract_isolation_metrics(node_metrics):
         "write",
         "primary_queue",
         "primary_group",
+        "primary_prepare_wait",
         "primary_resolve",
         "primary_flush",
         "replica_rpc",
+        "replica_prepare_wait",
         "replica_flush",
         "commit_flush",
+        "wal_gate",
+        "wal_prefix_wait",
+        "session_write_wait",
+        "session_sync_wait",
         "sync_data",
         "sync_all",
     ):
         s = sum(m.get(f'hourwing_operation_seconds_sum{{stage="{stage}"}}', 0.0) for m in node_metrics.values())
         c = sum(m.get(f'hourwing_operation_seconds_count{{stage="{stage}"}}', 0.0) for m in node_metrics.values())
         if c > 0:
-            agg[f"stage_{stage}_avg_ms"] = round((s / c) * 1000.0, 3)
+            # Keep the unrounded sum. A lifetime mean includes prefill and earlier windows.
+            agg[f"stage_{stage}_sum_s"] = s
             agg[f"stage_{stage}_count"] = int(c)
     return agg
 
@@ -135,7 +142,15 @@ def extract_isolation_metrics(node_metrics):
 def delta_metrics(before, after):
     out = {}
     for key, val in after.items():
-        if key.endswith("_total") or key.endswith("_count"):
+        if key.startswith("stage_") and key.endswith("_sum_s"):
+            stage = key.removesuffix("_sum_s")
+            count_key = f"{stage}_count"
+            count = after[count_key] - before.get(count_key, 0)
+            elapsed = val - before.get(key, 0.0)
+            if count > 0 and elapsed >= 0:
+                out[key] = elapsed
+                out[f"{stage}_avg_ms"] = round(elapsed * 1000 / count, 3)
+        elif key.endswith("_total") or key.endswith("_count"):
             out[key] = round(val - before.get(key, 0.0), 3)
         else:
             out[key] = val

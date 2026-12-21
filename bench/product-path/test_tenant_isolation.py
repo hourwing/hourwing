@@ -54,18 +54,33 @@ class TenantIsolationTests(unittest.TestCase):
     def test_delta_metrics_computes_counter_deltas(self):
         before = {
             "hourwing_storage_scheduler_read_queued_total": 10.0,
-            "stage_primary_group_avg_ms": 12.0,
+            "stage_primary_group_sum_s": 1.2,
             "stage_primary_group_count": 100,
         }
         after = {
             "hourwing_storage_scheduler_read_queued_total": 25.0,
-            "stage_primary_group_avg_ms": 11.5,
+            "stage_primary_group_sum_s": 1.61,
             "stage_primary_group_count": 140,
         }
         delta = MOD.delta_metrics(before, after)
         self.assertEqual(delta["hourwing_storage_scheduler_read_queued_total"], 15.0)
         self.assertEqual(delta["stage_primary_group_count"], 40)
-        self.assertEqual(delta["stage_primary_group_avg_ms"], 11.5)
+        self.assertAlmostEqual(delta["stage_primary_group_sum_s"], 0.41)
+        self.assertEqual(delta["stage_primary_group_avg_ms"], 10.25)
+
+    def test_stage_window_weights_nodes_by_count_and_excludes_idle_stages(self):
+        def node(seconds, count):
+            return {
+                'hourwing_operation_seconds_sum{stage="query"}': seconds,
+                'hourwing_operation_seconds_count{stage="query"}': count,
+            }
+
+        before = MOD.extract_isolation_metrics({1: node(0.2, 20), 2: node(0, 0)})
+        after = MOD.extract_isolation_metrics({1: node(0.204, 21), 2: node(0.024, 3)})
+        self.assertEqual(MOD.delta_metrics(before, after)["stage_query_avg_ms"], 7.0)
+        self.assertEqual(MOD.delta_metrics({}, before)["stage_query_avg_ms"], 10.0)
+        self.assertNotIn("stage_query_avg_ms", MOD.delta_metrics(after, after))
+        self.assertNotIn("stage_query_avg_ms", MOD.delta_metrics(after, before))
 
 
 if __name__ == "__main__":

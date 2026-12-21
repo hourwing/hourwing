@@ -90,7 +90,7 @@ Both single-node and distributed modes pass the Prometheus 3.16.0 replay (`2,434
 
 See the [workload isolation design](docs/design-proposals/availability-and-workload-isolation.md#separate-ingest-query-and-storage) and [W5 single-host report](docs/evidence/2026-12-20-w5-tenant-isolation.md).
 
-- [x] **Tenant and product boundaries (single-host, pending independent review).** Two-level `(tenant, product)` HTTP `QuerySlots` and per-`ScopeId` storage scheduling cut quiet-product query p99 by `−90.85%` (cross-product wide scan) and `−31.7%` (cross-tenant wide scan), with write ratios `0.870× / 0.977×`; shared-disk 10× write I/O floor remains for independent-disk `M1-G7`.
+- [ ] **Tenant and product boundaries (single host, open).** The original candidate failed all four scenarios. On the coalesced WAL, both wide-scan cases passed and both 10× write cases failed with admission off and on. With experimental admission, write p99 reached `1.8444×` across tenants and `1.9666×` across products. Both write and query p99 must stay at or below `1.10×` of the quiet workload alone in each case. See §6 of the W5 report.
 - [x] **Isolate work inside storage.** `StorageScheduler` reserves dedicated lanes for control/heartbeats (p99 `17.70 ms` under 12-way wide-scan saturation), replication (`peer_rpc` independent `replica_bytes`), WAL decode and maintenance, plus per-`ScopeId` weighted fair read queuing.
 
 ### P0 — Recovery Under Load
