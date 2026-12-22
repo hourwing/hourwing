@@ -247,6 +247,12 @@ impl socket::SocketControlPlane {
     }
 
     pub(crate) fn add_storage_learner(&self, target: u64, addr: PeerAddr) -> Result<(), String> {
+        // Lock order (§3.1): backup_admission permit -> member_ops_gate -> version_gate -> state.
+        let _permit = self
+            .voter
+            .try_acquire_proposal_permit()
+            .map_err(|error| error.to_string())?;
+        let _member_ops = self.voter.member_ops_gate.lock();
         if self.has_learner(target) || self.next_join() != Some(target) {
             return Ok(());
         }
@@ -256,20 +262,17 @@ impl socket::SocketControlPlane {
         };
         // A learner must run the cluster version in force: Raft cannot drop it once it is in
         // the log, and a build that cannot apply the log stops.
-        self.voter.join_learner(NodeId(target), || {
-            self.voter
-                .executor
-                .run_sync(async move {
-                    tokio::time::timeout(
-                        Duration::from_secs(4),
-                        raft.add_learner(target, node, false),
-                    )
+        let _version_gate = self.voter.version_gate.lock();
+        self.voter.check_join_under_version_gate(NodeId(target))?;
+        self.voter
+            .executor
+            .run_sync(async move {
+                tokio::time::timeout(Duration::from_secs(4), raft.add_learner(target, node, false))
                     .await
-                })
-                .map_err(|error| error.to_string())?
-                .map_err(|_| "learner membership timed out".to_string())?
-                .map_err(|error| error.to_string())
-        })?;
+            })
+            .map_err(|error| error.to_string())?
+            .map_err(|_| "learner membership timed out".to_string())?
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -278,6 +281,11 @@ impl socket::SocketControlPlane {
         target: u64,
         loads: &BTreeMap<u64, u64>,
     ) -> Result<(), String> {
+        let permit = self
+            .voter
+            .try_acquire_proposal_permit()
+            .map_err(|error| error.to_string())?;
+        let _member_ops = self.voter.member_ops_gate.lock();
         if !self.has_learner(target) || self.next_join() != Some(target) {
             return Ok(());
         }
@@ -291,10 +299,13 @@ impl socket::SocketControlPlane {
         )?;
         let plan = StorageExpansion::placement(&catalog, target, loads);
         self.voter
-            .propose(CpRequest::BeginExpansion {
-                version: catalog.catalog_version,
-                plan,
-            })
+            .propose_with_permit(
+                &permit,
+                CpRequest::BeginExpansion {
+                    version: catalog.catalog_version,
+                    plan,
+                },
+            )
             .map_err(|error| error.to_string())?;
         tracing::info!(storage_nodes = target, "began online expansion");
         Ok(())

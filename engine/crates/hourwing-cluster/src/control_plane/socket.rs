@@ -886,6 +886,8 @@ impl SocketControlPlane {
                 presence: election::Presence::default(),
                 slow_disk: super::slow_disk::SlowDiskMonitor::default(),
                 disk_watermarks: super::disk_watermarks::DiskWatermarkMonitor::new(disk_config),
+                backup_admission: Arc::default(),
+                member_ops_gate: Arc::default(),
                 version_gate: Arc::default(),
             },
             rpc,
@@ -1301,6 +1303,13 @@ impl SocketControlPlane {
             .require_leader_with_quorum(self.voter.clock.now())?;
         match req {
             NodeAdminRequest::SetDrain { node_id, draining } => {
+                // Lock order (§3.1): backup_admission permit -> member_ops_gate -> state.
+                let permit = self.voter.try_acquire_proposal_permit()?;
+                let _member_ops = self.voter.member_ops_gate.lock();
+                let term = self
+                    .voter
+                    .require_leader_with_quorum(self.voter.clock.now())?;
+                let expected_log_id = self.voter.ensure_applied_settled(term)?;
                 if draining {
                     let now = self.voter.clock.now();
                     let blocked = {
@@ -1336,9 +1345,12 @@ impl SocketControlPlane {
                         return Err(ControlPlaneError::InvalidMutation(reason));
                     }
                 }
-                let reply = self
-                    .voter
-                    .propose(CpRequest::SetNodeDrain { node_id, draining })?;
+                let reply = self.voter.propose_if_with_permit(
+                    &permit,
+                    term,
+                    expected_log_id,
+                    CpRequest::SetNodeDrain { node_id, draining },
+                )?;
                 match reply {
                     CpResponse::CatalogVersion(catalog_version) => {
                         let draining_nodes: Vec<u64> = self

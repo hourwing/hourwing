@@ -912,6 +912,28 @@ impl CpReplicatedCatalog {
     }
 }
 
+/// Computes `SetNodeMembership` health flips from an applied catalog snapshot, strictly excluding
+/// any tombstoned node recorded in `catalog.removed_nodes`.
+pub(super) fn compute_health_updates(
+    catalog: &CpReplicatedCatalog,
+    up: &BTreeSet<u64>,
+    missing: &BTreeSet<u64>,
+) -> Vec<CpRequest> {
+    catalog
+        .storage_nodes
+        .iter()
+        .filter(|(&id, _)| !catalog.removed_nodes.contains(&id))
+        .filter_map(|(&id, &healthy)| {
+            ((healthy && missing.contains(&id)) || (!healthy && up.contains(&id))).then_some(
+                CpRequest::SetNodeMembership {
+                    node_id: id,
+                    healthy: !healthy,
+                },
+            )
+        })
+        .collect()
+}
+
 impl socket::SocketControlPlane {
     /// One planning pass on the leader: reconfigure tablets with an absent or returning member,
     /// let interim replicas copy history after the dead-node delay, and retire donors that the
@@ -928,7 +950,7 @@ impl socket::SocketControlPlane {
             return Ok(());
         }
         let timing = v.lease_timing;
-        let (changes, attempt, backfills, retirements, membership, summary, finished) = {
+        let (changes, attempt, backfills, retirements, summary, finished) = {
             let mut vol = v.volatile.lock();
             let state = v.store.inner.read();
             let catalog = &state.catalog;
@@ -997,14 +1019,6 @@ impl socket::SocketControlPlane {
                 }
             }
             vol.interim_since = interim;
-            let membership: Vec<_> = catalog
-                .storage_nodes
-                .iter()
-                .filter_map(|(&id, &healthy)| {
-                    ((healthy && missing.contains(&id)) || (!healthy && up.contains(&id)))
-                        .then_some((id, !healthy))
-                })
-                .collect();
             let finished = catalog
                 .expansion
                 .as_ref()
@@ -1028,7 +1042,6 @@ impl socket::SocketControlPlane {
                 attempt,
                 backfills,
                 retirements,
-                membership,
                 summary,
                 finished,
             )
@@ -1065,7 +1078,8 @@ impl socket::SocketControlPlane {
                 }
             }
         }
-        // Everything else in one entry: each committed entry wakes every storage node.
+        // Backfill and donor retirements share one entry; node health flips are split out onto a
+        // fresh same-term conditional snapshot so a stale batch can never resurrect a tombstone.
         let rest: Vec<CpRequest> = backfills
             .into_iter()
             .map(|(scope_group, tablet_id, epoch)| CpRequest::StartBackfill {
@@ -1084,18 +1098,64 @@ impl socket::SocketControlPlane {
                         },
                     ),
             )
-            .chain(
-                membership
-                    .into_iter()
-                    .map(|(node_id, healthy)| CpRequest::SetNodeMembership { node_id, healthy }),
-            )
             .collect();
         v.propose_all(rest)?;
+        self.plan_node_health_updates(term)?;
+        // Release `planning` before acquiring `member_ops_gate`/`version_gate` in upgrade checks.
+        drop(planner_log);
         if let Some(version) = v.raise_cluster_version_if_ready()? {
             tracing::info!(
                 version,
                 "raised the cluster version: every storage node runs a build that supports it, and builds that cannot run it no longer start"
             );
+        }
+        Ok(())
+    }
+
+    /// Recomputes `SetNodeMembership` flips from a fresh same-term settled applied snapshot
+    /// excluding tombstones (`catalog.removed_nodes`), and submits them conditionally against
+    /// that exact `last_log_id`. On a CAS conflict (e.g. concurrent `RemoveStorageNode`),
+    /// recomputes from scratch instead of replaying a stale batch.
+    fn plan_node_health_updates(&self, term: u64) -> Result<(), ControlPlaneError> {
+        const MAX_CAS_ATTEMPTS: usize = 3;
+        let v = &self.voter;
+        let timing = v.lease_timing;
+        for _ in 0..MAX_CAS_ATTEMPTS {
+            let (expected_log_id, health_updates) = {
+                let vol = v.volatile.lock();
+                if vol.observed_leader_term != term || vol.epoch_gate.is_none() {
+                    return Ok(());
+                }
+                let state = v.store.inner.read();
+                let logical_tail = state
+                    .log
+                    .last_key_value()
+                    .map(|(_, entry)| entry.log_id)
+                    .or(state.last_purged_log_id);
+                let Some(applied) = state.last_applied_log else {
+                    return Ok(());
+                };
+                if state.committed != Some(applied) || logical_tail != Some(applied) {
+                    return Ok(());
+                }
+                let now = v.clock.now();
+                let missing = vol.missing_nodes(&state.catalog, now, timing.t_detect_ns);
+                let up = vol.up_nodes(&state.catalog, now, timing.t_detect_ns);
+                let updates = compute_health_updates(&state.catalog, &up, &missing);
+                (applied, updates)
+            };
+            if health_updates.is_empty() {
+                return Ok(());
+            }
+            match v.propose_all_if(term, expected_log_id, health_updates) {
+                Ok(()) => return Ok(()),
+                Err(ControlPlaneError::InvalidMutation(msg))
+                    if msg.contains("stale conditional write precondition") =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
     }
@@ -2525,5 +2585,22 @@ mod tests {
             .find(|c| c.tablet_id == 1)
             .expect("healthy returning donor 2 should be reinstated");
         assert_eq!(t1_return.new_secondary, Some(2));
+    }
+
+    #[test]
+    fn compute_health_updates_strictly_excludes_tombstoned_nodes() {
+        let mut catalog = catalog();
+        catalog.storage_nodes.insert(4, true);
+        catalog.removed_nodes.insert(4);
+        let up = BTreeSet::from([1u64, 2]);
+        let missing = BTreeSet::from([3u64, 4]);
+        let updates = compute_health_updates(&catalog, &up, &missing);
+        assert_eq!(
+            updates,
+            vec![CpRequest::SetNodeMembership {
+                node_id: 3,
+                healthy: false,
+            }]
+        );
     }
 }

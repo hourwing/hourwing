@@ -2869,6 +2869,62 @@ impl Default for OpenRaftClusterConfig {
     }
 }
 
+#[derive(Default)]
+struct ProposalAdmissionState {
+    closed_owner: Option<String>,
+    inflight: usize,
+}
+
+/// Lightweight leader-local proposal admission gate enforcing the §3.1 lock order:
+/// `backup admission permit -> member_ops_gate -> version_gate -> short state read`.
+///
+/// Phase 1 (Steps 1-5) keeps the gate open while tracking in-flight proposals so Phase 2
+/// (online backup V2 barrier) can pause new catalog proposals, drain `inflight == 0`, and reopen
+/// without changing any caller lock order or signature.
+#[derive(Default)]
+pub(crate) struct ProposalAdmissionGate {
+    state: Mutex<ProposalAdmissionState>,
+    drained: parking_lot::Condvar,
+}
+
+/// RAII permit representing one active control-plane proposal or member-operation critical
+/// section. Nested calls reuse a borrowed `&ProposalAdmissionPermit` instead of re-entering.
+pub(crate) struct ProposalAdmissionPermit {
+    gate: Arc<ProposalAdmissionGate>,
+}
+
+impl Drop for ProposalAdmissionPermit {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock();
+        state.inflight = state.inflight.saturating_sub(1);
+        if state.inflight == 0 {
+            self.gate.drained.notify_all();
+        }
+    }
+}
+
+impl ProposalAdmissionGate {
+    pub(crate) fn try_acquire(
+        self: &Arc<Self>,
+    ) -> Result<ProposalAdmissionPermit, ControlPlaneError> {
+        let mut state = self.state.lock();
+        if let Some(owner) = &state.closed_owner {
+            return Err(ControlPlaneError::QuorumUnavailable(format!(
+                "control-plane proposals temporarily paused by backup barrier ({owner}); retry"
+            )));
+        }
+        state.inflight += 1;
+        Ok(ProposalAdmissionPermit {
+            gate: Arc::clone(self),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inflight(&self) -> usize {
+        self.state.lock().inflight
+    }
+}
+
 /// Handle to a single `openraft` voter (`NodeId(1..=N)`) implementing [`ControlPlaneService`].
 #[derive(Clone)]
 pub struct OpenRaftVoterHandle {
@@ -2892,6 +2948,11 @@ pub struct OpenRaftVoterHandle {
     pub(crate) slow_disk: slow_disk::SlowDiskMonitor,
     /// Per-node filesystem disk-watermark telemetry and hysteresis state.
     pub(crate) disk_watermarks: disk_watermarks::DiskWatermarkMonitor,
+    /// Outermost leader-local admission gate (Phase 2 backup barrier hook).
+    pub(crate) backup_admission: Arc<ProposalAdmissionGate>,
+    /// Serializes drain/undrain, voter relocation, node removal, auto learner join, and cluster
+    /// version raises. Lock order: `backup_admission -> member_ops_gate -> version_gate -> state`.
+    pub(crate) member_ops_gate: Arc<Mutex<()>>,
     /// Held while this leader raises the cluster version or adds a Raft learner, so that no
     /// raise lands between a join's check and its membership change (TLA+ `ProposeJoin`).
     version_gate: Arc<Mutex<()>>,
@@ -3307,6 +3368,80 @@ impl OpenRaftVoterHandle {
         Ok(term)
     }
 
+    pub(crate) fn try_acquire_proposal_permit(
+        &self,
+    ) -> Result<ProposalAdmissionPermit, ControlPlaneError> {
+        self.backup_admission.try_acquire()
+    }
+
+    /// Returns the applied log ID if and only if `last_applied_log == committed == logical_tail`
+    /// (non-empty and no uncommitted or unapplied tail remains).
+    pub(crate) fn settled_applied_log_id(&self) -> Option<CpLogId> {
+        let state = self.store.inner.read();
+        let logical_tail = state
+            .log
+            .last_key_value()
+            .map(|(_, entry)| entry.log_id)
+            .or(state.last_purged_log_id);
+        if state.last_applied_log.is_some()
+            && state.last_applied_log == state.committed
+            && state.committed == logical_tail
+        {
+            state.last_applied_log
+        } else {
+            None
+        }
+    }
+
+    /// Confirms linearizable leadership for `term`, waits for the ReadIndex log to apply, and if
+    /// an uncommitted tail still prevents `last_applied == committed == logical_tail`, orders it
+    /// with a bounded blank entry in `term`.
+    pub(crate) fn ensure_applied_settled(&self, term: u64) -> Result<CpLogId, ControlPlaneError> {
+        let read_log_id = self.ensure_linearizable_leader()?;
+        if let Some(l) = self.settled_applied_log_id() {
+            if l.index >= read_log_id.index
+                && self.require_leader_with_quorum(self.clock.now())? == term
+            {
+                return Ok(l);
+            }
+        }
+        let raft = self.raft.clone();
+        let target_index = read_log_id.index;
+        let _ = self.executor.run_sync(async move {
+            let _ = raft
+                .wait(Some(Duration::from_secs(2)))
+                .applied_index_at_least(Some(target_index), "wait for applied catalog")
+                .await;
+        });
+        if let Some(l) = self.settled_applied_log_id() {
+            if self.require_leader_with_quorum(self.clock.now())? == term {
+                return Ok(l);
+            }
+        }
+        let raft = self.raft.clone();
+        let _ = self
+            .executor
+            .run_sync(async move {
+                tokio::time::timeout(Duration::from_secs(2), raft.write_blank()).await
+            })?
+            .map_err(|_| {
+                ControlPlaneError::QuorumUnavailable(
+                    "timed out ordering uncommitted Raft tail".into(),
+                )
+            })?
+            .map_err(|e| ControlPlaneError::QuorumUnavailable(e.to_string()))?;
+        if self.require_leader_with_quorum(self.clock.now())? != term {
+            return Err(ControlPlaneError::NotLeader {
+                leader_hint: self.raft_metrics().current_leader.map(NodeId),
+            });
+        }
+        self.settled_applied_log_id().ok_or_else(|| {
+            ControlPlaneError::QuorumUnavailable(
+                "control-plane log has uncommitted or unapplied tail; retry".into(),
+            )
+        })
+    }
+
     /// Proposes `requests` as one entry: nothing for none, the request itself for one, and a
     /// [`CpRequest::Batch`] otherwise.
     pub fn propose_all(&self, mut requests: Vec<CpRequest>) -> Result<(), ControlPlaneError> {
@@ -3317,7 +3452,35 @@ impl OpenRaftVoterHandle {
         }
     }
 
+    /// Conditionally proposes `requests` as one entry only while `term` still leads and
+    /// `expected_last_log_id` is still the leader's last log ID.
+    pub fn propose_all_if(
+        &self,
+        term: u64,
+        expected_last_log_id: CpLogId,
+        mut requests: Vec<CpRequest>,
+    ) -> Result<(), ControlPlaneError> {
+        match requests.len() {
+            0 => Ok(()),
+            1 => self
+                .propose_if(term, expected_last_log_id, requests.remove(0))
+                .map(|_| ()),
+            _ => self
+                .propose_if(term, expected_last_log_id, CpRequest::Batch(requests))
+                .map(|_| ()),
+        }
+    }
+
     pub fn propose(&self, req: CpRequest) -> Result<CpResponse, ControlPlaneError> {
+        let permit = self.try_acquire_proposal_permit()?;
+        self.propose_with_permit(&permit, req)
+    }
+
+    pub(crate) fn propose_with_permit(
+        &self,
+        _permit: &ProposalAdmissionPermit,
+        req: CpRequest,
+    ) -> Result<CpResponse, ControlPlaneError> {
         // Epoch changes must go through the lease check and reservation. A
         // raw command (including one inside a batch) cannot bypass them.
         if req.changes_epoch() {
@@ -3351,6 +3514,82 @@ impl OpenRaftVoterHandle {
         }
     }
 
+    /// Proposes `req` only if this node is still the established Raft leader for `term` and its
+    /// last log ID right before appending is still `expected_last_log_id`.
+    pub fn propose_if(
+        &self,
+        term: u64,
+        expected_last_log_id: CpLogId,
+        req: CpRequest,
+    ) -> Result<CpResponse, ControlPlaneError> {
+        let permit = self.try_acquire_proposal_permit()?;
+        self.propose_if_with_permit(&permit, term, expected_last_log_id, req)
+    }
+
+    pub(crate) fn propose_if_with_permit(
+        &self,
+        _permit: &ProposalAdmissionPermit,
+        term: u64,
+        expected_last_log_id: CpLogId,
+        req: CpRequest,
+    ) -> Result<CpResponse, ControlPlaneError> {
+        if req.changes_epoch() {
+            return Err(ControlPlaneError::InvalidMutation(
+                "epoch change requires a fenced proposal".into(),
+            ));
+        }
+        if self.require_leader_with_quorum(self.clock.now())? != term
+            || !self.holds_leader_vote(term)
+        {
+            return Err(ControlPlaneError::NotLeader {
+                leader_hint: self.raft_metrics().current_leader.map(NodeId),
+            });
+        }
+        let raft = self.raft.clone();
+        let expected = openraft::impls::leader_id_adv::LeaderId {
+            term,
+            node_id: self.voter_id.0,
+        };
+        let option = openraft::raft::WriteOption::expect_leader(expected)
+            .with_last_log_id(expected_last_log_id);
+        let resp = self.executor.run_sync(async move {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let mut replies = raft
+                    .client_write_many([req], option)
+                    .await
+                    .map_err(|e| ControlPlaneError::QuorumUnavailable(e.to_string()))?;
+                match replies.next().await {
+                    Some(Ok(Ok(reply))) => Ok(reply.response),
+                    Some(Ok(Err(ClientWriteError::ForwardToLeader(fwd)))) => {
+                        Err(ControlPlaneError::NotLeader {
+                            leader_hint: fwd.leader_id.map(NodeId),
+                        })
+                    }
+                    Some(Ok(Err(ClientWriteError::PreconditionFailed(pf)))) => {
+                        Err(ControlPlaneError::InvalidMutation(format!(
+                            "stale conditional write precondition: {pf}"
+                        )))
+                    }
+                    Some(Ok(Err(e))) => Err(ControlPlaneError::QuorumUnavailable(e.to_string())),
+                    Some(Err(e)) => Err(ControlPlaneError::QuorumUnavailable(e.to_string())),
+                    None => Err(ControlPlaneError::QuorumUnavailable(
+                        "missing conditional write result".into(),
+                    )),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(ControlPlaneError::QuorumUnavailable(
+                    "openraft conditional write timed out".into(),
+                ))
+            })
+        })??;
+        match resp {
+            CpResponse::Rejected(msg) => Err(ControlPlaneError::InvalidMutation(msg)),
+            other => Ok(other),
+        }
+    }
+
     /// Admit the write only in the term that checked the leases. Checking
     /// metrics before enqueue alone misses a step-down and re-election
     /// between enqueue and RaftCore actually appending the entry.
@@ -3375,6 +3614,7 @@ impl OpenRaftVoterHandle {
         term: u64,
         req: CpRequest,
     ) -> Result<CpResponse, ControlPlaneError> {
+        let _permit = self.try_acquire_proposal_permit()?;
         if self.require_leader_with_quorum(self.clock.now())? != term
             || !self.holds_leader_vote(term)
         {
@@ -4308,6 +4548,8 @@ impl OpenRaftCluster {
                     presence: election::Presence::default(),
                     slow_disk: slow_disk::SlowDiskMonitor::default(),
                     disk_watermarks: disk_watermarks::DiskWatermarkMonitor::default(),
+                    backup_admission: Arc::default(),
+                    member_ops_gate: Arc::default(),
                     version_gate: Arc::default(),
                 },
             );
