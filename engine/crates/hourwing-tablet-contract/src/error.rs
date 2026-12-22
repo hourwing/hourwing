@@ -108,6 +108,11 @@ pub enum ContractError {
     SliceIntegrityMismatch(Box<SliceIntegrityMismatchError>),
     /// Binary header, magic, reserved bits, length, or CRC32C/SHA-256 verification failed.
     CorruptFormat(&'static str),
+    /// Checksum-valid on-disk header or frame uses a format version or kind unsupported by this build.
+    UnsupportedFormat {
+        format: &'static str,
+        found: u32,
+    },
     /// Target tablet is not registered on this node pool.
     UnknownTablet(TabletId),
     /// Underlying fail-stop filesystem session encountered an I/O or sync error.
@@ -235,6 +240,9 @@ impl fmt::Display for ContractError {
                 detail.tablet_id.0
             ),
             Self::CorruptFormat(msg) => write!(f, "corrupt format: {msg}"),
+            Self::UnsupportedFormat { format, found } => {
+                write!(f, "unsupported {format}: {found}")
+            }
             Self::UnknownTablet(id) => write!(f, "unknown tablet {}", id.0),
             Self::StorageIo(msg) => write!(f, "storage I/O error: {msg}"),
         }

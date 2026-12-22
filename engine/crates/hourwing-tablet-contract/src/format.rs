@@ -65,7 +65,10 @@ impl WalFrameKind {
             4 => Ok(Self::SamplesWithDefs),
             5 => Ok(Self::CommittedWatermark),
             6 => Ok(Self::CoalescedBatch),
-            _ => Err(ContractError::CorruptFormat("unknown WalFrameKind")),
+            _ => Err(ContractError::UnsupportedFormat {
+                format: "HWTBWAL1 WalFrameKind",
+                found: u32::from(raw),
+            }),
         }
     }
 
@@ -115,9 +118,10 @@ impl TabletWalSegmentHeader {
         }
         let version = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
         if version != Self::CURRENT_VERSION {
-            return Err(ContractError::CorruptFormat(
-                "unsupported WAL segment format_version",
-            ));
+            return Err(ContractError::UnsupportedFormat {
+                format: "HWTBWAL1 WAL segment format_version",
+                found: version,
+            });
         }
         Ok(Self {
             segment_seq: u64::from_le_bytes([
@@ -543,5 +547,106 @@ mod tests {
             b"x"
         )
         .is_err());
+    }
+
+    #[test]
+    fn unknown_wal_segment_versions_report_actual_number_without_truncating_file() {
+        use hourwing_faultfs::{CrashFs, Fs, Open};
+        use std::path::Path;
+
+        for unknown_version in [TabletWalSegmentHeader::CURRENT_VERSION + 1, 99u32] {
+            let seg = TabletWalSegmentHeader {
+                segment_seq: 7,
+                first_node_lsn: 1,
+                format_version: unknown_version,
+            };
+            let encoded = seg.encode();
+            let err = TabletWalSegmentHeader::decode(&encoded)
+                .expect_err("unknown segment format_version must fail closed");
+            assert_eq!(
+                err,
+                ContractError::UnsupportedFormat {
+                    format: "HWTBWAL1 WAL segment format_version",
+                    found: unknown_version,
+                }
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("HWTBWAL1") && msg.contains(&unknown_version.to_string()),
+                "error message must name format and version {unknown_version}: {msg}"
+            );
+
+            let fs = CrashFs::new();
+            let path = Path::new("/wal-unknown-version.log");
+            let file = fs.open(path, Open::NEW).expect("open");
+            seg.write_durable(&file).expect("write_durable");
+            fs.sync_dir(Path::new("/")).expect("sync_dir");
+            drop(file);
+
+            let recovered = fs.crash_image().recover();
+            let reopened = recovered.open(path, Open::READ).expect("reopen");
+            let read_err = TabletWalSegmentHeader::read_from(&reopened)
+                .expect_err("read_from must reject unknown segment version");
+            assert_eq!(read_err, err);
+            assert_eq!(
+                recovered.metadata(path).expect("metadata").len,
+                WAL_SEGMENT_HEADER_LEN as u64,
+                "unknown segment file must not be truncated"
+            );
+            let mut preserved = [0u8; WAL_SEGMENT_HEADER_LEN];
+            read_exact_at(&reopened, &mut preserved, 0).expect("read preserved bytes");
+            assert_eq!(preserved, encoded);
+        }
+    }
+
+    #[test]
+    fn unknown_wal_frame_kinds_report_actual_number() {
+        let payload = b"future-kind-payload";
+        let base_hdr = TabletWalHeader::for_payload(
+            TabletId(3),
+            Epoch(1),
+            TabletSeq(1),
+            ScopeId(2),
+            WalFrameKind::Samples,
+            0,
+            1,
+            payload,
+        )
+        .expect("base header");
+        let mut base_frame = Vec::new();
+        base_hdr
+            .encode_frame(payload, &mut base_frame)
+            .expect("encode base frame");
+
+        for unknown_kind in [7u8, 255u8] {
+            let direct_err =
+                WalFrameKind::from_u8(unknown_kind).expect_err("unknown kind must fail closed");
+            assert_eq!(
+                direct_err,
+                ContractError::UnsupportedFormat {
+                    format: "HWTBWAL1 WalFrameKind",
+                    found: u32::from(unknown_kind),
+                }
+            );
+            let direct_msg = direct_err.to_string();
+            assert!(
+                direct_msg.contains("WalFrameKind")
+                    && direct_msg.contains(&unknown_kind.to_string()),
+                "error message must name WalFrameKind and value {unknown_kind}: {direct_msg}"
+            );
+
+            let mut frame = base_frame.clone();
+            frame[28] = unknown_kind;
+            let crc = crc32c::crc32c(&frame[0..44]);
+            frame[44..48].copy_from_slice(&crc.to_le_bytes());
+
+            let frame_err = TabletWalHeader::decode_frame(&frame)
+                .expect_err("checksum-valid unknown kind frame must fail closed");
+            assert_eq!(frame_err, direct_err);
+            assert!(
+                frame_err.to_string().contains(&unknown_kind.to_string()),
+                "decode_frame error must contain kind {unknown_kind}: {frame_err}"
+            );
+        }
     }
 }
