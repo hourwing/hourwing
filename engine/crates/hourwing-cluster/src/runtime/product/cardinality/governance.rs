@@ -2016,6 +2016,595 @@ pub(crate) struct ScopeChurnSnapshot {
     pub labels: Vec<LabelChurnSnapshot>,
 }
 
+pub(crate) const GOVERNANCE_RPC_PROTOCOL_V2: u16 = 2;
+pub(crate) const GOVERNANCE_RPC_MAX_REQUEST_BYTES: usize = 64 * 1024;
+pub(crate) const GOVERNANCE_RPC_TARGET_PAGE_BYTES: usize = 1024 * 1024;
+pub(crate) const GOVERNANCE_RPC_HARD_MAX_BYTES: usize = 8 * 1024 * 1024;
+const GOVERNANCE_RPC_SAFETY_MARGIN_BYTES: usize = 64 * 1024;
+const GOVERNANCE_SNAPSHOT_CACHE_MAX_ENTRIES: usize = 4;
+const GOVERNANCE_SNAPSHOT_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const GOVERNANCE_SNAPSHOT_TTL_MS: i64 = 10_000;
+
+/// Projection mode for negotiated v2 RPC 34 (`CARDINALITY_STATUS`) requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GovernanceProjection {
+    Summary,
+    ExactAttributionPage,
+    BaselineLookup,
+}
+
+/// Auth-bound pagination cursor for v2 RPC 34 snapshots (validated on every page request).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GovernancePageCursor {
+    pub snapshot_id: u64,
+    pub scope_filter_hash: u64,
+    pub window_ms: i64,
+    pub cut_ms: i64,
+    pub page_index: usize,
+    pub expires_at_ms: i64,
+}
+
+/// Cross-primary batch existence lookup query (for eliminating values already in another primary's baseline).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BaselineValueQuery {
+    pub scope_id: u32,
+    pub metric: String,
+    pub label: String,
+    pub values: Vec<Vec<u8>>,
+}
+
+/// Serializable `(scope_id, metric) -> MetricBaselineSummary` entry (JSON-safe without tuple map keys).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MetricBaselinePageEntry {
+    pub scope_id: u32,
+    pub metric: String,
+    pub summary: MetricBaselineSummary,
+}
+
+/// S4 coverage & continuity metadata emitted by `/api/v1/status/cardinality`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GovernanceCoverage {
+    pub requested_window_seconds: u64,
+    pub bucket_start_ms: i64,
+    pub effective_start_ms: i64,
+    pub as_of_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuous_since_ms: Option<i64>,
+    pub covered_seconds: u64,
+    pub coverage_ratio: f64,
+    pub window_complete: bool,
+    pub baseline_complete: bool,
+}
+
+/// Computes a deterministic hash binding a pagination cursor to the exact authorized scope set.
+pub(crate) fn compute_scope_filter_hash(scopes: Option<&[u32]>) -> u64 {
+    let Some(ids) = scopes else {
+        return 0x517c_c1b7_2722_0a95;
+    };
+    let mut sorted: Vec<u32> = ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut bytes = Vec::with_capacity(sorted.len() * 4 + 1);
+    bytes.push(1);
+    for id in sorted {
+        bytes.extend_from_slice(&id.to_le_bytes());
+    }
+    deterministic_hash64(&bytes)
+}
+
+/// Computes the unified bucket window start `S` for cutoff `T` and window length `window_ms` (REPORT.md §2.1).
+pub(crate) fn governance_window_start_ms(cut_ms: i64, window_ms: i64) -> i64 {
+    let window_buckets = (window_ms.max(CHURN_BUCKET_MS) + CHURN_BUCKET_MS - 1)
+        .div_euclid(CHURN_BUCKET_MS)
+        .clamp(1, MAX_CHURN_BUCKETS);
+    let t_min = cut_ms.div_euclid(CHURN_BUCKET_MS);
+    t_min
+        .saturating_sub(window_buckets - 1)
+        .saturating_mul(CHURN_BUCKET_MS)
+}
+
+/// Evaluates cross-primary batch baseline existence queries against exact canonical byte sets.
+pub(crate) fn evaluate_baseline_queries(
+    baselines: &BTreeMap<(u32, String), MetricBaselineSummary>,
+    queries: &[BaselineValueQuery],
+) -> Vec<Vec<bool>> {
+    queries
+        .iter()
+        .map(|q| {
+            let label_vals = baselines
+                .get(&(q.scope_id, q.metric.clone()))
+                .and_then(|m| m.label_values.get(&q.label));
+            q.values
+                .iter()
+                .map(|val| label_vals.is_some_and(|lv| lv.values.contains(val)))
+                .collect()
+        })
+        .collect()
+}
+
+struct CachedGovernanceSnapshot {
+    snapshot_id: u64,
+    scope_filter_hash: u64,
+    window_ms: i64,
+    cut_ms: i64,
+    expires_at_ms: i64,
+    approx_bytes: usize,
+    pages: Vec<NodeGovernanceSnapshot>,
+    baselines: BTreeMap<(u32, String), MetricBaselineSummary>,
+}
+
+/// Bounded ephemeral cache for lock-free v2 RPC 34 pagination and cross-primary baseline lookups.
+#[derive(Default)]
+pub(crate) struct GovernanceSnapshotCache {
+    next_id: u64,
+    total_bytes: usize,
+    entries: BTreeMap<u64, CachedGovernanceSnapshot>,
+}
+
+impl GovernanceSnapshotCache {
+    pub(crate) fn next_snapshot_id(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.next_id
+    }
+
+    pub(crate) fn prune_expired(&mut self, now_ms: i64) {
+        let expired: Vec<u64> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| now_ms > e.expires_at_ms)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in expired {
+            if let Some(removed) = self.entries.remove(&id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        snapshot_id: u64,
+        scope_filter_hash: u64,
+        window_ms: i64,
+        cut_ms: i64,
+        expires_at_ms: i64,
+        pages: Vec<NodeGovernanceSnapshot>,
+        baselines: BTreeMap<(u32, String), MetricBaselineSummary>,
+        now_ms: i64,
+    ) {
+        self.prune_expired(now_ms);
+        let approx_bytes: usize = pages
+            .iter()
+            .map(|p| serde_json::to_vec(p).map_or(0, |v| v.len()))
+            .sum();
+        if approx_bytes > GOVERNANCE_SNAPSHOT_CACHE_MAX_BYTES {
+            return;
+        }
+        while self.entries.len() >= GOVERNANCE_SNAPSHOT_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(approx_bytes) > GOVERNANCE_SNAPSHOT_CACHE_MAX_BYTES
+        {
+            let Some((&oldest_id, _)) = self.entries.first_key_value() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.insert(
+            snapshot_id,
+            CachedGovernanceSnapshot {
+                snapshot_id,
+                scope_filter_hash,
+                window_ms,
+                cut_ms,
+                expires_at_ms,
+                approx_bytes,
+                pages,
+                baselines,
+            },
+        );
+    }
+
+    /// Validates cursor authorization, window, cut, and expiry, then returns the requested page.
+    pub(crate) fn get_page(
+        &mut self,
+        cursor: &GovernancePageCursor,
+        expected_scope_hash: u64,
+        expected_window_ms: i64,
+        expected_cut_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<NodeGovernanceSnapshot, String> {
+        self.prune_expired(now_ms);
+        let Some(entry) = self.entries.get(&cursor.snapshot_id) else {
+            return Err("governance snapshot cursor expired or unknown".to_owned());
+        };
+        if entry.scope_filter_hash != expected_scope_hash
+            || cursor.scope_filter_hash != expected_scope_hash
+            || entry.window_ms != expected_window_ms
+            || cursor.window_ms != expected_window_ms
+            || expected_cut_ms.is_some_and(|c| c != entry.cut_ms || c != cursor.cut_ms)
+            || now_ms > entry.expires_at_ms
+            || now_ms > cursor.expires_at_ms
+        {
+            return Err("governance snapshot cursor unauthorized or mismatched".to_owned());
+        }
+        let Some(page) = entry.pages.get(cursor.page_index).cloned() else {
+            return Err("governance snapshot page index out of bounds".to_owned());
+        };
+        let is_last = page.next_cursor.is_none();
+        if is_last {
+            if let Some(removed) = self.entries.remove(&cursor.snapshot_id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
+        Ok(page)
+    }
+
+    pub(crate) fn lookup_baselines(
+        &mut self,
+        snapshot_id: u64,
+        expected_scope_hash: u64,
+        queries: &[BaselineValueQuery],
+        now_ms: i64,
+    ) -> Option<Vec<Vec<bool>>> {
+        self.prune_expired(now_ms);
+        let entry = self.entries.get(&snapshot_id)?;
+        if entry.scope_filter_hash != expected_scope_hash || now_ms > entry.expires_at_ms {
+            return None;
+        }
+        Some(evaluate_baseline_queries(&entry.baselines, queries))
+    }
+}
+
+/// Slices a v2 governance response into pages strictly bounded by actual serialized JSON bytes
+/// (`<= effective_budget`, default 1 MiB, hard ceiling `< 8 MiB`). Splits oversized single-metric
+/// baseline summaries across chunks without double-counting `baseline_series_count`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn slice_governance_v2_pages(
+    mut base_summary: NodeGovernanceSnapshot,
+    baselines: BTreeMap<(u32, String), MetricBaselineSummary>,
+    created: Vec<SeriesLabelTuple>,
+    incomplete_scopes: Vec<u32>,
+    cut_ms: i64,
+    continuous_since_ms: i64,
+    snapshot_id: u64,
+    scope_filter_hash: u64,
+    window_ms: i64,
+    expires_at_ms: i64,
+    requested_byte_budget: Option<usize>,
+) -> Result<Vec<NodeGovernanceSnapshot>, String> {
+    let hard_cap = GOVERNANCE_RPC_HARD_MAX_BYTES - GOVERNANCE_RPC_SAFETY_MARGIN_BYTES;
+    let budget = requested_byte_budget
+        .unwrap_or(GOVERNANCE_RPC_TARGET_PAGE_BYTES)
+        .clamp(4 * 1024, hard_cap);
+
+    // Flatten baselines into atomic chunkable entries (splitting any single oversized metric by label/values).
+    let mut baseline_items: Vec<MetricBaselinePageEntry> = Vec::new();
+    for ((scope_id, metric), summary) in baselines {
+        let single = MetricBaselinePageEntry {
+            scope_id,
+            metric: metric.clone(),
+            summary,
+        };
+        let encoded_len = serde_json::to_vec(&single).map_or(usize::MAX, |v| v.len());
+        if encoded_len + 512 <= budget {
+            baseline_items.push(single);
+        } else {
+            // Split label_values across smaller chunks; ONLY the first chunk carries baseline_series_count.
+            let mut remaining_count = single.summary.baseline_series_count;
+            let mut cur_map: BTreeMap<String, BaselineLabelValues> = BTreeMap::new();
+            let mut cur_est = 128usize;
+            for (lname, lv) in single.summary.label_values {
+                let mut val_iter = lv.values.into_iter().peekable();
+                let mut series_with_lbl = lv.series_with_label;
+                while val_iter.peek().is_some() || series_with_lbl > 0 {
+                    let mut chunk_vals = BTreeSet::new();
+                    while let Some(v) = val_iter.peek() {
+                        let v_est = v.len() * 4 + 16;
+                        if !chunk_vals.is_empty() && cur_est + v_est + lname.len() + 64 > budget / 2
+                        {
+                            break;
+                        }
+                        if let Some(val) = val_iter.next() {
+                            cur_est += val.len() * 4 + 16;
+                            chunk_vals.insert(val);
+                        }
+                    }
+                    cur_map.insert(
+                        lname.clone(),
+                        BaselineLabelValues {
+                            series_with_label: series_with_lbl,
+                            values: chunk_vals,
+                        },
+                    );
+                    series_with_lbl = 0;
+                    if val_iter.peek().is_some() || cur_est >= budget / 2 {
+                        baseline_items.push(MetricBaselinePageEntry {
+                            scope_id,
+                            metric: metric.clone(),
+                            summary: MetricBaselineSummary {
+                                baseline_series_count: remaining_count,
+                                label_values: std::mem::take(&mut cur_map),
+                            },
+                        });
+                        remaining_count = 0;
+                        cur_est = 128;
+                    }
+                }
+            }
+            if !cur_map.is_empty() || remaining_count > 0 {
+                baseline_items.push(MetricBaselinePageEntry {
+                    scope_id,
+                    metric,
+                    summary: MetricBaselineSummary {
+                        baseline_series_count: remaining_count,
+                        label_values: cur_map,
+                    },
+                });
+            }
+        }
+    }
+
+    // Reserve base metadata on Page 0; strip active_schemas/churn_scopes into continuation pages if needed.
+    let extra_active_schemas = std::mem::take(&mut base_summary.active_schemas);
+    let extra_churn_scopes = std::mem::take(&mut base_summary.churn_scopes);
+    base_summary.accepted_version = Some(GOVERNANCE_RPC_PROTOCOL_V2);
+    base_summary.cut_ms = Some(cut_ms);
+    base_summary.continuous_since_ms = Some(continuous_since_ms);
+    base_summary.snapshot_id = Some(snapshot_id);
+    base_summary.exact_incomplete_scopes =
+        (!incomplete_scopes.is_empty()).then_some(incomplete_scopes);
+
+    let make_continuation = || NodeGovernanceSnapshot {
+        enabled: base_summary.enabled,
+        wall_ms: base_summary.wall_ms,
+        accepted_version: Some(GOVERNANCE_RPC_PROTOCOL_V2),
+        cut_ms: Some(cut_ms),
+        continuous_since_ms: Some(continuous_since_ms),
+        snapshot_id: Some(snapshot_id),
+        ..NodeGovernanceSnapshot::default()
+    };
+
+    let fits_budget = |snap: &NodeGovernanceSnapshot| -> Result<bool, String> {
+        let len = serde_json::to_vec(snap)
+            .map_err(|e| format!("encode governance page: {e}"))?
+            .len();
+        // Reserve 256 bytes for `next_cursor` serialization overhead.
+        Ok(len.saturating_add(256) <= budget)
+    };
+
+    let mut pages: Vec<NodeGovernanceSnapshot> = vec![base_summary];
+    if !fits_budget(&pages[0])? {
+        return Err("governance base summary exceeds page byte budget".to_owned());
+    }
+
+    // Pack active_schemas
+    for item in extra_active_schemas {
+        let cur = pages.last_mut().expect("non-empty pages");
+        cur.active_schemas.push(item);
+        if !fits_budget(cur)? {
+            let popped = cur.active_schemas.pop().expect("pushed item");
+            let mut next = make_continuation();
+            next.active_schemas.push(popped);
+            if !fits_budget(&next)? {
+                return Err("single active_schema entry exceeds page byte budget".to_owned());
+            }
+            pages.push(next);
+        }
+    }
+
+    // Pack churn_scopes
+    for item in extra_churn_scopes {
+        let cur = pages.last_mut().expect("non-empty pages");
+        cur.churn_scopes.push(item);
+        if !fits_budget(cur)? {
+            let popped = cur.churn_scopes.pop().expect("pushed item");
+            let mut next = make_continuation();
+            next.churn_scopes.push(popped);
+            if !fits_budget(&next)? {
+                return Err("single churn_scope entry exceeds page byte budget".to_owned());
+            }
+            pages.push(next);
+        }
+    }
+
+    // Pack exact baseline entries
+    for item in baseline_items {
+        let cur = pages.last_mut().expect("non-empty pages");
+        cur.exact_baseline_page
+            .get_or_insert_with(Vec::new)
+            .push(item);
+        if !fits_budget(cur)? {
+            let popped = cur
+                .exact_baseline_page
+                .as_mut()
+                .and_then(Vec::pop)
+                .expect("pushed baseline");
+            if cur
+                .exact_baseline_page
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            {
+                cur.exact_baseline_page = None;
+            }
+            let mut next = make_continuation();
+            next.exact_baseline_page = Some(vec![popped]);
+            if !fits_budget(&next)? {
+                return Err("single baseline entry exceeds page byte budget".to_owned());
+            }
+            pages.push(next);
+        }
+    }
+
+    // Pack exact created label tuples
+    for item in created {
+        let cur = pages.last_mut().expect("non-empty pages");
+        cur.exact_created_page
+            .get_or_insert_with(Vec::new)
+            .push(item);
+        if !fits_budget(cur)? {
+            let popped = cur
+                .exact_created_page
+                .as_mut()
+                .and_then(Vec::pop)
+                .expect("pushed created tuple");
+            if cur.exact_created_page.as_ref().is_some_and(Vec::is_empty) {
+                cur.exact_created_page = None;
+            }
+            let mut next = make_continuation();
+            next.exact_created_page = Some(vec![popped]);
+            if !fits_budget(&next)? {
+                return Err("single created series tuple exceeds page byte budget".to_owned());
+            }
+            pages.push(next);
+        }
+    }
+
+    let total_pages = pages.len();
+    for (idx, page) in pages.iter_mut().enumerate() {
+        if idx + 1 < total_pages {
+            page.next_cursor = Some(GovernancePageCursor {
+                snapshot_id,
+                scope_filter_hash,
+                window_ms,
+                cut_ms,
+                page_index: idx + 1,
+                expires_at_ms,
+            });
+        }
+    }
+    Ok(pages)
+}
+
+/// Computes S4 cluster coverage and cross-primary exact attribution from collected node snapshots.
+pub(crate) fn build_cluster_exact_attribution_and_coverage(
+    snapshots: &[NodeGovernanceSnapshot],
+    report: &GovernanceCollectionReport,
+    window_secs: u64,
+    cut_ms: i64,
+) -> (Option<ExactClusterAttribution>, GovernanceCoverage) {
+    let window_ms = (window_secs as i64).saturating_mul(1000);
+    let bucket_start_ms = governance_window_start_ms(cut_ms, window_ms);
+    let all_v2 = !snapshots.is_empty()
+        && snapshots
+            .iter()
+            .all(|s| s.accepted_version == Some(GOVERNANCE_RPC_PROTOCOL_V2));
+    let any_missing_node = report.failed_nodes > 0 || report.active_only_nodes > 0;
+    let continuous_since_ms = snapshots
+        .iter()
+        .filter_map(|s| s.continuous_since_ms)
+        .max();
+
+    let effective_start_ms = match continuous_since_ms {
+        Some(c) if !any_missing_node => bucket_start_ms.max(c),
+        _ if any_missing_node => cut_ms,
+        None => cut_ms,
+    };
+    let covered_seconds = if any_missing_node || effective_start_ms >= cut_ms {
+        0
+    } else {
+        ((cut_ms.saturating_sub(effective_start_ms)) / 1000)
+            .min(window_secs as i64)
+            .max(0) as u64
+    };
+    let coverage_ratio = round3(
+        (covered_seconds as f64 / window_secs.max(1) as f64).clamp(0.0, 1.0),
+    );
+
+    let mut budget_incomplete_scopes: BTreeSet<u32> = BTreeSet::new();
+    let mut merged_baselines: BTreeMap<(u32, String), MetricBaselineSummary> = BTreeMap::new();
+    let mut created_by_metric: BTreeMap<(u32, String), Vec<SeriesLabelTuple>> = BTreeMap::new();
+
+    if all_v2 {
+        for snap in snapshots {
+            if let Some(inc) = &snap.exact_incomplete_scopes {
+                budget_incomplete_scopes.extend(inc.iter().copied());
+            }
+            if let Some(entries) = &snap.exact_baseline_page {
+                for entry in entries {
+                    merged_baselines
+                        .entry((entry.scope_id, entry.metric.clone()))
+                        .or_default()
+                        .merge(&entry.summary);
+                }
+            }
+            if let Some(tuples) = &snap.exact_created_page {
+                for tuple in tuples {
+                    created_by_metric
+                        .entry((tuple.scope_id, tuple.metric.clone()))
+                        .or_default()
+                        .push(tuple.clone());
+                }
+            }
+        }
+    }
+
+    let window_complete = !report.partial
+        && all_v2
+        && !any_missing_node
+        && effective_start_ms <= bucket_start_ms
+        && covered_seconds >= window_secs;
+    let baseline_complete_global = !report.partial
+        && all_v2
+        && !any_missing_node
+        && continuous_since_ms.is_some_and(|c| c <= bucket_start_ms)
+        && budget_incomplete_scopes.is_empty();
+
+    let coverage = GovernanceCoverage {
+        requested_window_seconds: window_secs,
+        bucket_start_ms,
+        effective_start_ms,
+        as_of_ms: cut_ms,
+        continuous_since_ms,
+        covered_seconds,
+        coverage_ratio,
+        window_complete,
+        baseline_complete: baseline_complete_global,
+    };
+
+    if !all_v2 {
+        return (None, coverage);
+    }
+
+    let mut exact = ExactClusterAttribution::default();
+    let mut all_keys: BTreeSet<(u32, String)> = merged_baselines.keys().cloned().collect();
+    all_keys.extend(created_by_metric.keys().cloned());
+    for (scope_id, metric) in all_keys {
+        let tuples = created_by_metric
+            .get(&(scope_id, metric.clone()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if tuples.is_empty() {
+            continue;
+        }
+        let scope_complete = !report.partial
+            && !any_missing_node
+            && !budget_incomplete_scopes.contains(&scope_id)
+            && continuous_since_ms.is_some_and(|c| c <= bucket_start_ms);
+        // When a brand-new cluster has 0 pre-existing baseline series AND started cleanly
+        // with no missing nodes/overflow (every primary started empty), treat as Initial;
+        // if history before `bucket_start_ms` is unknown because a node restarted with existing
+        // disk state or a peer is missing, `scope_complete` is false -> Incomplete (no D-1!).
+        let has_baseline = merged_baselines
+            .get(&(scope_id, metric.clone()))
+            .is_some_and(|b| b.baseline_series_count > 0);
+        let effective_complete = scope_complete
+            || (!report.partial
+                && !any_missing_node
+                && !budget_incomplete_scopes.contains(&scope_id)
+                && !has_baseline);
+        let attr = attribute_metric_exact(
+            merged_baselines.get(&(scope_id, metric.clone())),
+            effective_complete,
+            tuples,
+        );
+        exact.metrics.insert((scope_id, metric), attr);
+    }
+    (Some(exact), coverage)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct NodeGovernanceSnapshot {
     pub enabled: bool,
@@ -2026,12 +2615,55 @@ pub(crate) struct NodeGovernanceSnapshot {
     pub overflow_active_by_scope: BTreeMap<u32, u64>,
     pub active_schemas: Vec<ActiveSchemaSnapshot>,
     pub churn_scopes: Vec<ScopeChurnSnapshot>,
+    /// Echoed protocol version (`Some(2)` for v2 peers; `None` for legacy v1 peers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_version: Option<u16>,
+    /// Unified observation cut timestamp `T` applied on this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_ms: Option<i64>,
+    /// Conservative S4 continuity start timestamp on this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuous_since_ms: Option<i64>,
+    /// Ephemeral snapshot identifier for lock-free pagination and baseline lookups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<u64>,
+    /// Present when additional bounded pages remain for this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<GovernancePageCursor>,
+    /// Internal-only exact baseline dictionary slice (never exposed over HTTP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_baseline_page: Option<Vec<MetricBaselinePageEntry>>,
+    /// Internal-only exact created series label tuples slice (never exposed over HTTP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_created_page: Option<Vec<SeriesLabelTuple>>,
+    /// Scopes on this node whose minute-delta page budget overflowed within the requested window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_incomplete_scopes: Option<Vec<u32>>,
+    /// Batch baseline existence check results (`GovernanceProjection::BaselineLookup`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_query_hits: Option<Vec<Vec<bool>>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct CardinalityStatusRpcRequest {
     pub window_ms: i64,
     pub scopes: Option<Vec<u32>>,
+    /// Requested protocol version (`Some(2)` for negotiated v2 pagination; omitted for legacy v1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u16>,
+    /// Unified gateway observation cut timestamp `T`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<GovernanceProjection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<GovernancePageCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_budget: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_queries: Option<Vec<BaselineValueQuery>>,
 }
 
 fn tenant_of(route_key: &str) -> String {
@@ -2238,6 +2870,15 @@ pub(crate) fn filter_snapshot_scopes(
         .retain(|entry| scope_filter.contains(&ScopeId(entry.scope_id)));
     snap.churn_scopes
         .retain(|entry| scope_filter.contains(&ScopeId(entry.scope_id)));
+    if let Some(entries) = &mut snap.exact_baseline_page {
+        entries.retain(|e| scope_filter.contains(&ScopeId(e.scope_id)));
+    }
+    if let Some(tuples) = &mut snap.exact_created_page {
+        tuples.retain(|t| scope_filter.contains(&ScopeId(t.scope_id)));
+    }
+    if let Some(inc) = &mut snap.exact_incomplete_scopes {
+        inc.retain(|sid| scope_filter.contains(&ScopeId(*sid)));
+    }
 }
 
 /// Aggregates primary governance snapshots across all storage nodes into the public
@@ -2288,6 +2929,7 @@ pub(crate) fn aggregate_cluster_governance_with_report(
         is_scoped,
         collection,
         None,
+        None,
     )
 }
 
@@ -2303,6 +2945,7 @@ pub(crate) fn aggregate_cluster_governance_exact(
     is_scoped: bool,
     collection: Option<&GovernanceCollectionReport>,
     exact_attribution: Option<&ExactClusterAttribution>,
+    coverage_override: Option<&GovernanceCoverage>,
 ) -> serde_json::Value {
     let window_f = window_secs.max(1) as f64;
     let enabled = match collection {
@@ -2889,11 +3532,50 @@ pub(crate) fn aggregate_cluster_governance_exact(
         totals.insert("sketch_bytes".to_owned(), json!(sketch_bytes));
     }
 
+    let computed_coverage = coverage_override.cloned().unwrap_or_else(|| {
+        let as_of_ms = generated_at_ms;
+        let window_ms = (window_secs as i64).saturating_mul(1000);
+        let bucket_start_ms = governance_window_start_ms(as_of_ms, window_ms);
+        let continuous_since_ms = snapshots.iter().filter_map(|s| s.continuous_since_ms).max();
+        let effective_start_ms = match continuous_since_ms {
+            Some(c) if !partial => bucket_start_ms.max(c),
+            _ if partial => as_of_ms,
+            None => bucket_start_ms,
+        };
+        let covered_seconds = if partial || effective_start_ms >= as_of_ms {
+            0
+        } else {
+            ((as_of_ms.saturating_sub(effective_start_ms)) / 1000)
+                .min(window_secs as i64)
+                .max(0) as u64
+        };
+        let coverage_ratio = round3(
+            (covered_seconds as f64 / window_secs.max(1) as f64).clamp(0.0, 1.0),
+        );
+        let window_complete =
+            !partial && effective_start_ms <= bucket_start_ms && covered_seconds >= window_secs;
+        let baseline_complete = !partial
+            && continuous_since_ms.is_some_and(|c| c <= bucket_start_ms)
+            && exact_attribution.is_some();
+        GovernanceCoverage {
+            requested_window_seconds: window_secs,
+            bucket_start_ms,
+            effective_start_ms,
+            as_of_ms,
+            continuous_since_ms,
+            covered_seconds,
+            coverage_ratio,
+            window_complete,
+            baseline_complete,
+        }
+    });
+
     let mut data = serde_json::Map::new();
     data.insert("enabled".to_owned(), json!(enabled));
     data.insert("window_seconds".to_owned(), json!(window_secs));
     data.insert("generated_at_ms".to_owned(), json!(generated_at_ms));
     data.insert("partial".to_owned(), json!(partial));
+    data.insert("coverage".to_owned(), json!(computed_coverage));
     if let Some(rep) = collection {
         if !rep.failure_counts.is_empty() {
             data.insert("failure_reasons".to_owned(), json!(rep.failure_counts));
@@ -3761,5 +4443,142 @@ mod tests {
         assert!(cov.contains_key("coverage_ratio"));
         assert!(cov.contains_key("window_complete"));
         assert!(cov.contains_key("baseline_complete"));
+        // 2 seconds into a 60-second minute bucket must NOT claim 100% coverage!
+        assert_eq!(cov["covered_seconds"], 2);
+        assert_eq!(cov["window_complete"], false);
+    }
+
+    #[test]
+    fn w8_rpc34_v2_pagination_respects_byte_budget_cursor_auth_and_v1_negotiation() {
+        // 1. Legacy v1 request deserializes cleanly without v2 fields.
+        let v1_json = r#"{"window_ms":900000,"scopes":[2,3]}"#;
+        let v1_req: CardinalityStatusRpcRequest = serde_json::from_str(v1_json).unwrap();
+        assert_eq!(v1_req.window_ms, 900_000);
+        assert_eq!(v1_req.protocol_version, None);
+        assert_eq!(v1_req.cursor, None);
+
+        // 2. Oversized payload slices cleanly across multiple pages under strict byte budget.
+        let mut baselines = BTreeMap::new();
+        let mut big_base = MetricBaselineSummary::default();
+        for i in 0..400usize {
+            let pod = format!("pod-very-long-name-{i:04}");
+            big_base.add_series_labels(&[
+                ("env".to_owned(), b"prod".to_vec()),
+                ("pod".to_owned(), pod.into_bytes()),
+            ]);
+        }
+        baselines.insert((2, "http_requests_total".to_owned()), big_base);
+
+        let mut created = Vec::new();
+        for i in 0..100usize {
+            created.push(SeriesLabelTuple {
+                scope_id: 2,
+                metric: "http_requests_total".to_owned(),
+                labels: vec![
+                    ("env".to_owned(), b"prod".to_vec()),
+                    ("pod".to_owned(), format!("pod-new-{i:04}").into_bytes()),
+                ],
+            });
+        }
+
+        let scope_hash = compute_scope_filter_hash(Some(&[2]));
+        let cut_ms = 1_766_168_400_000i64;
+        let cont_since = cut_ms - 1_200_000;
+        let expires_at = cut_ms + GOVERNANCE_SNAPSHOT_TTL_MS;
+        let page_budget = 8 * 1024usize; // strict 8 KiB budget to force multi-page split
+        let pages = slice_governance_v2_pages(
+            NodeGovernanceSnapshot {
+                enabled: true,
+                wall_ms: cut_ms,
+                active_by_scope_total: BTreeMap::from([(2, 500)]),
+                ..Default::default()
+            },
+            baselines.clone(),
+            created,
+            Vec::new(),
+            cut_ms,
+            cont_since,
+            77,
+            scope_hash,
+            900_000,
+            expires_at,
+            Some(page_budget),
+        )
+        .expect("slicing must succeed");
+        assert!(
+            pages.len() >= 3,
+            "expected multi-page split under 8 KiB budget, got {}",
+            pages.len()
+        );
+        for (idx, p) in pages.iter().enumerate() {
+            assert_eq!(p.accepted_version, Some(GOVERNANCE_RPC_PROTOCOL_V2));
+            let wire_len = serde_json::to_vec(p).unwrap().len();
+            assert!(
+                wire_len <= page_budget,
+                "page {idx} serialized len {wire_len} exceeded budget {page_budget}"
+            );
+            if idx + 1 < pages.len() {
+                assert_eq!(p.next_cursor.as_ref().unwrap().page_index, idx + 1);
+            } else {
+                assert!(p.next_cursor.is_none());
+            }
+        }
+
+        // 3. Reassembling split baseline chunks preserves exact baseline_series_count (no double count!).
+        let mut reassembled = MetricBaselineSummary::default();
+        for p in &pages {
+            if let Some(entries) = &p.exact_baseline_page {
+                for e in entries {
+                    reassembled.merge(&e.summary);
+                }
+            }
+        }
+        assert_eq!(reassembled.baseline_series_count, 400);
+        assert_eq!(
+            reassembled.label_values.get("pod").unwrap().values.len(),
+            400
+        );
+
+        // 4. Cursor cache rejects unauthorized scope hash and expired timestamps.
+        let mut cache = GovernanceSnapshotCache::default();
+        cache.insert(
+            77,
+            scope_hash,
+            900_000,
+            cut_ms,
+            expires_at,
+            pages.clone(),
+            baselines.clone(),
+            cut_ms,
+        );
+        let cur1 = pages[0].next_cursor.clone().unwrap();
+        let wrong_scope_hash = compute_scope_filter_hash(Some(&[3]));
+        assert!(
+            cache
+                .get_page(&cur1, wrong_scope_hash, 900_000, Some(cut_ms), cut_ms + 100)
+                .is_err(),
+            "unauthorized cursor with wrong scope hash must be rejected"
+        );
+        assert!(
+            cache
+                .get_page(&cur1, scope_hash, 900_000, Some(cut_ms), expires_at + 1)
+                .is_err(),
+            "expired cursor must be rejected"
+        );
+
+        // 5. Batch baseline existence elimination returns exact boolean hits.
+        let hits = evaluate_baseline_queries(
+            &baselines,
+            &[BaselineValueQuery {
+                scope_id: 2,
+                metric: "http_requests_total".to_owned(),
+                label: "pod".to_owned(),
+                values: vec![
+                    b"pod-very-long-name-0005".to_vec(),
+                    b"pod-brand-new".to_vec(),
+                ],
+            }],
+        );
+        assert_eq!(hits, vec![vec![true, false]]);
     }
 }

@@ -580,10 +580,12 @@ function renderGovernance(data) {
   if (coverageIncomplete && coverage) {
     const covMin = Math.floor(Number(coverage.covered_seconds || 0) / 60);
     const reqMin = Math.max(1, Math.round(Number(coverage.requested_window_seconds || data.window_seconds || 900) / 60));
+    const ratioPct = Math.round(Math.min(1, Math.max(0, Number(coverage.coverage_ratio || 0))) * 100);
+    const asOf = Number(coverage.as_of_ms || 0) > 0 ? new Date(Number(coverage.as_of_ms)).toLocaleTimeString() : "";
     notices.push(
       en
-        ? `Covered ${covMin}/${reqMin} min — pre-restart or handoff history missing`
-        : `已覆盖 ${covMin}/${reqMin} 分钟，重启或接管前历史缺失`
+        ? `Covered ${covMin}/${reqMin} min (${ratioPct}%${asOf ? ` as of ${asOf}` : ""}) — pre-restart or handoff history missing`
+        : `已覆盖 ${covMin}/${reqMin} 分钟（${ratioPct}%${asOf ? `，截止 ${asOf}` : ""}），重启或接管前历史缺失`
     );
   }
   if (incompleteNew > 0 || noBaselineNew > 0) {
@@ -597,8 +599,12 @@ function renderGovernance(data) {
   notice.textContent = notices.join(" · ");
 
   const attr = data.churn_attribution || {};
+  const pureByLabel = Array.isArray(attr.pure_churn_by_label) ? attr.pure_churn_by_label : [];
+  const initByLabel = Array.isArray(attr.initial_distribution) ? attr.initial_distribution : [];
   const byLabel = Array.isArray(attr.by_label) ? attr.by_label : [];
-  const topDriver = byLabel[0];
+  const topPureDriver = pureByLabel[0] || null;
+  const topInitDriver = !topPureDriver && initByLabel.length > 0 ? initByLabel[0] : null;
+  const topDriver = topPureDriver || (!initByLabel.length ? byLabel[0] : null);
   const kpiGrid = $("gov-kpi-grid");
   kpiGrid.replaceChildren();
   const winLabel = `${Math.round((data.window_seconds || 900) / 60)}m`;
@@ -657,10 +663,12 @@ function renderGovernance(data) {
     },
     {
       label: dict.gov_kpi_driver,
-      val: topDriver ? topDriver.label : "—",
+      val: topDriver ? topDriver.label : (topInitDriver ? topInitDriver.label : "—"),
       sub: topDriver
         ? `${Number(topDriver.churn_share_pct || 0).toFixed(1)}% · ${fmtInt(Number(topDriver.distinct_new_values || 0))} ${en ? "vals" : "个值"}${incompleteView ? ` · ${dict.gov_incomplete_badge}` : ""}`
-        : (incompleteView ? dict.gov_unverified_churn : (en ? "No active churn" : "暂无显著换代")),
+        : topInitDriver
+          ? `${Number(topInitDriver.share_pct || 0).toFixed(1)}% · ${en ? "Initial load (no baseline)" : "初始写入（无基线）"}`
+          : (incompleteView ? dict.gov_unverified_churn : (en ? "No active churn" : "暂无显著换代")),
     },
   ];
   for (const k of kpis) {

@@ -5466,7 +5466,7 @@ impl ClusterRuntime {
         params: &[(String, String)],
     ) -> Result<Vec<u8>, ClusterHttpError> {
         use product::cardinality::governance::{
-            aggregate_cluster_governance_with_report, DEFAULT_GOVERNANCE_WINDOW_SECS,
+            aggregate_cluster_governance_exact, DEFAULT_GOVERNANCE_WINDOW_SECS,
             MAX_GOVERNANCE_LIMIT, MAX_GOVERNANCE_WINDOW_SECS, MIN_GOVERNANCE_WINDOW_SECS,
         };
         let anon_viewer = ViewerPrivilege::Tenant {
@@ -5536,13 +5536,17 @@ impl ClusterRuntime {
         }
 
         let value = if let Some(product) = &self.product {
-            let (snapshots, report) =
-                self.collect_cardinality_governance(product, window_ms, scope_filter.as_ref());
+            let (snapshots, report, exact_attr, coverage) = self.collect_cardinality_governance(
+                product,
+                window_ms,
+                window_secs,
+                scope_filter.as_ref(),
+            );
             let (quota_cfg, defaults) = {
                 let card = product.cardinality.read();
                 (card.config().clone(), card.defaults())
             };
-            aggregate_cluster_governance_with_report(
+            aggregate_cluster_governance_exact(
                 &snapshots,
                 &scope_names,
                 &quota_cfg,
@@ -5552,9 +5556,11 @@ impl ClusterRuntime {
                 report.partial,
                 is_scoped,
                 Some(&report),
+                exact_attr.as_ref(),
+                Some(&coverage),
             )
         } else {
-            aggregate_cluster_governance_with_report(
+            aggregate_cluster_governance_exact(
                 &[],
                 &scope_names,
                 &product::cardinality::CardinalityConfig::default(),
@@ -5563,6 +5569,8 @@ impl ClusterRuntime {
                 window_secs,
                 false,
                 is_scoped,
+                None,
+                None,
                 None,
             )
         };

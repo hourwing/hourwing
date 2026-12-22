@@ -216,6 +216,8 @@ pub(crate) struct PrimaryCardinality {
     started_at_ms: i64,
     generation: u64,
     backfill_cursor_tablet: Option<TabletId>,
+    /// Lock-free ephemeral cache for v2 RPC 34 paginated snapshots and cross-primary baseline lookups.
+    pub(in crate::runtime) snapshot_cache: Mutex<governance::GovernanceSnapshotCache>,
 }
 
 impl PrimaryCardinality {
@@ -247,6 +249,7 @@ impl PrimaryCardinality {
             started_at_ms: now_ms,
             generation: 0,
             backfill_cursor_tablet: None,
+            snapshot_cache: Mutex::new(governance::GovernanceSnapshotCache::default()),
         }
     }
 
