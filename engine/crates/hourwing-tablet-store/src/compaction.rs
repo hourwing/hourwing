@@ -1258,12 +1258,73 @@ impl MergeTurn {
     }
 }
 
+/// Base window for per-(tablet, scope) active series cardinality `W`
+/// (matching `store_pool::online::activity::PERIOD`). Parts within one
+/// base window measure steady series count without snowballing across
+/// cross-window merges.
+pub(crate) const BASE_WINDOW_MS: i64 = 15 * 60 * 1000;
+pub(crate) const MAX_TABLET_SCOPE_WINDOWS: usize = 8;
+
+#[inline]
+pub(crate) fn is_base_window_part(meta: &SingleScopePartMeta) -> bool {
+    meta.time_window
+        .max_ts
+        .saturating_sub(meta.time_window.min_ts)
+        < BASE_WINDOW_MS
+}
+
+/// Derives a stateless per-`(tablet, scope)` base-window cardinality `W`
+/// directly from base-window L1 parts (`span < BASE_WINDOW_MS`), using the
+/// same per-bucket max and latest-8-bucket ceiling mean as `OnlineMaintenance`'s
+/// tracked window history, with zero heap allocation.
+pub(crate) fn derive_base_window_w_iter<'a>(
+    parts: impl IntoIterator<Item = &'a SingleScopePartMeta>,
+) -> Option<u64> {
+    let mut buckets = [(0i64, 0u64); MAX_TABLET_SCOPE_WINDOWS];
+    let mut len = 0usize;
+    for part in parts {
+        if !is_base_window_part(part) {
+            continue;
+        }
+        let series = part.series_bitmap.len().max(1);
+        let bucket = part.time_window.min_ts.div_euclid(BASE_WINDOW_MS);
+        if let Some(slot) = buckets[..len].iter_mut().find(|(b, _)| *b == bucket) {
+            slot.1 = slot.1.max(series);
+            continue;
+        }
+        if len < MAX_TABLET_SCOPE_WINDOWS {
+            buckets[len] = (bucket, series);
+            len += 1;
+        } else if let Some((min_idx, &(oldest, _))) =
+            buckets.iter().enumerate().min_by_key(|(_, &(b, _))| b)
+        {
+            if bucket > oldest {
+                buckets[min_idx] = (bucket, series);
+            }
+        }
+    }
+    if len == 0 {
+        return None;
+    }
+    let sum: u128 = buckets[..len].iter().map(|&(_, v)| u128::from(v)).sum();
+    Some(sum.div_ceil(len as u128).max(1) as u64)
+}
+
+pub(crate) fn derive_base_window_w(scope_parts: &[&SingleScopePartMeta]) -> Option<u64> {
+    derive_base_window_w_iter(scope_parts.iter().copied())
+}
+
 /// Resolves the `(W, policy)` pair shared by L1 merge planning and execution.
 /// When `per_tablet_only` is true (online maintenance on a shared multi-tablet
 /// node), `classifier`'s node-level window history is ignored for `W` so a
 /// single tablet's union `U` is always compared against its own base window.
-/// Before a tablet observes a base-window part (for example immediately after
-/// restart), restrict `a_max_bps` to `1.0x` of the largest input part so
+/// When `tablet_w` is unavailable (for example because the bounded
+/// `(tablet, scope)` tracker was saturated by >4096 active combinations),
+/// derive a stateless fallback `W` from any base-window L1 parts currently in
+/// `scope_parts` so untracked combinations retain the scope's full compaction
+/// budget and provable part-count bound. Only when no base-window part is
+/// present (e.g. immediately after restart with already-compacted multi-window
+/// parts) restrict `a_max_bps` to `1.0x` of the largest input part so
 /// overlapping steady parts still merge while disjoint merged parts stay split.
 pub(crate) fn resolve_merge_budget(
     classifier: &ScopeTierClassifier,
@@ -1277,6 +1338,9 @@ pub(crate) fn resolve_merge_budget(
         return (w.max(1), policy);
     }
     if per_tablet_only {
+        if let Some(w) = derive_base_window_w(scope_parts) {
+            return (w.max(1), policy);
+        }
         let max_series = scope_parts
             .iter()
             .map(|p| p.series_bitmap.len())
@@ -2676,6 +2740,133 @@ mod tests {
             Some(CompactionTask::RegularUnionMerge {
                 scope_id: ScopeId(1),
                 candidate_part_ids: vec![6, 2],
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_merge_budget_derives_stateless_base_window_without_breaking_restart_guard() {
+        let classifier = ScopeTierClassifier::new(ScopeTierConfig::default()).unwrap();
+        let small = ScopeTierConfig::default().default_policy_for_tier(ScopeTier::Small);
+        let scope = ScopeId(7);
+
+        // 10 base-window parts across buckets 0..10 (plus a larger same-bucket duplicate in bucket 9).
+        // Only the latest 8 buckets (2..=9) count: counts 120, 130, 140, 150, 160, 170, 180, 200 -> mean 157.
+        let mut parts = Vec::new();
+        for b in 0..10i64 {
+            let t0 = b * BASE_WINDOW_MS + 1_000;
+            parts.push(synth_l1(
+                (b + 1) as u64,
+                scope,
+                100 + (b as u64) * 10,
+                t0,
+                t0 + 60_000,
+            ));
+        }
+        // Duplicate in bucket 9 with higher series count takes max (200 instead of 190).
+        let b9_t0 = 9 * BASE_WINDOW_MS + 2_000;
+        parts.push(synth_l1(11, scope, 200, b9_t0, b9_t0 + 60_000));
+        // Wide already-compacted part (span >= BASE_WINDOW_MS) is ignored by base-window derivation.
+        parts.push(synth_l1(12, scope, 500, 0, 2 * BASE_WINDOW_MS));
+        let refs: Vec<&SingleScopePartMeta> = parts.iter().collect();
+
+        // Untracked (`tablet_w = None`) with base-window parts derives W = ceil(1250 / 8) = 157
+        // and preserves the scope's full `a_max_bps` (30_000).
+        let (w, policy) = resolve_merge_budget(&classifier, scope, small, &refs, None, true);
+        assert_eq!(w, 157);
+        assert_eq!(policy.a_max_bps, small.a_max_bps);
+
+        // Tracked (`tablet_w = Some`) always takes precedence unchanged.
+        let (w_tracked, policy_tracked) =
+            resolve_merge_budget(&classifier, scope, small, &refs, Some(99), true);
+        assert_eq!(w_tracked, 99);
+        assert_eq!(policy_tracked.a_max_bps, small.a_max_bps);
+
+        // When only already-compacted multi-window parts remain (post-restart), keep 1.0x cap.
+        let wide_a = synth_l1(20, scope, 60, 0, 2 * BASE_WINDOW_MS);
+        let wide_b = synth_l1(21, scope, 60, 3 * BASE_WINDOW_MS, 5 * BASE_WINDOW_MS);
+        let (w_wide, policy_wide) =
+            resolve_merge_budget(&classifier, scope, small, &[&wide_a, &wide_b], None, true);
+        assert_eq!(w_wide, 60);
+        assert_eq!(policy_wide.a_max_bps, 10_000);
+    }
+
+    #[test]
+    fn untracked_scope_fallback_window_preserves_churn_cohesion_guard() {
+        let classifier = ScopeTierClassifier::new(ScopeTierConfig::default()).unwrap();
+        let large = ScopeTierConfig::default().default_policy_for_tier(ScopeTier::Large);
+        let cfg = CompactionPlannerConfig {
+            min_merge_width: 2,
+            max_merge_width: 4,
+            max_parts_per_scope: 3,
+            max_l0_batch: 4,
+        };
+        let make_part = |part_id: u64, base_local: u64, count: u64, min_ts: i64| {
+            let tr = TimeRange::inclusive(min_ts, min_ts + 60_000).unwrap();
+            let mut bm = SeriesIdBitmap::new();
+            let mut bounds = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let sid = SeriesId::encode(SlotId(1), base_local + i).unwrap();
+                bm.insert(sid);
+                bounds.push(SeriesTimeBounds {
+                    series_id: sid,
+                    time_range: tr,
+                });
+            }
+            SingleScopePartMeta {
+                part_id,
+                tablet_id: TabletId(1),
+                scope_id: ScopeId(1),
+                magic: *PART_MAGIC,
+                level: 1,
+                hash_shard: (0, 0),
+                time_window: tr,
+                min_origin: OriginSeq::new(Epoch(1), TabletSeq(part_id), 0),
+                max_origin: OriginSeq::new(Epoch(1), TabletSeq(part_id), 0),
+                series_bitmap: bm,
+                series_time_bounds: bounds.into(),
+                sample_count: count,
+                exemplar_count: 0,
+            }
+        };
+
+        // Disjoint waves still refuse to fuse below pressure even when `tablet_w` is None.
+        let r0 = make_part(1, 1, 300, 1_000_000);
+        let a0 = make_part(2, 10_001, 300, 2_800_000);
+        let task = plan_l1_merge_with_windows(
+            &[&r0, &a0],
+            &classifier,
+            Some(large),
+            cfg,
+            None,
+            None,
+            MergeTurn::Normal,
+            true,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(task, None);
+
+        // Two cohesive parts with 1% churn merge via fallback base window when `tablet_w` is None.
+        let m0 = make_part(3, 1, 100, 1_000_000);
+        let m1 = make_part(4, 2, 100, 1_000_000 + BASE_WINDOW_MS);
+        let task = plan_l1_merge_with_windows(
+            &[&m0, &m1],
+            &classifier,
+            Some(large),
+            cfg,
+            None,
+            None,
+            MergeTurn::Normal,
+            true,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            task,
+            Some(CompactionTask::RegularUnionMerge {
+                scope_id: ScopeId(1),
+                candidate_part_ids: vec![3, 4],
             })
         );
     }
