@@ -1857,4 +1857,236 @@ mod tests {
         assert_eq!(scoped["data"]["failure_reasons"]["join_error"], 1);
         assert!(!scoped.to_string().contains("acme:pay"));
     }
+
+    #[test]
+    fn w8_s3_tenant_a_active_flood_cannot_starve_tenant_b_schemas_or_label_names() {
+        // 1. Schema table fairness: Tenant A floods >8192 active schemas; Tenant B still succeeds.
+        {
+            let mut gov = GovernanceState::new(true);
+            let tenant_a = ScopeId(10);
+            let tenant_b = ScopeId(20);
+            for i in 0..9000usize {
+                let m = format!("a_metric_{i}");
+                let p = pack(&[("__name__", &m), ("env", "prod")]);
+                let sid = gov.registry.intern_from_packed(tenant_a, &p);
+                gov.registry.add_active(tenant_a, sid, 1);
+            }
+            for i in 0..100usize {
+                let m = format!("b_metric_{i}");
+                let p = pack(&[("__name__", &m), ("env", "prod")]);
+                let sid = gov.registry.intern_from_packed(tenant_b, &p);
+                assert_ne!(
+                    sid, 0,
+                    "Tenant B schema {i} must not be starved by active Tenant A flood"
+                );
+                gov.registry.add_active(tenant_b, sid, 1);
+            }
+        }
+
+        // 2. Label name table fairness: Tenant A floods >4096 unique label names; Tenant B still succeeds.
+        {
+            let mut gov = GovernanceState::new(true);
+            let tenant_a = ScopeId(10);
+            let tenant_b = ScopeId(20);
+            for i in 0..5000usize {
+                let lname = format!("a_lbl_{i}");
+                let p = pack(&[("__name__", "a_metric"), (&lname, "v")]);
+                let sid = gov.registry.intern_from_packed(tenant_a, &p);
+                gov.registry.add_active(tenant_a, sid, 1);
+            }
+            let p_b = pack(&[("__name__", "b_metric"), ("b_pod", "pod-1")]);
+            let sid_b = gov.registry.intern_from_packed(tenant_b, &p_b);
+            assert_ne!(
+                sid_b, 0,
+                "Tenant B must not be starved by Tenant A label-name flood"
+            );
+            gov.registry.add_active(tenant_b, sid_b, 1);
+            let active = FastHashMap::from([(tenant_b, 1u64)]);
+            let snap = gov.snapshot(1_766_168_000_000, 900_000, &active, Some(&BTreeSet::from([tenant_b])));
+            assert_eq!(snap.active_schemas.len(), 1);
+            assert_eq!(snap.active_schemas[0].labels, vec!["b_pod".to_owned()]);
+        }
+    }
+
+    #[test]
+    fn w8_s3_zero_ref_recycling_reclaims_expired_schemas_and_prevents_old_id_rebinding() {
+        let mut gov = GovernanceState::new(true);
+        let tenant_a = ScopeId(10);
+        let tenant_b = ScopeId(20);
+        let mut old_ids = Vec::new();
+        for i in 0..4500usize {
+            let m = format!("ephemeral_a_{i}");
+            let p = pack(&[("__name__", &m), ("pod", "p1")]);
+            let sid = gov.registry.intern_from_packed(tenant_a, &p);
+            if sid != 0 {
+                gov.registry.add_active(tenant_a, sid, 1);
+                old_ids.push(sid);
+            }
+        }
+        assert!(!old_ids.is_empty());
+        // Expire all of Tenant A's active series.
+        for &sid in &old_ids {
+            gov.registry.sub_active(tenant_a, sid, 1);
+        }
+        let old_set: BTreeSet<u32> = old_ids.iter().copied().collect();
+
+        // After expiration, Tenant A can intern a fresh wave of schemas via zero-ref recycling,
+        // and Tenant B never receives a recycled old schema ID from Tenant A.
+        let mut fresh_a_ok = 0usize;
+        for i in 0..4000usize {
+            let m = format!("fresh_a_{i}");
+            let p = pack(&[("__name__", &m), ("pod", "p2")]);
+            let sid = gov.registry.intern_from_packed(tenant_a, &p);
+            if sid != 0 {
+                assert!(
+                    !old_set.contains(&sid),
+                    "expired schema ID {sid} must never be reused"
+                );
+                gov.registry.add_active(tenant_a, sid, 1);
+                fresh_a_ok += 1;
+            }
+        }
+        assert!(
+            fresh_a_ok >= 3500,
+            "zero-ref recycling must reclaim expired slots; only got {fresh_a_ok}"
+        );
+
+        let pb = pack(&[("__name__", "b_fresh"), ("pod", "pb")]);
+        let sid_b = gov.registry.intern_from_packed(tenant_b, &pb);
+        assert_ne!(sid_b, 0);
+        assert!(
+            !old_set.contains(&sid_b),
+            "Tenant B must never be bound to Tenant A's recycled schema ID {sid_b}"
+        );
+    }
+
+    #[test]
+    fn w8_s3_whole_row_precheck_rolls_back_on_label_name_exhaustion() {
+        let mut gov = GovernanceState::new(true);
+        let tenant_a = ScopeId(10);
+        // Fill Tenant A's label-name share until exactly 1 new label name slot remains.
+        let mut inserted = 0usize;
+        for i in 0..5000usize {
+            let lname = format!("fill_{i}");
+            let p = pack(&[("__name__", "m"), (&lname, "v")]);
+            let sid = gov.registry.intern_from_packed(tenant_a, &p);
+            if sid == 0 {
+                break;
+            }
+            gov.registry.add_active(tenant_a, sid, 1);
+            inserted += 1;
+        }
+        assert!(inserted > 0);
+        // Expire the very last schema so at least 1 label name slot can be reclaimed,
+        // then test a 2-new-label row: it must fail atomically (return 0) and NOT leak partial labels.
+        let last_name = format!("fill_{}", inserted - 1);
+        let p_last = pack(&[("__name__", "m"), (&last_name, "v")]);
+        let last_sid = gov.registry.intern_from_packed(tenant_a, &p_last);
+        gov.registry.sub_active(tenant_a, last_sid, 1);
+
+        let p_two = pack(&[
+            ("__name__", "two_new"),
+            ("brand_new_lbl_1", "v1"),
+            ("brand_new_lbl_2", "v2"),
+        ]);
+        assert_eq!(
+            gov.registry.intern_from_packed(tenant_a, &p_two),
+            0,
+            "row needing 2 label names when only 1 slot exists must overflow cleanly (0), never store partial labels"
+        );
+        // Because the failed 2-label row rolled back atomically, a 1-label row still fits!
+        let p_one = pack(&[("__name__", "one_new"), ("brand_new_lbl_only", "v1")]);
+        assert_ne!(
+            gov.registry.intern_from_packed(tenant_a, &p_one),
+            0,
+            "failed row must not have leaked brand_new_lbl_1 into the label-name table"
+        );
+    }
+
+    #[test]
+    fn w8_s3_removes_24_and_64_truncation_and_separates_real_other_metric_from_overflow() {
+        let mut gov = GovernanceState::new(true);
+        let scope = ScopeId(42);
+        let now_ms = 1_766_168_000_000i64;
+
+        // 1. 70 labels on one metric, changing at indices 25, 30, and 68 (0-indexed among non-name labels).
+        for run in 0..10usize {
+            let mut pairs: Vec<(String, String)> = vec![("__name__".to_owned(), "wide_metric".to_owned())];
+            for l in 0..70usize {
+                let key = format!("k_{l:03}");
+                let val = if l == 25 || l == 30 || l == 68 {
+                    format!("v_{run}")
+                } else {
+                    "static".to_owned()
+                };
+                pairs.push((key, val));
+            }
+            let refs: Vec<(&str, &str)> = pairs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let p = pack(&refs);
+            let sid = gov.registry.intern_from_packed(scope, &p);
+            assert_ne!(sid, 0);
+            gov.registry.add_active(scope, sid, 1);
+            gov.churn
+                .record_new_series_packed(&mut gov.registry, now_ms, scope, &p);
+        }
+
+        let active = FastHashMap::from([(scope, 10u64)]);
+        let snap = gov.snapshot(now_ms, 900_000, &active, None);
+        assert_eq!(snap.active_schemas.len(), 1);
+        assert_eq!(
+            snap.active_schemas[0].labels.len(),
+            70,
+            "must not truncate schema labels at 64"
+        );
+        let scope_churn = snap
+            .churn_scopes
+            .iter()
+            .find(|s| s.scope_id == scope.0)
+            .unwrap();
+        let wide_metric = scope_churn
+            .metrics
+            .iter()
+            .find(|m| m.metric == "wide_metric")
+            .unwrap();
+        for expected in ["k_025", "k_030", "k_068"] {
+            assert!(
+                wide_metric.label_values.contains_key(expected),
+                "missing high-index label {expected} in metric churn (24/64 truncation still active)"
+            );
+            assert!(
+                scope_churn.labels.iter().any(|l| l.label == expected),
+                "missing high-index label {expected} in scope churn"
+            );
+        }
+
+        // 2. Real metric literally named "__other__" must not be merged with overflow metrics (>128 metrics).
+        let scope2 = ScopeId(43);
+        let real_other = pack(&[("__name__", "__other__"), ("pod", "real-1")]);
+        gov.churn
+            .record_new_series_packed(&mut gov.registry, now_ms, scope2, &real_other);
+        for m in 0..140usize {
+            let mname = format!("m_{m:03}");
+            let p = pack(&[("__name__", &mname), ("pod", "overflow-pod")]);
+            gov.churn
+                .record_new_series_packed(&mut gov.registry, now_ms, scope2, &p);
+        }
+        let snap2 = gov.snapshot(now_ms, 900_000, &FastHashMap::new(), Some(&BTreeSet::from([scope2])));
+        let sc2 = snap2
+            .churn_scopes
+            .iter()
+            .find(|s| s.scope_id == scope2.0)
+            .unwrap();
+        let real_entry = sc2
+            .metrics
+            .iter()
+            .find(|m| m.metric == "__other__")
+            .expect("real __other__ metric must be tracked distinctly");
+        assert_eq!(
+            real_entry.new_series, 1,
+            "overflow metrics must not be merged into real metric named \"__other__\""
+        );
+    }
 }
