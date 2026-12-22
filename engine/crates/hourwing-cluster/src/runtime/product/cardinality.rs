@@ -171,6 +171,8 @@ struct ActiveTablet {
     scopes: FastHashMap<ScopeId, u64>,
     schemas: FastHashMap<(ScopeId, u32), u64>,
     pending_schema_backfill: PendingSchemaBlocks,
+    /// Earliest timestamp from which this tablet has continuous minute-delta coverage (S4).
+    continuous_since_ms: Option<i64>,
 }
 
 fn subtract(counts: &mut FastHashMap<ScopeId, u64>, scope: ScopeId, removed: u64) {
@@ -211,6 +213,7 @@ pub(crate) struct PrimaryCardinality {
     in_flight_by_scope: FastHashMap<ScopeId, Projected>,
     governance: governance::GovernanceState,
     wall_ms: i64,
+    started_at_ms: i64,
     generation: u64,
     backfill_cursor_tablet: Option<TabletId>,
 }
@@ -222,6 +225,13 @@ impl PrimaryCardinality {
         empty_at: Option<MonoMillis>,
     ) -> Self {
         let governance_enabled = config.governance_enabled();
+        let now_ms = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(0);
         Self {
             config,
             defaults,
@@ -234,6 +244,7 @@ impl PrimaryCardinality {
             in_flight_by_scope: FastHashMap::new(),
             governance: governance::GovernanceState::new(governance_enabled),
             wall_ms: 0,
+            started_at_ms: now_ms,
             generation: 0,
             backfill_cursor_tablet: None,
         }
@@ -289,10 +300,12 @@ impl PrimaryCardinality {
         self.expire();
         let mut small_tablet: FastHashMap<TabletId, bool> = FastHashMap::new();
         let gov_enabled = self.governance.enabled;
+        let mut recovered_tablets: FastHashSet<TabletId> = FastHashSet::new();
         pool.visit_selected_primary_series_since(
             self.wall_ms - ACTIVE_WINDOW_MS - EXPIRY_BUCKET_MS,
             include,
             |tablet, scope, id, ts| {
+                recovered_tablets.insert(tablet);
                 let expiry = expiry_of(ts);
                 if expiry > self.wall_ms {
                     let schema_id = if gov_enabled {
@@ -316,10 +329,16 @@ impl PrimaryCardinality {
                     } else {
                         None
                     };
-                    self.mark_active_with_schema((tablet, id), scope, expiry, schema_id);
+                    // Recovery loads current active state directly WITHOUT writing minute delta/created.
+                    self.mark_active_internal((tablet, id), scope, expiry, schema_id, false);
                 }
             },
         );
+        for tid in recovered_tablets {
+            if let Some(shard) = self.tablets.get_mut(&tid) {
+                shard.continuous_since_ms = Some(self.wall_ms);
+            }
+        }
     }
 
     /// Returns `true` if any active tablet still has deferred `schema_id == 0` identities waiting
@@ -478,6 +497,7 @@ impl PrimaryCardinality {
                     for ((scope, schema_id), count) in tablet.schemas {
                         self.governance.registry.sub_active(scope, schema_id, count);
                     }
+                    self.governance.minute_log.forget_tablet(*id);
                 }
             }
         }
@@ -574,7 +594,7 @@ impl PrimaryCardinality {
         }
         let mut evicted = false;
         self.next_expiry = i64::MAX;
-        self.tablets.retain(|_, tablet| {
+        self.tablets.retain(|&tablet_id, tablet| {
             while let Some((&expiry, _)) = tablet.expiry.first_key_value() {
                 if expiry > self.wall_ms {
                     self.next_expiry = self.next_expiry.min(expiry);
@@ -582,6 +602,9 @@ impl PrimaryCardinality {
                 }
                 let (_, due) = tablet.expiry.pop_first().expect("front bucket");
                 tablet.expiry_buffers -= due.allocation_size();
+                // Expiration is always recorded in its ORIGINAL deadline bucket `(deadline - 1) / 60000`,
+                // never the delayed sweep time, so backward XOR reconstruction at any `S` is exact.
+                let expire_bucket = expiry.saturating_sub(1).div_euclid(EXPIRY_BUCKET_MS);
                 for key in due.keys() {
                     tablet
                         .identities
@@ -593,6 +616,13 @@ impl PrimaryCardinality {
                             if self.governance.enabled {
                                 subtract_schema(&mut tablet.schemas, (scope, schema_id), count);
                                 self.governance.registry.sub_active(scope, schema_id, count);
+                                self.governance.minute_log.record_delta(
+                                    tablet_id,
+                                    scope,
+                                    expire_bucket,
+                                    key,
+                                    mask,
+                                );
                             }
                             self.total -= count;
                         });
@@ -603,6 +633,8 @@ impl PrimaryCardinality {
         });
         if evicted {
             if self.governance.enabled {
+                let now_minute = self.wall_ms.div_euclid(EXPIRY_BUCKET_MS);
+                self.governance.minute_log.prune(now_minute);
                 self.governance.registry.recycle_zero_ref(64);
             }
             self.generation = self.generation.wrapping_add(1);
@@ -616,12 +648,28 @@ impl PrimaryCardinality {
 
     fn mark_active_with_schema(
         &mut self,
-        (tablet, id): Identity,
+        id: Identity,
         scope: ScopeId,
         expiry: i64,
         schema_id: Option<u32>,
     ) {
-        let shard = self.tablets.entry(tablet).or_default();
+        self.mark_active_internal(id, scope, expiry, schema_id, true);
+    }
+
+    fn mark_active_internal(
+        &mut self,
+        (tablet, id): Identity,
+        scope: ScopeId,
+        expiry: i64,
+        schema_id: Option<u32>,
+        record_minute_delta: bool,
+    ) {
+        let wall_ms = self.wall_ms;
+        let started_at_ms = self.started_at_ms;
+        let shard = self.tablets.entry(tablet).or_insert_with(|| ActiveTablet {
+            continuous_since_ms: Some(started_at_ms.min(wall_ms)),
+            ..ActiveTablet::default()
+        });
         let (key, update) = shard.identities.mark(id, scope, expiry, schema_id);
         match update {
             Update::Unchanged => return,
@@ -631,6 +679,13 @@ impl PrimaryCardinality {
                 if self.governance.enabled {
                     *shard.schemas.entry((scope, stored_sid)).or_default() += 1;
                     self.governance.registry.add_active(scope, stored_sid, 1);
+                    if record_minute_delta {
+                        let cur_bucket = wall_ms.div_euclid(EXPIRY_BUCKET_MS);
+                        let (_, bit) = blocks::split(id);
+                        self.governance
+                            .minute_log
+                            .record_delta(tablet, scope, cur_bucket, key, bit);
+                    }
                     // `None` means schema resolution was deferred (large tablet recovery / missing span),
                     // whereas `Some(0)` means resolution was attempted and hit real table overflow.
                     if schema_id.is_none() && stored_sid == 0 {
@@ -672,6 +727,44 @@ impl PrimaryCardinality {
         due.insert(key);
         shard.expiry_buffers += due.allocation_size();
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Reconstructs the exact active-at-`S` baseline and `[S, T)` fresh-created `SeriesId` sets
+    /// for all local primary tablets matching `scope_filter` via backward XOR over `MinuteDeltaLog`,
+    /// along with the conservative node `continuous_since_ms` coverage watermark.
+    pub(in crate::runtime) fn reconstruct_window_identities(
+        &mut self,
+        window_start_ms: i64,
+        window_end_ms: i64,
+        scope_filter: Option<&BTreeSet<ScopeId>>,
+    ) -> (governance::WindowIdentitySets, i64) {
+        self.expire();
+        let mut current_active: BTreeMap<(TabletId, ScopeId, u64), u64> = BTreeMap::new();
+        let mut continuous_since_ms = self.started_at_ms;
+        for (&tablet_id, shard) in &self.tablets {
+            if let Some(ts) = shard.continuous_since_ms {
+                continuous_since_ms = continuous_since_ms.max(ts);
+            }
+            shard.identities.visit_scope_blocks(|scope, block, mask| {
+                if scope_filter.is_none_or(|f| f.contains(&scope)) {
+                    *current_active.entry((tablet_id, scope, block)).or_default() |= mask;
+                }
+            });
+        }
+        let s_min = window_start_ms.div_euclid(EXPIRY_BUCKET_MS);
+        let t_min = window_end_ms
+            .saturating_sub(1)
+            .max(window_start_ms)
+            .div_euclid(EXPIRY_BUCKET_MS);
+        let now_min = self.wall_ms.div_euclid(EXPIRY_BUCKET_MS);
+        let sets = self.governance.minute_log.reconstruct_window(
+            &current_active,
+            s_min,
+            t_min,
+            now_min,
+            scope_filter,
+        );
+        (sets, continuous_since_ms)
     }
 
     pub(in crate::runtime) fn for_tablet(&self, tablet: TabletId) -> TabletCardinality<'_> {
@@ -1045,6 +1138,10 @@ impl CardinalityGroup {
                 .registry
                 .register_scope_tenant(scope, tenant_ns);
         }
+        let cur_bucket = wall_ms.div_euclid(EXPIRY_BUCKET_MS);
+        if gov_enabled {
+            state.governance.minute_log.prune(cur_bucket);
+        }
         for change in changes {
             let is_fresh_new = change.new && self.new.remove(&change.id);
             new += u64::from(is_fresh_new);
@@ -1057,6 +1154,14 @@ impl CardinalityGroup {
                 None
             };
             if is_fresh_new && gov_enabled {
+                let (blk, bit) = blocks::split(change.id.1);
+                state.governance.minute_log.record_created(
+                    change.id.0,
+                    scope,
+                    cur_bucket,
+                    blk,
+                    bit,
+                );
                 if let Some(bytes) = packed {
                     state.governance.churn.record_new_series_packed(
                         &mut state.governance.registry,
@@ -1825,5 +1930,85 @@ mod tests {
         );
         assert_eq!(late, 0);
         assert_eq!(card.active_series_total(), 2);
+    }
+
+    #[test]
+    fn w8_b1_minute_delta_log_reconstructs_exact_baseline_across_expiry_revival_cut_and_budget() {
+        let mut card = PrimaryCardinality::new(QuotaLimits::default(), Default::default(), None);
+        let t1 = TabletId(1);
+        let scope = ScopeId(5);
+        // Anchor fake clock strictly ahead of real SystemTime on an exact minute boundary
+        // so `current_wall_ms()` stays 100% deterministic across `expire()` calls.
+        let base_min = card.current_wall_ms().div_euclid(EXPIRY_BUCKET_MS) + 1000;
+        let min_ms = |offset: i64| (base_min + offset) * EXPIRY_BUCKET_MS;
+        card.started_at_ms = min_ms(-1);
+        card.wall_ms = min_ms(0);
+
+        // Series 1: active before S (=+10), expires at +20 (> S, still active at T=+15) -> IN baseline.
+        card.mark_active_with_schema((t1, SeriesId(1)), scope, min_ms(20), None);
+        // Series 2: active before S, expires at +12 (after S, inside [S, T)) -> IN baseline!
+        card.mark_active_with_schema((t1, SeriesId(2)), scope, min_ms(12), None);
+        // Series 3: active before S, expires AT S (+10), then reactivates at +11 -> NOT in baseline!
+        card.mark_active_with_schema((t1, SeriesId(3)), scope, min_ms(10), None);
+
+        // Advance to S (+10): Series 3 expires at exact boundary S (bucket = base_min + 9).
+        card.wall_ms = min_ms(10);
+        card.expire();
+        assert_eq!(card.active_entry((t1, SeriesId(3))), None);
+
+        // At minute +11: Series 3 revives (not fresh new), Series 4 is freshly created.
+        card.wall_ms = min_ms(11) + 500;
+        card.mark_active_with_schema((t1, SeriesId(3)), scope, min_ms(25), None);
+        card.mark_active_with_schema((t1, SeriesId(4)), scope, min_ms(25), None);
+        let (blk4, bit4) = blocks::split(SeriesId(4));
+        card.governance
+            .minute_log
+            .record_created(t1, scope, base_min + 11, blk4, bit4);
+
+        // Delayed expiry cleanup: advance directly to +16 (past T=+15 and past Series 2's +12 deadline).
+        // Series 2 must still be recorded in its original deadline bucket (base_min + 11), NOT +16!
+        card.wall_ms = min_ms(16);
+        card.expire();
+        // Also write a post-cut future Series 5 at +16 (> T=+15): must NOT leak into Baseline(S) or Created[S,T).
+        card.mark_active_with_schema((t1, SeriesId(5)), scope, min_ms(30), None);
+        let (blk5, bit5) = blocks::split(SeriesId(5));
+        card.governance
+            .minute_log
+            .record_created(t1, scope, base_min + 16, blk5, bit5);
+
+        let (sets, cont_since) = card.reconstruct_window_identities(min_ms(10), min_ms(15), None);
+        assert!(cont_since <= min_ms(10));
+        assert!(sets.budget_incomplete_scopes.is_empty());
+        assert_eq!(
+            sets.baseline_ids.get(&(t1, scope)),
+            Some(&vec![SeriesId(1), SeriesId(2)]),
+            "exact baseline at S must be {{1, 2}} (excluding 3 expired at S, 4 created in window, 5 post-cut)"
+        );
+        assert_eq!(
+            sets.created_ids.get(&(t1, scope)),
+            Some(&vec![SeriesId(4)]),
+            "exact created in [S, T) must be {{4}} (excluding 3 revival and 5 post-cut)"
+        );
+
+        // Dual-layer 64 KiB page budget enforcement: tiny 1-page product / 2-page node ceiling
+        // must reject excess blocks and mark ONLY the overflowed scope incomplete until pruned.
+        let mut tiny_log =
+            governance::MinuteDeltaLog::with_budget(governance::GovernancePageBudget::with_limits(2, 1));
+        let s_heavy = ScopeId(10);
+        let s_quiet = ScopeId(11);
+        // 1 page = 65536 B / 48 B ~= 1365 blocks; inserting 2000 distinct blocks overflows s_heavy.
+        for blk in 0..2000u64 {
+            tiny_log.record_delta(t1, s_heavy, 500, blk, 1);
+        }
+        assert!(tiny_log.budget.overflow_events() > 0);
+        assert!(tiny_log.budget.has_overflow_in_window(s_heavy, 490));
+        // Quiet product still gets its own 1 page within the 2-page node ceiling!
+        tiny_log.record_delta(t1, s_quiet, 500, 1, 1);
+        assert!(!tiny_log.budget.has_overflow_in_window(s_quiet, 490));
+        assert!(tiny_log.budget.reserved_bytes() <= 2 * governance::GOVERNANCE_PAGE_BYTES);
+        // Pruning past minute 500 releases pages and clears old overflow flag.
+        tiny_log.prune(600);
+        assert_eq!(tiny_log.budget.reserved_bytes(), 0);
+        assert!(!tiny_log.budget.has_overflow_in_window(s_heavy, 540));
     }
 }

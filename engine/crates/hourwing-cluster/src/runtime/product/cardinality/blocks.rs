@@ -183,6 +183,17 @@ impl ActiveBlocks {
             self.blocks.shrink_to(len.saturating_mul(2));
         }
     }
+
+    /// Visits every active `(scope, block_key, bitmask)` group for O(blocks) window baseline reconstruction.
+    pub(super) fn visit_scope_blocks(&self, mut f: impl FnMut(ScopeId, u64, u64)) {
+        for (&block_key, groups) in &self.blocks {
+            for g in groups {
+                if g.mask != 0 {
+                    f(g.stamp.scope, block_key, g.mask);
+                }
+            }
+        }
+    }
 }
 
 /// One block appears once per live deadline, regardless of its series
