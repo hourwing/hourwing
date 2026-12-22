@@ -81,6 +81,46 @@ class GovernanceLedgerTest(unittest.TestCase):
         errs = cg.compare_against_ledger(bad, expected)
         self.assertTrue(any("static label 'env'" in e for e in errs), errs)
 
+    def test_w8_s12_comparator_rejects_partial_response_and_incomplete_coverage(self):
+        expected = {
+            "total": 8,
+            "by_tenant": {"acme": 5, "beta": 3},
+            "by_product": {"acme:pay": 5, "beta:search": 3},
+            "by_metric": {("acme:pay", "req_total"): 5, ("beta:search", "qps"): 3},
+            "by_label": {"env": 8, "pod": 5, "shard": 3},
+            "changing_labels": ["pod", "shard"],
+            "static_labels": ["env"],
+        }
+        partial_resp = {
+            "partial": True,
+            "totals": {"active_series": 8, "new_series_in_window": 8, "attributed_new_series": 8},
+            "top_tenants": [
+                {"tenant": "acme", "active_series": 5, "new_series": 5},
+                {"tenant": "beta", "active_series": 3, "new_series": 3},
+            ],
+            "top_products": [
+                {"product": "acme:pay", "active_series": 5, "new_series": 5},
+                {"product": "beta:search", "active_series": 3, "new_series": 3},
+            ],
+            "top_metrics": [
+                {"product": "acme:pay", "metric": "req_total", "active_series": 5, "new_series": 5},
+                {"product": "beta:search", "metric": "qps", "active_series": 3, "new_series": 3},
+            ],
+            "top_labels": [
+                {"label": "env", "active_series": 8, "new_series": 8},
+                {"label": "pod", "active_series": 5, "new_series": 5},
+                {"label": "shard", "active_series": 3, "new_series": 3},
+            ],
+            "churn_attribution": {
+                "by_label": [{"label": "pod"}, {"label": "shard"}],
+            },
+        }
+        errs = cg.compare_against_ledger(partial_resp, expected)
+        self.assertTrue(
+            any("partial" in e for e in errs),
+            f"compare_against_ledger must reject partial=True responses: {errs}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
