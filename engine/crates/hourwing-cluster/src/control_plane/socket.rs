@@ -750,13 +750,32 @@ struct StoragePresence {
 }
 
 /// Authenticated cluster node administration requests forwarded to the Raft leader over
-/// `peer_rpc::NODE_ADMIN`.
+/// `peer_rpc::NODE_ADMIN` (RPC 36).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum NodeAdminRequest {
-    SetDrain { node_id: u64, draining: bool },
-    RemoveNode { node_id: u64 },
-    RelocateVoter { old_voter: u64, new_voter: u64 },
+    SetDrain {
+        node_id: u64,
+        draining: bool,
+    },
+    RemoveNode {
+        node_id: u64,
+    },
+    /// Legacy ambiguous voter relocation without `(M0, A)` precondition token; rejected by
+    /// upgraded leaders to enforce ABA protection (§6).
+    RelocateVoter {
+        old_voter: u64,
+        new_voter: u64,
+    },
+    /// Side-effect-free RPC 36 capability probe (§6).
+    ProbeCapabilities,
+    /// Approved RPC 36 V2 voter relocation carrying explicit `(M0, A)` precondition token.
+    RelocateVoterV2 {
+        old_voter: u64,
+        new_voter: u64,
+        expected_membership_log_id: Option<CpLogId>,
+        expected_voters: BTreeSet<u64>,
+    },
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -1377,13 +1396,59 @@ impl SocketControlPlane {
                 }
             }
             NodeAdminRequest::RemoveNode { node_id } => self.voter.execute_remove_node(node_id),
-            NodeAdminRequest::RelocateVoter {
+            NodeAdminRequest::ProbeCapabilities => Ok(serde_json::json!({
+                "rpc": 36,
+                "relocate_voter_v2": true,
+                "precondition_required": true,
+                "handoff_status_separated": true,
+                "recoverable_member_ops": true,
+            })),
+            NodeAdminRequest::RelocateVoter { .. } => Err(ControlPlaneError::InvalidMutation(
+                "legacy relocate_voter without expected_membership_log_id and expected_voters precondition token is rejected; upgrade client to relocate-voter V2".into(),
+            )),
+            NodeAdminRequest::RelocateVoterV2 {
                 old_voter,
                 new_voter,
-            } => self
-                .voter
-                .execute_relocate_voter(old_voter, new_voter, None),
+                expected_membership_log_id,
+                expected_voters,
+            } => {
+                let Some(m0) = expected_membership_log_id else {
+                    return Err(ControlPlaneError::InvalidMutation(
+                        "relocate_voter_v2 requires expected_membership_log_id precondition token"
+                            .into(),
+                    ));
+                };
+                self.voter.execute_relocate_voter(
+                    old_voter,
+                    new_voter,
+                    Some(&super::member_ops::RelocatePrecondition {
+                        expected_membership_log_id: Some(m0),
+                        expected_voters,
+                    }),
+                )
+            }
         }
+    }
+
+    fn verify_remote_rpc36_v2(&self, leader: u64) -> Result<(), ControlPlaneError> {
+        let caps: Result<serde_json::Value, ControlPlaneError> = self
+            .rpc
+            .call(leader, peer_rpc::NODE_ADMIN, &NodeAdminRequest::ProbeCapabilities)
+            .map_err(rpc_error)?;
+        let caps = caps.map_err(|err| match err {
+            ControlPlaneError::NotLeader { leader_hint } => {
+                ControlPlaneError::NotLeader { leader_hint }
+            }
+            _ => ControlPlaneError::InvalidMutation(
+                "current Raft leader does not support RPC 36 RelocateVoterV2 precondition tokens; upgrade all voters before relocating".into(),
+            ),
+        })?;
+        if caps["relocate_voter_v2"].as_bool() != Some(true) {
+            return Err(ControlPlaneError::InvalidMutation(
+                "current Raft leader does not advertise RPC 36 RelocateVoterV2 support; upgrade all voters before relocating".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn node_admin(
@@ -1394,6 +1459,9 @@ impl SocketControlPlane {
         let res = if leader == self.rpc.id {
             self.leader_node_admin(req)
         } else {
+            if matches!(req, NodeAdminRequest::RelocateVoterV2 { .. }) {
+                self.verify_remote_rpc36_v2(leader)?;
+            }
             self.rpc
                 .call(leader, peer_rpc::NODE_ADMIN, &req)
                 .map_err(rpc_error)?
@@ -1709,7 +1777,24 @@ impl GatewayControlPlane {
         &self,
         req: NodeAdminRequest,
     ) -> Result<serde_json::Value, ControlPlaneError> {
+        let needs_v2_probe = matches!(req, NodeAdminRequest::RelocateVoterV2 { .. });
         let res = self.try_leader_op(|target| {
+            if needs_v2_probe {
+                let caps: Result<serde_json::Value, ControlPlaneError> = self
+                    .rpc
+                    .call(
+                        target,
+                        peer_rpc::NODE_ADMIN,
+                        &NodeAdminRequest::ProbeCapabilities,
+                    )
+                    .map_err(rpc_error)?;
+                let caps = caps?;
+                if caps["relocate_voter_v2"].as_bool() != Some(true) {
+                    return Err(ControlPlaneError::InvalidMutation(
+                        "current Raft leader does not advertise RPC 36 RelocateVoterV2 support; upgrade all voters before relocating".into(),
+                    ));
+                }
+            }
             self.rpc
                 .call(target, peer_rpc::NODE_ADMIN, &req)
                 .map_err(rpc_error)?
@@ -2415,6 +2500,36 @@ mod tests {
             matches!(err, ControlPlaneError::InvalidMutation(ref m) if m.contains("legacy relocate_voter")),
             "legacy RelocateVoter without precondition token must be rejected explicitly, got {err:?}"
         );
+
+        // Capability probe is side-effect free and reports V2 support.
+        let caps = control
+            .leader_node_admin(NodeAdminRequest::ProbeCapabilities)
+            .expect("ProbeCapabilities must succeed on upgraded leader");
+        assert_eq!(caps["rpc"], serde_json::json!(36));
+        assert_eq!(caps["relocate_voter_v2"], serde_json::json!(true));
+        assert_eq!(caps["precondition_required"], serde_json::json!(true));
+        assert_eq!(caps["handoff_status_separated"], serde_json::json!(true));
+
+        // RelocateVoterV2 uses a distinct wire action tag rejected by legacy RPC 36 decoders.
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "action", rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum LegacyNodeAdmin {
+            SetDrain { node_id: u64, draining: bool },
+            RemoveNode { node_id: u64 },
+            RelocateVoter { old_voter: u64, new_voter: u64 },
+        }
+        let v2_bytes = serde_json::to_vec(&NodeAdminRequest::RelocateVoterV2 {
+            old_voter: 1,
+            new_voter: 4,
+            expected_membership_log_id: Some(log_id(1, 5)),
+            expected_voters: BTreeSet::from([1, 2, 3]),
+        })
+        .unwrap();
+        assert!(serde_json::from_slice::<LegacyNodeAdmin>(&v2_bytes).is_err());
+        let probe_bytes = serde_json::to_vec(&NodeAdminRequest::ProbeCapabilities).unwrap();
+        assert!(serde_json::from_slice::<LegacyNodeAdmin>(&probe_bytes).is_err());
+
         control.voter.raft.shutdown().await.unwrap();
     }
 }

@@ -254,9 +254,9 @@ pub(crate) fn classify_relocate(
                         if let (Some(m0), Some(mj)) =
                             (pre.expected_membership_log_id, view.membership_log_id)
                         {
-                            if m0.index >= mj.index {
+                            if m0.index > mj.index {
                                 return RelocateAction::Conflict(format!(
-                                    "stale voter relocation precondition: expected_membership_log_id {m0} is not older than joint membership {mj}"
+                                    "stale voter relocation precondition: expected_membership_log_id {m0} is newer than joint membership {mj}"
                                 ));
                             }
                         }

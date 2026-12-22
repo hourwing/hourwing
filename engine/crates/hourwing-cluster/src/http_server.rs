@@ -215,6 +215,8 @@ impl ClusterHttpApp {
         struct RelocateBody {
             old_voter: u64,
             new_voter: u64,
+            expected_membership_log_id: crate::control_plane::CpLogId,
+            expected_voters: std::collections::BTreeSet<u64>,
         }
         let parsed: RelocateBody = match serde_json::from_slice(&body) {
             Ok(v) => v,
@@ -222,14 +224,21 @@ impl ClusterHttpApp {
                 return api_error_json(
                     StatusCode::BAD_REQUEST,
                     "bad_data",
-                    &format!("invalid relocate payload (expected {{\"old_voter\": N, \"new_voter\": M}}): {e}"),
+                    &format!(
+                        "invalid relocate payload (expected {{\"old_voter\": N, \"new_voter\": M, \"expected_membership_log_id\": {{\"leader_id\": {{\"term\": T, \"node_id\": L}}, \"index\": I}}, \"expected_voters\": [...]}}): {e}"
+                    ),
                 );
             }
         };
         let rt = Arc::clone(&self.runtime);
         match tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            rt.relocate_voter(parsed.old_voter, parsed.new_voter)
+            rt.relocate_voter(
+                parsed.old_voter,
+                parsed.new_voter,
+                Some(parsed.expected_membership_log_id),
+                parsed.expected_voters,
+            )
         })
         .await
         {

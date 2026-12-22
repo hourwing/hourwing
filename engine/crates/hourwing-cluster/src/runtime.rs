@@ -2006,6 +2006,11 @@ impl ClusterRuntime {
             ));
         };
         admin(req).map_err(|err| match err {
+            ControlPlaneError::InvalidMutation(msg)
+                if msg.contains("stale voter relocation precondition") =>
+            {
+                ClusterHttpError::new(409, "conflict", msg, true)
+            }
             ControlPlaneError::InvalidMutation(msg) => ClusterHttpError::bad_data(msg),
             ControlPlaneError::NotLeader { .. }
             | ControlPlaneError::QuorumUnavailable(_)
@@ -2041,11 +2046,15 @@ impl ClusterRuntime {
         &self,
         old_voter: u64,
         new_voter: u64,
+        expected_membership_log_id: Option<crate::control_plane::CpLogId>,
+        expected_voters: BTreeSet<u64>,
     ) -> Result<serde_json::Value, ClusterHttpError> {
         self.execute_node_admin(
-            crate::control_plane::socket::NodeAdminRequest::RelocateVoter {
+            crate::control_plane::socket::NodeAdminRequest::RelocateVoterV2 {
                 old_voter,
                 new_voter,
+                expected_membership_log_id,
+                expected_voters,
             },
         )
     }

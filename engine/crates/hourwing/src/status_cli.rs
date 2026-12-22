@@ -212,11 +212,87 @@ pub fn run_remove(mut args: impl Iterator<Item = String>) -> Result<(), String> 
     Ok(())
 }
 
+fn parse_membership_log_id_token(raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        let v: Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid --expected-membership-log-id JSON: {e}"))?;
+        let term = v["leader_id"]["term"]
+            .as_u64()
+            .ok_or_else(|| "missing leader_id.term in --expected-membership-log-id".to_owned())?;
+        let node_id = v["leader_id"]["node_id"].as_u64().ok_or_else(|| {
+            "missing leader_id.node_id in --expected-membership-log-id".to_owned()
+        })?;
+        let index = v["index"]
+            .as_u64()
+            .ok_or_else(|| "missing index in --expected-membership-log-id".to_owned())?;
+        return Ok(serde_json::json!({
+            "leader_id": { "term": term, "node_id": node_id },
+            "index": index,
+        }));
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "invalid --expected-membership-log-id '{raw}': expected TERM:NODE_ID:INDEX or JSON"
+        ));
+    }
+    let term = parts[0]
+        .parse::<u64>()
+        .map_err(|_| format!("invalid term in --expected-membership-log-id '{raw}'"))?;
+    let node_id = parts[1]
+        .parse::<u64>()
+        .map_err(|_| format!("invalid node_id in --expected-membership-log-id '{raw}'"))?;
+    let index = parts[2]
+        .parse::<u64>()
+        .map_err(|_| format!("invalid index in --expected-membership-log-id '{raw}'"))?;
+    Ok(serde_json::json!({
+        "leader_id": { "term": term, "node_id": node_id },
+        "index": index,
+    }))
+}
+
+fn format_membership_log_id_token(val: &Value) -> Result<String, String> {
+    let term = val["leader_id"]["term"]
+        .as_u64()
+        .ok_or_else(|| "cluster status raft.membership_log_id missing leader_id.term".to_owned())?;
+    let node_id = val["leader_id"]["node_id"].as_u64().ok_or_else(|| {
+        "cluster status raft.membership_log_id missing leader_id.node_id".to_owned()
+    })?;
+    let index = val["index"]
+        .as_u64()
+        .ok_or_else(|| "cluster status raft.membership_log_id missing index".to_owned())?;
+    Ok(format!("{term}:{node_id}:{index}"))
+}
+
+fn parse_expected_voters_csv(raw: &str) -> Result<Vec<u64>, String> {
+    let mut voters = std::collections::BTreeSet::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let id = trimmed
+            .parse::<u64>()
+            .map_err(|_| format!("invalid node ID '{trimmed}' in --expected-voters"))?;
+        if id == 0 {
+            return Err("voter IDs in --expected-voters must be >= 1".to_owned());
+        }
+        voters.insert(id);
+    }
+    if voters.len() < 3 {
+        return Err("--expected-voters must specify at least 3 distinct voter IDs".to_owned());
+    }
+    Ok(voters.into_iter().collect())
+}
+
 pub fn run_relocate_voter(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut url = DEFAULT_URL.to_owned();
     let mut old_voter: Option<u64> = None;
     let mut new_voter: Option<u64> = None;
     let mut token_file = None;
+    let mut expected_membership_log_id_arg: Option<String> = None;
+    let mut expected_voters_arg: Option<String> = None;
 
     while let Some(arg) = args.next() {
         let (key, val_opt) = match arg.split_once('=') {
@@ -242,6 +318,20 @@ pub fn run_relocate_voter(mut args: impl Iterator<Item = String>) -> Result<(), 
                         .map_err(|_| format!("invalid --to '{raw}': expected integer >= 1"))?,
                 );
             }
+            "--expected-membership-log-id" => {
+                expected_membership_log_id_arg = Some(
+                    val_opt
+                        .or_else(|| args.next())
+                        .ok_or_else(|| "missing value for --expected-membership-log-id".to_owned())?,
+                );
+            }
+            "--expected-voters" => {
+                expected_voters_arg = Some(
+                    val_opt
+                        .or_else(|| args.next())
+                        .ok_or_else(|| "missing value for --expected-voters".to_owned())?,
+                );
+            }
             "--url" => {
                 url = val_opt
                     .or_else(|| args.next())
@@ -255,7 +345,9 @@ pub fn run_relocate_voter(mut args: impl Iterator<Item = String>) -> Result<(), 
                 );
             }
             "-h" | "--help" => {
-                eprintln!("usage: hourwing relocate-voter --from OLD_ID --to NEW_ID [--url http://127.0.0.1:9201] [--bearer-token-file PATH]");
+                eprintln!(
+                    "usage: hourwing relocate-voter --from OLD_ID --to NEW_ID [--expected-membership-log-id TERM:NODE:INDEX --expected-voters ID1,ID2,ID3] [--url http://127.0.0.1:9201] [--bearer-token-file PATH]"
+                );
                 return Ok(());
             }
             other => return Err(format!("unknown relocate-voter flag '{other}'")),
@@ -268,9 +360,78 @@ pub fn run_relocate_voter(mut args: impl Iterator<Item = String>) -> Result<(), 
     let new_voter = new_voter
         .filter(|&id| id >= 1)
         .ok_or_else(|| "hourwing relocate-voter requires --to NEW_ID (>= 1)".to_owned())?;
+    if expected_membership_log_id_arg.is_some() != expected_voters_arg.is_some() {
+        return Err(
+            "provide both --expected-membership-log-id and --expected-voters together when retrying with a saved precondition token"
+                .to_owned(),
+        );
+    }
     let token = load_bearer_token(token_file)?;
+
+    let (expected_membership_log_id, expected_voters) = match (
+        expected_membership_log_id_arg,
+        expected_voters_arg,
+    ) {
+        (Some(raw_log_id), Some(raw_voters)) => (
+            parse_membership_log_id_token(&raw_log_id)?,
+            parse_expected_voters_csv(&raw_voters)?,
+        ),
+        _ => {
+            let (st_code, st_body) = fetch_cluster_status(&url, token.as_deref())?;
+            if st_code != 200 {
+                let snippet = String::from_utf8_lossy(&st_body);
+                return Err(format!(
+                    "GET {url}/api/v1/status/cluster returned HTTP {st_code} while acquiring precondition token: {}",
+                    snippet.trim()
+                ));
+            }
+            let st_doc: Value = serde_json::from_slice(&st_body)
+                .map_err(|e| format!("parse cluster status JSON: {e}"))?;
+            let raft = &st_doc["data"]["raft"];
+            let mem_log_id = raft["membership_log_id"].clone();
+            if mem_log_id.is_null() {
+                return Err(
+                    "cluster status does not expose raft.membership_log_id; upgrade cluster nodes before relocating voters"
+                        .to_owned(),
+                );
+            }
+            let configs = raft["applied_voter_configs"].as_array().ok_or_else(|| {
+                "cluster status does not expose raft.applied_voter_configs; upgrade cluster nodes before relocating voters"
+                    .to_owned()
+            })?;
+            let base_voters: Vec<u64> = configs
+                .first()
+                .and_then(Value::as_array)
+                .ok_or_else(|| "empty raft.applied_voter_configs in cluster status".to_owned())?
+                .iter()
+                .filter_map(Value::as_u64)
+                .collect();
+            if base_voters.len() < 3 {
+                return Err(format!(
+                    "voter relocation requires >= 3 applied voters (found {base_voters:?})"
+                ));
+            }
+            let log_id_str = format_membership_log_id_token(&mem_log_id)?;
+            let voters_csv = base_voters
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            eprintln!(
+                "relocate-voter precondition token (reuse on retry): --expected-membership-log-id {log_id_str} --expected-voters {voters_csv}"
+            );
+            (mem_log_id, base_voters)
+        }
+    };
+
     let endpoint = "/api/v1/cluster/voters/relocate";
-    let payload = serde_json::json!({ "old_voter": old_voter, "new_voter": new_voter }).to_string();
+    let payload = serde_json::json!({
+        "old_voter": old_voter,
+        "new_voter": new_voter,
+        "expected_membership_log_id": expected_membership_log_id,
+        "expected_voters": expected_voters,
+    })
+    .to_string();
     let (status_code, body) =
         http_request("POST", &url, endpoint, token.as_deref(), payload.as_bytes())?;
     if status_code != 200 {
@@ -282,10 +443,20 @@ pub fn run_relocate_voter(mut args: impl Iterator<Item = String>) -> Result<(), 
     }
     let doc: Value = serde_json::from_slice(&body)
         .map_err(|e| format!("parse relocate-voter response JSON: {e}"))?;
-    println!(
-        "relocated Raft voter node-{old_voter} -> node-{new_voter} (voters={})",
-        doc["data"]["members"]
-    );
+    let data = &doc["data"];
+    let config_completed = data["config_completed"].as_bool().unwrap_or(false);
+    let handoff_status = data["handoff_status"].as_str().unwrap_or("pending");
+    let leader = &data["leader"];
+    let members = &data["members"];
+    if config_completed && handoff_status == "completed" {
+        println!(
+            "relocated Raft voter node-{old_voter} -> node-{new_voter}: config_completed=true, handoff=completed (leader={leader}, voters={members}); safe to drain/stop node-{old_voter}"
+        );
+    } else {
+        println!(
+            "relocated Raft voter node-{old_voter} -> node-{new_voter}: config_completed={config_completed}, handoff={handoff_status} (leader={leader}, voters={members}); do NOT repeat swap or stop node-{old_voter} until leader is inside {members} and pending_handoff=false"
+        );
+    }
     Ok(())
 }
 
@@ -703,5 +874,32 @@ fn print_human_status(url: &str, doc: &Value) {
                 format!(", {}", names.join(", "))
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relocate_precondition_token_round_trips_compact_and_json_formats() {
+        let parsed = parse_membership_log_id_token("2:1:17").unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({"leader_id": {"term": 2, "node_id": 1}, "index": 17})
+        );
+        assert_eq!(format_membership_log_id_token(&parsed).unwrap(), "2:1:17");
+        let parsed_json =
+            parse_membership_log_id_token(r#"{"leader_id":{"term":3,"node_id":2},"index":41}"#)
+                .unwrap();
+        assert_eq!(
+            format_membership_log_id_token(&parsed_json).unwrap(),
+            "3:2:41"
+        );
+        assert!(parse_membership_log_id_token("bad-token").is_err());
+
+        assert_eq!(parse_expected_voters_csv("3,1,2").unwrap(), vec![1, 2, 3]);
+        assert!(parse_expected_voters_csv("1,2").is_err());
+        assert!(parse_expected_voters_csv("0,1,2").is_err());
     }
 }

@@ -56,6 +56,22 @@ MEMBERSHIP_ACTIONS = [
     "RemoveStorageNode",
 ]
 
+MEMBERSHIP_RECOVERY_ACTIONS = [
+    "RecStartForwardReloc",
+    "RecApplyMembership",
+    "RecCrashLeaderChange",
+    "RecFinalizeJoint",
+    "RecStartReverseReloc",
+    "RecReplayStaleReloc",
+    "RecRetryCompletedReloc",
+    "RecMixedVersionReject",
+    "RecPlanStaleHealthBatch",
+    "RecTwoPhaseRemoveCatalog",
+    "RecApplyStaleHealthBatch",
+    "RecFinalizeTombstoneLearner",
+    "RecRetryCompletedRemove",
+]
+
 # Ghost variables of ClusterVersion.tla: written by actions, read only by invariants.
 CLUSTER_VERSION_GHOSTS: Set[str] = {"misread", "downgraded"}
 
@@ -315,6 +331,17 @@ POSITIVE_MODELS: List[PositiveSuiteEntry] = [
         required_actions=MEMBERSHIP_ACTIONS,
         spec=MEMBERSHIP_SPEC,
     ),
+    PositiveSuiteEntry(
+        name="MembershipRelocationRecovery",
+        cfg_file="MembershipRelocationRecovery.cfg",
+        description=(
+            "Recoverable M1/M2 membership model: applied vs effective config, ABA generation CAS "
+            "precondition (A->B->A), two-phase tombstone cleanup, stale health batch rejection, "
+            "mixed-version rejection, and liveness for joint exit and learner removal"
+        ),
+        required_actions=MEMBERSHIP_RECOVERY_ACTIONS,
+        spec=MEMBERSHIP_SPEC,
+    ),
 ]
 
 NEGATIVE_MODELS: List[NegativeSuiteEntry] = [
@@ -487,6 +514,30 @@ NEGATIVE_MODELS: List[NegativeSuiteEntry] = [
         description="Membership relocation: removing an undrained node leaves data or donor orphaned",
         spec=MEMBERSHIP_SPEC,
     ),
+    NegativeSuiteEntry(
+        name="MutM5_NoCasPrecondition",
+        cfg_file="MutM5_NoCasPrecondition.cfg",
+        disabled_guard="EnableCasPrecondition = FALSE",
+        expected_invariant="InvStaleRequestNeverChangesConfig",
+        description="Membership recovery: disabling (M0, A) CAS lets delayed A->B->A request mutate voters",
+        spec=MEMBERSHIP_SPEC,
+    ),
+    NegativeSuiteEntry(
+        name="MutM6_NoRecoveryReconcile",
+        cfg_file="MutM6_NoRecoveryReconcile.cfg",
+        disabled_guard="EnableRecoveryReconcile = FALSE",
+        expected_invariant="TemporalProperties",
+        description="Membership recovery: disabling reconciler violates joint exit / tombstone cleanup liveness",
+        spec=MEMBERSHIP_SPEC,
+    ),
+    NegativeSuiteEntry(
+        name="MutM7_NoHealthTombstoneGuard",
+        cfg_file="MutM7_NoHealthTombstoneGuard.cfg",
+        disabled_guard="EnableHealthTombstoneGuard = FALSE",
+        expected_invariant="InvTombstoneNeverResurrected",
+        description="Membership recovery: disabling health CAS/tombstone guard lets stale batch resurrect node",
+        spec=MEMBERSHIP_SPEC,
+    ),
 ]
 
 PROBES: List[ProbeSuiteEntry] = [
@@ -560,6 +611,7 @@ STATES_RE = re.compile(
 DEPTH_RE = re.compile(r"The depth of the complete state graph search is\s+(\d+)\.")
 FINISHED_RE = re.compile(r"Finished in\s+(.+?)\s+at\s+\(")
 INV_VIOLATED_RE = re.compile(r"Error:\s+Invariant\s+([A-Za-z0-9_]+)\s+is violated\.")
+PROP_VIOLATED_RE = re.compile(r"Error:\s+Temporal properties were violated\.")
 STATE_TRACE_RE = re.compile(r"^State\s+(\d+):", re.MULTILINE)
 COVERAGE_ACT_RE = re.compile(
     r"^<([A-Z][A-Za-z0-9_]+)\s+line\s+\d+[^>]*>:\s*(\d+):(\d+)", re.MULTILINE
@@ -974,9 +1026,14 @@ def main() -> int:
     if args.placement_only:
         all_actions = []
     elif args.membership_only:
-        all_actions = list(MEMBERSHIP_ACTIONS)
+        all_actions = list(MEMBERSHIP_ACTIONS) + list(MEMBERSHIP_RECOVERY_ACTIONS)
     else:
-        all_actions = ALL_SPEC_ACTIONS + CLUSTER_VERSION_ACTIONS + MEMBERSHIP_ACTIONS
+        all_actions = (
+            ALL_SPEC_ACTIONS
+            + CLUSTER_VERSION_ACTIONS
+            + MEMBERSHIP_ACTIONS
+            + MEMBERSHIP_RECOVERY_ACTIONS
+        )
     suite_action_totals: Dict[str, int] = {a: 0 for a in all_actions}
     suite_start = time.monotonic()
 
@@ -1066,7 +1123,12 @@ def main() -> int:
         )
         generated, distinct, queue_left, depth, tlc_time = parse_common_metrics(out)
         inv_m = INV_VIOLATED_RE.search(out)
-        violated = inv_m.group(1) if inv_m else None
+        if inv_m:
+            violated = inv_m.group(1)
+        elif PROP_VIOLATED_RE.search(out):
+            violated = "TemporalProperties"
+        else:
+            violated = None
         trace_states = [int(m.group(1)) for m in STATE_TRACE_RE.finditer(out)]
         trace_len = max(trace_states) if trace_states else None
 
@@ -1114,7 +1176,12 @@ def main() -> int:
         )
         generated, distinct, queue_left, depth, tlc_time = parse_common_metrics(out)
         inv_m = INV_VIOLATED_RE.search(out)
-        violated = inv_m.group(1) if inv_m else None
+        if inv_m:
+            violated = inv_m.group(1)
+        elif PROP_VIOLATED_RE.search(out):
+            violated = "TemporalProperties"
+        else:
+            violated = None
         trace_states = [int(m.group(1)) for m in STATE_TRACE_RE.finditer(out)]
         trace_len = max(trace_states) if trace_states else None
         if rc == 0 or violated != probe.expected_invariant:

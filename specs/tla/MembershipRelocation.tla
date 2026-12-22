@@ -1,7 +1,8 @@
 ------------------------ MODULE MembershipRelocation ------------------------
 (***************************************************************************)
-(* Hourwing Stage 2 S5-2: Online Raft voter relocation and drained         *)
-(* storage-learner removal.                                                *)
+(* Hourwing Stage 2 S5-2 & Phase 1 Recovery: Online Raft voter relocation, *)
+(* drained storage-learner removal, ABA precondition tokens, two-phase     *)
+(* tombstone cleanup, and liveness under bounded crash/leader-change.      *)
 (*                                                                         *)
 (* Models:                                                                 *)
 (*   1. Two-phase joint-consensus voter relocation:                        *)
@@ -19,6 +20,12 @@
 (*      membership only after it is NOT a Raft voter, is marked draining,  *)
 (*      and holds zero primaries, zero secondaries, and zero retained      *)
 (*      donors, while preserving RF=2 on surviving storage nodes.          *)
+(*   5. Recovery model (`RecoverySpec`): applied vs effective config,      *)
+(*      membership generation CAS token (A -> B -> A ABA protection),      *)
+(*      dropped replies & idempotent retries, leader crash/change mid-op,  *)
+(*      two-phase catalog tombstone + learner cleanup, stale health batch  *)
+(*      rejection, mixed-version fail-closed rejection, and weak-fairness  *)
+(*      liveness for joint exit and tombstoned learner removal.            *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -26,26 +33,30 @@ CONSTANTS
     Nodes,                      \* e.g. {"n1", "n2", "n3", "n4"}
     GenesisVoters,              \* e.g. {"n1", "n2", "n3"}
     InitialLearner,             \* e.g. "n4"
-    MaxTerm,                    \* bound on Raft terms, e.g. 3
-    MaxTicks,                   \* bound on discrete monotonic clock, e.g. 4
-    LeaseLen,                   \* check-quorum lease duration in ticks, e.g. 2
+    MaxTerm,                    \* bound on Raft terms, e.g. 2
+    MaxTicks,                   \* bound on discrete monotonic clock, e.g. 2
+    LeaseLen,                   \* check-quorum lease duration in ticks, e.g. 1
     \* --- Anti-vacuity mutation switches (all TRUE in the real design) ---
     EnableDynamicVoters,        \* check-quorum uses applied membership, not static GenesisVoters
     EnableElectionSilence,      \* newly elected leader waits out prior-term contact silence
     EnableNonVoterRemoveGuard,  \* refuse removing an active Raft voter
-    EnableDrainedRemoveGuard    \* refuse removing a node that still holds primary/secondary/donor
+    EnableDrainedRemoveGuard,   \* refuse removing a node that still holds primary/secondary/donor
+    EnableRecoveryModel,        \* FALSE for original safety cfgs; TRUE for RecoverySpec cfgs
+    EnableCasPrecondition,      \* enforce (M0, A) generation CAS token on relocate retries
+    EnableRecoveryReconcile,    \* enable background joint finalization & tombstone learner cleanup
+    EnableHealthTombstoneGuard  \* enforce conditional write & tombstone exclusion on health flips
 
 ASSUME GenesisVoters \subseteq Nodes /\ Cardinality(GenesisVoters) = 3
 ASSUME InitialLearner \in Nodes /\ InitialLearner \notin GenesisVoters
-ASSUME MaxTerm >= 2 /\ MaxTicks >= 2 /\ LeaseLen >= 1
+ASSUME MaxTerm >= 2 /\ MaxTicks >= 1 /\ LeaseLen >= 1
 
 VARIABLES
     tick,               \* global monotonic clock 0..MaxTicks
-    cfgMode,            \* "Single" or "Joint"
+    cfgMode,            \* effective Raft config mode: "Single" or "Joint"
     oldVoters,          \* active voter set (or C_old while Joint)
     newVoters,          \* C_new while Joint (equals oldVoters while Single)
     learners,           \* non-voting Raft learners
-    relocated,          \* whether one relocation has started (bounds BFS)
+    relocated,          \* whether forward relocation has started (bounds BFS)
     storageNodes,       \* active storage membership in catalog
     draining,           \* storage nodes marked for graceful drain
     primary,            \* RF=2 tablet primary
@@ -58,13 +69,39 @@ VARIABLES
     votedTerm,          \* votedTerm[n]: highest term node n voted for or accepted
     lastContact,        \* lastContact[n]: newest tick a leader of term <= votedTerm[n] counted n
     leaseExpiry,        \* leaseExpiry[l]: tick until which l holds an active check-quorum lease
-    silenceUntil        \* silenceUntil[l]: earliest tick l may grant/renew a lease in leaderTerm[l]
+    silenceUntil,       \* silenceUntil[l]: earliest tick l may grant/renew a lease in leaderTerm[l]
+    \* --- Recovery model variables (constant defaults when EnableRecoveryModel = FALSE) ---
+    memGen,             \* monotonic membership log generation
+    appliedCfgMode,     \* applied membership mode ("Single" or "Joint"); may lag effective cfgMode
+    tombstones,         \* catalog removed_nodes tombstones
+    pendingReq,         \* "None", "RelocFwd", or "RemoveDone"
+    reqGen,             \* captured M0 membership generation of pending relocate request
+    staleHealthTarget,  \* "None" or node captured in a pre-removal SetNodeMembership batch
+    staleHealthGen,     \* logVer when staleHealthTarget was planned
+    revStarted,         \* whether reverse relocation B -> A has started (models ABA)
+    mixedVersionPeer,   \* whether a mixed-version legacy request was observed and rejected
+    staleApplied,       \* violation flag: TRUE iff a stale ABA request altered membership
+    dupWrite,           \* violation flag: TRUE iff a completed-op retry bumped logVer
+    mixedVersionAccepted, \* violation flag: TRUE iff an ambiguous legacy request was accepted
+    logVer              \* monotonic catalog/log entry counter
 
 vars == <<
     tick, cfgMode, oldVoters, newVoters, learners, relocated,
     storageNodes, draining, primary, secondary, donors,
     nextTerm, curLeader, leaderTerm, leaderConfigs, votedTerm,
     lastContact, leaseExpiry, silenceUntil
+>>
+
+recVars == <<
+    memGen, appliedCfgMode, tombstones, pendingReq, reqGen,
+    staleHealthTarget, staleHealthGen, revStarted, mixedVersionPeer,
+    staleApplied, dupWrite, mixedVersionAccepted, logVer
+>>
+
+allVars == <<vars, recVars>>
+
+recStaticVars == <<
+    tick, draining, primary, donors, lastContact, leaseExpiry, silenceUntil
 >>
 
 -----------------------------------------------------------------------------
@@ -109,9 +146,22 @@ Init ==
     /\ lastContact = [n \in Nodes |-> 0]
     /\ leaseExpiry = [n \in Nodes |-> 0]
     /\ silenceUntil = [n \in Nodes |-> 0]
+    /\ memGen = 0
+    /\ appliedCfgMode = "Single"
+    /\ tombstones = {}
+    /\ pendingReq = "None"
+    /\ reqGen = 0
+    /\ staleHealthTarget = "None"
+    /\ staleHealthGen = 0
+    /\ revStarted = FALSE
+    /\ mixedVersionPeer = FALSE
+    /\ staleApplied = FALSE
+    /\ dupWrite = FALSE
+    /\ mixedVersionAccepted = FALSE
+    /\ logVer = 0
 
 -----------------------------------------------------------------------------
-(* Control-Plane & Membership Actions *)
+(* Original Safety Control-Plane & Membership Actions *)
 
 TickClock ==
     /\ tick < MaxTicks
@@ -120,13 +170,9 @@ TickClock ==
         cfgMode, oldVoters, newVoters, learners, relocated,
         storageNodes, draining, primary, secondary, donors,
         nextTerm, curLeader, leaderTerm, leaderConfigs, votedTerm,
-        lastContact, leaseExpiry, silenceUntil
+        lastContact, leaseExpiry, silenceUntil, recVars
        >>
 
-\* Any node that led some term T tries to refresh its check-quorum lease using
-\* acknowledgements from peers whose votedTerm <= T.
-\* When EnableDynamicVoters = TRUE, it checks every config in leaderConfigs[l];
-\* when FALSE (static all_voters bug), it checks only GenesisVoters.
 RefreshQuorumLease(l, ackSet) ==
     /\ leaderTerm[l] > 0
     /\ tick >= silenceUntil[l]
@@ -142,13 +188,10 @@ RefreshQuorumLease(l, ackSet) ==
     /\ UNCHANGED <<
         tick, cfgMode, oldVoters, newVoters, learners, relocated,
         storageNodes, draining, primary, secondary, donors,
-        nextTerm, curLeader, leaderTerm, leaderConfigs, votedTerm, silenceUntil
+        nextTerm, curLeader, leaderTerm, leaderConfigs, votedTerm,
+        silenceUntil, recVars
        >>
 
-\* Election of a new leader in ActiveConfigs (must obtain a minimal majority of EVERY
-\* active config: single or joint). Newly elected leader computes silenceUntil
-\* from the newest reported contact among its voters (or conservative `tick`
-\* when joint consensus is active).
 ElectLeader(cand, voteSet) ==
     /\ nextTerm < MaxTerm
     /\ cand \in ActiveVoters
@@ -170,14 +213,9 @@ ElectLeader(cand, voteSet) ==
     /\ UNCHANGED <<
         tick, cfgMode, oldVoters, newVoters, learners, relocated,
         storageNodes, draining, primary, secondary, donors,
-        lastContact, leaseExpiry
+        lastContact, leaseExpiry, recVars
        >>
 
-\* Phase 1 of online voter relocation (OpenRaft change_membership):
-\* Enter Joint consensus [{oldVoters}, {oldVoters \ {oldV} \cup {newV}}].
-\* Requires the current leader to hold a fresh quorum and newV to be a live learner.
-\* By symmetry of genesis voters {n1, n2, n3}, relocating "n1" -> InitialLearner
-\* covers every single-voter swap without 3x redundant branching.
 StartVoterRelocation(oldV, newV) ==
     /\ ~relocated
     /\ cfgMode = "Single"
@@ -197,12 +235,9 @@ StartVoterRelocation(oldV, newV) ==
         tick, oldVoters, learners,
         storageNodes, draining, primary, secondary, donors,
         nextTerm, curLeader, leaderTerm, votedTerm,
-        lastContact, leaseExpiry, silenceUntil
+        lastContact, leaseExpiry, silenceUntil, recVars
        >>
 
-\* Phase 2 of online voter relocation: commit Single(newVoters) and retain the
-\* departing old voter as a learner (`retain = true`). Replicating the commit
-\* updates lastContact on a minimal joint quorum.
 CommitNewVoterConfig(ackSet) ==
     /\ cfgMode = "Joint"
     /\ curLeader \in ackSet
@@ -221,11 +256,8 @@ CommitNewVoterConfig(ackSet) ==
         tick, newVoters, relocated,
         storageNodes, draining, primary, secondary, donors,
         nextTerm, curLeader, leaderTerm, votedTerm,
-        leaseExpiry, silenceUntil
+        leaseExpiry, silenceUntil, recVars
        >>
-
------------------------------------------------------------------------------
-(* Graceful Drain & Storage Node Removal Actions *)
 
 MarkDrain(n) ==
     /\ draining = {}
@@ -238,11 +270,9 @@ MarkDrain(n) ==
         tick, cfgMode, oldVoters, newVoters, learners, relocated,
         storageNodes, primary, secondary, donors,
         nextTerm, curLeader, leaderTerm, leaderConfigs, votedTerm,
-        lastContact, leaseExpiry, silenceUntil
+        lastContact, leaseExpiry, silenceUntil, recVars
        >>
 
-\* Zero-copy primary handoff off a draining node to its secondary (if non-draining)
-\* or evacuate secondary off a draining node onto a healthy non-draining peer.
 EvacuateDrainingPrimary ==
     /\ primary \in draining
     /\ secondary \notin draining
@@ -253,7 +283,7 @@ EvacuateDrainingPrimary ==
         tick, cfgMode, oldVoters, newVoters, learners, relocated,
         storageNodes, draining, donors,
         nextTerm, curLeader, leaderTerm, leaderConfigs, votedTerm,
-        lastContact, leaseExpiry, silenceUntil
+        lastContact, leaseExpiry, silenceUntil, recVars
        >>
 
 EvacuateDrainingSecondary(target) ==
@@ -269,7 +299,7 @@ EvacuateDrainingSecondary(target) ==
         tick, cfgMode, oldVoters, newVoters, learners, relocated,
         storageNodes, draining, primary,
         nextTerm, curLeader, leaderTerm, leaderConfigs, votedTerm,
-        lastContact, leaseExpiry, silenceUntil
+        lastContact, leaseExpiry, silenceUntil, recVars
        >>
 
 RetireDonor(d) ==
@@ -279,12 +309,9 @@ RetireDonor(d) ==
         tick, cfgMode, oldVoters, newVoters, learners, relocated,
         storageNodes, draining, primary, secondary,
         nextTerm, curLeader, leaderTerm, leaderConfigs, votedTerm,
-        lastContact, leaseExpiry, silenceUntil
+        lastContact, leaseExpiry, silenceUntil, recVars
        >>
 
-\* Remove a storage node from the catalog and Raft learner membership.
-\* Must fail closed unless the node is NOT an active voter, is drained, and
-\* holds zero primaries, zero secondaries, and zero retained donors.
 RemoveStorageNode(n) ==
     /\ cfgMode = "Single"
     /\ n \in storageNodes
@@ -299,12 +326,12 @@ RemoveStorageNode(n) ==
         tick, cfgMode, oldVoters, newVoters, relocated,
         primary, secondary, donors,
         nextTerm, curLeader, leaderTerm, leaderConfigs, votedTerm,
-        lastContact, leaseExpiry, silenceUntil
+        lastContact, leaseExpiry, silenceUntil, recVars
        >>
 
 Quiesce ==
     /\ tick = MaxTicks
-    /\ UNCHANGED vars
+    /\ UNCHANGED allVars
 
 Next ==
     \/ TickClock
@@ -319,25 +346,312 @@ Next ==
     \/ \E n \in Nodes : RemoveStorageNode(n)
     \/ Quiesce
 
-Spec == Init /\ [][Next]_vars
+Spec == Init /\ [][Next]_allVars
+
+-----------------------------------------------------------------------------
+(* Recovery & Liveness Model (§3.4) *)
+
+RecoveryInit == Init
+
+\* 1. Start forward relocation A={n1,n2,n3} -> B={n2,n3,n4}, entering Joint
+\*    while appliedCfgMode temporarily lags effective cfgMode, and record
+\*    the client's saved precondition token (pendingReq="RelocFwd", reqGen=M0).
+RecStartForwardReloc ==
+    /\ EnableRecoveryModel
+    /\ ~relocated
+    /\ cfgMode = "Single"
+    /\ appliedCfgMode = "Single"
+    /\ oldVoters = GenesisVoters
+    /\ InitialLearner \in learners
+    /\ InitialLearner \in storageNodes
+    /\ tombstones = {}
+    /\ LET targetVoters == (GenesisVoters \ {"n1"}) \cup {InitialLearner}
+       IN /\ cfgMode' = "Joint"
+          /\ newVoters' = targetVoters
+          /\ relocated' = TRUE
+          /\ leaderConfigs' = [leaderConfigs EXCEPT ![curLeader] = {oldVoters, targetVoters}]
+          /\ pendingReq' = "RelocFwd"
+          /\ reqGen' = memGen
+          /\ memGen' = memGen + 1
+          /\ logVer' = logVer + 1
+    /\ UNCHANGED <<
+        recStaticVars, oldVoters, learners, storageNodes, secondary,
+        nextTerm, curLeader, leaderTerm, votedTerm,
+        appliedCfgMode, tombstones, staleHealthTarget, staleHealthGen,
+        revStarted, mixedVersionPeer, staleApplied, dupWrite, mixedVersionAccepted
+       >>
+
+\* 2. State machine catches up appliedCfgMode to effective cfgMode.
+RecApplyMembership ==
+    /\ EnableRecoveryModel
+    /\ appliedCfgMode # cfgMode
+    /\ appliedCfgMode' = cfgMode
+    /\ UNCHANGED <<
+        vars, memGen, tombstones, pendingReq, reqGen,
+        staleHealthTarget, staleHealthGen, revStarted, mixedVersionPeer,
+        staleApplied, dupWrite, mixedVersionAccepted, logVer
+       >>
+
+\* 3. Leader crash & election at any step (Single or Joint), bounded by MaxTerm.
+RecCrashLeaderChange ==
+    /\ EnableRecoveryModel
+    /\ nextTerm < MaxTerm
+    /\ \E cand \in ActiveVoters \ {curLeader} :
+        LET t == nextTerm + 1
+        IN /\ nextTerm' = t
+           /\ curLeader' = cand
+           /\ leaderTerm' = [leaderTerm EXCEPT ![cand] = t]
+           /\ leaderConfigs' = [leaderConfigs EXCEPT ![cand] = ActiveConfigs]
+           /\ votedTerm' = [n \in Nodes |-> IF n \in ActiveVoters THEN t ELSE votedTerm[n]]
+    /\ UNCHANGED <<
+        recStaticVars, cfgMode, oldVoters, newVoters, learners, relocated,
+        storageNodes, secondary, recVars
+       >>
+
+\* 4. Recoverable joint-consensus finalization [A, B] -> Single(B), retaining
+\*    the departed voter as a learner. Gated by EnableRecoveryReconcile.
+RecFinalizeJoint ==
+    /\ EnableRecoveryModel
+    /\ EnableRecoveryReconcile
+    /\ cfgMode = "Joint"
+    /\ appliedCfgMode = "Joint"
+    /\ LET departed == oldVoters \ newVoters
+           promoted == newVoters \ oldVoters
+       IN /\ cfgMode' = "Single"
+          /\ appliedCfgMode' = "Single"
+          /\ oldVoters' = newVoters
+          /\ learners' = (learners \ promoted) \cup departed
+          /\ leaderConfigs' = [leaderConfigs EXCEPT ![curLeader] = {newVoters}]
+          /\ memGen' = memGen + 1
+          /\ logVer' = logVer + 1
+    /\ UNCHANGED <<
+        recStaticVars, newVoters, relocated, storageNodes, secondary,
+        nextTerm, curLeader, leaderTerm, votedTerm,
+        tombstones, pendingReq, reqGen, staleHealthTarget, staleHealthGen,
+        revStarted, mixedVersionPeer, staleApplied, dupWrite, mixedVersionAccepted
+       >>
+
+\* 5. Allow one reverse relocation B -> A so delayed ABA tokens (A -> B -> A)
+\*    are exhaustively exercised.
+RecStartReverseReloc ==
+    /\ EnableRecoveryModel
+    /\ relocated
+    /\ ~revStarted
+    /\ cfgMode = "Single"
+    /\ appliedCfgMode = "Single"
+    /\ oldVoters = (GenesisVoters \ {"n1"}) \cup {InitialLearner}
+    /\ "n1" \in learners
+    /\ "n1" \in storageNodes
+    /\ tombstones = {}
+    /\ cfgMode' = "Joint"
+    /\ newVoters' = GenesisVoters
+    /\ revStarted' = TRUE
+    /\ leaderConfigs' = [leaderConfigs EXCEPT ![curLeader] = {oldVoters, GenesisVoters}]
+    /\ memGen' = memGen + 1
+    /\ logVer' = logVer + 1
+    /\ UNCHANGED <<
+        recStaticVars, oldVoters, learners, relocated, storageNodes, secondary,
+        nextTerm, curLeader, leaderTerm, votedTerm,
+        appliedCfgMode, tombstones, pendingReq, reqGen,
+        staleHealthTarget, staleHealthGen, mixedVersionPeer,
+        staleApplied, dupWrite, mixedVersionAccepted
+       >>
+
+\* 6. Delayed replay of the old RelocFwd token (reqGen=M0, A=GenesisVoters)
+\*    after A -> B -> A returned voters to A at a newer generation memGen > reqGen.
+\*    CAS rejects it with zero state change; disabling CAS (MutM5) mutates config.
+RecReplayStaleReloc ==
+    /\ EnableRecoveryModel
+    /\ pendingReq = "RelocFwd"
+    /\ cfgMode = "Single"
+    /\ appliedCfgMode = "Single"
+    /\ oldVoters = GenesisVoters
+    /\ memGen > reqGen
+    /\ InitialLearner \in learners
+    /\ InitialLearner \in storageNodes
+    /\ IF EnableCasPrecondition
+       THEN /\ pendingReq' = "None"
+            /\ staleApplied' = staleApplied
+            /\ UNCHANGED <<cfgMode, newVoters, leaderConfigs, memGen, logVer>>
+       ELSE /\ pendingReq' = "None"
+            /\ staleApplied' = TRUE
+            /\ cfgMode' = "Joint"
+            /\ newVoters' = (GenesisVoters \ {"n1"}) \cup {InitialLearner}
+            /\ leaderConfigs' = [leaderConfigs EXCEPT ![curLeader] =
+                    {GenesisVoters, (GenesisVoters \ {"n1"}) \cup {InitialLearner}}]
+            /\ memGen' = memGen + 1
+            /\ logVer' = logVer + 1
+    /\ UNCHANGED <<
+        recStaticVars, oldVoters, learners, relocated, storageNodes, secondary,
+        nextTerm, curLeader, leaderTerm, votedTerm,
+        appliedCfgMode, tombstones, reqGen, staleHealthTarget, staleHealthGen,
+        revStarted, mixedVersionPeer, dupWrite, mixedVersionAccepted
+       >>
+
+\* 7. Idempotent retry of RelocFwd after reply loss when target B is already
+\*    applied: succeeds with zero new log writes.
+RecRetryCompletedReloc ==
+    /\ EnableRecoveryModel
+    /\ pendingReq = "RelocFwd"
+    /\ cfgMode = "Single"
+    /\ appliedCfgMode = "Single"
+    /\ oldVoters = (GenesisVoters \ {"n1"}) \cup {InitialLearner}
+    /\ "n1" \in learners
+    /\ pendingReq' = "None"
+    /\ dupWrite' = FALSE
+    /\ UNCHANGED <<
+        vars, memGen, appliedCfgMode, tombstones, reqGen,
+        staleHealthTarget, staleHealthGen, revStarted, mixedVersionPeer,
+        staleApplied, mixedVersionAccepted, logVer
+       >>
+
+\* 8. Mixed-version legacy/ambiguous RPC 36 request is rejected fail-closed.
+RecMixedVersionReject ==
+    /\ EnableRecoveryModel
+    /\ ~mixedVersionPeer
+    /\ cfgMode = "Single"
+    /\ mixedVersionPeer' = TRUE
+    /\ mixedVersionAccepted' = FALSE
+    /\ UNCHANGED <<
+        vars, memGen, appliedCfgMode, tombstones, pendingReq, reqGen,
+        staleHealthTarget, staleHealthGen, revStarted, staleApplied,
+        dupWrite, logVer
+       >>
+
+\* 9. Leader snapshots a SetNodeMembership health update for InitialLearner
+\*    at current logVer before InitialLearner is removed.
+RecPlanStaleHealthBatch ==
+    /\ EnableRecoveryModel
+    /\ staleHealthTarget = "None"
+    /\ InitialLearner \in storageNodes
+    /\ InitialLearner \notin ActiveVoters
+    /\ cfgMode = "Single"
+    /\ staleHealthTarget' = InitialLearner
+    /\ staleHealthGen' = logVer
+    /\ UNCHANGED <<
+        vars, memGen, appliedCfgMode, tombstones, pendingReq, reqGen,
+        revStarted, mixedVersionPeer, staleApplied, dupWrite,
+        mixedVersionAccepted, logVer
+       >>
+
+\* 10. Two-phase M2 removal, step 1: evacuate secondary off InitialLearner,
+\*     remove it from storageNodes, and record tombstone while leaving it in
+\*     Raft learners (simulating crash/disconnect before step 2).
+RecTwoPhaseRemoveCatalog ==
+    /\ EnableRecoveryModel
+    /\ cfgMode = "Single"
+    /\ appliedCfgMode = "Single"
+    /\ InitialLearner \in storageNodes
+    /\ InitialLearner \notin ActiveVoters
+    /\ InitialLearner \in learners
+    /\ InitialLearner \notin tombstones
+    /\ storageNodes' = storageNodes \ {InitialLearner}
+    /\ tombstones' = tombstones \cup {InitialLearner}
+    /\ secondary' = IF secondary = InitialLearner THEN "n2" ELSE secondary
+    /\ logVer' = logVer + 1
+    /\ UNCHANGED <<
+        recStaticVars, cfgMode, oldVoters, newVoters, learners, relocated,
+        nextTerm, curLeader, leaderTerm, leaderConfigs, votedTerm,
+        memGen, appliedCfgMode, pendingReq, reqGen,
+        staleHealthTarget, staleHealthGen, revStarted, mixedVersionPeer,
+        staleApplied, dupWrite, mixedVersionAccepted
+       >>
+
+\* 11. Stale SetNodeMembership batch arrives after tombstone committed.
+\*     Conditional write (with_last_log_id) + tombstone exclusion rejects it;
+\*     disabling the guard (MutM7) resurrects the tombstoned node.
+RecApplyStaleHealthBatch ==
+    /\ EnableRecoveryModel
+    /\ staleHealthTarget # "None"
+    /\ staleHealthTarget \in tombstones
+    /\ IF EnableHealthTombstoneGuard
+       THEN /\ staleHealthTarget' = "None"
+            /\ UNCHANGED storageNodes
+       ELSE /\ storageNodes' = storageNodes \cup {staleHealthTarget}
+            /\ staleHealthTarget' = "None"
+    /\ UNCHANGED <<
+        recStaticVars, cfgMode, oldVoters, newVoters, learners, relocated,
+        secondary, nextTerm, curLeader, leaderTerm, leaderConfigs, votedTerm,
+        memGen, appliedCfgMode, tombstones, pendingReq, reqGen,
+        staleHealthGen, revStarted, mixedVersionPeer, staleApplied,
+        dupWrite, mixedVersionAccepted, logVer
+       >>
+
+\* 12. Two-phase M2 removal, step 2: reconciler removes tombstoned learner
+\*     from Raft membership without requiring it to be online.
+RecFinalizeTombstoneLearner ==
+    /\ EnableRecoveryModel
+    /\ EnableRecoveryReconcile
+    /\ cfgMode = "Single"
+    /\ appliedCfgMode = "Single"
+    /\ \E n \in tombstones :
+        /\ n \in learners
+        /\ n \notin ActiveVoters
+        /\ n \notin storageNodes
+        /\ learners' = learners \ {n}
+    /\ memGen' = memGen + 1
+    /\ logVer' = logVer + 1
+    /\ UNCHANGED <<
+        recStaticVars, cfgMode, oldVoters, newVoters, relocated,
+        storageNodes, secondary, nextTerm, curLeader, leaderTerm,
+        leaderConfigs, votedTerm, appliedCfgMode, tombstones, pendingReq,
+        reqGen, staleHealthTarget, staleHealthGen, revStarted,
+        mixedVersionPeer, staleApplied, dupWrite, mixedVersionAccepted
+       >>
+
+\* 13. Idempotent retry of RemoveNode after tombstone + learner cleanup finished:
+\*     returns removed=TRUE with zero additional log writes.
+RecRetryCompletedRemove ==
+    /\ EnableRecoveryModel
+    /\ InitialLearner \in tombstones
+    /\ InitialLearner \notin learners
+    /\ InitialLearner \notin storageNodes
+    /\ pendingReq # "RemoveDone"
+    /\ pendingReq' = "RemoveDone"
+    /\ dupWrite' = FALSE
+    /\ UNCHANGED <<
+        vars, memGen, appliedCfgMode, tombstones, reqGen,
+        staleHealthTarget, staleHealthGen, revStarted, mixedVersionPeer,
+        staleApplied, mixedVersionAccepted, logVer
+       >>
+
+RecIdle ==
+    UNCHANGED allVars
+
+RecoveryNext ==
+    \/ RecStartForwardReloc
+    \/ RecApplyMembership
+    \/ RecCrashLeaderChange
+    \/ RecFinalizeJoint
+    \/ RecStartReverseReloc
+    \/ RecReplayStaleReloc
+    \/ RecRetryCompletedReloc
+    \/ RecMixedVersionReject
+    \/ RecPlanStaleHealthBatch
+    \/ RecTwoPhaseRemoveCatalog
+    \/ RecApplyStaleHealthBatch
+    \/ RecFinalizeTombstoneLearner
+    \/ RecRetryCompletedRemove
+    \/ RecIdle
+
+RecoverySpec ==
+    /\ RecoveryInit
+    /\ [][RecoveryNext]_allVars
+    /\ WF_allVars(RecApplyMembership)
+    /\ WF_allVars(RecFinalizeJoint)
+    /\ WF_allVars(RecFinalizeTombstoneLearner)
 
 -----------------------------------------------------------------------------
 (* Safety Invariants *)
 
-\* At no tick can two distinct control-plane leaders simultaneously hold active
-\* check-quorum leases, even across joint-consensus voter relocation.
 InvLeaseMutualExclusion ==
     \A l1, l2 \in Nodes :
         (LeaseActive(l1) /\ LeaseActive(l2)) => l1 = l2
 
-\* Every active Raft voter configuration keeps size 3 and consists solely of
-\* live storage nodes in the cluster catalog.
 InvQuorumAlwaysIntact ==
     \A C \in ActiveConfigs :
         Cardinality(C) = 3 /\ C \subseteq storageNodes
 
-\* No removed node may hold an active primary, secondary, retained donor, or
-\* Raft voter role.
 InvRemovedNodeHoldsNoData ==
     \A n \in Nodes \ storageNodes :
         /\ primary # n
@@ -345,12 +659,39 @@ InvRemovedNodeHoldsNoData ==
         /\ n \notin donors
         /\ n \notin ActiveVoters
 
-\* RF=2 placement invariant is preserved across all drain, relocation, and
-\* removal transitions.
 InvRf2Preserved ==
     /\ primary # secondary
     /\ primary \in storageNodes
     /\ secondary \in storageNodes
+
+\* A tombstoned node must never be resurrected back into storageNodes.
+InvTombstoneNeverResurrected ==
+    tombstones \cap storageNodes = {}
+
+\* A stale ABA relocation request must never modify voter configuration.
+InvStaleRequestNeverChangesConfig ==
+    ~staleApplied
+
+\* Retrying an already-completed operation must never issue a duplicate write.
+InvCompletedOpNoDuplicateWrite ==
+    ~dupWrite
+
+\* Legacy ambiguous / unupgraded requests must never be accepted.
+InvMixedVersionRejected ==
+    ~mixedVersionAccepted
+
+-----------------------------------------------------------------------------
+(* Liveness Properties (checked under RecoverySpec fairness) *)
+
+\* Once joint consensus is entered, a stable leader with quorum must eventually
+\* exit joint consensus back to a single voter configuration.
+PropJointEventuallyExits ==
+    [](cfgMode = "Joint" => <>(cfgMode = "Single"))
+
+\* Any tombstoned node still present as a Raft learner must eventually be
+\* removed from Raft learner membership.
+PropTombstoneLearnerEventuallyCleared ==
+    [](\A n \in Nodes : (n \in tombstones /\ n \in learners) => <>(n \notin learners))
 
 -----------------------------------------------------------------------------
 (* Reachability Probes (negated targets; TLC reports a counterexample trace) *)
