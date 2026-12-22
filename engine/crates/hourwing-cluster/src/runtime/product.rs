@@ -25,7 +25,9 @@ mod write;
 pub(crate) use fanout::FanoutPool;
 pub(super) use partial_rate::{ProductPartialOutcome, RateReplies};
 pub(crate) use scheduler::StorageScheduler;
-pub(crate) use write::PrimaryWrites;
+pub(crate) use write::{
+    BackupFreezeOwner, BackupFreezePhase, BackupFreezeReceipt, PrimaryWrites,
+};
 
 pub(crate) type NodeAdminHandler = Arc<
     dyn Fn(
@@ -46,6 +48,8 @@ pub(crate) struct ProductRuntime {
     pub maintenance: Mutex<MaintenanceStatus>,
     pub maintenance_backlog: MaintenanceBacklog,
     pub repair: repair::RepairStats,
+    /// Serializes per-node online backup directory creation, finalization, and cleanup.
+    pub backup_op_lock: Mutex<()>,
     pub local_disk: Option<Arc<crate::control_plane::disk_watermarks::LocalDiskState>>,
     pub local_draining: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub node_admin: Option<NodeAdminHandler>,

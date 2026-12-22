@@ -36,6 +36,7 @@ const CONTROL_WORKERS: usize = 2;
 const REPLICATION_WORKERS: usize = 4;
 const WAL_DECODE_WORKERS: usize = 2;
 const MAINTENANCE_WORKERS: usize = 2;
+const BACKUP_WORKERS: usize = 4;
 
 /// Window during which a scope counts as recently active for multi-scope
 /// contention detection.
@@ -633,6 +634,7 @@ pub(crate) struct StorageScheduler {
     wal_decode: LanePool,
     read_workers: LanePool,
     maintenance: LanePool,
+    backup: LanePool,
     read_queue: Arc<StorageReadQueue>,
     read_capacity: usize,
 }
@@ -646,6 +648,7 @@ impl StorageScheduler {
             wal_decode: LanePool::new("wal", WAL_DECODE_WORKERS),
             read_workers: LanePool::new("read", read_capacity.max(2)),
             maintenance: LanePool::new("maint", MAINTENANCE_WORKERS),
+            backup: LanePool::new("backup", BACKUP_WORKERS),
             read_queue: StorageReadQueue::new(read_capacity),
             read_capacity,
         })
@@ -683,6 +686,17 @@ impl StorageScheduler {
         self.maintenance.run(work).await
     }
 
+    /// Runs long-running disk backup RPCs on a dedicated bounded worker lane so
+    /// checkpointing, copying, and hashing never starve `control` heartbeats or
+    /// control-plane callbacks.
+    pub(crate) async fn run_backup<T, F>(&self, work: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        self.backup.run(work).await
+    }
+
     /// Acquires a per-`ScopeId` weighted fair read permit asynchronously
     /// before dispatching the blocking scan onto the dedicated `Read` worker
     /// lane. Cancelled RPCs drop their queued waiter without tying up a worker.
@@ -718,6 +732,7 @@ impl StorageScheduler {
             ("wal_decode_reserved_workers", WAL_DECODE_WORKERS as u64),
             ("read_capacity", self.read_capacity as u64),
             ("maintenance_reserved_workers", MAINTENANCE_WORKERS as u64),
+            ("backup_reserved_workers", BACKUP_WORKERS as u64),
         ] {
             let _ = writeln!(out, "# TYPE hourwing_storage_scheduler_{name} gauge");
             let _ = writeln!(out, "hourwing_storage_scheduler_{name} {value}");
@@ -735,6 +750,7 @@ impl StorageScheduler {
             ("read_fair_grants_total", read_fair_grants),
             ("read_throttled_total", read_throttled),
             ("maintenance_executed_total", self.maintenance.count()),
+            ("backup_executed_total", self.backup.count()),
         ] {
             let _ = writeln!(out, "# TYPE hourwing_storage_scheduler_{name} counter");
             let _ = writeln!(out, "hourwing_storage_scheduler_{name} {value}");
@@ -750,6 +766,7 @@ impl Default for StorageScheduler {
             wal_decode: LanePool::new("wal", WAL_DECODE_WORKERS),
             read_workers: LanePool::new("read", 4),
             maintenance: LanePool::new("maint", MAINTENANCE_WORKERS),
+            backup: LanePool::new("backup", BACKUP_WORKERS),
             read_queue: StorageReadQueue::new(4),
             read_capacity: 4,
         }
@@ -946,5 +963,39 @@ mod tests {
         // Verify permit was cleanly returned.
         let final_permit = queue.acquire_async(quiet).await.unwrap();
         drop(final_permit);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn backup_lane_saturation_does_not_starve_control_or_replication_lanes() {
+        let sched = StorageScheduler::new(2);
+        let release = Arc::new(Barrier::new(BACKUP_WORKERS + 1));
+        let mut holders = Vec::new();
+        for _ in 0..BACKUP_WORKERS {
+            let s = Arc::clone(&sched);
+            let b = Arc::clone(&release);
+            holders.push(tokio::spawn(async move {
+                s.run_backup(move || {
+                    b.wait();
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let started = Instant::now();
+        let (ctrl, repl) = tokio::join!(sched.run_control(|| 7u32), sched.run_replication(|| 8u32));
+        assert_eq!(ctrl.unwrap(), 7);
+        assert_eq!(repl.unwrap(), 8);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "control/replication stalled behind saturated backup lane: {:?}",
+            started.elapsed()
+        );
+
+        release.wait();
+        for h in holders {
+            h.await.unwrap();
+        }
     }
 }

@@ -20,6 +20,8 @@ use super::*;
 use crate::peer_rpc;
 use hourwing_faultfs::{Fs, RealFs};
 use hourwing_tablet_store::OnlineSnapshotSummary;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -102,11 +104,22 @@ pub(crate) fn validate_cut_id(cut_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn random_hex_128() -> String {
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 fn default_cut_id() -> String {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    format!("cut-{ms}-{}", std::process::id())
+    format!("cut-{ms}-{}", &random_hex_128()[..16])
 }
 
 fn ensure_private_dir(path: &Path) -> Result<(), String> {
@@ -246,7 +259,11 @@ impl Drop for UnfreezeGuard<'_> {
 }
 
 impl ClusterRuntime {
-    pub(crate) fn handle_backup_snapshot_rpc(&self, body: &[u8]) -> Result<Vec<u8>, String> {
+    pub(crate) fn handle_backup_snapshot_rpc(
+        &self,
+        _peer: u64,
+        body: &[u8],
+    ) -> Result<Vec<u8>, String> {
         let req: BackupRpcRequest = crate::control_plane::socket::parse(body)?;
         let reply = self.execute_local_backup_rpc(req);
         peer_rpc::reply(reply).map_err(|e| e.to_string())
@@ -299,9 +316,12 @@ impl ClusterRuntime {
                     );
                 }
                 let backups_root = cluster_dir.join(BACKUPS_DIR_NAME);
-                ensure_private_dir(&backups_root)?;
                 let snap_dir = backups_root.join(&cut_id);
-                create_private_dir_strict(&snap_dir)?;
+                {
+                    let _op = product.backup_op_lock.lock();
+                    ensure_private_dir(&backups_root)?;
+                    create_private_dir_strict(&snap_dir)?;
+                }
 
                 let capture_result = (|| -> Result<NodeBackupReceipt, String> {
                     let hints: Vec<(TabletId, Epoch, TabletSeq)> = primary_commits
@@ -363,7 +383,15 @@ impl ClusterRuntime {
                 match capture_result {
                     Ok(receipt) => Ok(BackupRpcReply::Captured(receipt)),
                     Err(err) => {
-                        let _ = std::fs::remove_dir_all(&snap_dir);
+                        // Only remove the directory that THIS invocation exclusively created
+                        // via `create_private_dir_strict`, serialized under `backup_op_lock`.
+                        let _op = product.backup_op_lock.lock();
+                        if let Ok(meta) = std::fs::symlink_metadata(&snap_dir) {
+                            if !meta.file_type().is_symlink() && meta.is_dir() {
+                                let _ = std::fs::remove_dir_all(&snap_dir);
+                                let _ = RealFs::default().sync_dir(&backups_root);
+                            }
+                        }
                         Err(err)
                     }
                 }
@@ -374,6 +402,7 @@ impl ClusterRuntime {
                 Ok(BackupRpcReply::Unfrozen)
             }
             BackupRpcRequest::CleanupSnapshot { cut_id } => {
+                let _op = product.backup_op_lock.lock();
                 let removed = cleanup_snapshot_dir(&self.config.cluster_dir, &cut_id)?;
                 Ok(BackupRpcReply::Cleaned { removed })
             }
@@ -532,10 +561,9 @@ impl ClusterRuntime {
         let freeze_ms = freeze_started.elapsed().as_millis() as u64;
 
         if let Some(err) = capture_err {
-            let cleanup_req = BackupRpcRequest::CleanupSnapshot {
-                cut_id: cut_id.clone(),
-            };
-            let _ = self.fanout_backup_rpc(&nodes, &cleanup_req);
+            // B3 stop-loss: NEVER fan out public-ID CleanupSnapshot rollback across all nodes,
+            // because another completed or concurrent cut may own `<backups>/<cut_id>`.
+            // Each node already cleaned up only a directory it exclusively created on local error.
             return Err(ClusterHttpError::unavailable(err));
         }
 

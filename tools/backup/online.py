@@ -228,45 +228,54 @@ def create_online_backup(args: argparse.Namespace) -> tuple[str, str, int, int]:
     cut_id = receipt["cut_id"]
     nodes = validate_cut_receipt(receipt)
 
-    try:
-        anchor = Path(nodes[0]["snapshot_dir"]).resolve(strict=True)
-        with offline.staging(anchor, args.backup) as bundle_fd:
-            with offline.directory(bundle_fd, "data", create=True) as data_fd:
-                receipt_bytes = (
-                    json.dumps(receipt, sort_keys=True, indent=2) + "\n"
-                ).encode("utf-8")
-                with offline.regular(data_fd, "cut-receipt.json", create=True) as out:
-                    out.write(receipt_bytes)
-                with open(config_path, "rb") as cfg_in, \
-                        offline.regular(data_fd, "cluster.json", create=True) as cfg_out:
-                    cfg_out.write(cfg_in.read())
-                if tls_path is not None:
-                    with offline.directory(None, tls_path) as tls_src, \
-                            offline.directory(data_fd, "tls", create=True) as tls_dst:
-                        copy_tree_regular(tls_src, tls_dst, require_private=False)
-                for node in nodes:
-                    nid = node["node_id"]
-                    snap_path = Path(node["snapshot_dir"])
-                    offline.require(
-                        snap_path.is_dir() and not snap_path.is_symlink(),
-                        f"snapshot_dir for node-{nid} is not reachable locally",
-                    )
-                    with offline.directory(None, snap_path, private=True) as src_node, \
-                            offline.directory(data_fd, f"node-{nid}", create=True) as dst_node:
-                        copy_tree_regular(src_node, dst_node, require_private=False)
-                        check_online_node_dir(dst_node, nid)
-            with offline.regular(bundle_fd, "manifest.jsonl", create=True) as manifest_out, \
-                    offline.directory(bundle_fd, "data", private=True) as data_fd:
-                checksum, files, total_bytes = inventory_online(
-                    data_fd, write=manifest_out, private=True
+    anchor = Path(nodes[0]["snapshot_dir"]).resolve(strict=True)
+    with offline.staging(anchor, args.backup) as bundle_fd:
+        with offline.directory(bundle_fd, "data", create=True) as data_fd:
+            receipt_bytes = (
+                json.dumps(receipt, sort_keys=True, indent=2) + "\n"
+            ).encode("utf-8")
+            with offline.regular(data_fd, "cut-receipt.json", create=True) as out:
+                out.write(receipt_bytes)
+            with open(config_path, "rb") as cfg_in, \
+                    offline.regular(data_fd, "cluster.json", create=True) as cfg_out:
+                cfg_out.write(cfg_in.read())
+            if tls_path is not None:
+                with offline.directory(None, tls_path) as tls_src, \
+                        offline.directory(data_fd, "tls", create=True) as tls_dst:
+                    copy_tree_regular(tls_src, tls_dst, require_private=False)
+            for node in nodes:
+                nid = node["node_id"]
+                snap_path = Path(node["snapshot_dir"])
+                offline.require(
+                    snap_path.is_dir() and not snap_path.is_symlink(),
+                    f"snapshot_dir for node-{nid} is not reachable locally",
                 )
-            verify_bundle(bundle_fd, expected=checksum)
-    finally:
-        if not args.keep_node_snapshots:
-            try:
-                post_json(args.url, "/api/v1/cluster/backup/cleanup", {"cut_id": cut_id}, token)
-            except offline.BackupError:
-                pass
+                with offline.directory(None, snap_path, private=True) as src_node, \
+                        offline.directory(data_fd, f"node-{nid}", create=True) as dst_node:
+                    copy_tree_regular(src_node, dst_node, require_private=False)
+                    check_online_node_dir(dst_node, nid)
+        with offline.regular(bundle_fd, "manifest.jsonl", create=True) as manifest_out, \
+                offline.directory(bundle_fd, "data", private=True) as data_fd:
+            checksum, files, total_bytes = inventory_online(
+                data_fd, write=manifest_out, private=True
+            )
+        verify_bundle(bundle_fd, expected=checksum)
+
+    # Secondary verification on the published bundle before triggering any remote snapshot cleanup.
+    published_path = args.backup.resolve(strict=True)
+    with offline.directory(None, published_path, private=True) as published_fd:
+        verify_bundle(published_fd, expected=checksum)
+
+    if not args.keep_node_snapshots:
+        try:
+            post_json(args.url, "/api/v1/cluster/backup/cleanup", {"cut_id": cut_id}, token)
+        except offline.BackupError as cleanup_err:
+            # Never revoke the published, verified bundle and never swallow cleanup failures.
+            raise offline.BackupError(
+                f"bundle published and verified (cut={cut_id} sha256={checksum} path={published_path}), "
+                f"but temporary node snapshot cleanup failed: {cleanup_err}; "
+                f"retry cleanup manually for cut_id={cut_id} without deleting the bundle"
+            ) from None
     return cut_id, checksum, files, total_bytes
 
 

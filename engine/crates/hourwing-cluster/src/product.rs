@@ -355,6 +355,7 @@ impl ProductNode {
                 maintenance: Mutex::default(),
                 maintenance_backlog: Default::default(),
                 repair: Default::default(),
+                backup_op_lock: Mutex::new(()),
                 local_disk: Some(local_disk),
                 local_draining: Some(Arc::new(move || control_for_draining.is_local_draining())),
                 node_admin: Some(Arc::new(move |req| control_for_admin.node_admin(req))),
@@ -512,9 +513,9 @@ impl ProductNode {
                             })
                             .await?,
                         peer_rpc::BACKUP_SNAPSHOT => scheduler
-                            .run_control(move || {
+                            .run_backup(move || {
                                 runtime
-                                    .handle_backup_snapshot_rpc(&body)
+                                    .handle_backup_snapshot_rpc(peer, &body)
                                     .map(bytes::Bytes::from)
                             })
                             .await?,
@@ -832,6 +833,7 @@ impl GatewayNode {
                 maintenance: Mutex::default(),
                 maintenance_backlog: Default::default(),
                 repair: Default::default(),
+                backup_op_lock: Mutex::new(()),
                 local_disk: None,
                 local_draining: None,
                 node_admin: Some(Arc::new(move |req| control_for_admin.node_admin(req))),

@@ -87,17 +87,111 @@ impl ScopeWriteStats {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BackupFreezeOwner {
+    pub cut_id: String,
+    pub attempt: String,
+    pub nonce: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BackupFreezePhase {
+    Reserved,
+    Frozen,
+    Captured,
+    Checked,
+    Released,
+    Expired,
+}
+
+impl BackupFreezePhase {
+    fn is_live(self) -> bool {
+        matches!(
+            self,
+            Self::Reserved | Self::Frozen | Self::Captured | Self::Checked
+        )
+    }
+
+    fn blocks_writes(self) -> bool {
+        matches!(self, Self::Frozen | Self::Captured | Self::Checked)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BackupFreezeReceipt {
+    pub generation: u64,
+    pub phase: BackupFreezePhase,
+    pub remaining_ms: u64,
+}
+
+struct BackupFreezeSlot {
+    owner: BackupFreezeOwner,
+    generation: u64,
+    phase: BackupFreezePhase,
+    deadline: Instant,
+}
+
+const MAX_RETIRED_BACKUP_OWNERS: usize = 256;
+
 struct WriteQueueState {
     pending: VecDeque<QueuedWrite>,
     active_tablets: BTreeSet<TabletId>,
     scope_stats: HashMap<ScopeId, ScopeWriteStats>,
     collecting: usize,
     pacing_dominant: bool,
-    backup_freeze: Option<(String, Instant)>,
+    backup_freeze: Option<BackupFreezeSlot>,
+    next_backup_generation: u64,
+    retired_backup_owners: VecDeque<(String, String)>,
     closed: bool,
 }
 
 impl WriteQueueState {
+    fn retire_backup_owner(&mut self, cut_id: &str, attempt: &str) {
+        if self
+            .retired_backup_owners
+            .iter()
+            .any(|(c, a)| c == cut_id && a == attempt)
+        {
+            return;
+        }
+        if self.retired_backup_owners.len() >= MAX_RETIRED_BACKUP_OWNERS {
+            self.retired_backup_owners.pop_front();
+        }
+        self.retired_backup_owners
+            .push_back((cut_id.to_owned(), attempt.to_owned()));
+    }
+
+    fn is_retired_backup_owner(&self, cut_id: &str, attempt: &str) -> bool {
+        self.retired_backup_owners
+            .iter()
+            .any(|(c, a)| c == cut_id && a == attempt)
+    }
+
+    fn expire_backup_freeze_if_needed(&mut self, now: Instant) -> bool {
+        let expired = self.backup_freeze.as_mut().and_then(|slot| {
+            if slot.phase.is_live() && now >= slot.deadline {
+                slot.phase = BackupFreezePhase::Expired;
+                Some((slot.owner.cut_id.clone(), slot.owner.attempt.clone()))
+            } else {
+                None
+            }
+        });
+        if let Some((cut_id, attempt)) = expired {
+            self.retire_backup_owner(&cut_id, &attempt);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn backup_freeze_blocks_writes(&mut self, now: Instant) -> Option<Instant> {
+        self.expire_backup_freeze_if_needed(now);
+        self.backup_freeze.as_ref().and_then(|slot| {
+            (slot.phase.blocks_writes() && now < slot.deadline).then_some(slot.deadline)
+        })
+    }
     fn prune_scopes(&mut self, now: Instant) {
         self.scope_stats.retain(|scope, st| {
             self.pending.iter().any(|item| item.scope == *scope)
@@ -184,6 +278,8 @@ impl WriteQueue {
                 collecting: 0,
                 pacing_dominant: false,
                 backup_freeze: None,
+                next_backup_generation: 1,
+                retired_backup_owners: VecDeque::new(),
                 closed: false,
             }),
             idle_ready: Condvar::new(),
@@ -405,75 +501,452 @@ impl PrimaryWrites {
         })
     }
 
-    /// Briefly freezes admission of new primary write groups for an online consistent backup cut
-    /// and waits until all currently executing primary groups finish their WAL + RF=2 replication
-    /// + commit cycle. Incoming client writes remain queued without returning 503.
-    pub(super) fn freeze_for_backup(
+    /// Reserves a monotonic, non-reopenable local generation for an online backup attempt
+    /// (`None -> Reserved`) without yet blocking primary writes. Replaying the exact same
+    /// `(cut_id, attempt, nonce)` while still `Reserved` returns the original deadline without
+    /// extending the lease.
+    pub(crate) fn reserve_backup(
         &self,
-        cut_id: &str,
+        owner: &BackupFreezeOwner,
         lease: Duration,
-    ) -> Result<(), ClusterHttpError> {
+    ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
+        self.reserve_backup_at(owner, lease, Instant::now())
+    }
+
+    fn reserve_backup_at(
+        &self,
+        owner: &BackupFreezeOwner,
+        lease: Duration,
+        now: Instant,
+    ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
         let Some(queue) = self.queue.get() else {
-            return Ok(());
+            return Err(ClusterHttpError::unavailable(
+                "primary write worker unavailable",
+            ));
         };
-        let deadline = Instant::now() + lease;
+        if owner.cut_id.is_empty()
+            || owner.attempt.is_empty()
+            || owner.nonce.is_empty()
+            || lease.is_zero()
+        {
+            return Err(ClusterHttpError::bad_data(
+                "backup freeze owner requires non-empty cut_id, attempt, nonce, and positive lease",
+            ));
+        }
         let mut state = queue.state.lock();
         if state.closed {
             return Err(ClusterHttpError::unavailable(
                 "primary write worker unavailable",
             ));
         }
-        let now = Instant::now();
-        if let Some((active_cut, until)) = &state.backup_freeze {
-            if now < *until && active_cut != cut_id {
+        state.expire_backup_freeze_if_needed(now);
+        if state.is_retired_backup_owner(&owner.cut_id, &owner.attempt) {
+            return Err(ClusterHttpError::unavailable(format!(
+                "backup attempt '{}/{}' is already released or expired and cannot be reopened",
+                owner.cut_id, owner.attempt
+            )));
+        }
+        if let Some(slot) = &state.backup_freeze {
+            if slot.phase.is_live() {
+                if slot.owner == *owner && slot.phase == BackupFreezePhase::Reserved {
+                    let remaining_ms = slot.deadline.saturating_duration_since(now).as_millis() as u64;
+                    return Ok(BackupFreezeReceipt {
+                        generation: slot.generation,
+                        phase: slot.phase,
+                        remaining_ms,
+                    });
+                }
                 return Err(ClusterHttpError::unavailable(format!(
-                    "another online backup cut '{active_cut}' is already in progress"
+                    "another online backup attempt '{}/{}' (phase={:?}) is already active",
+                    slot.owner.cut_id, slot.owner.attempt, slot.phase
                 )));
             }
         }
-        state.backup_freeze = Some((cut_id.to_owned(), deadline));
+        let generation = state.next_backup_generation;
+        state.next_backup_generation = state.next_backup_generation.saturating_add(1);
+        let deadline = now + lease;
+        state.backup_freeze = Some(BackupFreezeSlot {
+            owner: owner.clone(),
+            generation,
+            phase: BackupFreezePhase::Reserved,
+            deadline,
+        });
+        Ok(BackupFreezeReceipt {
+            generation,
+            phase: BackupFreezePhase::Reserved,
+            remaining_ms: lease.as_millis() as u64,
+        })
+    }
+
+    /// Transitions an owned `Reserved` slot to `Frozen`, pauses new primary write group claims,
+    /// drains all in-flight `active_tablets`, and re-verifies owner, generation, phase, and
+    /// monotonic deadline after the wait completes. Never extends the lease.
+    pub(crate) fn freeze_backup(
+        &self,
+        owner: &BackupFreezeOwner,
+        expected_generation: u64,
+    ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
+        self.freeze_backup_at(owner, expected_generation, Instant::now)
+    }
+
+    fn freeze_backup_at(
+        &self,
+        owner: &BackupFreezeOwner,
+        expected_generation: u64,
+        mut clock: impl FnMut() -> Instant,
+    ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
+        let Some(queue) = self.queue.get() else {
+            return Err(ClusterHttpError::unavailable(
+                "primary write worker unavailable",
+            ));
+        };
+        let mut state = queue.state.lock();
+        if state.closed {
+            return Err(ClusterHttpError::unavailable(
+                "primary write worker unavailable",
+            ));
+        }
+        let now = clock();
+        state.expire_backup_freeze_if_needed(now);
+        let deadline = {
+            let Some(slot) = state.backup_freeze.as_mut() else {
+                return Err(ClusterHttpError::unavailable(
+                    "backup freeze reservation missing; reserve before freezing",
+                ));
+            };
+            if slot.owner != *owner || slot.generation != expected_generation {
+                return Err(ClusterHttpError::unavailable(
+                    "backup freeze owner or generation mismatch",
+                ));
+            }
+            match slot.phase {
+                BackupFreezePhase::Reserved => {
+                    slot.phase = BackupFreezePhase::Frozen;
+                    slot.deadline
+                }
+                BackupFreezePhase::Frozen => {
+                    if state.active_tablets.is_empty() && now < slot.deadline {
+                        return Ok(BackupFreezeReceipt {
+                            generation: slot.generation,
+                            phase: slot.phase,
+                            remaining_ms: slot.deadline.saturating_duration_since(now).as_millis()
+                                as u64,
+                        });
+                    }
+                    slot.deadline
+                }
+                other => {
+                    return Err(ClusterHttpError::unavailable(format!(
+                        "backup freeze cannot transition to frozen from phase {other:?}"
+                    )));
+                }
+            }
+        };
         queue.collect_ready.notify_all();
         while !state.active_tablets.is_empty() && !state.closed {
-            let now = Instant::now();
+            let now = clock();
             if now >= deadline {
-                if state
-                    .backup_freeze
-                    .as_ref()
-                    .is_some_and(|(id, _)| id == cut_id)
-                {
-                    state.backup_freeze = None;
-                    queue.idle_ready.notify_all();
-                    queue.collect_ready.notify_all();
-                }
+                state.expire_backup_freeze_if_needed(now);
+                queue.idle_ready.notify_all();
+                queue.collect_ready.notify_all();
                 return Err(ClusterHttpError::unavailable(
                     "timed out waiting for in-flight primary writes to quiesce for backup cut",
                 ));
             }
             let _ = queue.idle_ready.wait_until(&mut state, deadline);
         }
+        // Final validity check under lock after draining in-flight writes (R1).
+        let final_now = clock();
+        state.expire_backup_freeze_if_needed(final_now);
         if state.closed {
             return Err(ClusterHttpError::unavailable(
                 "primary write worker closed during backup cut",
             ));
         }
-        Ok(())
+        let Some(slot) = &state.backup_freeze else {
+            return Err(ClusterHttpError::unavailable(
+                "backup freeze lost while waiting for in-flight writes",
+            ));
+        };
+        if slot.owner != *owner
+            || slot.generation != expected_generation
+            || slot.phase != BackupFreezePhase::Frozen
+            || final_now >= slot.deadline
+            || !state.active_tablets.is_empty()
+        {
+            queue.idle_ready.notify_all();
+            queue.collect_ready.notify_all();
+            return Err(ClusterHttpError::unavailable(
+                "backup freeze expired or was superseded before writes quiesced",
+            ));
+        }
+        Ok(BackupFreezeReceipt {
+            generation: slot.generation,
+            phase: slot.phase,
+            remaining_ms: slot
+                .deadline
+                .saturating_duration_since(final_now)
+                .as_millis() as u64,
+        })
     }
 
-    /// Releases a backup write freeze matching `cut_id` and wakes queued primary write workers.
-    pub(super) fn unfreeze_for_backup(&self, cut_id: &str) {
+    /// Verifies that the owned backup freeze is continuously active (`Frozen | Captured | Checked`),
+    /// non-expired, and has zero active write tablets.
+    pub(crate) fn verify_backup_freeze_active(
+        &self,
+        owner: &BackupFreezeOwner,
+        expected_generation: u64,
+    ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
+        self.verify_backup_freeze_active_at(owner, expected_generation, Instant::now())
+    }
+
+    fn verify_backup_freeze_active_at(
+        &self,
+        owner: &BackupFreezeOwner,
+        expected_generation: u64,
+        now: Instant,
+    ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
         let Some(queue) = self.queue.get() else {
-            return;
+            return Err(ClusterHttpError::unavailable(
+                "primary write worker unavailable",
+            ));
         };
         let mut state = queue.state.lock();
-        if state
-            .backup_freeze
-            .as_ref()
-            .is_some_and(|(id, _)| id == cut_id)
-        {
-            state.backup_freeze = None;
+        if state.closed {
+            return Err(ClusterHttpError::unavailable(
+                "primary write worker unavailable",
+            ));
+        }
+        if state.expire_backup_freeze_if_needed(now) {
             queue.idle_ready.notify_all();
             queue.collect_ready.notify_all();
         }
+        let Some(slot) = &state.backup_freeze else {
+            return Err(ClusterHttpError::unavailable("no active backup freeze"));
+        };
+        if slot.owner != *owner
+            || slot.generation != expected_generation
+            || !slot.phase.blocks_writes()
+            || now >= slot.deadline
+            || !state.active_tablets.is_empty()
+        {
+            return Err(ClusterHttpError::unavailable(format!(
+                "backup freeze invalid or expired (phase={:?}, active_tablets={})",
+                slot.phase,
+                state.active_tablets.len()
+            )));
+        }
+        Ok(BackupFreezeReceipt {
+            generation: slot.generation,
+            phase: slot.phase,
+            remaining_ms: slot.deadline.saturating_duration_since(now).as_millis() as u64,
+        })
+    }
+
+    /// Transitions an active `Frozen` slot to `Captured` after verifying continuous validity.
+    pub(crate) fn mark_backup_captured(
+        &self,
+        owner: &BackupFreezeOwner,
+        expected_generation: u64,
+    ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
+        self.mark_backup_captured_at(owner, expected_generation, Instant::now())
+    }
+
+    fn mark_backup_captured_at(
+        &self,
+        owner: &BackupFreezeOwner,
+        expected_generation: u64,
+        now: Instant,
+    ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
+        let Some(queue) = self.queue.get() else {
+            return Err(ClusterHttpError::unavailable(
+                "primary write worker unavailable",
+            ));
+        };
+        let mut state = queue.state.lock();
+        if state.closed {
+            return Err(ClusterHttpError::unavailable(
+                "primary write worker unavailable",
+            ));
+        }
+        if state.expire_backup_freeze_if_needed(now) {
+            queue.idle_ready.notify_all();
+            queue.collect_ready.notify_all();
+        }
+        let Some(slot) = state.backup_freeze.as_mut() else {
+            return Err(ClusterHttpError::unavailable("no active backup freeze"));
+        };
+        if slot.owner != *owner || slot.generation != expected_generation {
+            return Err(ClusterHttpError::unavailable(
+                "backup capture owner or generation mismatch",
+            ));
+        }
+        if now >= slot.deadline || !state.active_tablets.is_empty() {
+            return Err(ClusterHttpError::unavailable(
+                "backup freeze expired before capture completed",
+            ));
+        }
+        match slot.phase {
+            BackupFreezePhase::Frozen => {
+                slot.phase = BackupFreezePhase::Captured;
+            }
+            BackupFreezePhase::Captured => {}
+            other => {
+                return Err(ClusterHttpError::unavailable(format!(
+                    "backup capture requires frozen state, found {other:?}"
+                )));
+            }
+        }
+        Ok(BackupFreezeReceipt {
+            generation: slot.generation,
+            phase: slot.phase,
+            remaining_ms: slot.deadline.saturating_duration_since(now).as_millis() as u64,
+        })
+    }
+
+    /// Final coordinator Check proof (`Captured -> Checked`): proves this node's freeze stayed
+    /// continuously valid from `Frozen` through the cluster's last `Capture` without expiring,
+    /// releasing, or reopening a generation.
+    pub(crate) fn check_backup_freeze(
+        &self,
+        owner: &BackupFreezeOwner,
+        expected_generation: u64,
+    ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
+        self.check_backup_freeze_at(owner, expected_generation, Instant::now())
+    }
+
+    fn check_backup_freeze_at(
+        &self,
+        owner: &BackupFreezeOwner,
+        expected_generation: u64,
+        now: Instant,
+    ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
+        let Some(queue) = self.queue.get() else {
+            return Err(ClusterHttpError::unavailable(
+                "primary write worker unavailable",
+            ));
+        };
+        let mut state = queue.state.lock();
+        if state.closed {
+            return Err(ClusterHttpError::unavailable(
+                "primary write worker unavailable",
+            ));
+        }
+        if state.expire_backup_freeze_if_needed(now) {
+            queue.idle_ready.notify_all();
+            queue.collect_ready.notify_all();
+        }
+        let Some(slot) = state.backup_freeze.as_mut() else {
+            return Err(ClusterHttpError::unavailable("no active backup freeze"));
+        };
+        if slot.owner != *owner || slot.generation != expected_generation {
+            return Err(ClusterHttpError::unavailable(
+                "backup check owner or generation mismatch",
+            ));
+        }
+        if now >= slot.deadline || !state.active_tablets.is_empty() {
+            return Err(ClusterHttpError::unavailable(
+                "backup freeze expired before final check",
+            ));
+        }
+        match slot.phase {
+            BackupFreezePhase::Captured => {
+                slot.phase = BackupFreezePhase::Checked;
+            }
+            BackupFreezePhase::Checked => {}
+            other => {
+                return Err(ClusterHttpError::unavailable(format!(
+                    "backup check requires captured state, found {other:?}"
+                )));
+            }
+        }
+        Ok(BackupFreezeReceipt {
+            generation: slot.generation,
+            phase: slot.phase,
+            remaining_ms: slot.deadline.saturating_duration_since(now).as_millis() as u64,
+        })
+    }
+
+    /// Releases a live backup reservation or freeze ONLY when `owner` (and optional `generation`)
+    /// match the active slot, retiring `(cut_id, attempt)` so it can never be reopened.
+    pub(crate) fn release_backup(
+        &self,
+        owner: &BackupFreezeOwner,
+        expected_generation: Option<u64>,
+    ) -> bool {
+        let Some(queue) = self.queue.get() else {
+            return false;
+        };
+        let mut state = queue.state.lock();
+        let matched = state.backup_freeze.as_mut().and_then(|slot| {
+            if slot.phase.is_live()
+                && slot.owner == *owner
+                && expected_generation.is_none_or(|g| g == slot.generation)
+            {
+                slot.phase = BackupFreezePhase::Released;
+                Some((slot.owner.cut_id.clone(), slot.owner.attempt.clone()))
+            } else {
+                None
+            }
+        });
+        if let Some((cut_id, attempt)) = matched {
+            state.retire_backup_owner(&cut_id, &attempt);
+            queue.idle_ready.notify_all();
+            queue.collect_ready.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Compatibility wrapper used prior to V2 RPCs: allocates a unique per-call attempt/nonce,
+    /// rejects unstarted queues and same-ID renewal, waits for active tablets, and verifies
+    /// continuous validity after draining.
+    pub(super) fn freeze_for_backup(
+        &self,
+        cut_id: &str,
+        lease: Duration,
+    ) -> Result<(), ClusterHttpError> {
+        let owner = BackupFreezeOwner {
+            cut_id: cut_id.to_owned(),
+            attempt: format!("legacy-{cut_id}"),
+            nonce: format!("legacy-{cut_id}"),
+        };
+        let Some(queue) = self.queue.get() else {
+            return Err(ClusterHttpError::unavailable(
+                "primary write worker unavailable",
+            ));
+        };
+        {
+            let mut state = queue.state.lock();
+            state.expire_backup_freeze_if_needed(Instant::now());
+            if let Some(slot) = &state.backup_freeze {
+                if slot.phase.is_live() {
+                    return Err(ClusterHttpError::unavailable(format!(
+                        "another online backup cut '{}' is already in progress",
+                        slot.owner.cut_id
+                    )));
+                }
+            }
+        }
+        let receipt = self.reserve_backup(&owner, lease)?;
+        match self.freeze_backup(&owner, receipt.generation) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.release_backup(&owner, Some(receipt.generation));
+                Err(err)
+            }
+        }
+    }
+
+    /// Releases a legacy freeze matching `cut_id` (only for legacy non-V2 attempts).
+    pub(super) fn unfreeze_for_backup(&self, cut_id: &str) {
+        let owner = BackupFreezeOwner {
+            cut_id: cut_id.to_owned(),
+            attempt: format!("legacy-{cut_id}"),
+            nonce: format!("legacy-{cut_id}"),
+        };
+        let _ = self.release_backup(&owner, None);
     }
 
     pub(super) fn start(&self, runtime: &Arc<ClusterRuntime>) -> Result<(), String> {
@@ -599,46 +1072,42 @@ impl PrimaryWrites {
             let mut state = queue.state.lock();
             loop {
                 let now = Instant::now();
-                if let Some((_, until)) = state.backup_freeze {
-                    if now >= until {
-                        state.backup_freeze = None;
-                    } else {
-                        if state.closed {
-                            return None;
-                        }
-                        let mut idx = 0usize;
-                        while idx < state.pending.len() {
-                            if state.pending[idx].reply.is_closed() {
-                                state.pending[idx].record_wait(now);
-                                state.pending.remove(idx);
-                                continue;
-                            }
-                            if now >= state.pending[idx].start_by {
-                                if let Some(item) = state.pending.remove(idx) {
-                                    item.record_wait(now);
-                                    expired.push(item);
-                                }
-                                continue;
-                            }
-                            idx += 1;
-                        }
-                        if !expired.is_empty() {
-                            drop(state);
-                            for item in expired.drain(..) {
-                                item.reply_expired();
-                            }
-                            state = queue.state.lock();
+                if let Some(until) = state.backup_freeze_blocks_writes(now) {
+                    if state.closed {
+                        return None;
+                    }
+                    let mut idx = 0usize;
+                    while idx < state.pending.len() {
+                        if state.pending[idx].reply.is_closed() {
+                            state.pending[idx].record_wait(now);
+                            state.pending.remove(idx);
                             continue;
                         }
-                        let wake = state
-                            .pending
-                            .iter()
-                            .map(|item| item.start_by)
-                            .min()
-                            .map_or(until, |d| d.min(until));
-                        let _ = queue.idle_ready.wait_until(&mut state, wake);
+                        if now >= state.pending[idx].start_by {
+                            if let Some(item) = state.pending.remove(idx) {
+                                item.record_wait(now);
+                                expired.push(item);
+                            }
+                            continue;
+                        }
+                        idx += 1;
+                    }
+                    if !expired.is_empty() {
+                        drop(state);
+                        for item in expired.drain(..) {
+                            item.reply_expired();
+                        }
+                        state = queue.state.lock();
                         continue;
                     }
+                    let wake = state
+                        .pending
+                        .iter()
+                        .map(|item| item.start_by)
+                        .min()
+                        .map_or(until, |d| d.min(until));
+                    let _ = queue.idle_ready.wait_until(&mut state, wake);
+                    continue;
                 }
                 state.prune_scopes(now);
                 let mut blocked_by_scope: HashMap<ScopeId, BTreeSet<TabletId>> = HashMap::new();
@@ -848,7 +1317,7 @@ impl PrimaryWrites {
                 if requests.len() >= max_requests
                     || amount >= max_bytes
                     || state.closed
-                    || state.backup_freeze.is_some()
+                    || state.backup_freeze_blocks_writes(Instant::now()).is_some()
                     || Instant::now() >= until
                 {
                     break;
@@ -1819,6 +2288,7 @@ mod tests {
                 maintenance: Default::default(),
                 maintenance_backlog: Default::default(),
                 repair: Default::default(),
+                backup_op_lock: Mutex::new(()),
                 local_disk: None,
                 local_draining: None,
                 node_admin: None,
@@ -4032,5 +4502,120 @@ mod tests {
             "same cut_id must not renew or extend an active backup freeze"
         );
         writes.unfreeze_for_backup("cut-same-id");
+    }
+
+    #[test]
+    fn backup_freeze_owner_state_machine_enforces_lifecycle_monotonic_generation_and_expiry() {
+        let queue = Arc::new(WriteQueue::new(QUEUE_BYTES));
+        let writes = PrimaryWrites::default();
+        assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
+
+        let t0 = Instant::now();
+        let owner1 = BackupFreezeOwner {
+            cut_id: "nightly".into(),
+            attempt: "att-1".into(),
+            nonce: "nonce-1".into(),
+        };
+        let imposter = BackupFreezeOwner {
+            cut_id: "nightly".into(),
+            attempt: "att-2".into(),
+            nonce: "nonce-2".into(),
+        };
+
+        // Reserve -> idempotent replay does not extend deadline; other attempt rejected.
+        let r1 = writes
+            .reserve_backup_at(&owner1, Duration::from_millis(500), t0)
+            .expect("reserve succeeds");
+        assert_eq!(r1.generation, 1);
+        assert_eq!(r1.phase, BackupFreezePhase::Reserved);
+        let r1_replay = writes
+            .reserve_backup_at(
+                &owner1,
+                Duration::from_secs(60),
+                t0 + Duration::from_millis(100),
+            )
+            .expect("idempotent reserve replay");
+        assert_eq!(r1_replay.generation, 1);
+        assert!(
+            r1_replay.remaining_ms <= 400,
+            "replay must not extend lease: remaining={}",
+            r1_replay.remaining_ms
+        );
+        assert!(
+            writes
+                .reserve_backup_at(
+                    &imposter,
+                    Duration::from_secs(1),
+                    t0 + Duration::from_millis(100)
+                )
+                .is_err(),
+            "concurrent different attempt with same cut_id must be rejected"
+        );
+        // Reserved state must NOT block writes yet.
+        assert!(queue
+            .state
+            .lock()
+            .backup_freeze_blocks_writes(t0 + Duration::from_millis(100))
+            .is_none());
+
+        // Freeze -> Captured -> Checked -> Released.
+        let f1 = writes
+            .freeze_backup_at(&owner1, r1.generation, || t0 + Duration::from_millis(150))
+            .expect("freeze succeeds");
+        assert_eq!(f1.phase, BackupFreezePhase::Frozen);
+        assert!(queue
+            .state
+            .lock()
+            .backup_freeze_blocks_writes(t0 + Duration::from_millis(150))
+            .is_some());
+
+        // Imposter cannot unfreeze or capture or check.
+        assert!(!writes.release_backup(&imposter, None));
+        assert!(!writes.release_backup(&owner1, Some(999)));
+        assert!(writes
+            .mark_backup_captured_at(&imposter, r1.generation, t0 + Duration::from_millis(200))
+            .is_err());
+
+        let c1 = writes
+            .mark_backup_captured_at(&owner1, r1.generation, t0 + Duration::from_millis(200))
+            .expect("capture succeeds");
+        assert_eq!(c1.phase, BackupFreezePhase::Captured);
+
+        let k1 = writes
+            .check_backup_freeze_at(&owner1, r1.generation, t0 + Duration::from_millis(250))
+            .expect("check succeeds");
+        assert_eq!(k1.phase, BackupFreezePhase::Checked);
+
+        assert!(writes.release_backup(&owner1, Some(r1.generation)));
+        assert!(!writes.release_backup(&owner1, Some(r1.generation)));
+        assert!(queue
+            .state
+            .lock()
+            .backup_freeze_blocks_writes(t0 + Duration::from_millis(260))
+            .is_none());
+
+        // Released attempt can NEVER be reopened.
+        assert!(writes
+            .reserve_backup_at(&owner1, Duration::from_secs(1), t0 + Duration::from_millis(300))
+            .is_err());
+
+        // New attempt gets strictly higher monotonic generation; expiry at Check fails closed.
+        let r2 = writes
+            .reserve_backup_at(&imposter, Duration::from_millis(400), t0 + Duration::from_millis(300))
+            .expect("new attempt reserves");
+        assert_eq!(r2.generation, 2);
+        let _ = writes
+            .freeze_backup_at(&imposter, r2.generation, || t0 + Duration::from_millis(350))
+            .expect("freeze 2");
+        let _ = writes
+            .mark_backup_captured_at(&imposter, r2.generation, t0 + Duration::from_millis(400))
+            .expect("capture 2");
+        // Clock past deadline (t0 + 700ms): Check MUST fail closed and retire attempt.
+        assert!(writes
+            .check_backup_freeze_at(&imposter, r2.generation, t0 + Duration::from_millis(701))
+            .is_err());
+        assert!(writes
+            .reserve_backup_at(&imposter, Duration::from_secs(1), t0 + Duration::from_millis(800))
+            .is_err());
     }
 }
