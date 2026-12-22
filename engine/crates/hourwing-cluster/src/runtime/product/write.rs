@@ -4005,4 +4005,32 @@ mod tests {
             assert!(!state.is_dominant_scope(quiet_scope, now));
         }
     }
+
+    #[test]
+    fn backup_freeze_rejects_unstarted_queue_and_same_id_renewal() {
+        // R1: an unstarted (empty) PrimaryWrites queue must fail closed instead of returning Ok.
+        let unstarted = PrimaryWrites::default();
+        assert!(
+            unstarted
+                .freeze_for_backup("cut-unstarted", Duration::from_secs(1))
+                .is_err(),
+            "freeze_for_backup must fail when the primary write queue is not initialized"
+        );
+
+        // R1/B3: a second freeze with the same cut_id must NOT extend or renew the active lease.
+        let queue = Arc::new(WriteQueue::new(QUEUE_BYTES));
+        let writes = PrimaryWrites::default();
+        assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
+
+        writes
+            .freeze_for_backup("cut-same-id", Duration::from_millis(500))
+            .expect("initial freeze should succeed");
+        assert!(
+            writes
+                .freeze_for_backup("cut-same-id", Duration::from_secs(5))
+                .is_err(),
+            "same cut_id must not renew or extend an active backup freeze"
+        );
+        writes.unfreeze_for_backup("cut-same-id");
+    }
 }

@@ -160,6 +160,91 @@ class OnlineBackupTests(unittest.TestCase):
             tampered.write_bytes(bytes(raw))
             self.assertEqual(online.main(["verify", "--backup", str(bundle), "--sha256", checksum]), 1)
 
+    def test_create_skips_cleanup_on_failure_and_does_not_swallow_cleanup_error(self):
+        import argparse
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.chmod(root, 0o700)
+            cfg = root / "cluster.json"
+            cfg.write_text('{"cluster":"t","tablets":1}\n', encoding="utf-8")
+
+            # Case 1: packaging fails (missing node-2 snapshot dir) -> MUST NOT trigger cleanup.
+            snap1 = root / "snap-1"
+            _make_node_snapshot(snap1, 1)
+            missing_snap2 = root / "snap-2-missing"
+            receipt_missing = {
+                "cut_id": "cut-b3-fail",
+                "nodes": [
+                    {
+                        "node_id": 1,
+                        "snapshot_dir": str(snap1),
+                        "tablets": [
+                            {"tablet_id": 1, "epoch": 1, "role": "primary", "durable_seq": 1, "committed_seq": 1},
+                        ],
+                    },
+                    {
+                        "node_id": 2,
+                        "snapshot_dir": str(missing_snap2),
+                        "tablets": [
+                            {"tablet_id": 1, "epoch": 1, "role": "secondary", "durable_seq": 1, "committed_seq": 1},
+                        ],
+                    },
+                ],
+            }
+            calls: list[str] = []
+
+            def fake_post_fail(_url, endpoint, _payload, _token):
+                calls.append(endpoint)
+                if endpoint == "/api/v1/cluster/backup/cut":
+                    return receipt_missing
+                raise AssertionError(f"unexpected call {endpoint}")
+
+            args = argparse.Namespace(
+                url="http://127.0.0.1:9999",
+                config=cfg,
+                tls_dir=None,
+                backup=root / "bundle-fail",
+                cut_id="cut-b3-fail",
+                bearer_token_file=None,
+                keep_node_snapshots=False,
+            )
+            with mock.patch.object(online, "post_json", side_effect=fake_post_fail):
+                with self.assertRaises(offline.BackupError):
+                    online.create_online_backup(args)
+            self.assertEqual(calls, ["/api/v1/cluster/backup/cut"])
+            self.assertFalse((root / "bundle-fail").exists())
+
+            # Case 2: packaging + verify succeed, cleanup fails -> bundle preserved & error NOT swallowed.
+            snap2 = root / "snap-2"
+            _make_node_snapshot(snap2, 2)
+            receipt_ok = json.loads(json.dumps(receipt_missing))
+            receipt_ok["cut_id"] = "cut-b3-cleanup-err"
+            receipt_ok["nodes"][1]["snapshot_dir"] = str(snap2)
+
+            def fake_post_cleanup_err(_url, endpoint, _payload, _token):
+                if endpoint == "/api/v1/cluster/backup/cut":
+                    return receipt_ok
+                if endpoint == "/api/v1/cluster/backup/cleanup":
+                    raise offline.BackupError("node-2 unreachable during cleanup")
+                raise AssertionError(f"unexpected call {endpoint}")
+
+            bundle_ok = root / "bundle-ok"
+            args_ok = argparse.Namespace(
+                url="http://127.0.0.1:9999",
+                config=cfg,
+                tls_dir=None,
+                backup=bundle_ok,
+                cut_id="cut-b3-cleanup-err",
+                bearer_token_file=None,
+                keep_node_snapshots=False,
+            )
+            with mock.patch.object(online, "post_json", side_effect=fake_post_cleanup_err):
+                with self.assertRaises(offline.BackupError):
+                    online.create_online_backup(args_ok)
+            self.assertTrue(bundle_ok.is_dir(), "published bundle must not be revoked on cleanup error")
+
 
 if __name__ == "__main__":
     unittest.main()
