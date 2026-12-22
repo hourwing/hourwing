@@ -2165,4 +2165,78 @@ mod memory_tests {
         );
         runtime.close().unwrap();
     }
+
+    #[tokio::test]
+    async fn http_backup_v2_routes_reject_legacy_v1_endpoints_and_require_owner_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let config = ClusterRuntimeConfig::new(root.path());
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+
+        // Legacy V1 backup endpoints must be rejected explicitly (no silent V1 downgrade).
+        for (path, payload) in [
+            ("/api/v1/cluster/backup/cut", br#"{"cut_id":"nightly"}"#.as_slice()),
+            ("/api/v1/cluster/backup/cleanup", br#"{"cut_id":"nightly"}"#.as_slice()),
+        ] {
+            let req = Request::post(path)
+                .body(Full::new(Bytes::from_static(payload)))
+                .unwrap();
+            let resp = app.clone().handle(req).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "path={path}");
+            let body = String::from_utf8(
+                resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            )
+            .unwrap();
+            assert!(
+                body.contains("v2") || body.contains("V2"),
+                "legacy backup endpoint {path} must direct caller to V2 instead of running V1: {body}"
+            );
+        }
+
+        // V2 cut endpoint must be routed and reach product mode check.
+        let cut_req = Request::post("/api/v1/cluster/backup/v2/cut")
+            .body(Full::new(Bytes::from_static(br#"{"cut_id":"nightly"}"#)))
+            .unwrap();
+        let cut_resp = app.clone().handle(cut_req).await;
+        assert_ne!(cut_resp.status(), StatusCode::NOT_FOUND);
+        let cut_body = String::from_utf8(
+            cut_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(
+            cut_body.contains("multi-process product mode"),
+            "V2 cut endpoint must reach backup V2 handler: {cut_body}"
+        );
+
+        // V2 cleanup must reject public-ID-only payload lacking attempt + per-node owner nonces.
+        let bad_cleanup_req = Request::post("/api/v1/cluster/backup/v2/cleanup")
+            .body(Full::new(Bytes::from_static(br#"{"cut_id":"nightly"}"#)))
+            .unwrap();
+        let bad_cleanup_resp = app.clone().handle(bad_cleanup_req).await;
+        assert_eq!(bad_cleanup_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_cleanup_body = String::from_utf8(
+            bad_cleanup_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            bad_cleanup_body.contains("attempt") || bad_cleanup_body.contains("nodes"),
+            "V2 cleanup must require attempt and owner nodes: {bad_cleanup_body}"
+        );
+
+        // V2 async status polling endpoint must be routed (GET with attempt query param).
+        let status_req = Request::get(
+            "/api/v1/cluster/backup/v2/status?attempt=0123456789abcdef0123456789abcdef",
+        )
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+        let status_resp = app.clone().handle(status_req).await;
+        assert_ne!(status_resp.status(), StatusCode::NOT_FOUND);
+        runtime.close().unwrap();
+    }
 }
