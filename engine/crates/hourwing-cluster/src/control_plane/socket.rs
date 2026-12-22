@@ -1087,6 +1087,42 @@ impl SocketControlPlane {
         );
     }
 
+    /// Captures local node state for the background slow-disk recovery probe scheduler.
+    pub(crate) fn local_sync_probe_context(&self) -> super::slow_disk::LocalProbeContext {
+        let now = self.voter.clock.now();
+        let sync_health = super::slow_disk::SyncHealthReport::capture_local();
+        let me = self.rpc.id;
+        let is_voter = self.voter.active_voters().contains(&me);
+        let disk_critical = self.local_disk.is_critical();
+        let self_suspect = self.voter.slow_disk.is_suspect(me);
+        let self_evacuated = {
+            let state = self.voter.store.inner.read();
+            let catalog = &state.catalog;
+            let live_count = catalog.storage_nodes.values().filter(|&&up| up).count();
+            let self_live = catalog.storage_nodes.get(&me) == Some(&true);
+            let self_draining = catalog.draining_nodes.contains(&me);
+            let holds_any_tablet = catalog
+                .tablets
+                .values()
+                .any(|t| t.primary == me || t.secondary == Some(me));
+            self_live
+                && !self_draining
+                && !disk_critical
+                && live_count >= 3
+                && catalog.expansion.is_none()
+                && catalog.tablets.len() >= live_count
+                && !holds_any_tablet
+        };
+        super::slow_disk::LocalProbeContext {
+            now,
+            sync_health,
+            is_voter,
+            self_suspect,
+            self_evacuated,
+            disk_critical,
+        }
+    }
+
     /// Tell every voter we are alive, including while handing off leadership.
     /// Sample the term before the shutdown flag so an in-flight announcement
     /// from before departure cannot volunteer us to the successor.
@@ -1559,7 +1595,7 @@ impl SocketControlPlane {
             .iter()
             .filter_map(|(&id, &up)| up.then_some(id))
             .collect();
-        let slow_disk = self.voter.slow_disk.status_json(&live_nodes, now);
+        let slow_disk = self.voter.slow_disk.status_json(&live_nodes);
         let disk_watermarks = self.voter.disk_watermarks.status_json(&live_nodes, now);
         let draining_nodes: Vec<u64> = state.catalog.draining_nodes.iter().copied().collect();
         let removed_nodes: Vec<u64> = state.catalog.removed_nodes.iter().copied().collect();

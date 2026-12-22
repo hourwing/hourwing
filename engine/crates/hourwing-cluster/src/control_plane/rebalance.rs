@@ -164,12 +164,13 @@ impl Transfer {
         None
     }
 
-    /// Selects either a bounded evacuation move (for draining, critical-disk, or slow-disk nodes)
-    /// or ordinary placement balancing excluding `high_disk_nodes` / `draining_nodes` / `slow_nodes`
-    /// from receiving new placements.
+    /// Selects either a bounded evacuation move (for draining, critical-disk, or evacuable
+    /// slow-disk nodes) or ordinary placement balancing excluding `high_disk_nodes` /
+    /// `draining_nodes` / `avoid_slow_nodes` from receiving new placements.
     fn choose_with_constraints(
         catalog: &CpReplicatedCatalog,
-        slow_nodes: &BTreeSet<u64>,
+        evacuate_slow_nodes: &BTreeSet<u64>,
+        avoid_slow_nodes: &BTreeSet<u64>,
         high_disk_nodes: &BTreeSet<u64>,
         critical_disk_nodes: &BTreeSet<u64>,
     ) -> Option<(Self, EvacuationReason)> {
@@ -199,7 +200,7 @@ impl Transfer {
                 evacuate_reason.insert(id, EvacuationReason::CriticalDisk);
             }
         }
-        for &id in slow_nodes {
+        for &id in evacuate_slow_nodes {
             if live_nodes.contains(&id)
                 && !evacuate_reason.contains_key(&id)
                 && live_nodes.len().saturating_sub(evacuate_reason.len() + 1) >= 2
@@ -211,7 +212,8 @@ impl Transfer {
         let mut avoid_targets: BTreeSet<u64> = evacuate_reason.keys().copied().collect();
         avoid_targets.extend(high_disk_nodes.iter().copied());
         avoid_targets.extend(critical_disk_nodes.iter().copied());
-        avoid_targets.extend(slow_nodes.iter().copied());
+        avoid_targets.extend(evacuate_slow_nodes.iter().copied());
+        avoid_targets.extend(avoid_slow_nodes.iter().copied());
         avoid_targets.extend(catalog.draining_nodes.iter().copied());
 
         if !evacuate_reason.is_empty() {
@@ -365,9 +367,10 @@ impl Transfer {
             }
         }
 
-        // Do not churn surviving peers with ordinary rebalancing during transient slow-disk
-        // suspicion once the slow node itself is evacuated.
-        if !slow_nodes.is_empty() {
+        // Do not churn surviving peers or migrate tablets back onto suspect disks while any
+        // slow-disk suspicion is active (even when evacuation itself is suppressed by the
+        // RF=2 healthy-peer guard).
+        if !evacuate_slow_nodes.is_empty() || !avoid_slow_nodes.is_empty() {
             return None;
         }
 
@@ -383,7 +386,7 @@ impl Transfer {
         slow_nodes: &BTreeSet<u64>,
     ) -> Option<(Self, bool)> {
         let empty = BTreeSet::new();
-        Self::choose_with_constraints(catalog, slow_nodes, &empty, &empty)
+        Self::choose_with_constraints(catalog, slow_nodes, slow_nodes, &empty, &empty)
             .map(|(transfer, reason)| (transfer, reason.is_urgent()))
     }
 
@@ -524,6 +527,25 @@ impl CpReplicatedCatalog {
     }
 }
 
+fn choose_rebalance_transfer(
+    slow_disk: &slow_disk::SlowDiskMonitor,
+    disk_watermarks: &disk_watermarks::DiskWatermarkMonitor,
+    catalog: &CpReplicatedCatalog,
+    up: &BTreeSet<u64>,
+    now: MonoInstant,
+) -> Option<(Transfer, EvacuationReason)> {
+    let slow = slow_disk.evaluate(up);
+    let high_disk_nodes = disk_watermarks.high_or_critical_nodes(up, now);
+    let critical_disk_nodes = disk_watermarks.critical_nodes(up, now);
+    Transfer::choose_with_constraints(
+        catalog,
+        &slow.evacuate,
+        &slow.avoid,
+        &high_disk_nodes,
+        &critical_disk_nodes,
+    )
+}
+
 impl socket::SocketControlPlane {
     /// The placement watch runs even when a failed peer cannot answer probes.
     /// Retire a stranded intent here, before asking any peer for load data.
@@ -590,14 +612,12 @@ impl socket::SocketControlPlane {
         {
             return None;
         }
-        let slow_nodes = voter.slow_disk.suspect_nodes(&up, now);
-        let high_disk_nodes = voter.disk_watermarks.high_or_critical_nodes(&up, now);
-        let critical_disk_nodes = voter.disk_watermarks.critical_nodes(&up, now);
-        let (_, reason) = Transfer::choose_with_constraints(
+        let (_, reason) = choose_rebalance_transfer(
+            &voter.slow_disk,
+            &voter.disk_watermarks,
             catalog,
-            &slow_nodes,
-            &high_disk_nodes,
-            &critical_disk_nodes,
+            &up,
+            now,
         )?;
         Some(RebalanceCandidate {
             term: vol.observed_leader_term,
@@ -630,14 +650,12 @@ impl socket::SocketControlPlane {
                 return Ok(());
             }
             let up = vol.up_nodes(catalog, now, self.voter.lease_timing.t_detect_ns);
-            let slow_nodes = self.voter.slow_disk.suspect_nodes(&up, now);
-            let high_disk_nodes = self.voter.disk_watermarks.high_or_critical_nodes(&up, now);
-            let critical_disk_nodes = self.voter.disk_watermarks.critical_nodes(&up, now);
-            let Some((transfer, reason)) = Transfer::choose_with_constraints(
+            let Some((transfer, reason)) = choose_rebalance_transfer(
+                &self.voter.slow_disk,
+                &self.voter.disk_watermarks,
                 catalog,
-                &slow_nodes,
-                &high_disk_nodes,
-                &critical_disk_nodes,
+                &up,
+                now,
             ) else {
                 return Ok(());
             };
@@ -1277,7 +1295,7 @@ mod tests {
         let empty = BTreeSet::new();
         let high = BTreeSet::from([1u64]);
         // Balanced cluster with node 1 at high watermark does not churn.
-        assert!(Transfer::choose_with_constraints(&state, &empty, &high, &empty).is_none());
+        assert!(Transfer::choose_with_constraints(&state, &empty, &empty, &high, &empty).is_none());
 
         // Skewed cluster where node 1 is at high watermark and has fewer tablets:
         // rebalancing must NOT place new tablets onto node 1.
@@ -1300,7 +1318,7 @@ mod tests {
         let loads = BTreeMap::new();
         for _ in 0..32 {
             let Some((transfer, reason)) =
-                Transfer::choose_with_constraints(&state, &empty, &high, &empty)
+                Transfer::choose_with_constraints(&state, &empty, &empty, &high, &empty)
             else {
                 break;
             };
@@ -1381,7 +1399,7 @@ mod tests {
         let loads = BTreeMap::new();
         for _ in 0..32 {
             let Some((transfer, reason)) =
-                Transfer::choose_with_constraints(&state, &empty, &empty, &empty)
+                Transfer::choose_with_constraints(&state, &empty, &empty, &empty, &empty)
             else {
                 break;
             };
@@ -1419,13 +1437,15 @@ mod tests {
             .tablets
             .values()
             .all(|t| t.primary != 4 && t.secondary != Some(4)));
-        assert!(Transfer::choose_with_constraints(&state, &empty, &empty, &empty).is_none());
+        assert!(
+            Transfer::choose_with_constraints(&state, &empty, &empty, &empty, &empty).is_none()
+        );
 
         // Now mark node 1 critical disk while node 4 is still draining: {2, 3} survive (2 nodes).
         let crit = BTreeSet::from([1u64]);
         for _ in 0..32 {
             let Some((transfer, reason)) =
-                Transfer::choose_with_constraints(&state, &empty, &crit, &crit)
+                Transfer::choose_with_constraints(&state, &empty, &empty, &crit, &crit)
             else {
                 break;
             };
@@ -1482,12 +1502,11 @@ mod tests {
         let mut r1 = slow_disk::SyncHealthReport::default();
         let mut r2 = slow_disk::SyncHealthReport::default();
         let mut r3 = slow_disk::SyncHealthReport::default();
-        let record_node =
-            |id: u64, rep: &mut slow_disk::SyncHealthReport, sec: u64, avg_ms: u64| {
-                rep.sync_count += 10;
-                rep.sync_sum_us += 10 * avg_ms * 1_000;
-                mon.record(NodeId(id), MonoInstant(sec * 1_000_000_000), *rep);
-            };
+        let record_node = |id: u64, rep: &mut slow_disk::SyncHealthReport, sec: u64, avg_ms: u64| {
+            rep.sync_count += 10;
+            rep.sync_sum_us += 10 * avg_ms * 1_000;
+            mon.record(NodeId(id), MonoInstant(sec * 1_000_000_000), *rep);
+        };
 
         for s in 1..=2 {
             record_node(1, &mut r1, s, 4);
@@ -1511,8 +1530,20 @@ mod tests {
             record_node(3, &mut r3, s, 4);
             record_node(2, &mut r2, s, 85);
         }
-        let slow = mon.suspect_nodes(&live, MonoInstant(16_000_000_000));
-        let chosen = Transfer::choose_with_slow(&state, &slow);
+        let now = MonoInstant(16_000_000_000);
+        let view = mon.evaluate(&live);
+        assert!(
+            view.evacuate.is_empty(),
+            "RF=2 guard must clear evacuate set when {{1, 2}} are both suspect"
+        );
+        assert_eq!(
+            view.avoid,
+            BTreeSet::from([1, 2]),
+            "avoid set must retain both suspect nodes"
+        );
+
+        let disk_watermarks = disk_watermarks::DiskWatermarkMonitor::default();
+        let chosen = choose_rebalance_transfer(&mon, &disk_watermarks, &state, &live, now);
         assert!(
             chosen.as_ref().is_none_or(|(t, _)| t.to != 1),
             "planner must never migrate tablets back onto suspect node 1: {chosen:?}"
@@ -1520,6 +1551,77 @@ mod tests {
         assert!(
             chosen.is_none(),
             "planner must not rebalance while {{1, 2}} are both suspect: {chosen:?}"
+        );
+    }
+
+    #[test]
+    fn two_node_offline_peer_and_all_slow_preserve_no_evacuation_and_no_rebalance_to_suspect() {
+        let disk_watermarks = disk_watermarks::DiskWatermarkMonitor::default();
+        let mon = slow_disk::SlowDiskMonitor::default();
+        let mut r1 = slow_disk::SyncHealthReport::default();
+        let mut r2 = slow_disk::SyncHealthReport::default();
+        let mut r3 = slow_disk::SyncHealthReport::default();
+        let record_node = |id: u64, rep: &mut slow_disk::SyncHealthReport, sec: u64, avg_ms: u64| {
+            rep.sync_count += 10;
+            rep.sync_sum_us += 10 * avg_ms * 1_000;
+            mon.record(NodeId(id), MonoInstant(sec * 1_000_000_000), *rep);
+        };
+        for s in 1..=2 {
+            record_node(1, &mut r1, s, 4);
+            record_node(2, &mut r2, s, 4);
+            record_node(3, &mut r3, s, 4);
+        }
+        for s in 3..=5 {
+            record_node(1, &mut r1, s, 85);
+            record_node(2, &mut r2, s, 4);
+            record_node(3, &mut r3, s, 4);
+        }
+        let now = MonoInstant(5_000_000_000);
+
+        // Two-node cluster skewed toward node 2 with node 1 suspect: must not evacuate and must
+        // not rebalance primaries back onto suspect node 1.
+        let mut two_node = initial(2, 16);
+        for tablet in two_node.tablets.values_mut() {
+            tablet.primary = 2;
+            tablet.secondary = Some(1);
+        }
+        let up2: BTreeSet<u64> = [1, 2].into_iter().collect();
+        assert!(choose_rebalance_transfer(&mon, &disk_watermarks, &two_node, &up2, now).is_none());
+
+        // Three-node cluster with node 3 offline (`up = {1, 2}`) and node 1 suspect: must not
+        // evacuate or migrate onto suspect node 1.
+        let mut offline_three = initial(3, 16);
+        offline_three.storage_nodes.insert(3, false);
+        for tablet in offline_three.tablets.values_mut() {
+            tablet.primary = 2;
+            tablet.secondary = Some(1);
+        }
+        assert!(
+            choose_rebalance_transfer(&mon, &disk_watermarks, &offline_three, &up2, now).is_none()
+        );
+
+        // Three nodes simultaneously slow: balanced cluster triggers no slow-disk migrations.
+        let all_slow = slow_disk::SlowDiskMonitor::default();
+        let mut a1 = slow_disk::SyncHealthReport::default();
+        let mut a2 = slow_disk::SyncHealthReport::default();
+        let mut a3 = slow_disk::SyncHealthReport::default();
+        let rec_all = |id: u64, rep: &mut slow_disk::SyncHealthReport, sec: u64, avg_ms: u64| {
+            rep.sync_count += 10;
+            rep.sync_sum_us += 10 * avg_ms * 1_000;
+            all_slow.record(NodeId(id), MonoInstant(sec * 1_000_000_000), *rep);
+        };
+        for s in 1..=5 {
+            rec_all(1, &mut a1, s, 75);
+            rec_all(2, &mut a2, s, 72);
+            rec_all(3, &mut a3, s, 78);
+        }
+        let balanced3 = initial(3, 16);
+        let up3: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+        let all_view = all_slow.evaluate(&up3);
+        assert!(all_view.evacuate.is_empty());
+        assert!(all_view.avoid.is_empty());
+        assert!(
+            choose_rebalance_transfer(&all_slow, &disk_watermarks, &balanced3, &up3, now).is_none()
         );
     }
 }

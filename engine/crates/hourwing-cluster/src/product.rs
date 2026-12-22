@@ -608,6 +608,39 @@ impl ProductNode {
             }
         });
         let _abort_heartbeat = AbortOnDrop(heartbeat.abort_handle());
+        let probe_control = self.control.clone();
+        let probe_dir = self.runtime.cluster_dir().to_path_buf();
+        let slow_disk_probe = tokio::spawn(async move {
+            let mut probe = crate::control_plane::slow_disk::LocalSyncProbe::new(probe_dir);
+            let poll_interval =
+                Duration::from_millis(crate::control_plane::slow_disk::LOCAL_PROBE_POLL_MS);
+            loop {
+                tokio::time::sleep(poll_interval).await;
+                let ctx = probe_control.local_sync_probe_context();
+                if let Some(work) = probe.poll(ctx) {
+                    let synced = match tokio::task::spawn_blocking(move || work.execute()).await {
+                        Ok(outcome) => {
+                            if let Err(err) = outcome.result {
+                                tracing::warn!(
+                                    error = %err,
+                                    "slow-disk recovery probe sync failed"
+                                );
+                            }
+                            outcome.synced
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "slow-disk recovery probe task failed"
+                            );
+                            false
+                        }
+                    };
+                    probe.finish_probe(synced);
+                }
+            }
+        });
+        let _abort_slow_disk_probe = AbortOnDrop(slow_disk_probe.abort_handle());
         let (stop_reconcile, stopping) = tokio::sync::oneshot::channel();
         let reconcile = tokio::spawn(crate::runtime::product::repair::reconcile_loop(
             self.runtime.clone(),
