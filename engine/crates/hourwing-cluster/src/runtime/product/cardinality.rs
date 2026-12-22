@@ -2014,4 +2014,160 @@ mod tests {
         assert_eq!(tiny_log.budget.reserved_bytes(), 0);
         assert!(!tiny_log.budget.has_overflow_in_window(s_heavy, 540));
     }
+
+    #[test]
+    fn w8_s8_duplicate_ids_in_subbatch_dedup_and_merge_max_expiry() {
+        let limits = QuotaLimits {
+            max_active_series: 1,
+            new_series_burst: 1,
+            max_new_series_per_hour: 0,
+            ..QuotaLimits::default()
+        };
+        let mut state = PrimaryCardinality::new(limits, Default::default(), None);
+        let snapshot = write_test_snapshot();
+        let scope = ScopeId::DEFAULT;
+        let now = MonoMillis(1_000);
+        let base_wall = state.current_wall_ms() + 10 * ACTIVE_WINDOW_MS;
+        state.wall_ms = base_wall;
+        let ts1 = base_wall - ACTIVE_WINDOW_MS + EXPIRY_BUCKET_MS;
+        let ts2 = ts1 + 2 * EXPIRY_BUCKET_MS;
+
+        let view = state.for_tablet(TabletId(1));
+        let c1 = view.change(SeriesId(7), true, ts1).unwrap();
+        let c2 = view.change(SeriesId(7), true, ts2).unwrap();
+        let c3 = view.change(SeriesId(7), false, ts1).unwrap();
+        let changes = vec![c1, c2, c3];
+
+        let mut group = CardinalityGroup::default();
+        // Repeated ID in the same sub-batch must be deduplicated to delta=(active=1, new=1), not 2 or 3.
+        group
+            .reserve(&mut state, &snapshot, scope, &changes, now)
+            .expect("deduplicated single series must fit L=1, B=1");
+        group.settle(&mut state, &snapshot, scope, changes, now);
+        group.release_reservations(&mut state);
+
+        assert_eq!(state.active_series_total(), 1);
+        assert_eq!(
+            state.active_entry((TabletId(1), SeriesId(7))),
+            Some((scope, expiry_of(ts2))),
+            "duplicate IDs in a sub-batch must merge to the maximum expiry"
+        );
+    }
+
+    #[test]
+    fn w8_s8_race1_active_renewal_pinned_across_expiry_never_exceeds_limit() {
+        let limits = QuotaLimits {
+            max_active_series: 1,
+            new_series_burst: 10,
+            max_new_series_per_hour: 0,
+            ..QuotaLimits::default()
+        };
+        let mut state = PrimaryCardinality::new(limits, Default::default(), None);
+        let snapshot = write_test_snapshot();
+        let scope = ScopeId::DEFAULT;
+        let now = MonoMillis(1_000);
+        let base_wall = state.current_wall_ms() + 10 * ACTIVE_WINDOW_MS;
+        state.wall_ms = base_wall;
+        let ts1 = base_wall - ACTIVE_WINDOW_MS + EXPIRY_BUCKET_MS;
+        let exp1 = expiry_of(ts1);
+        assert!(exp1 > state.wall_ms);
+
+        let id_a = SeriesId(1);
+        let id_b = SeriesId(2);
+        state.mark_active((TabletId(1), id_a), scope, exp1);
+        assert_eq!(state.active_series_total(), 1);
+
+        // G1 reserves a renewal of already-active A extending expiry by +1 minute.
+        let ts2 = ts1 + EXPIRY_BUCKET_MS;
+        let c_renew = vec![state.for_tablet(TabletId(1)).change(id_a, false, ts2).unwrap()];
+        let mut g1 = CardinalityGroup::default();
+        g1.reserve(&mut state, &snapshot, scope, &c_renew, now).unwrap();
+
+        // While G1 flushes WAL off-lock, wall clock reaches exp1 and maintenance runs expire().
+        state.wall_ms = exp1;
+        state.expire();
+
+        // Concurrent G2 tries to claim the L=1 slot for brand-new B while G1's renewal is in-flight.
+        let c_b = vec![state.for_tablet(TabletId(1)).change(id_b, true, ts2).unwrap()];
+        let mut g2 = CardinalityGroup::default();
+        let res_b = g2.reserve(&mut state, &snapshot, scope, &c_b, now);
+        assert!(
+            matches!(res_b, Err(ref e) if e.status_code == 429),
+            "held_expiry pin must prevent G2 from stealing A's slot while renewal G1 is in-flight: {res_b:?}"
+        );
+
+        // G1 finishes WAL and settles A -> active returns to 1 (never exceeds L=1).
+        g1.settle(&mut state, &snapshot, scope, c_renew, now);
+        g1.release_reservations(&mut state);
+        assert_eq!(state.active_series_total(), 1);
+        assert_eq!(
+            state.active_entry((TabletId(1), id_a)),
+            Some((scope, expiry_of(ts2)))
+        );
+    }
+
+    #[test]
+    fn w8_s8_race2_held_token_pre_deduction_and_cap_minus_held_conservation() {
+        let limits = QuotaLimits {
+            max_active_series: 100,
+            new_series_burst: 10,
+            max_new_series_per_hour: 3_600, // 1 token/sec
+            ..QuotaLimits::default()
+        };
+        let mut state = PrimaryCardinality::new(limits, Default::default(), None);
+        let snapshot = write_test_snapshot();
+        let scope = ScopeId::DEFAULT;
+        let ts = i64::MAX - ACTIVE_WINDOW_MS - 2 * EXPIRY_BUCKET_MS;
+        let w = 3_600_000_u128;
+
+        let make_changes = |state: &PrimaryCardinality, start: u64, count: u64| {
+            let view = state.for_tablet(TabletId(1));
+            (start..start + count)
+                .map(|id| view.change(SeriesId(id), true, ts).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        // G1 reserves 6 tokens at t=1000 -> bucket must pre-deduct immediately (available=4, held=6).
+        let c1 = make_changes(&state, 1, 6);
+        let mut g1 = CardinalityGroup::default();
+        g1.reserve(&mut state, &snapshot, scope, &c1, MonoMillis(1_000))
+            .unwrap();
+        let p1 = state
+            .enforcer
+            .cardinality_rate_preview(scope, None, MonoMillis(1_000))
+            .expect("preview");
+        assert_eq!(
+            p1.refilled_units,
+            4 * w,
+            "reserve must pre-deduct 6 tokens into held state immediately"
+        );
+
+        // G2 reserves and settles 4 tokens at t=1000 -> free tokens drop to 0 while G1 still holds 6.
+        let c2 = make_changes(&state, 100, 4);
+        let mut g2 = CardinalityGroup::default();
+        g2.reserve(&mut state, &snapshot, scope, &c2, MonoMillis(1_000))
+            .unwrap();
+        g2.settle(&mut state, &snapshot, scope, c2, MonoMillis(1_000));
+        g2.release_reservations(&mut state);
+
+        // Advance 10 seconds to t=11000 while G1 STILL holds 6 tokens:
+        // free capacity is clamped to `cap - held = 4`, never refilling to 10!
+        let p_mid = state
+            .enforcer
+            .cardinality_rate_preview(scope, None, MonoMillis(11_000))
+            .expect("preview");
+        assert_eq!(
+            p_mid.refilled_units,
+            4 * w,
+            "refill while held=6 must clamp free units to cap - held = 4 tokens"
+        );
+
+        // If G1 fails (no settle) and releases at t=11000, the 6 held tokens return clamped to cap=10.
+        g1.release_reservations(&mut state);
+        let p_after_fail = state
+            .enforcer
+            .cardinality_rate_preview(scope, None, MonoMillis(11_000))
+            .expect("preview");
+        assert_eq!(p_after_fail.refilled_units, 10 * w);
+    }
 }
