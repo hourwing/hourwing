@@ -987,6 +987,7 @@ impl ClusterHttpApp {
             }
         };
 
+        let is_post = *req.method() == Method::POST;
         let raw_headers = collect_raw_headers(req.headers());
         let slots = self.query_slots.clone();
         let (tenant, scope) = {
@@ -1005,16 +1006,21 @@ impl ClusterHttpApp {
                 None => (0, 0),
             }
         };
-        // Reserve against both product and tenant total caps before reading the
-        // request body so slow POST bodies cannot bypass tenant limits and fill
-        // global admission.
-        let reservation = match slots.reserve(tenant, scope) {
-            Ok(reservation) => reservation,
-            Err(TenantLimitExceeded) => {
-                return json_error_response(&ClusterHttpError::too_many_requests(
-                    "too many concurrent PromQL queries for tenant",
-                ));
+        // For POST requests, reserve a non-evicting body-reading slot before
+        // awaiting the form body so slow POST floods cannot bypass tenant caps
+        // or displace validated queued siblings. GET requests have no body to
+        // read and validate parameters before touching QuerySlots.
+        let reservation = if is_post {
+            match slots.reserve_reading(tenant, scope) {
+                Ok(reservation) => Some(reservation),
+                Err(TenantLimitExceeded) => {
+                    return json_error_response(&ClusterHttpError::too_many_requests(
+                        "too many concurrent PromQL queries for tenant",
+                    ));
+                }
             }
+        } else {
+            None
         };
         let params = match read_urlencoded_form(req).await {
             Ok(p) => p,
@@ -1032,13 +1038,27 @@ impl ClusterHttpApp {
             Ok(None) => MAX_QUERY_TIMEOUT,
             Err(e) => return json_error_response(&e),
         };
+        if let Err(err) = crate::runtime::validate_promql_params(&params, is_range) {
+            return json_error_response(&err);
+        }
 
         let started = Instant::now();
         let deadline = started + timeout;
         // Smaller machines queue a bounded number of queries under the caller's deadline.
         // A cancelled worker signals cancellation cooperatively and keeps its permit until exit.
         let key = slots.key(&raw_uri, &raw_headers, &params, is_range);
-        let permit = match slots.enqueue(reservation, key) {
+        let ticket = match reservation {
+            Some(reservation) => slots.enqueue_reserved(reservation, key),
+            None => match slots.try_acquire_or_enqueue_scoped(tenant, scope, key) {
+                Ok(ticket) => ticket,
+                Err(TenantLimitExceeded) => {
+                    return json_error_response(&ClusterHttpError::too_many_requests(
+                        "too many concurrent PromQL queries for tenant",
+                    ));
+                }
+            },
+        };
+        let permit = match ticket {
             SlotTicket::Ready(permit) => permit,
             SlotTicket::Queued(rx) => match tokio::time::timeout_at(deadline.into(), rx).await {
                 Ok(Ok(permit)) => permit,
@@ -2277,6 +2297,86 @@ mod memory_tests {
             .await;
         assert_eq!(after.status(), StatusCode::OK);
         drop(after);
+        runtime.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_sibling_requests_never_evict_valid_waiters() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = ClusterRuntimeConfig::new(root.path());
+        config.memory = MemoryBudget::detect(60, Some(128)).unwrap();
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+        let get_req = |route: &str, query: &str, timeout: &str| {
+            Request::get(format!("/api/v1/query?query={query}&timeout={timeout}"))
+                .header("X-Scope-OrgID", route)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        };
+
+        // acme:a holds 1 active response + 15 valid queued requests = 16 (tenant cap).
+        let held = app.clone().handle(get_req("acme:a", "1", "10s")).await;
+        assert_eq!(held.status(), StatusCode::OK);
+        let mut backlog = Vec::new();
+        for _ in 0..15 {
+            backlog.push(Box::pin(app.clone().handle(get_req("acme:a", "1", "10s"))));
+            assert!(futures_util::poll!(backlog.last_mut().unwrap()).is_pending());
+        }
+
+        // Invalid sibling GETs (timeout=0s and malformed PromQL syntax) must return
+        // HTTP 400 without evicting any valid queued acme:a waiter.
+        for _ in 0..15 {
+            let bad_timeout = app.clone().handle(get_req("acme:b", "1", "0s")).await;
+            assert_eq!(bad_timeout.status(), StatusCode::BAD_REQUEST);
+            let bad_syntax = app.clone().handle(get_req("acme:b", "(((1", "10s")).await;
+            assert_eq!(bad_syntax.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // Invalid sibling POST at tenant cap must also never evict valid acme:a waiters.
+        let bad_post = app
+            .clone()
+            .handle(
+                Request::post("/api/v1/query")
+                    .header("X-Scope-OrgID", "acme:b")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Full::new(Bytes::from_static(b"query=1&timeout=0s")))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(bad_post.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Every single valid queued acme:a waiter must still be pending (0 evicted).
+        let mut evicted = 0usize;
+        for fut in &mut backlog {
+            if let std::task::Poll::Ready(resp) = futures_util::poll!(fut) {
+                if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                    evicted += 1;
+                }
+            }
+        }
+        assert_eq!(evicted, 0, "invalid sibling requests evicted valid waiters");
+
+        drop(backlog);
+        // Below tenant cap, an invalid POST reserves during body read, returns
+        // HTTP 400 on validation, and releases its reading reservation on drop.
+        let bad_post_below_cap = app
+            .clone()
+            .handle(
+                Request::post("/api/v1/query")
+                    .header("X-Scope-OrgID", "acme:b")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Full::new(Bytes::from_static(b"query=1&timeout=0s")))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(bad_post_below_cap.status(), StatusCode::BAD_REQUEST);
+
+        drop(held);
+        assert_eq!(
+            app.query_admission.available_permits(),
+            MAX_INFLIGHT_QUERIES
+        );
+        assert_eq!(app.query_slots.available_permits(), 1);
         runtime.close().unwrap();
     }
 }

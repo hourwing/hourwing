@@ -534,49 +534,32 @@ impl QuerySlots {
     }
 
     /// Reserves one slot against both the product and tenant total caps before
-    /// reading the request body (blocking slow POST floods from exhausting global
-    /// admission). Released automatically on drop or handed off to [`Self::enqueue`].
-    pub(super) fn reserve(
+    /// reading a POST request body (blocking slow POST floods from exhausting
+    /// global admission). Never evicts queued siblings because the request body
+    /// and query parameters have not yet been validated.
+    pub(super) fn reserve_reading(
         self: &Arc<Self>,
         tenant: u64,
         scope: u64,
     ) -> Result<Reservation, TenantLimitExceeded> {
         let now = Instant::now();
-        let mut evicted = None;
-        let result = {
-            let mut state = self.state.lock();
-            // Cancelled waiters cannot consume a tenant/product's outstanding share.
-            state.prune();
-            state.touch_scope(scope, now);
-            if state.outstanding_scope(scope) >= state.max_outstanding_per_tenant {
-                state.tenant_rejections += 1;
-                Err(TenantLimitExceeded)
-            } else if state.outstanding_tenant(tenant) >= state.max_outstanding_per_tenant {
-                if let Some(waiter) = state.evict_for(tenant, scope) {
-                    evicted = Some(waiter);
-                    state.increment_reading(tenant, scope);
-                    Ok(Reservation {
-                        queue: self.clone(),
-                        tenant,
-                        scope,
-                        armed: true,
-                    })
-                } else {
-                    state.tenant_rejections += 1;
-                    Err(TenantLimitExceeded)
-                }
-            } else {
-                state.increment_reading(tenant, scope);
-                Ok(Reservation {
-                    queue: self.clone(),
-                    tenant,
-                    scope,
-                    armed: true,
-                })
-            }
-        };
-        drop(evicted);
-        result
+        let mut state = self.state.lock();
+        // Cancelled waiters cannot consume a tenant/product's outstanding share.
+        state.prune();
+        state.touch_scope(scope, now);
+        if state.outstanding_scope(scope) >= state.max_outstanding_per_tenant
+            || state.outstanding_tenant(tenant) >= state.max_outstanding_per_tenant
+        {
+            state.tenant_rejections += 1;
+            return Err(TenantLimitExceeded);
+        }
+        state.increment_reading(tenant, scope);
+        Ok(Reservation {
+            queue: self.clone(),
+            tenant,
+            scope,
+            armed: true,
+        })
     }
 
     fn enqueue_locked(
@@ -615,9 +598,9 @@ impl QuerySlots {
         SlotTicket::Queued(rx)
     }
 
-    /// Converts a body-reading [`Reservation`] into an active [`Permit`] or
-    /// queued ticket under a single lock acquisition.
-    pub(super) fn enqueue(
+    /// Converts a validated POST body-reading [`Reservation`] into an active
+    /// [`Permit`] or queued ticket under a single lock acquisition.
+    pub(super) fn enqueue_reserved(
         self: &Arc<Self>,
         mut reservation: Reservation,
         key: Option<u64>,
@@ -633,15 +616,38 @@ impl QuerySlots {
         self.enqueue_locked(&mut state, tenant, scope, key, now)
     }
 
-    #[cfg(test)]
+    /// Acquires a slot or enqueues a validated query, enforcing both product
+    /// and tenant total caps and allowing sibling eviction only after request
+    /// parameters and PromQL syntax have been validated.
     pub(super) fn try_acquire_or_enqueue_scoped(
         self: &Arc<Self>,
         tenant: u64,
         scope: u64,
         key: Option<u64>,
     ) -> Result<SlotTicket, TenantLimitExceeded> {
-        let reservation = self.reserve(tenant, scope)?;
-        Ok(self.enqueue(reservation, key))
+        let now = Instant::now();
+        let mut evicted = None;
+        let result = {
+            let mut state = self.state.lock();
+            state.prune();
+            state.touch_scope(scope, now);
+            if state.outstanding_scope(scope) >= state.max_outstanding_per_tenant {
+                state.tenant_rejections += 1;
+                Err(TenantLimitExceeded)
+            } else if state.outstanding_tenant(tenant) >= state.max_outstanding_per_tenant {
+                if let Some(waiter) = state.evict_for(tenant, scope) {
+                    evicted = Some(waiter);
+                    Ok(self.enqueue_locked(&mut state, tenant, scope, key, now))
+                } else {
+                    state.tenant_rejections += 1;
+                    Err(TenantLimitExceeded)
+                }
+            } else {
+                Ok(self.enqueue_locked(&mut state, tenant, scope, key, now))
+            }
+        };
+        drop(evicted);
+        result
     }
 
     #[cfg(test)]
@@ -1075,18 +1081,29 @@ mod tests {
                 };
                 for _ in 0..60 {
                     let (t, s) = scopes[(next() as usize) % scopes.len()];
-                    let Ok(res) = slots.reserve(t, s) else {
-                        tokio::task::yield_now().await;
-                        continue;
+                    let ticket = if next() % 2 == 0 {
+                        let Ok(res) = slots.reserve_reading(t, s) else {
+                            tokio::task::yield_now().await;
+                            continue;
+                        };
+                        assert!(slots.state.lock().outstanding_tenant(t) <= 6);
+                        if next() % 7 == 0 {
+                            // Simulate disconnect during POST body read.
+                            drop(res);
+                            continue;
+                        }
+                        slots.enqueue_reserved(res, Some(next() % 8))
+                    } else {
+                        let Ok(ticket) =
+                            slots.try_acquire_or_enqueue_scoped(t, s, Some(next() % 8))
+                        else {
+                            tokio::task::yield_now().await;
+                            continue;
+                        };
+                        assert!(slots.state.lock().outstanding_tenant(t) <= 6);
+                        ticket
                     };
-                    // Every reservation must respect the tenant total cap.
-                    assert!(slots.state.lock().outstanding_tenant(t) <= 6);
-                    if next() % 7 == 0 {
-                        // Simulate disconnect during body read.
-                        drop(res);
-                        continue;
-                    }
-                    match slots.enqueue(res, Some(next() % 8)) {
+                    match ticket {
                         SlotTicket::Ready(permit) => {
                             tokio::task::yield_now().await;
                             drop(permit);

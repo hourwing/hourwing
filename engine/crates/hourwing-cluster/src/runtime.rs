@@ -1211,6 +1211,27 @@ pub struct ClusterRuntime {
     serving_observed: AtomicBool,
 }
 
+/// Stateless PromQL parameter and syntax validation run before slot admission
+/// so malformed HTTP 400 requests never displace valid queued sibling queries.
+pub(crate) fn validate_promql_params(
+    params: &[(String, String)],
+    is_range: bool,
+) -> Result<(), ClusterHttpError> {
+    let _ = parse_limit_param(params).map_err(|e| ClusterHttpError::parameter("limit", e))?;
+    let _ = parse_promql_bounds(params, is_range)?;
+    let _ = parse_duration_nanos_param(params, "lookback_delta")?;
+    let expression = first_param(params, "query").unwrap_or_default();
+    let query = parser::parse_query(expression)
+        .map_err(|e| ClusterHttpError::parameter("query", format_parse_error(&e)))?;
+    if is_range && !matches!(query.expr().type_of(), PromType::Scalar | PromType::Vector) {
+        return Err(ClusterHttpError::parameter(
+            "query",
+            "range query requires a scalar or instant vector expression",
+        ));
+    }
+    Ok(())
+}
+
 impl ClusterRuntime {
     /// Opens or recovers a multi-node `RF=2` distributed tablet cluster at `config.cluster_dir`
     /// backed by a default [`LocalControlPlane`].
