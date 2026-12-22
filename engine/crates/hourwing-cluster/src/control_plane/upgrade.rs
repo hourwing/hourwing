@@ -771,6 +771,60 @@ mod tests {
     }
 
     #[test]
+    fn raise_cluster_version_defers_while_tombstoned_learner_remains_in_raft_membership() {
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let clocks = [1, 2, 3]
+            .into_iter()
+            .map(|id| (NodeId(id), clock.clone() as Arc<dyn Clock>))
+            .collect();
+        let config = OpenRaftClusterConfig {
+            cluster_versions: NEXT,
+            ..OpenRaftClusterConfig::default()
+        };
+        // Node 4 is in storage_nodes with zero tablets placed on it (specs only use 1..=3).
+        let nodes = [NodeId(1), NodeId(2), NodeId(3), NodeId(4)];
+        let specs = crate::runtime::build_uniform_shared_specs(3, 4).unwrap();
+        let cluster =
+            OpenRaftCluster::bootstrap_three_voter(config, clocks, &nodes, 2, &specs).unwrap();
+        let leader = cluster.wait_for_leader(Duration::from_secs(3)).unwrap();
+        let raft = leader.raft.clone();
+        leader
+            .executor
+            .run_sync(async move {
+                raft.add_learner(
+                    4,
+                    BasicNode {
+                        addr: "inmem://cp-learner-4".into(),
+                    },
+                    false,
+                )
+                .await
+            })
+            .unwrap()
+            .unwrap();
+        leader
+            .propose(CpRequest::SetNodeDrain {
+                node_id: 4,
+                draining: true,
+            })
+            .unwrap();
+        leader
+            .propose(CpRequest::RemoveStorageNode { node_id: 4 })
+            .unwrap();
+
+        // Even if every node (including tombstoned learner 4) reported NEXT, upgrade must defer
+        // until the pending M2 learner removal finishes cleanly.
+        for id in 1..=4 {
+            leader.record_build(NodeId(id), report(NEXT));
+        }
+        assert_eq!(
+            leader.raise_cluster_version_if_ready().unwrap(),
+            None,
+            "cluster version raise must defer while a tombstoned learner remains in Raft membership"
+        );
+    }
+
+    #[test]
     fn a_routing_reply_from_a_newer_cluster_version_names_the_upgrade() {
         let reply = |version: u16| {
             serde_json::to_vec(&serde_json::json!({
