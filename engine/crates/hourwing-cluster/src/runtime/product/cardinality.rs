@@ -9,11 +9,101 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const ACTIVE_WINDOW_MS: i64 = 2 * 60 * 60 * 1000;
 const EXPIRY_BUCKET_MS: i64 = 60 * 1000;
+pub(in crate::runtime) const MAX_INMEM_RECOVERY_DIR_SERIES: usize = 200_000;
 type Identity = (TabletId, SeriesId);
 
 mod blocks;
 pub(crate) mod governance;
 use blocks::{ActiveBlocks, DueBlocks, Update};
+
+/// Compact 64-ID bitmap tracking active `schema_id == 0` identities recovered from large tablets
+/// (> 200k directory series) or missing label spans, distinct from real schema-table overflow.
+#[derive(Default)]
+struct PendingSchemaBlocks {
+    blocks: BTreeMap<u64, u64>,
+    len: usize,
+}
+
+impl PendingSchemaBlocks {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn insert(&mut self, id: SeriesId) {
+        let (key, bit) = blocks::split(id);
+        let mask = self.blocks.entry(key).or_default();
+        if *mask & bit == 0 {
+            *mask |= bit;
+            self.len += 1;
+        }
+    }
+
+    fn remove(&mut self, id: SeriesId) {
+        let (key, bit) = blocks::split(id);
+        if let Some(mask) = self.blocks.get_mut(&key) {
+            if *mask & bit != 0 {
+                *mask &= !bit;
+                self.len = self.len.saturating_sub(1);
+                if *mask == 0 {
+                    self.blocks.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn clear_mask(&mut self, key: u64, expired_mask: u64) {
+        if expired_mask == 0 {
+            return;
+        }
+        if let Some(mask) = self.blocks.get_mut(&key) {
+            let cleared = (*mask & expired_mask).count_ones() as usize;
+            if cleared > 0 {
+                *mask &= !expired_mask;
+                self.len = self.len.saturating_sub(cleared);
+                if *mask == 0 {
+                    self.blocks.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Pops up to `max_ids` pending `SeriesId`s in ascending ID order.
+    fn take_batch(&mut self, max_ids: usize) -> Vec<SeriesId> {
+        let mut out = Vec::with_capacity(max_ids.min(self.len));
+        while out.len() < max_ids {
+            let Some((&key, _)) = self.blocks.first_key_value() else {
+                break;
+            };
+            let mut mask = *self.blocks.get(&key).unwrap_or(&0);
+            while mask != 0 && out.len() < max_ids {
+                let tz = mask.trailing_zeros();
+                mask &= !(1u64 << tz);
+                self.len = self.len.saturating_sub(1);
+                out.push(SeriesId((key << 6) | u64::from(tz)));
+            }
+            if mask == 0 {
+                self.blocks.remove(&key);
+            } else if let Some(entry) = self.blocks.get_mut(&key) {
+                *entry = mask;
+            }
+        }
+        out
+    }
+}
+
+/// Off-lock decoded metric & label names ready for safe `pool -> cardinality` schema backfill.
+pub(in crate::runtime) struct ResolvedSchemaBackfill {
+    pub series_id: SeriesId,
+    pub scope: ScopeId,
+    pub metric: Box<str>,
+    pub label_names: Vec<Box<str>>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -80,6 +170,7 @@ struct ActiveTablet {
     expiry_buffers: usize,
     scopes: FastHashMap<ScopeId, u64>,
     schemas: FastHashMap<(ScopeId, u32), u64>,
+    pending_schema_backfill: PendingSchemaBlocks,
 }
 
 fn subtract(counts: &mut FastHashMap<ScopeId, u64>, scope: ScopeId, removed: u64) {
@@ -121,6 +212,7 @@ pub(crate) struct PrimaryCardinality {
     governance: governance::GovernanceState,
     wall_ms: i64,
     generation: u64,
+    backfill_cursor_tablet: Option<TabletId>,
 }
 
 impl PrimaryCardinality {
@@ -143,6 +235,7 @@ impl PrimaryCardinality {
             governance: governance::GovernanceState::new(governance_enabled),
             wall_ms: 0,
             generation: 0,
+            backfill_cursor_tablet: None,
         }
     }
 
@@ -184,7 +277,15 @@ impl PrimaryCardinality {
         pool: &PersistentTabletPool<RealFs, SystemMonoClock>,
         include: impl FnMut(TabletId) -> bool,
     ) {
-        const MAX_INMEM_RECOVERY_DIR_SERIES: usize = 200_000;
+        self.recover_selected_with_threshold(pool, include, MAX_INMEM_RECOVERY_DIR_SERIES);
+    }
+
+    pub(super) fn recover_selected_with_threshold<F: hourwing_faultfs::Fs, C: hourwing_tablet_contract::Clock>(
+        &mut self,
+        pool: &PersistentTabletPool<F, C>,
+        include: impl FnMut(TabletId) -> bool,
+        inmem_dir_threshold: usize,
+    ) {
         self.expire();
         let mut small_tablet: FastHashMap<TabletId, bool> = FastHashMap::new();
         let gov_enabled = self.governance.enabled;
@@ -197,7 +298,7 @@ impl PrimaryCardinality {
                     let schema_id = if gov_enabled {
                         let is_small = *small_tablet.entry(tablet).or_insert_with(|| {
                             pool.tablet_directory_with_gen(tablet)
-                                .is_ok_and(|(dir, _)| dir.len() <= MAX_INMEM_RECOVERY_DIR_SERIES)
+                                .is_ok_and(|(dir, _)| dir.len() <= inmem_dir_threshold)
                         });
                         if is_small {
                             pool.tablet_directory_with_gen(tablet)
@@ -209,6 +310,7 @@ impl PrimaryCardinality {
                                         .intern_from_labels(scope, &def.canonical_labels)
                                 })
                         } else {
+                            // Large tablet (> 200k): defer schema resolution to bounded S6 background backfill.
                             None
                         }
                     } else {
@@ -218,6 +320,147 @@ impl PrimaryCardinality {
                 }
             },
         );
+    }
+
+    /// Returns `true` if any active tablet still has deferred `schema_id == 0` identities waiting
+    /// for S6 background schema backfill.
+    #[inline]
+    pub(in crate::runtime) fn has_pending_schema_backfill(&self) -> bool {
+        self.governance.enabled
+            && self
+                .tablets
+                .values()
+                .any(|t| !t.pending_schema_backfill.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn pending_schema_backfill_count(&self) -> usize {
+        self.tablets
+            .values()
+            .map(|t| t.pending_schema_backfill.len())
+            .sum()
+    }
+
+    /// Pops up to `max_ids` currently-active `schema_id == 0` identities from the next tablet in
+    /// round-robin order for off-lock directory resolution. Expired or already-upgraded IDs are
+    /// silently pruned so they are never decoded or resurrected.
+    pub(in crate::runtime) fn take_schema_backfill_batch(
+        &mut self,
+        max_ids: usize,
+    ) -> Option<(TabletId, Vec<(SeriesId, ScopeId)>)> {
+        if !self.governance.enabled || max_ids == 0 {
+            return None;
+        }
+        let mut pending_tablets: Vec<TabletId> = self
+            .tablets
+            .iter()
+            .filter(|(_, t)| !t.pending_schema_backfill.is_empty())
+            .map(|(&tid, _)| tid)
+            .collect();
+        if pending_tablets.is_empty() {
+            self.backfill_cursor_tablet = None;
+            return None;
+        }
+        pending_tablets.sort_unstable();
+        let start_idx = self
+            .backfill_cursor_tablet
+            .and_then(|prev| pending_tablets.iter().position(|&t| t > prev))
+            .unwrap_or(0);
+        let wall_ms = self.current_wall_ms();
+        for offset in 0..pending_tablets.len() {
+            let tid = pending_tablets[(start_idx + offset) % pending_tablets.len()];
+            self.backfill_cursor_tablet = Some(tid);
+            let Some(shard) = self.tablets.get_mut(&tid) else {
+                continue;
+            };
+            let mut active_batch = Vec::new();
+            while active_batch.len() < max_ids && !shard.pending_schema_backfill.is_empty() {
+                let raw_ids = shard
+                    .pending_schema_backfill
+                    .take_batch(max_ids - active_batch.len());
+                for sid in raw_ids {
+                    if let Some(stamp) = shard.identities.get(&sid) {
+                        if stamp.schema_id == 0 && stamp.expiry > wall_ms {
+                            active_batch.push((sid, stamp.scope));
+                        }
+                    }
+                }
+            }
+            if !active_batch.is_empty() {
+                return Some((tid, active_batch));
+            }
+        }
+        None
+    }
+
+    /// Re-queues unprocessed backfill candidates (e.g. when a 1ms budget expires early), keeping
+    /// only identities that are still active with `schema_id == 0`.
+    pub(in crate::runtime) fn requeue_schema_backfill(
+        &mut self,
+        tablet: TabletId,
+        entries: &[(SeriesId, ScopeId)],
+    ) {
+        if !self.governance.enabled {
+            return;
+        }
+        let wall_ms = self.current_wall_ms();
+        let Some(shard) = self.tablets.get_mut(&tablet) else {
+            return;
+        };
+        for &(sid, expected_scope) in entries {
+            if let Some(stamp) = shard.identities.get(&sid) {
+                if stamp.scope == expected_scope && stamp.schema_id == 0 && stamp.expiry > wall_ms {
+                    shard.pending_schema_backfill.insert(sid);
+                }
+            }
+        }
+    }
+
+    /// Applies off-lock resolved schema keys for `tablet` strictly under `pool -> cardinality` lock order.
+    /// Guarantees:
+    /// - Never resurrects an expired or absent `SeriesId`;
+    /// - Never alters active counts, churn new-series counts, or TTL (`stamp.expiry`);
+    /// - Skips silently if the tablet was demoted, scope changed, or `schema_id` was already upgraded.
+    pub(in crate::runtime) fn apply_resolved_schema_backfill(
+        &mut self,
+        tablet: TabletId,
+        resolved: &[ResolvedSchemaBackfill],
+    ) -> usize {
+        if !self.governance.enabled || resolved.is_empty() {
+            return 0;
+        }
+        let wall_ms = self.current_wall_ms();
+        let mut upgraded = 0usize;
+        for item in resolved {
+            let current = self
+                .tablets
+                .get(&tablet)
+                .and_then(|shard| shard.identities.get(&item.series_id).copied());
+            let Some(stamp) = current else {
+                continue;
+            };
+            if stamp.scope != item.scope || stamp.schema_id != 0 || stamp.expiry <= wall_ms {
+                if let Some(shard) = self.tablets.get_mut(&tablet) {
+                    shard.pending_schema_backfill.remove(item.series_id);
+                }
+                continue;
+            }
+            let sid = self.governance.registry.intern_metric_and_label_names(
+                stamp.scope,
+                &item.metric,
+                &item.label_names,
+            );
+            if sid != 0 {
+                self.mark_active_with_schema(
+                    (tablet, item.series_id),
+                    stamp.scope,
+                    stamp.expiry,
+                    Some(sid),
+                );
+                upgraded += 1;
+            }
+        }
+        upgraded
     }
 
     // A returning old primary may have recovered these identities from its disk.
@@ -342,8 +585,9 @@ impl PrimaryCardinality {
                 for key in due.keys() {
                     tablet
                         .identities
-                        .expire(key, expiry, |scope, schema_id, count| {
+                        .expire(key, expiry, |scope, schema_id, mask, count| {
                             evicted = true;
+                            tablet.pending_schema_backfill.clear_mask(key, mask);
                             subtract(&mut tablet.scopes, scope, count);
                             subtract(&mut self.active_by_scope, scope, count);
                             if self.governance.enabled {
@@ -381,12 +625,19 @@ impl PrimaryCardinality {
         let (key, update) = shard.identities.mark(id, scope, expiry, schema_id);
         match update {
             Update::Unchanged => return,
-            Update::Added { schema_id } => {
+            Update::Added { schema_id: stored_sid } => {
                 *shard.scopes.entry(scope).or_default() += 1;
                 *self.active_by_scope.entry(scope).or_default() += 1;
                 if self.governance.enabled {
-                    *shard.schemas.entry((scope, schema_id)).or_default() += 1;
-                    self.governance.registry.add_active(scope, schema_id, 1);
+                    *shard.schemas.entry((scope, stored_sid)).or_default() += 1;
+                    self.governance.registry.add_active(scope, stored_sid, 1);
+                    // `None` means schema resolution was deferred (large tablet recovery / missing span),
+                    // whereas `Some(0)` means resolution was attempted and hit real table overflow.
+                    if schema_id.is_none() && stored_sid == 0 {
+                        shard.pending_schema_backfill.insert(id);
+                    } else if stored_sid != 0 {
+                        shard.pending_schema_backfill.remove(id);
+                    }
                 }
                 self.total += 1;
             }
@@ -396,6 +647,7 @@ impl PrimaryCardinality {
             } => {
                 if let Some(new_sid) = upgraded_schema {
                     if self.governance.enabled {
+                        shard.pending_schema_backfill.remove(id);
                         subtract_schema(&mut shard.schemas, (scope, 0), 1);
                         *shard.schemas.entry((scope, new_sid)).or_default() += 1;
                         self.governance.registry.sub_active(scope, 0, 1);
@@ -1495,5 +1747,83 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn w8_s6_backfill_never_resurrects_expired_ids_preserves_ttl_and_separates_real_overflow() {
+        assert_eq!(MAX_INMEM_RECOVERY_DIR_SERIES, 200_000);
+        let mut card = PrimaryCardinality::new(QuotaLimits::default(), Default::default(), None);
+        card.wall_ms = 10_000_000;
+        let t1 = TabletId(1);
+        let t2 = TabletId(2);
+        let scope = ScopeId(7);
+        let exp1 = card.wall_ms + EXPIRY_BUCKET_MS;
+        let exp2 = exp1 + EXPIRY_BUCKET_MS;
+
+        // 1. Deferred recovery (`None`) queues into pending backfill; real overflow (`Some(0)`) does NOT.
+        card.mark_active_with_schema((t1, SeriesId(1)), scope, exp1, None);
+        card.mark_active_with_schema((t1, SeriesId(2)), scope, exp2, None);
+        card.mark_active_with_schema((t1, SeriesId(3)), scope, exp2, Some(0));
+        card.mark_active_with_schema((t2, SeriesId(10)), scope, exp2, None);
+        assert_eq!(card.pending_schema_backfill_count(), 3);
+
+        // Take a batch for t1 before SeriesId(1) expires.
+        let (tid, batch) = card.take_schema_backfill_batch(512).unwrap();
+        assert_eq!(tid, t1);
+        assert_eq!(batch, vec![(SeriesId(1), scope), (SeriesId(2), scope)]);
+
+        // Now expire SeriesId(1) BEFORE the off-lock resolved backfill is applied!
+        card.wall_ms = exp1;
+        card.expire();
+        assert_eq!(card.active_entry((t1, SeriesId(1))), None);
+        assert_eq!(card.active_entry((t1, SeriesId(2))), Some((scope, exp2)));
+
+        let resolved = vec![
+            ResolvedSchemaBackfill {
+                series_id: SeriesId(1),
+                scope,
+                metric: "s6_metric".into(),
+                label_names: vec!["pod".into()],
+            },
+            ResolvedSchemaBackfill {
+                series_id: SeriesId(2),
+                scope,
+                metric: "s6_metric".into(),
+                label_names: vec!["pod".into()],
+            },
+        ];
+        let upgraded = card.apply_resolved_schema_backfill(t1, &resolved);
+        assert_eq!(upgraded, 1, "only still-active SeriesId(2) may upgrade");
+        assert_eq!(
+            card.active_entry((t1, SeriesId(1))),
+            None,
+            "expired SeriesId(1) must NEVER be resurrected by late backfill"
+        );
+        assert_eq!(
+            card.active_entry((t1, SeriesId(2))),
+            Some((scope, exp2)),
+            "backfill must preserve exact original expiry/TTL"
+        );
+        let snap = card.governance_snapshot(900_000, None);
+        assert_eq!(snap.active_schemas.len(), 1);
+        assert_eq!(snap.active_schemas[0].active_series, 1);
+        // SeriesId(3) was real overflow (`Some(0)`) + t2 SeriesId(10) still pending = 2 in overflow.
+        assert_eq!(snap.overflow_active_by_scope.get(&scope.0), Some(&2));
+        assert_eq!(snap.active_by_scope_total.get(&scope.0), Some(&3));
+
+        // 2. Demoting/forgetting t2 immediately clears its pending backfill and late apply is a no-op.
+        card.forget_tablets(&FastHashSet::from([t2]));
+        assert_eq!(card.pending_schema_backfill_count(), 0);
+        let late = card.apply_resolved_schema_backfill(
+            t2,
+            &[ResolvedSchemaBackfill {
+                series_id: SeriesId(10),
+                scope,
+                metric: "s6_demoted".into(),
+                label_names: vec!["pod".into()],
+            }],
+        );
+        assert_eq!(late, 0);
+        assert_eq!(card.active_series_total(), 2);
     }
 }

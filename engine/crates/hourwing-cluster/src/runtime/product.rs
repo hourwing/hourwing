@@ -1008,6 +1008,15 @@ impl ClusterRuntime {
                 .maintenance_backlog
                 .update(pool.maintenance_backlog(), pool.compact_staging_rows());
         }
+        // S6: Bounded background schema backfill for large (>200k) recovered tablets.
+        // Yields immediately to exclusive writers, tablet moves, hot flushes, and page pressure.
+        if node.exclusive_waiting.load(Ordering::Acquire) == 0
+            && !moving
+            && hot_flushes.is_none()
+            && !self.product_page_pressure()
+        {
+            self.product_schema_backfill_step(product, node);
+        }
         let step = match result {
             Ok(step) => step,
             Err(error) => {
@@ -1036,6 +1045,101 @@ impl ClusterRuntime {
             .max(step.max_pool_lock_time.as_micros());
         status.max_manifest_us = status.max_manifest_us.max(step.manifest_time.as_micros());
         status.max_step_us = status.max_step_us.max(started.elapsed().as_micros());
+    }
+
+    fn product_schema_backfill_step(&self, product: &ProductRuntime, node: &StorageNode) {
+        const MAX_BACKFILL_BATCH: usize = 512;
+        const MAX_BACKFILL_BUDGET: Duration = Duration::from_millis(1);
+        let has_pending = product
+            .cardinality
+            .try_read()
+            .is_some_and(|card| card.has_pending_schema_backfill());
+        if !has_pending {
+            return;
+        }
+        let batch = {
+            let Some(mut card) = product.cardinality.try_write() else {
+                return;
+            };
+            card.take_schema_backfill_batch(MAX_BACKFILL_BATCH)
+        };
+        let Some((tablet, entries)) = batch else {
+            return;
+        };
+        // Short non-blocking pool read to grab an immutable directory snapshot & epoch/dir_gen.
+        let snapshot = {
+            let Some(pool) = node.pool.try_read() else {
+                if let Some(mut card) = product.cardinality.try_write() {
+                    card.requeue_schema_backfill(tablet, &entries);
+                }
+                return;
+            };
+            match pool.primary_resolve_snapshot(tablet) {
+                Ok((fence, _alloc, dir, dir_gen)) => Some((fence.installed_epoch, dir, dir_gen)),
+                Err(_) => None,
+            }
+        };
+        let Some((snap_epoch, dir, snap_dir_gen)) = snapshot else {
+            // Tablet is no longer primary (demoted/handed off); leave pending bits cleared.
+            return;
+        };
+
+        // Decode metric + label names completely off-lock, bounded by <= 512 IDs or 1 ms.
+        let started = Instant::now();
+        let mut resolved = Vec::with_capacity(entries.len());
+        let mut processed = 0usize;
+        for (idx, &(series_id, scope)) in entries.iter().enumerate() {
+            if idx > 0
+                && idx % 64 == 0
+                && (started.elapsed() >= MAX_BACKFILL_BUDGET
+                    || node.exclusive_waiting.load(Ordering::Acquire) > 0)
+            {
+                break;
+            }
+            let mut metric: Option<Box<str>> = None;
+            let mut label_names: Vec<Box<str>> = Vec::new();
+            let found = dir.visit_labels(series_id, |k, v| {
+                if k == "__name__" {
+                    metric = Some(v.into());
+                } else {
+                    label_names.push(k.into());
+                }
+                true
+            });
+            processed = idx + 1;
+            if found {
+                resolved.push(cardinality::ResolvedSchemaBackfill {
+                    series_id,
+                    scope,
+                    metric: metric.unwrap_or_else(|| "__unknown__".into()),
+                    label_names,
+                });
+            }
+        }
+        // Release directory Arc before re-acquiring storage locks so compaction/cleanup is never pinned.
+        drop(dir);
+
+        // Re-validate epoch and directory generation in strict `pool -> cardinality` lock order.
+        let Some(pool) = node.pool.try_read() else {
+            if let Some(mut card) = product.cardinality.try_write() {
+                card.requeue_schema_backfill(tablet, &entries);
+            }
+            return;
+        };
+        let still_valid = pool
+            .primary_resolve_snapshot(tablet)
+            .is_ok_and(|(fence, _, _, cur_gen)| {
+                fence.installed_epoch == snap_epoch && cur_gen == snap_dir_gen
+            });
+        if !still_valid {
+            return;
+        }
+        if let Some(mut card) = product.cardinality.try_write() {
+            card.apply_resolved_schema_backfill(tablet, &resolved);
+            if processed < entries.len() {
+                card.requeue_schema_backfill(tablet, &entries[processed..]);
+            }
+        }
     }
 
     pub(crate) fn product_maintenance_failed(&self) -> bool {

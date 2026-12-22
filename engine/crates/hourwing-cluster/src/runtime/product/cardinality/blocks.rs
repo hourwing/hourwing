@@ -21,7 +21,7 @@ struct Group {
 // Keep zero per-group memory overhead vs the original `(ScopeId, i64)` layout.
 const _: () = assert!(size_of::<Stamp>() == 16 && size_of::<Group>() == 24);
 
-fn split(id: SeriesId) -> (u64, u64) {
+pub(super) fn split(id: SeriesId) -> (u64, u64) {
     (id.0 >> 6, 1 << (id.0 & 63))
 }
 
@@ -149,7 +149,7 @@ impl ActiveBlocks {
         &mut self,
         key: u64,
         deadline: i64,
-        mut remove: impl FnMut(ScopeId, u32, u64),
+        mut remove: impl FnMut(ScopeId, u32, u64, u64),
     ) {
         let FastEntry::Occupied(mut entry) = self.blocks.entry(key) else {
             debug_assert!(false, "expiry points to an absent block");
@@ -163,7 +163,7 @@ impl ActiveBlocks {
             }
             let count = g.mask.count_ones();
             self.len -= count as usize;
-            remove(g.stamp.scope, g.stamp.schema_id, u64::from(count));
+            remove(g.stamp.scope, g.stamp.schema_id, g.mask, u64::from(count));
             false
         });
         if groups.is_empty() {

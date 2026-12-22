@@ -770,6 +770,21 @@ impl SchemaRegistry {
         )
     }
 
+    /// Interns a schema from pre-extracted metric name and non-`__name__` label names
+    /// (used by off-lock S6 background schema backfill without allocating label values).
+    pub(crate) fn intern_metric_and_label_names(
+        &mut self,
+        scope: ScopeId,
+        metric: &str,
+        label_names: &[Box<str>],
+    ) -> u32 {
+        self.intern_row(
+            scope,
+            std::iter::once(("__name__", metric))
+                .chain(label_names.iter().map(|name| (name.as_ref(), ""))),
+        )
+    }
+
     #[inline]
     pub(crate) fn add_active(&mut self, scope: ScopeId, schema_id: u32, delta: u64) {
         if delta == 0 {
