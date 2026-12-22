@@ -559,8 +559,7 @@ fn only_segments_with_post_manifest_records_and_the_tip_are_synced() {
 }
 
 #[test]
-fn multi_tablet_primary_batch_persists_coalesced_super_frame_and_survives_power_loss_and_torn_tail()
-{
+fn multi_tablet_primary_batch_emits_compact_frames_never_kind6_and_recovers() {
     let fs = CrashFs::new();
     let open_big_wal = |f: CrashFs| {
         PersistentTabletPool::open(
@@ -631,7 +630,7 @@ fn multi_tablet_primary_batch_persists_coalesced_super_frame_and_survives_power_
     let define_out = pool.submit_node_write_batch(define_batch);
     assert!(define_out.results.iter().all(Result::is_ok));
 
-    // Steady-state multi-tablet float batch: must coalesce into a single CoalescedBatch super-frame.
+    // Steady-state multi-tablet float batch: v0.1.0 writes single-record compact frames (never kind 6).
     let steady_batch = NodeWriteBatch {
         sub_batches: (1..=tablet_count)
             .map(|t| {
@@ -663,7 +662,8 @@ fn multi_tablet_primary_batch_persists_coalesced_super_frame_and_survives_power_
     }
     drop(pool);
 
-    // Inspect raw WAL segment on disk: assert at least one WalFrameKind::CoalescedBatch header exists!
+    // Inspect raw WAL segment on disk: assert 0 WalFrameKind::CoalescedBatch frames and
+    // 1 single-tablet compact Samples frame per tablet.
     let seg_path = wal(1);
     let raw_file = fs.open(&seg_path, Open::READ).unwrap();
     let raw_len = raw_file.metadata().unwrap().len as usize;
@@ -672,17 +672,25 @@ fn multi_tablet_primary_batch_persists_coalesced_super_frame_and_survives_power_
     drop(raw_file);
     let mut cursor = hourwing_tablet_contract::WAL_SEGMENT_HEADER_LEN;
     let mut coalesced_frames = 0usize;
+    let mut compact_samples_frames = 0usize;
     while cursor < raw_bytes.len() {
         let (hdr, _, consumed) = TabletWalHeader::decode_frame(&raw_bytes[cursor..]).unwrap();
         if hdr.kind == WalFrameKind::CoalescedBatch {
             coalesced_frames += 1;
-            assert_eq!(hdr.ordinal_count, (tablet_count * rows_per_tablet) as u32);
+        }
+        if hdr.kind == WalFrameKind::Samples && hdr.flags == WAL_FLAG_COMPACT_FLOATS {
+            compact_samples_frames += 1;
+            assert_eq!(hdr.ordinal_count, rows_per_tablet as u32);
         }
         cursor += consumed;
     }
     assert_eq!(
-        coalesced_frames, 1,
-        "expected 1 CoalescedBatch super-frame on disk"
+        coalesced_frames, 0,
+        "production writes must emit 0 CoalescedBatch (kind 6) frames"
+    );
+    assert_eq!(
+        compact_samples_frames, tablet_count as usize,
+        "expected 1 compact Samples frame per tablet on disk"
     );
 
     // Append a torn tail after the durable bytes and simulate sudden power loss.
@@ -729,7 +737,7 @@ fn multi_tablet_primary_batch_persists_coalesced_super_frame_and_survives_power_
 }
 
 #[test]
-fn multi_tablet_secondary_batch_persists_coalesced_super_frame_and_recovers_cleanly() {
+fn multi_tablet_secondary_batch_emits_compact_frames_never_kind6_and_recovers_cleanly() {
     let fs = CrashFs::new();
     let open_big_wal = |f: CrashFs| {
         PersistentTabletPool::open(
@@ -812,7 +820,7 @@ fn multi_tablet_secondary_batch_persists_coalesced_super_frame_and_recovers_clea
         .iter()
         .all(Result::is_ok));
 
-    // Seq 2: homogeneous float replication across 4 tablets -> must coalesce into 1 super-frame.
+    // Seq 2: homogeneous float replication across 4 tablets -> 4 compact Samples frames, 0 kind 6.
     let seq2 = NodeReplicateBatch {
         frames: (1..=tablet_count)
             .map(|t| {
@@ -852,7 +860,7 @@ fn multi_tablet_secondary_batch_persists_coalesced_super_frame_and_recovers_clea
         .all(Result::is_ok));
     drop(pool);
 
-    // Assert 1 CoalescedBatch super-frame on disk.
+    // Assert 0 CoalescedBatch frames and 4 compact single-tablet Samples frames on disk.
     let seg_path = wal(1);
     let raw_file = fs.open(&seg_path, Open::READ).unwrap();
     let raw_len = raw_file.metadata().unwrap().len as usize;
@@ -861,15 +869,20 @@ fn multi_tablet_secondary_batch_persists_coalesced_super_frame_and_recovers_clea
     drop(raw_file);
     let mut cursor = hourwing_tablet_contract::WAL_SEGMENT_HEADER_LEN;
     let mut coalesced_frames = 0usize;
+    let mut compact_samples_frames = 0usize;
     while cursor < raw_bytes.len() {
         let (hdr, _, consumed) = TabletWalHeader::decode_frame(&raw_bytes[cursor..]).unwrap();
         if hdr.kind == WalFrameKind::CoalescedBatch {
             coalesced_frames += 1;
-            assert_eq!(hdr.ordinal_count, (tablet_count * rows_per_tablet) as u32);
+        }
+        if hdr.kind == WalFrameKind::Samples && hdr.flags == WAL_FLAG_COMPACT_FLOATS {
+            compact_samples_frames += 1;
+            assert_eq!(hdr.ordinal_count, rows_per_tablet as u32);
         }
         cursor += consumed;
     }
-    assert_eq!(coalesced_frames, 1);
+    assert_eq!(coalesced_frames, 0);
+    assert_eq!(compact_samples_frames, tablet_count as usize);
 
     let cold = fs.crash_image().recover();
     let recovered = open_big_wal(cold).unwrap();
@@ -1034,8 +1047,154 @@ fn list_raw_frames(raw_bytes: &[u8]) -> Vec<(usize, usize, TabletWalHeader)> {
     out
 }
 
+fn next_wal_lsn(fs: &CrashFs, seg_seq: u64) -> u64 {
+    let path = wal(seg_seq);
+    let file = fs.open(&path, Open::READ).unwrap();
+    let seg_hdr = TabletWalSegmentHeader::read_from(&file).unwrap();
+    drop(file);
+    let SegmentScanOutcome::Valid { records, .. } = scan_wal_segment(fs, &path).unwrap() else {
+        panic!("expected valid WAL segment {seg_seq}");
+    };
+    seg_hdr.first_node_lsn + records.len() as u64
+}
+
+fn append_raw_wal_frame(fs: &CrashFs, seg_seq: u64, frame: &[u8]) {
+    let path = wal(seg_seq);
+    let file = fs.open(&path, Open::RW).unwrap();
+    let len = file.metadata().unwrap().len;
+    write_all_at(&file, frame, len).unwrap();
+    file.sync_all().unwrap();
+}
+
+struct LegacyCoalescedPrimarySub {
+    tablet_id: TabletId,
+    epoch: Epoch,
+    tablet_seq: TabletSeq,
+    sub_batch_id: SubBatchId,
+    payload_sha256: [u8; 32],
+    rows: Vec<(SeriesId, f64)>,
+}
+
+struct LegacyCoalescedSecondarySub {
+    tablet_id: TabletId,
+    epoch: Epoch,
+    tablet_seq: TabletSeq,
+    piggybacked_committed_seq: TabletSeq,
+    origin_epoch: Epoch,
+    origin_seq: TabletSeq,
+    sub_batch_id: SubBatchId,
+    payload_sha256: [u8; 32],
+    rows: Vec<(SeriesId, f64)>,
+}
+
+/// Test-only encoder constructing early-dev `WalFrameKind::CoalescedBatch` (kind 6) primary
+/// super-frames directly on disk to verify read/recovery/GC compatibility after write-path
+/// emission is disabled in `v0.1.0`.
+fn encode_legacy_coalesced_primary_frame(
+    base_node_lsn: u64,
+    scope_id: ScopeId,
+    recorded_at_ms: u64,
+    timestamp_ms: i64,
+    start_timestamp_ms: i64,
+    entries: &[LegacyCoalescedPrimarySub],
+) -> Vec<u8> {
+    use hourwing_encoding::varint::{put_uvarint, put_varint};
+    assert!(entries.len() >= 2);
+    let mut body = Vec::new();
+    body.extend_from_slice(&base_node_lsn.to_le_bytes());
+    body.push(1u8);
+    put_uvarint(&mut body, entries.len() as u64);
+    put_uvarint(&mut body, recorded_at_ms);
+    put_varint(&mut body, timestamp_ms);
+    put_varint(&mut body, start_timestamp_ms);
+    let mut total_samples = 0u32;
+    for entry in entries {
+        total_samples += entry.rows.len() as u32;
+        put_uvarint(&mut body, entry.tablet_id.0);
+        put_uvarint(&mut body, entry.epoch.0);
+        put_uvarint(&mut body, entry.tablet_seq.0);
+        body.extend_from_slice(&entry.sub_batch_id.to_le_bytes());
+        body.extend_from_slice(&entry.payload_sha256);
+        put_uvarint(&mut body, entry.rows.len() as u64);
+        for &(sid, val) in &entry.rows {
+            body.extend_from_slice(&sid.slot().0.to_le_bytes());
+            put_uvarint(&mut body, sid.local());
+            body.extend_from_slice(&val.to_bits().to_le_bytes());
+        }
+    }
+    let first = &entries[0];
+    let hdr = TabletWalHeader::for_payload(
+        first.tablet_id,
+        first.epoch,
+        first.tablet_seq,
+        scope_id,
+        WalFrameKind::CoalescedBatch,
+        WAL_FLAG_COMPACT_FLOATS,
+        total_samples,
+        &body,
+    )
+    .unwrap();
+    let mut frame = Vec::new();
+    hdr.encode_frame(&body, &mut frame).unwrap();
+    frame
+}
+
+/// Test-only encoder constructing early-dev `WalFrameKind::CoalescedBatch` (kind 6) secondary
+/// super-frames directly on disk for read/recovery compatibility tests.
+fn encode_legacy_coalesced_secondary_frame(
+    base_node_lsn: u64,
+    scope_id: ScopeId,
+    recorded_at_ms: u64,
+    timestamp_ms: i64,
+    start_timestamp_ms: i64,
+    entries: &[LegacyCoalescedSecondarySub],
+) -> Vec<u8> {
+    use hourwing_encoding::varint::{put_uvarint, put_varint};
+    assert!(entries.len() >= 2);
+    let mut body = Vec::new();
+    body.extend_from_slice(&base_node_lsn.to_le_bytes());
+    body.push(2u8);
+    put_uvarint(&mut body, entries.len() as u64);
+    put_uvarint(&mut body, recorded_at_ms);
+    put_varint(&mut body, timestamp_ms);
+    put_varint(&mut body, start_timestamp_ms);
+    let mut total_samples = 0u32;
+    for entry in entries {
+        total_samples += entry.rows.len() as u32;
+        put_uvarint(&mut body, entry.tablet_id.0);
+        put_uvarint(&mut body, entry.epoch.0);
+        put_uvarint(&mut body, entry.tablet_seq.0);
+        put_uvarint(&mut body, entry.piggybacked_committed_seq.0);
+        put_uvarint(&mut body, entry.origin_epoch.0);
+        put_uvarint(&mut body, entry.origin_seq.0);
+        body.extend_from_slice(&entry.sub_batch_id.to_le_bytes());
+        body.extend_from_slice(&entry.payload_sha256);
+        put_uvarint(&mut body, entry.rows.len() as u64);
+        for &(sid, val) in &entry.rows {
+            body.extend_from_slice(&sid.slot().0.to_le_bytes());
+            put_uvarint(&mut body, sid.local());
+            body.extend_from_slice(&val.to_bits().to_le_bytes());
+        }
+    }
+    let first = &entries[0];
+    let hdr = TabletWalHeader::for_payload(
+        first.tablet_id,
+        first.epoch,
+        first.tablet_seq,
+        scope_id,
+        WalFrameKind::CoalescedBatch,
+        WAL_FLAG_COMPACT_FLOATS,
+        total_samples,
+        &body,
+    )
+    .unwrap();
+    let mut frame = Vec::new();
+    hdr.encode_frame(&body, &mut frame).unwrap();
+    frame
+}
+
 #[test]
-fn legacy_segment_fixed_frames_open_append_super_frame_and_recover_after_power_loss() {
+fn legacy_segment_fixed_frames_open_append_regular_frames_and_recover_after_power_loss() {
     // Hardcoded legacy frames for segment 2 starting at first_node_lsn = 5:
     // - LSN 5: legacy full-row PrimaryWrite (kind=2, flags=0) for TabletId(1) seq=2, (SlotId(0), 1) -> 11.5 @ ts=2000
     // - LSN 6: legacy compact PrimaryWrite (kind=2, flags=4) for TabletId(2) seq=2, (SlotId(16), 1) -> 22.5 @ ts=2000
@@ -1124,10 +1283,11 @@ fn legacy_segment_fixed_frames_open_append_super_frame_and_recover_after_power_l
         .unwrap();
     drop(pool);
 
-    // Verify segment 2 on disk contains the legacy full-row frame, legacy compact frame, and new super-frame.
+    // Verify segment 2 on disk contains the legacy full-row frame, legacy compact frame,
+    // and two new single-tablet compact Samples frames (0 CoalescedBatch frames).
     let raw = read_raw_wal(&after_legacy, 2);
     let frames = list_raw_frames(&raw);
-    assert_eq!(frames.len(), 5);
+    assert_eq!(frames.len(), 6);
     assert_eq!(
         (frames[0].2.kind, frames[0].2.flags),
         (WalFrameKind::Samples, 0)
@@ -1143,10 +1303,29 @@ fn legacy_segment_fixed_frames_open_append_super_frame_and_recover_after_power_l
             frames[2].2.ordinal_count
         ),
         (
-            WalFrameKind::CoalescedBatch,
+            WalFrameKind::Samples,
             WAL_FLAG_COMPACT_FLOATS,
-            (2 * rows_per_tablet) as u32
+            rows_per_tablet as u32
         )
+    );
+    assert_eq!(
+        (
+            frames[3].2.kind,
+            frames[3].2.flags,
+            frames[3].2.ordinal_count
+        ),
+        (
+            WalFrameKind::Samples,
+            WAL_FLAG_COMPACT_FLOATS,
+            rows_per_tablet as u32
+        )
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|(_, _, h)| h.kind == WalFrameKind::CoalescedBatch)
+            .count(),
+        0
     );
 
     // Sudden power loss and full recovery verification.
@@ -1234,20 +1413,26 @@ fn coalesced_super_frame_intra_frame_tear_and_bit_flip_recover_via_store_pool() 
             .unwrap();
         pool.advance_committed_seq(TabletId(2), EPOCH, TabletSeq(1))
             .unwrap();
-        assert!(pool
-            .submit_node_write_batch(primary_steady_batch(
-                &[1, 2],
-                rows_per_tablet,
-                SCOPE,
-                EPOCH,
-                2_000,
-                200,
-                1.0,
-            ))
-            .results
-            .iter()
-            .all(Result::is_ok));
         drop(pool);
+
+        // Append an explicit early-dev CoalescedBatch (kind 6) super-frame for seq 2.
+        let next_lsn = next_wal_lsn(&fs, 1);
+        let entries: Vec<LegacyCoalescedPrimarySub> = [1u64, 2]
+            .into_iter()
+            .map(|t| LegacyCoalescedPrimarySub {
+                tablet_id: TabletId(t),
+                epoch: EPOCH,
+                tablet_seq: TabletSeq(2),
+                sub_batch_id: SubBatchId(200 + u128::from(t)),
+                payload_sha256: [(t as u8).wrapping_add(200); 32],
+                rows: (0..rows_per_tablet)
+                    .map(|j| (series_id_for(t, j), (t * 1000 + j) as f64))
+                    .collect(),
+            })
+            .collect();
+        let frame =
+            encode_legacy_coalesced_primary_frame(next_lsn, SCOPE, 1_000, 2_000, 0, &entries);
+        append_raw_wal_frame(&fs, 1, &frame);
         fs
     };
 
@@ -1358,7 +1543,7 @@ fn coalesced_super_frame_intra_frame_tear_and_bit_flip_recover_via_store_pool() 
 }
 
 #[test]
-fn coalesced_super_frame_fsync_failure_restart_retry_and_power_loss() {
+fn multi_tablet_compact_batch_fsync_failure_restart_retry_and_power_loss() {
     let rows_per_tablet = COMPACT_FLOAT_MIN_BATCH as u64;
     let tablet_count = 4u64;
     let tablets = [1u64, 2, 3, 4];
@@ -1640,26 +1825,44 @@ fn coalesced_super_frame_segment_retained_when_only_first_tablet_checkpointed() 
         assert_eq!(pool.active_wal_segment_seq(), 2);
     }
 
-    // Reopen with a tight WAL segment limit so writing after the super-frame forces segment rotation.
+    // Append an explicit early-dev kind-6 CoalescedBatch super-frame for seq 2 across all 4
+    // tablets into wal-2 (whose outer TabletWalHeader carries TabletId(1)).
+    {
+        let next_lsn = next_wal_lsn(&fs, 2);
+        let entries: Vec<LegacyCoalescedPrimarySub> = tablets
+            .iter()
+            .map(|&t| LegacyCoalescedPrimarySub {
+                tablet_id: TabletId(t),
+                epoch: EPOCH,
+                tablet_seq: TabletSeq(2),
+                sub_batch_id: SubBatchId(200 + u128::from(t)),
+                payload_sha256: [(t as u8).wrapping_add(200); 32],
+                rows: (0..rows_per_tablet)
+                    .map(|j| (series_id_for(t, j), (t * 1000 + j) as f64 * 0.5))
+                    .collect(),
+            })
+            .collect();
+        let frame =
+            encode_legacy_coalesced_primary_frame(next_lsn, SCOPE, 1_000, 2_000, 0, &entries);
+        append_raw_wal_frame(&fs, 2, &frame);
+    }
+
+    // Reopen with a tight WAL segment limit so opening replays the legacy kind-6 frame in wal-2
+    // and appending new regular writes forces segment rotation.
     let shared = parking_lot::Mutex::new(open_with_wal_limit(fs.clone(), 4096).unwrap());
     {
         let mut pool = shared.lock();
-        // Seq 2: steady-state 4-tablet batch -> 1 CoalescedBatch super-frame in wal-2
-        // whose outer TabletWalHeader carries TabletId(1).
-        assert!(pool
-            .submit_node_write_batch(primary_steady_batch(
-                &tablets,
-                rows_per_tablet,
-                SCOPE,
-                EPOCH,
-                2_000,
-                200,
-                0.5,
-            ))
-            .results
-            .iter()
-            .all(Result::is_ok));
         assert_eq!(pool.active_wal_segment_seq(), 2);
+        for t in tablets {
+            assert_eq!(
+                pool.tablet_fence_state(TabletId(t)).unwrap().durable_seq,
+                TabletSeq(2)
+            );
+            assert_eq!(
+                pool.tablet_fence_state(TabletId(t)).unwrap().committed_seq,
+                TabletSeq(1)
+            );
+        }
         let raw_wal2 = read_raw_wal(&fs, 2);
         let frames_wal2 = list_raw_frames(&raw_wal2);
         assert_eq!(frames_wal2.len(), 1);
@@ -1687,6 +1890,16 @@ fn coalesced_super_frame_segment_retained_when_only_first_tablet_checkpointed() 
             sb += 10;
             ts += 1_000;
         }
+        let active_seq = pool.active_wal_segment_seq();
+        assert!(active_seq >= 3);
+        assert_eq!(
+            list_raw_frames(&read_raw_wal(&fs, active_seq))
+                .iter()
+                .filter(|(_, _, h)| h.kind == WalFrameKind::CoalescedBatch)
+                .count(),
+            0,
+            "new writes appended after opening legacy kind-6 WAL must never emit kind 6"
+        );
         let t1_durable = pool.tablet_fence_state(TabletId(1)).unwrap().durable_seq;
         pool.advance_committed_seq(TabletId(1), EPOCH, t1_durable)
             .unwrap();
@@ -1861,7 +2074,7 @@ fn coalesced_super_frame_segment_retained_when_only_first_tablet_checkpointed() 
 }
 
 #[test]
-fn coalesced_super_frame_splitting_boundaries_end_to_end() {
+fn multi_tablet_compact_float_boundaries_never_emit_coalesced_kind6_end_to_end() {
     let fs = CrashFs::new();
     let rows_64 = COMPACT_FLOAT_MIN_BATCH as u64;
     let rows_63 = rows_64 - 1;
@@ -1958,7 +2171,7 @@ fn coalesced_super_frame_splitting_boundaries_end_to_end() {
     );
     seen += new_63.len();
 
-    // 2. 64-row threshold: hits MIN_FLOAT_BATCH -> coalesces into 1 CoalescedBatch super-frame.
+    // 2. 64-row threshold: hits MIN_FLOAT_BATCH -> 2 single-tablet compact Samples frames (0 kind 6).
     assert!(pool
         .submit_node_write_batch(primary_steady_batch(
             &[1, 2],
@@ -1975,15 +2188,14 @@ fn coalesced_super_frame_splitting_boundaries_end_to_end() {
     let new_64 = count_frames_since(&fs, seen);
     assert_eq!(
         new_64,
-        vec![(
-            WalFrameKind::CoalescedBatch,
-            WAL_FLAG_COMPACT_FLOATS,
-            (2 * rows_64) as u32,
-        )]
+        vec![
+            (WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32),
+            (WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32),
+        ]
     );
     seen += new_64.len();
 
-    // 3. Different scopes in one batch (T1,T2 on SCOPE; T3,T4 on scope_b) -> 2 super-frames.
+    // 3. Different scopes in one batch (T1,T2 on SCOPE; T3,T4 on scope_b) -> 4 compact Samples frames.
     let mut diff_scope_subs =
         primary_steady_batch(&[1, 2], rows_64, SCOPE, EPOCH, 4_000, 400, 1.0).sub_batches;
     for t in [3u64, 4] {
@@ -2015,22 +2227,11 @@ fn coalesced_super_frame_splitting_boundaries_end_to_end() {
     let new_scope = count_frames_since(&fs, seen);
     assert_eq!(
         new_scope,
-        vec![
-            (
-                WalFrameKind::CoalescedBatch,
-                WAL_FLAG_COMPACT_FLOATS,
-                (2 * rows_64) as u32,
-            ),
-            (
-                WalFrameKind::CoalescedBatch,
-                WAL_FLAG_COMPACT_FLOATS,
-                (2 * rows_64) as u32,
-            ),
-        ]
+        vec![(WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32); 4]
     );
     seen += new_scope.len();
 
-    // 4. Different timestamps in one batch (T1,T2 @ 5_000; T3,T4 @ 6_000) -> 2 super-frames.
+    // 4. Different timestamps in one batch (T1,T2 @ 5_000; T3,T4 @ 6_000) -> 4 compact Samples frames.
     let mut diff_ts_subs =
         primary_steady_batch(&[1, 2], rows_64, SCOPE, EPOCH, 5_000, 500, 1.0).sub_batches;
     diff_ts_subs
@@ -2045,23 +2246,12 @@ fn coalesced_super_frame_splitting_boundaries_end_to_end() {
     let new_ts = count_frames_since(&fs, seen);
     assert_eq!(
         new_ts,
-        vec![
-            (
-                WalFrameKind::CoalescedBatch,
-                WAL_FLAG_COMPACT_FLOATS,
-                (2 * rows_64) as u32,
-            ),
-            (
-                WalFrameKind::CoalescedBatch,
-                WAL_FLAG_COMPACT_FLOATS,
-                (2 * rows_64) as u32,
-            ),
-        ]
+        vec![(WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32); 4]
     );
     seen += new_ts.len();
 
     // 5. New series inserted in the middle (T1,T2 steady; T3 introduces a brand-new series; T4,T5 steady)
-    //    -> splits cleanly into CoalescedBatch(T1,T2) + SamplesWithDefs(T3) + CoalescedBatch(T4,T5).
+    //    -> 2 compact Samples + 1 SamplesWithDefs + 2 compact Samples (0 CoalescedBatch).
     let mut mid_new_subs =
         primary_steady_batch(&[1, 2], rows_64, SCOPE, EPOCH, 7_000, 700, 1.0).sub_batches;
     let new_sid = SeriesId::encode(SlotId(32), 999).unwrap();
@@ -2099,22 +2289,24 @@ fn coalesced_super_frame_splitting_boundaries_end_to_end() {
     assert_eq!(
         new_mid,
         vec![
-            (
-                WalFrameKind::CoalescedBatch,
-                WAL_FLAG_COMPACT_FLOATS,
-                (2 * rows_64) as u32,
-            ),
+            (WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32),
+            (WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32),
             (
                 WalFrameKind::SamplesWithDefs,
                 hourwing_tablet_contract::WAL_FLAG_HAS_INLINE_SERIES_DEFS,
                 (rows_64 + 1) as u32,
             ),
-            (
-                WalFrameKind::CoalescedBatch,
-                WAL_FLAG_COMPACT_FLOATS,
-                (2 * rows_64) as u32,
-            ),
+            (WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32),
+            (WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32),
         ]
+    );
+    assert_eq!(
+        list_raw_frames(&read_raw_wal(&fs, 1))
+            .iter()
+            .filter(|(_, _, h)| h.kind == WalFrameKind::CoalescedBatch)
+            .count(),
+        0,
+        "entire WAL must contain 0 CoalescedBatch frames under normal writes"
     );
 
     for t in 1..=5u64 {
@@ -2205,41 +2397,36 @@ fn coalesced_secondary_older_origin_epoch_and_primary_pending_prefix() {
         for t in [1u64, 2] {
             pool.advance_incumbent_epoch(TabletId(t), Epoch(3)).unwrap();
         }
-        let seq2 = NodeReplicateBatch {
-            frames: [(1u64, Epoch(1)), (2u64, Epoch(2))]
-                .into_iter()
-                .map(|(t, orig_ep)| {
-                    let origin = OriginSeq::new(orig_ep, TabletSeq(2), 0);
-                    let samples = (0..rows_per_tablet)
-                        .map(|j| TimedSample {
-                            series_id: series_id_for(t, j),
-                            timestamp_ms: 2_000,
-                            start_timestamp_ms: 500,
-                            value: SampleValue::Float((t * 100 + j) as f64 + 0.75),
-                            origin,
-                        })
-                        .collect();
-                    TabletReplicateFrame {
-                        tablet_id: TabletId(t),
-                        epoch: Epoch(3),
-                        tablet_seq: TabletSeq(2),
-                        scope_id: SCOPE,
-                        sub_batch_id: SubBatchId(200 + u128::from(t)),
-                        payload_sha256: [(t + 20) as u8; 32],
-                        piggybacked_committed_seq: TabletSeq(2),
-                        inline_series_defs: Vec::new(),
-                        samples,
-                        exemplars: Vec::new(),
-                    }
-                })
-                .collect(),
-        };
-        assert!(pool
-            .apply_node_replicate_batch(seq2)
-            .results
-            .iter()
-            .all(Result::is_ok));
         drop(pool);
+
+        // Append an explicit legacy-dev CoalescedBatch secondary super-frame carrying older
+        // origin_epochs (Epoch(1) and Epoch(2)) at incumbent Epoch(3).
+        let next_lsn = next_wal_lsn(&fs, 1);
+        let sec_entries: Vec<LegacyCoalescedSecondarySub> = [(1u64, Epoch(1)), (2u64, Epoch(2))]
+            .into_iter()
+            .map(|(t, orig_ep)| LegacyCoalescedSecondarySub {
+                tablet_id: TabletId(t),
+                epoch: Epoch(3),
+                tablet_seq: TabletSeq(2),
+                piggybacked_committed_seq: TabletSeq(2),
+                origin_epoch: orig_ep,
+                origin_seq: TabletSeq(2),
+                sub_batch_id: SubBatchId(200 + u128::from(t)),
+                payload_sha256: [(t + 20) as u8; 32],
+                rows: (0..rows_per_tablet)
+                    .map(|j| (series_id_for(t, j), (t * 100 + j) as f64 + 0.75))
+                    .collect(),
+            })
+            .collect();
+        let frame = encode_legacy_coalesced_secondary_frame(
+            next_lsn,
+            SCOPE,
+            1_000,
+            2_000,
+            500,
+            &sec_entries,
+        );
+        append_raw_wal_frame(&fs, 1, &frame);
 
         let frames = list_raw_frames(&read_raw_wal(&fs, 1));
         assert_eq!(
@@ -2313,22 +2500,27 @@ fn coalesced_secondary_older_origin_epoch_and_primary_pending_prefix() {
             .map(|t| src.export_enrollment(TabletId(t), EPOCH).unwrap())
             .collect();
 
-        // Seq 2 on source (uncommitted -> CoalescedBatch primary super-frame), replicate uncommitted
-        // to secondary (CoalescedBatch secondary super-frame with piggybacked_committed_seq = 1).
-        assert!(src
-            .submit_node_write_batch(primary_steady_batch(
-                &[1, 2],
-                rows_per_tablet,
-                SCOPE,
-                EPOCH,
-                2_000,
-                200,
-                1.0,
-            ))
-            .results
-            .iter()
-            .all(Result::is_ok));
-        let mut seq2_frames = Vec::new();
+        // Seq 2 on source: append an explicit legacy-dev CoalescedBatch primary super-frame
+        // (uncommitted) and reopen to verify pending_primary_replication decodes kind 6 cleanly.
+        drop(src);
+        let src_lsn = next_wal_lsn(&fs_src, 1);
+        let src_entries: Vec<LegacyCoalescedPrimarySub> = [1u64, 2]
+            .into_iter()
+            .map(|t| LegacyCoalescedPrimarySub {
+                tablet_id: TabletId(t),
+                epoch: EPOCH,
+                tablet_seq: TabletSeq(2),
+                sub_batch_id: SubBatchId(200 + u128::from(t)),
+                payload_sha256: [(t as u8).wrapping_add(200); 32],
+                rows: (0..rows_per_tablet)
+                    .map(|j| (series_id_for(t, j), (t * 1000 + j) as f64))
+                    .collect(),
+            })
+            .collect();
+        let src_super =
+            encode_legacy_coalesced_primary_frame(src_lsn, SCOPE, 1_000, 2_000, 0, &src_entries);
+        append_raw_wal_frame(&fs_src, 1, &src_super);
+        let src = open_with_wal_limit(fs_src.clone(), 1024 * 1024).unwrap();
         for t in [1u64, 2] {
             let pending = src.pending_primary_replication(TabletId(t), EPOCH).unwrap();
             assert_eq!(pending.len(), 1);
@@ -2338,19 +2530,33 @@ fn coalesced_secondary_older_origin_epoch_and_primary_pending_prefix() {
                 pending[0].inline_series_defs.len(),
                 rows_per_tablet as usize
             );
-            for mut frame in pending {
-                frame.piggybacked_committed_seq = TabletSeq(1);
-                seq2_frames.push(frame);
-            }
         }
-        assert!(rep
-            .apply_node_replicate_batch(NodeReplicateBatch {
-                frames: seq2_frames,
+
+        // Append an explicit legacy-dev CoalescedBatch secondary super-frame on `rep` for
+        // uncommitted seq 2 (piggybacked_committed_seq = 1) and reopen `rep`.
+        drop(rep);
+        let rep_lsn = next_wal_lsn(&fs_rep, 1);
+        let rep_entries: Vec<LegacyCoalescedSecondarySub> = [1u64, 2]
+            .into_iter()
+            .map(|t| LegacyCoalescedSecondarySub {
+                tablet_id: TabletId(t),
+                epoch: EPOCH,
+                tablet_seq: TabletSeq(2),
+                piggybacked_committed_seq: TabletSeq(1),
+                origin_epoch: EPOCH,
+                origin_seq: TabletSeq(2),
+                sub_batch_id: SubBatchId(200 + u128::from(t)),
+                payload_sha256: [(t as u8).wrapping_add(200); 32],
+                rows: (0..rows_per_tablet)
+                    .map(|j| (series_id_for(t, j), (t * 1000 + j) as f64))
+                    .collect(),
             })
-            .results
-            .iter()
-            .all(Result::is_ok));
-        // Confirm secondary persisted its uncommitted seq 2 as a CoalescedBatch super-frame.
+            .collect();
+        let rep_super =
+            encode_legacy_coalesced_secondary_frame(rep_lsn, SCOPE, 1_000, 2_000, 0, &rep_entries);
+        append_raw_wal_frame(&fs_rep, 1, &rep_super);
+        let mut rep = open_with_wal_limit(fs_rep.clone(), 1024 * 1024).unwrap();
+        // Confirm secondary WAL carries the legacy-dev uncommitted seq 2 CoalescedBatch super-frame.
         assert_eq!(
             list_raw_frames(&read_raw_wal(&fs_rep, 1))
                 .iter()
@@ -2361,7 +2567,7 @@ fn coalesced_secondary_older_origin_epoch_and_primary_pending_prefix() {
 
         // Rejoin `rep` back to the committed seq 1 cut (discarding its Epoch(1) seq 2 super-frame
         // in lineage while leaving those bytes in the shared WAL), promote to Primary at Epoch(4),
-        // write a new seq 2 super-frame at Epoch(4), advance to Epoch(5), and write seq 3 super-frame.
+        // write new seq 2 at Epoch(4) and seq 3 at Epoch(5) (regular compact frames, 0 new kind 6).
         for (idx, t) in [1u64, 2].into_iter().enumerate() {
             let tid = TabletId(t);
             let enr = &enrollments[idx];
@@ -2411,6 +2617,14 @@ fn coalesced_secondary_older_origin_epoch_and_primary_pending_prefix() {
             .results
             .iter()
             .all(Result::is_ok));
+        // Still only the 1 original legacy-dev CoalescedBatch frame (0 new kind-6 frames written).
+        assert_eq!(
+            list_raw_frames(&read_raw_wal(&fs_rep, 1))
+                .iter()
+                .filter(|(_, _, h)| h.kind == WalFrameKind::CoalescedBatch)
+                .count(),
+            1
+        );
 
         // Verify pending_primary_replication skips the superseded Epoch(1) secondary super-frame
         // and recovers both Epoch(4) seq 2 and Epoch(5) seq 3 super-frame records cleanly,

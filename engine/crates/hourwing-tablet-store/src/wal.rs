@@ -3,12 +3,16 @@
 //! segment rotation, `WalSegmentSpan` tracking, and torn-tail-safe crash recovery
 //! (Contract Item 1, D11, D12, H3).
 
+#[cfg(test)]
+use crate::codec::encode_wal_compact_float_pairs;
 use crate::codec::{
     check_stored_value, decode_timed_exemplar, decode_timed_sample, decode_wal_compact_float_pairs,
     decode_wal_compact_float_rows, encode_timed_exemplar, encode_timed_samples,
-    encode_wal_compact_float_pairs, encode_wal_compact_float_rows,
+    encode_wal_compact_float_rows,
 };
-use hourwing_encoding::varint::{put_uvarint, put_varint, Reader};
+#[cfg(test)]
+use hourwing_encoding::varint::put_varint;
+use hourwing_encoding::varint::{put_uvarint, Reader};
 use hourwing_faultfs::latency::Histogram;
 use hourwing_faultfs::{read_exact_at, write_all_at, File, Fs, Open};
 use hourwing_tablet_contract::engine::{TimedExemplar, TimedSample};
@@ -1467,6 +1471,8 @@ pub(crate) fn append_compact_secondary_floats_frame_into(
 }
 
 /// One primary tablet sub-batch encoded inside a [`WalFrameKind::CoalescedBatch`] super-frame.
+/// Test-only helper for read/recovery compatibility fixtures; production writes never emit kind 6.
+#[cfg(test)]
 pub(crate) struct CompactPrimaryEntry<'a> {
     pub tablet_id: TabletId,
     pub epoch: Epoch,
@@ -1477,6 +1483,8 @@ pub(crate) struct CompactPrimaryEntry<'a> {
 }
 
 /// One secondary tablet sub-batch encoded inside a [`WalFrameKind::CoalescedBatch`] super-frame.
+/// Test-only helper for read/recovery compatibility fixtures; production writes never emit kind 6.
+#[cfg(test)]
 pub(crate) struct CompactSecondaryEntry<'a> {
     pub tablet_id: TabletId,
     pub epoch: Epoch,
@@ -1492,6 +1500,9 @@ pub(crate) struct CompactSecondaryEntry<'a> {
 /// Appends one multi-tablet [`WalFrameKind::CoalescedBatch`] super-frame carrying `>= 2`
 /// contiguous primary compact-float records (`node_lsn = base_node_lsn + i`) under one
 /// 48-byte `TabletWalHeader` and CRC32C pair.
+///
+/// Gated to `#[cfg(test)]` so production write paths cannot emit kind-6 frames in `v0.1.0`.
+#[cfg(test)]
 pub(crate) fn append_coalesced_primary_floats_super_frame_into(
     out: &mut Vec<u8>,
     base_node_lsn: u64,
@@ -1572,6 +1583,9 @@ pub(crate) fn append_coalesced_primary_floats_super_frame_into(
 /// Appends one multi-tablet [`WalFrameKind::CoalescedBatch`] super-frame carrying `>= 2`
 /// contiguous secondary compact-float records (`node_lsn = base_node_lsn + i`) under one
 /// 48-byte `TabletWalHeader` and CRC32C pair.
+///
+/// Gated to `#[cfg(test)]` so production write paths cannot emit kind-6 frames in `v0.1.0`.
+#[cfg(test)]
 pub(crate) fn append_coalesced_secondary_floats_super_frame_into(
     out: &mut Vec<u8>,
     base_node_lsn: u64,

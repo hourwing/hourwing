@@ -248,3 +248,8 @@ Three alternating pairs (`Base -> Cand`, `Cand -> Base`, `Base -> Cand`) of `cap
 - **What this establishes**:
   1. WAL volume on 32 tablets dropped from `12.85` to **`11.85 B/sample`**, and under the active background demo `c=1 shared_wal_32_coalesced` throughput ratio measured **`1.000×` PASS** (`1.000, 1.099, 0.968, 1.014, 0.904`); Dec 15's `0.948×` was measured on a quiet host with the demo paused, so the two figures compare different host states rather than a paired A/B.
   2. **Overall `M1-G3` remains FAIL (`9/12` under busy host conditions)**; formal 12/12 `M1-G3` & Linux `CAPACITY 2M` acceptance requires interleaved quiet-host replay (before vs after under identical idle host conditions) and independent-session verification (`hourwing-verify`).
+
+### 9.2 Decision Update (2026-12-22): Disable Kind-6 Emission for `v0.1.0`, Retain Read Compatibility & Hardening
+
+- Paired quiet-host Linux re-testing showed that the non-kind-6 parent baseline (`35d9d6a5`) already passed `M1-G3` `12/12`, whereas writing `WalFrameKind::CoalescedBatch` (kind `6`) regressed 2M-series `CAPACITY` write latency (`p50 +5.50%`, `p99 +18.44%`, deadline compliance `1/3` vs `2/3`).
+- For `v0.1.0`, the write path therefore disables kind-6 emission by default and writes regular single-record compact/full WAL frames only (coalesced frame emission is deferred until after `v0.1.0`), while retaining full read, crash-recovery, and segment-reclamation compatibility for early-dev kind-6 frames plus runtime `PreparedWalFlush` end-LSN verification and store/WAL poisoning. `docs/gates.json` keeps `M1-G3` as `failed` pending final independent acceptance of the hardened build.
