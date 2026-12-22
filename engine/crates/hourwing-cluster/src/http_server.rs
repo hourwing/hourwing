@@ -2100,3 +2100,133 @@ mod memory_tests {
         runtime.close().unwrap();
     }
 }
+
+#[cfg(test)]
+mod cardinality_route_tests {
+    use super::*;
+    use crate::runtime::ClusterRuntimeConfig;
+    use hourwing_router::{AccessMode, AuthPolicy, RouteKey, ScopeGrant, TokenPrincipal};
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn cardinality_status_rejects_malformed_and_conflicting_route_headers() {
+        let root = tempfile::tempdir().unwrap();
+        let config = ClusterRuntimeConfig::new(root.path());
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+
+        // Invalid UTF-8 bytes in X-Scope-OrgID must return 400, never fall back to global.
+        let bad_utf8 = Request::get("/api/v1/status/cardinality")
+            .header(
+                "X-Scope-OrgID",
+                HeaderValue::from_bytes(&[0x80, 0xff]).unwrap(),
+            )
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = app.clone().handle(bad_utf8).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Empty header must return 400.
+        let empty_hdr = Request::get("/api/v1/status/cardinality")
+            .header("X-Hourwing-Route-Key", "   ")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = app.clone().handle(empty_hdr).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Conflicting headers must return 400.
+        let conflict = Request::get("/api/v1/status/cardinality")
+            .header("X-Scope-OrgID", "acme:pay")
+            .header("X-Hourwing-Route-Key", "beta:search")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = app.clone().handle(conflict).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        runtime.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cardinality_status_strict_mode_routes_headers_via_tenant_auth_not_diagnostics() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = ClusterRuntimeConfig::new(root.path());
+        let mut policy = AuthPolicy::strict();
+        policy.register_token(
+            "tenant-tok",
+            TokenPrincipal::new(
+                "beta",
+                vec![ScopeGrant::Exact {
+                    key: RouteKey::parse("beta:search").unwrap(),
+                    access: AccessMode::ReadWrite,
+                }],
+            ),
+        );
+        policy.register_token(
+            "admin-tok",
+            TokenPrincipal::new(
+                "ops",
+                vec![ScopeGrant::PlatformAdmin {
+                    access: AccessMode::Read,
+                }],
+            ),
+        );
+        config.auth_policy = policy;
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+
+        // Non-admin with header-routed authorized RouteKey must succeed (200), not fail diagnostics (403).
+        let scoped_req = Request::get("/api/v1/status/cardinality")
+            .header("Authorization", "Bearer tenant-tok")
+            .header("X-Scope-OrgID", "beta:search")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = app.clone().handle(scoped_req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["data"]["totals"]["active_series"], 0);
+
+        // Non-admin with unauthorized RouteKey header -> 403.
+        let wrong_tenant = Request::get("/api/v1/status/cardinality")
+            .header("Authorization", "Bearer tenant-tok")
+            .header("X-Hourwing-Route-Key", "acme:pay")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            app.clone().handle(wrong_tenant).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Non-admin with no route prefix and no route header -> 403 (global diagnostics denied).
+        let unrouted_tenant = Request::get("/api/v1/status/cardinality")
+            .header("Authorization", "Bearer tenant-tok")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            app.clone().handle(unrouted_tenant).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Missing token with route header -> 401.
+        let unauth_scoped = Request::get("/api/v1/status/cardinality")
+            .header("X-Scope-OrgID", "beta:search")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            app.clone().handle(unauth_scoped).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Admin with no route header -> 200 global diagnostics.
+        let unrouted_admin = Request::get("/api/v1/status/cardinality")
+            .header("Authorization", "Bearer admin-tok")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            app.clone().handle(unrouted_admin).await.status(),
+            StatusCode::OK
+        );
+
+        runtime.close().unwrap();
+    }
+}
