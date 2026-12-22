@@ -1,93 +1,137 @@
-# Hourwing Online Consistent Cluster Backup & Restore
+# Hourwing Online Consistent Cluster Backup & Restore (V2)
 
-Hourwing supports **online consistent cluster backups without stopping client writes** (`POST /api/v1/cluster/backup/cut` and `tools/backup/online.py`), complementing the stopped-cluster offline backup tool (`tools/backup/offline.py`).
+Hourwing supports **online consistent cluster backups without stopping client writes** via the V2 online backup protocol (`POST /api/v1/cluster/backup/v2/cut`, `GET /api/v1/cluster/backup/v2/status`, `POST /api/v1/cluster/backup/v2/cleanup`, `hourwing backup-inspect`, and `tools/backup/online.py`), complementing the stopped-cluster offline backup tool (`tools/backup/offline.py`).
+
+Legacy V1 endpoints (`/api/v1/cluster/backup/cut`, `/api/v1/cluster/backup/cleanup`) and legacy V1 RPC 37 destructive stages are disabled on V2 nodes (no silent downgrade). `tools/backup/online.py verify` refuses legacy `hourwing-online-v1` bundles by default; pass `--legacy-integrity-only` only for forensic file-integrity inspection (which does not prove V2 cut consistency).
 
 ---
 
-## 1. How the Coordinated Consistent Cut Works
+## 1. Consistency Contract & Coordinated V2 Cut
 
-Taking an ad-hoc `cp` of live storage directories while writes and compaction are running risks torn WAL tails, unlinked L0/L1/catalog files, or cross-replica sequence skew between a tablet's primary and secondary.
+Let **Event `T`** be the moment the Raft leader coordinator receives the last valid `FrozenV2` reply and before it sends the first `HintsChunkV2` / `CaptureV2`. Every active storage node's write freeze, metadata freeze, and maintenance pause remain continuously active from `T` through the cluster's last `CaptureV2`, proved by a post-capture `CheckV2` round and leader ReadIndex barrier verification.
 
-`POST /api/v1/cluster/backup/cut` eliminates all three hazards with a bounded two-phase cluster cut over mutually authenticated peer RPC (`BACKUP_SNAPSHOT` RPC 37):
+- **Included**: Every acknowledged write and metric metadata update committed before `T` (subject to active retention policy) and the exact Raft catalog / membership state at cut point `K`.
+- **Excluded**: Writes initiated after `T`. Requests straddling `T` are reflected according to each tablet's actual committed state at `T` (cross-tablet request atomicity is not claimed).
+- **Timestamps**: The V2 receipt separately records `t_observed_ms` (coordinator wall-clock at `T`), `unfrozen_at_ms`, `completed_at_ms`, and `freeze_ms`. Wall-clock fields are diagnostic only; consistency is proved by cut point `K` and monotonic per-node freeze generations.
 
-1. **Phase 1 — Prepare (zero write pause)**: Every active storage node flushes its pending durable staging rows into immutable L0 parts (`HWTBL0P1`) and publishes an updated durable `MANIFEST`.
-2. **Phase 2 — Bounded Primary Quiesce & Hard-Link Cut (~5–25 ms typical)**:
-   - **FreezePrimary**: Each storage node pauses claiming *new* primary write groups while allowing all in-flight primary writes and secondary `REPLICATE` frames to finish committing. New client writes queue transparently inside `PrimaryWrites` instead of returning errors. Each node enforces an automatic 5-second safety expiry so a crashed coordinator can never stall a node.
-   - **CaptureSnapshot**: Once all nodes report zero in-flight primary writes (every RF=2 tablet pair aligned at identical `committed_seq`), each storage node creates a private (`0700`) snapshot directory `<cluster-dir>/backups/<cut_id>/`:
-     - Copies `tablet-enrolled`, `tablet-identity.json`, optional `tablet-joins.json`, and atomically published `raft-state.json`.
-     - Checkpoints any remaining delta rows, copies `MANIFEST` and active/closed `wal-*.log` segments, and **hard-links** all immutable `l0-*.part`, `l1-*.part`, and `catalog-*.hwc` files (falling back to copy across filesystems).
-   - **UnfreezePrimary**: Always executed (including on error) to immediately resume queued client writes.
-3. **Phase 3 — Verification, Bundling & Cleanup (`tools/backup/online.py`)**:
-   - Verifies cross-node cut parity (`primary.epoch == secondary.epoch` and `primary.committed_seq == secondary.committed_seq` for every RF=2 tablet in the cut receipt).
-   - Validates every node's `raft-state.json` and `MANIFEST` + V2 catalog packs (`CRC32C` headers & pack digests).
-   - Copies the pinned immutable files into an owner-only (`0700`/`0600`) staged bundle with canonical SHA-256 `manifest.jsonl` (`format: "hourwing-online-v1"`), verifies every byte, publishes atomically (`RENAME_EXCL` / `RENAME_NOREPLACE`), and calls `POST /api/v1/cluster/backup/cleanup` to remove the temporary hard-link directories on the storage nodes.
+### Cut Phases (`RPC 37` V2, `<cluster-dir>/backups-v2/<cut_id>/`)
+
+1. **`ProbeCapabilitiesV2`**: Zero-side-effect probe across all active nodes `N`, verifying every node speaks V2 (`protocol_version = 2`) and shares a single cluster CA (`source_ca_sha256` and per-node `source_leaf_spki_sha256`).
+2. **`ReserveV2`**: Exclusive `0700` `mkdir` of `<cluster-dir>/backups-v2/<cut_id>`, atomic `owner.json` (`cut_id`, 128-bit random `attempt`, per-node 128-bit `nonce`, `coordinator_node_id`) + `fsync`, monotonic non-reopenable write-freeze generation (`Reserved`), and warm-up L0 checkpoint before freezing writes.
+3. **Catalog Proposal Barrier (`L`, `K0`)**: The Raft leader closes its `ProposalAdmissionGate`, drains in-flight catalog proposals, commits a `write_blank()` barrier entry `L`, and computes the canonical cut point:
+   `K = (cluster_identity_digest, cluster_version, catalog_version, L, membership_log_id, membership_digest, catalog_digest, active_node_ids, topology_digest)`.
+4. **`FreezeV2`**: Every node settles at `L`, confirms `K0`, pauses maintenance/retention publication and drains any in-flight maintenance step, freezes `cluster_meta.json` (`apply_local_metadata`) and fixes its snapshot under `persist_lock`, transitions `PrimaryWrites` (`Reserved -> Frozen`) draining all in-flight primary groups, and returns authoritative primary commit watermarks.
+5. **Sharded `HintsChunkV2` & `CaptureV2`**: Per-node local secondary hints are sharded strictly below the `64 KiB` RPC 37 request frame limit (supporting 4096+ tablets with 64-bit sequences). Each node validates hints before advancing secondaries, checkpoints staging to L0, hard-links immutable `.part`/`.hwc` files, copies `MANIFEST`, active/closed WALs (including empty WALs), `tablet-enrolled`, `tablet-identity.json`, `raft-state.json`, optional `tablet-joins.json`, and optional `cluster_meta.json` into `payload/`, re-inspects the **archived** `payload/raft-state.json` to confirm `K_file == K0`, and transitions `Frozen -> Captured`.
+6. **`CheckV2` & Leader Barrier Re-check**: Issued only after all `N` nodes finish `CaptureV2`. Every node transitions `Captured -> Checked` proving its local freeze stayed continuously valid and `K1 == K0`; the leader runs ReadIndex and verifies term, proposal gate, and `L` are unchanged.
+7. **`ReleaseV2` (RAII)**: Immediately unfreezes primary writes, metadata, maintenance, and the leader proposal barrier before hashing begins.
+8. **Async `FinalizeV2` / `FinalizeStatusV2`**: Outside the freeze window, each source node streams every `payload/` file computing SHA-256 and atomically publishes `<snap_dir>/complete.json` (outside `payload/`, never self-hashed). The coordinator polls until all `N` nodes complete and publishes the `hourwing-online-v2` receipt.
 
 ---
 
 ## 2. HTTP Endpoints
 
-All backup endpoints are blocked under tenant-scoped `/r/<tenant>/...` paths (`404`), require diagnostics/admin authorization when strict auth is enabled, and accept `POST` only (`405` otherwise):
+All backup endpoints are blocked under tenant-scoped `/r/<tenant>/...` paths (`404`) and require diagnostics/admin authorization when strict auth is enabled. Requests sent to a follower or stateless gateway are forwarded over mTLS peer RPC to the current Raft leader.
 
-- `POST /api/v1/cluster/backup/cut`: Triggers a coordinated online cut across all active storage nodes and returns the cut receipt JSON (`cut_id`, `catalog_version`, per-node `snapshot_dir`, and per-tablet `(tablet_id, epoch, role, durable_seq, committed_seq, checkpoint_cut_seq)`).
-- `POST /api/v1/cluster/backup/cleanup`: Body `{"cut_id": "<id>"}`. Deletes `<cluster-dir>/backups/<id>` on every active storage node after the backup bundle has been safely archived.
+- `POST /api/v1/cluster/backup/v2/cut`: Optional body `{"cut_id": "<id>", "wait_ms": 5000}`. Returns `{"state": "pending", "attempt": "..."}` or `{"state": "complete", "receipt": {...}}`.
+- `GET /api/v1/cluster/backup/v2/status?attempt=<attempt>` (or `POST` with `{"attempt": "..."}`): Idempotent async Finalize poll returning `pending`, `complete` (with full V2 `receipt`), or `failed`.
+- `POST /api/v1/cluster/backup/v2/cleanup`: Body `{"cut_id": "<id>", "attempt": "<att>", "nodes": [{"node_id": 1, "nonce": "..."}, ...]}`. Atomically moves owned `<backups-v2>/<cut_id>` directories to `.trash/` and unlinks them only when `owner.json`, inode, and non-symlink checks pass. Reports any unreachable node IDs explicitly instead of guessing.
 
 ---
 
-## 3. CLI Workflow (`tools/backup/online.py`)
+## 3. Multi-Host & Single-Host CLI Workflow (`tools/backup/online.py`)
 
-### Create a verified online backup while the cluster stays live
+V2 backup bundles (`format: "hourwing-online-v2"`) **never carry TLS private keys or `ca.key`** and never automatically read `auth_tokens_file`. Record the independent receipt digest `R` and bundle digest `D` in separate trusted storage.
+
+### Multi-Host Workflow
+
+```bash
+# 1. Trigger cut on any node or gateway; save cut receipt and record R (receipt_sha256)
+python3 tools/backup/online.py cut \
+  --url "$URL" --bearer-token-file "$TOKEN" \
+  --cut-id nightly-01 --receipt "$W/cut.json"
+
+# 2. On each storage host i, verify owner.json, complete.json (against R), and payload hashes
+python3 tools/backup/online.py export-node \
+  --receipt "$W/cut.json" --receipt-sha256 "$R" \
+  --node "$i" --snapshot "$SNAP" --out "$W/export-$i"
+
+# 3. Transfer each export-$i directory over your approved encrypted channel to the assembly host
+python3 tools/backup/online.py assemble \
+  --receipt "$W/cut.json" --receipt-sha256 "$R" \
+  --node-dir "1=$A" --node-dir "2=$B" --node-dir "3=$C" \
+  --config "$CFG" --backup "$W/bundle" \
+  [--hourwing-bin /usr/local/bin/hourwing]
+
+# 4. Verify the assembled V2 bundle offline (runs read-only `hourwing backup-inspect` on every node)
+python3 tools/backup/online.py verify \
+  --backup "$W/bundle" --sha256 "$D" \
+  [--hourwing-bin /usr/local/bin/hourwing]
+
+# 5. Clean up temporary per-node snapshots ONLY after bundle publish & verification pass
+python3 tools/backup/online.py cleanup \
+  --url "$URL" --bearer-token-file "$TOKEN" \
+  --receipt "$W/cut.json" --receipt-sha256 "$R" \
+  --backup "$W/bundle" --sha256 "$D"
+```
+
+### Single-Host Convenience Command
 
 ```bash
 python3 tools/backup/online.py create \
   --url http://127.0.0.1:9201 \
   --config /etc/hourwing/cluster.json \
-  --tls-dir /etc/hourwing/tls \
-  --backup /var/backups/hourwing/2026-12-21-online \
-  [--bearer-token-file /etc/hourwing/admin.token]
+  --backup /var/backups/hourwing/2026-12-22-online \
+  --snapshot-root /var/lib/hourwing \
+  [--hourwing-bin /usr/local/bin/hourwing] \
+  [--bearer-token-file /etc/hourwing/admin.token] \
+  [--keep-node-snapshots]
 ```
 
-The command prints the trusted bundle SHA-256 digest:
+`create` runs `cut -> assemble -> verify -> cleanup`. Cleanup runs **only** after the bundle is atomically published and re-verified; if cleanup fails on any node, the published bundle is preserved and the error is reported with retry instructions.
 
-```text
-create OK cut=cut-... files=84 bytes=4198400 sha256=<64-hex-digest>
-```
-
-Record the printed `sha256` digest separately from the backup storage.
-
-### Verify an existing backup bundle offline
+### Read-Only Node Inspection
 
 ```bash
-python3 tools/backup/online.py verify \
-  --backup /var/backups/hourwing/2026-12-21-online \
-  --sha256 <64-hex-digest>
+hourwing backup-inspect --node-dir /path/to/bundle/data/node-1
 ```
 
-### Restore into a fresh directory and boot the cluster
-
-```bash
-python3 tools/backup/online.py restore \
-  --backup /var/backups/hourwing/2026-12-21-online \
-  --out /var/lib/hourwing-restored \
-  --sha256 <64-hex-digest>
-```
-
-Start each restored storage node **without** `--tablet-bootstrap` (every restored node directory already carries its enrolled identity, Raft state, `MANIFEST`, parts, catalogs, and WAL):
-
-```bash
-hourwing \
-  --tablet-cluster-dir /var/lib/hourwing-restored/node-1 \
-  --tablet-config /var/lib/hourwing-restored/cluster.json \
-  --peer-tls-dir /var/lib/hourwing-restored/tls/node-1 \
-  --tablet-node 1 \
-  --listen 127.0.0.1:9201
-```
-
-Repeat for nodes `2` and `3` (and any additional storage learners present in `cut-receipt.json`).
+Validates `tablet-enrolled`, `tablet-identity.json`, `raft-state.json` (emitting cut point `K` and expected tablets), V1/V2 `MANIFEST`, live catalog packs, L0/L1 part checksums, and WAL frame CRCs without writing to disk, acquiring locks, or truncating torn tails.
 
 ---
 
-## 4. Operational Notes & Guarantees
+## 4. Isolated Restore & Mandatory Fresh CA (B2 Protection)
 
-- **Pre-cut acknowledged write parity**: Every write acknowledged with HTTP `204` before the backup cut completed is guaranteed to be durable on both replicas inside the backup bundle.
-- **No partial restore**: If any file is missing, truncated, tampered, or fails `CRC32C`/`SHA-256` validation, `verify` and `restore` fail closed and remove any temporary staging directory.
-- **Multi-host deployments**: On multi-host clusters where each storage node's `<cluster-dir>/backups/<cut_id>` resides on a separate host, invoke `POST /api/v1/cluster/backup/cut` from the operator host, pull each node's pinned immutable `snapshot_dir` over your encrypted backup transport (`rsync`/`scp`/object-store uploader), validate `cut-receipt.json` parity, and then invoke `POST /api/v1/cluster/backup/cleanup`.
+Restoring a live backup under the source cluster's peer CA risks accidental cross-cluster mTLS connections with the original nodes. `online.py restore` therefore enforces **both**:
+
+1. Explicit operational isolation acknowledgement: `--isolation source-stopped` (source cluster stopped and clients/peers isolated) or `--isolation isolated-network` (isolated DNS, peer, gateway, and client network).
+2. Mandatory fresh independent CA: `--new-tls-dir` generated in a new empty directory via `hourwing cert --out "$NEW_CA" --nodes "$H"` (where `H` is the highest node ID in the configuration). `restore` rejects reusing the source CA fingerprint (`source_ca_sha256`), reusing any source leaf public key, mixed CAs across nodes, node identity mismatches, or `ca.key` placed inside any node identity directory.
+
+```bash
+# Issue a fresh independent CA on a protected host (new empty directory; keep ca.key offline)
+hourwing cert --out "$NEW_CA" --nodes 3
+
+# Full restore (merges founding peers' cluster_meta.json offline into derived-metadata-manifest.json)
+python3 tools/backup/online.py restore \
+  --backup "$W/bundle" --sha256 "$D" \
+  --out "$W/recovered" \
+  --isolation isolated-network \
+  --new-tls-dir "$NEW_CA"
+
+# Or single-node restore on target host i (verifies the entire bundle, publishes ONLY node-i & its own TLS)
+python3 tools/backup/online.py restore \
+  --backup "$W/bundle" --sha256 "$D" \
+  --node "$i" --out "$W/recovered-$i" \
+  --isolation source-stopped \
+  --new-tls-dir "$NEW_CA/node-$i"
+```
+
+Start each restored storage node **without** `--tablet-bootstrap`, pointing `--peer-tls-dir` at its restored `tls/node-<i>` directory (which contains only `ca.pem`, `cert.pem`, `key.pem`, and optional `crl.pem`—never `ca.key` or another node's private key). Never boot removed node IDs. If `require_route_key: true`, provision `auth_tokens_file` separately through your secret manager.
+
+```bash
+hourwing \
+  --tablet-cluster-dir "$W/recovered/node-1" \
+  --tablet-config "$W/recovered/cluster.json" \
+  --peer-tls-dir "$W/recovered/tls/node-1" \
+  --tablet-node 1 \
+  --listen 127.0.0.1:9201
+```

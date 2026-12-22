@@ -1104,6 +1104,135 @@ def pem_to_der(raw: bytes, expected_label: str) -> bytes:
     return base64.b64decode(b64, validate=True)
 
 
+def _read_der_tlv(data: bytes, offset: int) -> tuple[int, bytes, bytes, int]:
+    offline.require(offset + 2 <= len(data), "truncated DER TLV")
+    tag = data[offset]
+    first_len = data[offset + 1]
+    pos = offset + 2
+    if first_len & 0x80 == 0:
+        length = first_len
+    else:
+        count = first_len & 0x7F
+        offline.require(1 <= count <= 4 and pos + count <= len(data), "invalid DER length")
+        length = int.from_bytes(data[pos : pos + count], "big")
+        pos += count
+    end = pos + length
+    offline.require(end <= len(data), "truncated DER TLV value")
+    return tag, data[offset:end], data[pos:end], end
+
+
+def extract_cert_spki_der(cert_der: bytes) -> bytes:
+    """Extract exact DER SubjectPublicKeyInfo TLV from an X.509 certificate (matches Rust)."""
+    tag, _, cert_val, end = _read_der_tlv(cert_der, 0)
+    offline.require(tag == 0x30 and end == len(cert_der), "X.509 certificate is not a single SEQUENCE")
+    tbs_tag, _, tbs, _ = _read_der_tlv(cert_val, 0)
+    offline.require(tbs_tag == 0x30, "X.509 TBSCertificate is not a SEQUENCE")
+    pos = 0
+    if pos < len(tbs) and tbs[pos] == 0xA0:
+        _, _, _, pos = _read_der_tlv(tbs, pos)
+    for _ in range(5):
+        _, _, _, pos = _read_der_tlv(tbs, pos)
+    spki_tag, spki_tlv, _, _ = _read_der_tlv(tbs, pos)
+    offline.require(spki_tag == 0x30, "X.509 SubjectPublicKeyInfo is not a SEQUENCE")
+    return spki_tlv
+
+
+def validate_new_tls_dir_for_restore(
+    new_tls_dir: Path,
+    publish_ids: list[int],
+    receipt: dict,
+    *,
+    single_node_mode: bool,
+) -> tuple[str, dict[int, Path]]:
+    """Validates B2 new-CA isolation before publishing restored files (§4.3):
+    - Rejects symlinks, source CA reuse, source leaf SPKI reuse, mixed CAs, ca.key inside
+      node identity dirs, unexpected files, and node SAN identity mismatch.
+    - Returns `(new_ca_sha256, {node_id: identity_dir_path})`.
+    """
+    offline.require(
+        not new_tls_dir.is_symlink() and new_tls_dir.is_dir(),
+        "invalid --new-tls-dir: must be a real non-symlink directory",
+    )
+    resolved_root = new_tls_dir.resolve(strict=True)
+    source_ca_sha = receipt["source_ca_sha256"]
+    source_spkis = set(receipt["source_leaf_spki_sha256_by_node"].values())
+    allowed_files = {"ca.pem", "cert.pem", "key.pem", "crl.pem"}
+
+    shared_new_ca: str | None = None
+    seen_new_spkis: set[str] = set()
+    identity_dirs: dict[int, Path] = {}
+
+    for nid in publish_ids:
+        sub = resolved_root / f"node-{nid}"
+        if sub.exists():
+            offline.require(not sub.is_symlink() and sub.is_dir(), f"invalid node-{nid} TLS directory")
+            ident_dir = sub
+        elif single_node_mode and len(publish_ids) == 1 and (resolved_root / "cert.pem").is_file():
+            ident_dir = resolved_root
+        else:
+            raise offline.BackupError(
+                f"--new-tls-dir is missing identity directory for node-{nid}; issue a fresh CA with `hourwing cert --out NEW_CA --nodes H`"
+            )
+
+        names = set(os.listdir(ident_dir))
+        offline.require("ca.key" not in names, f"refusing node-{nid} TLS dir containing ca.key")
+        offline.require(
+            names <= allowed_files and {"ca.pem", "cert.pem", "key.pem"} <= names,
+            f"node-{nid} TLS directory must contain only ca.pem, cert.pem, key.pem (and optional crl.pem)",
+        )
+        for fname in sorted(names):
+            fpath = ident_dir / fname
+            offline.require(not fpath.is_symlink() and fpath.is_file(), f"invalid TLS file {fname}")
+
+        ca_der = pem_to_der(read_regular_bytes(None, ident_dir / "ca.pem", max_bytes=65536, allow_hardlinks=True), "CERTIFICATE")
+        cert_der = pem_to_der(read_regular_bytes(None, ident_dir / "cert.pem", max_bytes=65536, allow_hardlinks=True), "CERTIFICATE")
+        # Validate private key PEM exists and is non-empty (do not accept empty/corrupt key).
+        key_raw = read_regular_bytes(None, ident_dir / "key.pem", max_bytes=65536, allow_hardlinks=True)
+        offline.require(b"PRIVATE KEY-----" in key_raw, f"invalid private key PEM for node-{nid}")
+
+        new_ca_sha = sha256_bytes(ca_der)
+        offline.require(
+            new_ca_sha != source_ca_sha,
+            f"B2 isolation violated: --new-tls-dir node-{nid} reuses source cluster CA fingerprint ({source_ca_sha})",
+        )
+        if shared_new_ca is None:
+            shared_new_ca = new_ca_sha
+        else:
+            offline.require(
+                shared_new_ca == new_ca_sha,
+                f"B2 isolation violated: mixed CAs detected across restored nodes (node-{nid})",
+            )
+
+        spki_sha = sha256_bytes(extract_cert_spki_der(cert_der))
+        offline.require(
+            spki_sha not in source_spkis,
+            f"B2 isolation violated: node-{nid} reuses a source cluster leaf public key",
+        )
+        offline.require(
+            spki_sha not in seen_new_spkis,
+            f"B2 isolation violated: duplicate leaf public key across nodes (node-{nid})",
+        )
+        seen_new_spkis.add(spki_sha)
+
+        # Verify leaf cert carries expected DNS identity `node-<nid>.hourwing` and no sibling node DNS name.
+        expected_dns = f"node-{nid}.hourwing".encode("ascii")
+        offline.require(
+            expected_dns in cert_der,
+            f"B2 isolation violated: cert.pem for node-{nid} does not name node-{nid}.hourwing",
+        )
+        for other_id in range(1, 33):
+            if other_id != nid:
+                other_dns = f"node-{other_id}.hourwing".encode("ascii")
+                offline.require(
+                    other_dns not in cert_der,
+                    f"B2 isolation violated: cert.pem for node-{nid} names another node ({other_id})",
+                )
+        identity_dirs[nid] = ident_dir
+
+    offline.require(shared_new_ca is not None, "no TLS identities validated")
+    return shared_new_ca, identity_dirs
+
+
 def cmd_assemble(args: argparse.Namespace) -> int:
     node_dirs = parse_node_dir_specs(args.node_dir)
     forbidden = [args.backup] + list(node_dirs.values())
@@ -1179,10 +1308,18 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
+    offline.require(
+        args.isolation in ("source-stopped", "isolated-network"),
+        "B2 restore requires --isolation source-stopped|isolated-network",
+    )
+    offline.require(
+        args.new_tls_dir is not None,
+        "B2 restore requires --new-tls-dir pointing to a fresh independent CA",
+    )
     offline.require(not args.backup.is_symlink(), "expected a real backup directory")
     backup_path = args.backup.resolve(strict=True)
-    check_no_alias_or_nesting([backup_path], args.out)
-    hourwing_bin = resolve_hourwing_bin(args.hourwing_bin, [backup_path, args.out])
+    check_no_alias_or_nesting([backup_path, args.new_tls_dir], args.out)
+    hourwing_bin = resolve_hourwing_bin(args.hourwing_bin, [backup_path, args.out, args.new_tls_dir])
 
     with offline.directory(None, backup_path, private=True) as bundle_fd:
         fmt = peek_bundle_format(bundle_fd)
@@ -1206,10 +1343,22 @@ def cmd_restore(args: argparse.Namespace) -> int:
         else:
             publish_ids = active_ids
 
+        # B2 technical isolation: validate fresh independent CA + per-node identities BEFORE staging.
+        new_ca_sha256, tls_ident_dirs = validate_new_tls_dir_for_restore(
+            args.new_tls_dir,
+            publish_ids,
+            receipt,
+            single_node_mode=(args.node is not None),
+        )
+
         with offline.directory(bundle_fd, "data", private=True) as data_fd:
             derived_meta_bytes, derived_manifest = merge_founding_cluster_meta(
                 data_fd, founding_ids, active_ids
             )
+            derived_manifest["isolation"] = args.isolation
+            derived_manifest["source_ca_sha256"] = receipt["source_ca_sha256"]
+            derived_manifest["new_ca_sha256"] = new_ca_sha256
+            derived_manifest["published_nodes"] = publish_ids
             cluster_cfg_bytes = read_regular_bytes(data_fd, "cluster.json", private=True)
 
             with offline.staging(backup_path, args.out) as target_fd:
@@ -1220,6 +1369,17 @@ def cmd_restore(args: argparse.Namespace) -> int:
                 ).encode("utf-8")
                 with offline.regular(target_fd, "derived-metadata-manifest.json", create=True) as out_dm:
                     out_dm.write(derived_manifest_bytes)
+                with offline.directory(target_fd, "tls", create=True) as tls_out_fd:
+                    for nid in publish_ids:
+                        ident_src = tls_ident_dirs[nid]
+                        with offline.directory(tls_out_fd, f"node-{nid}", create=True) as dst_tls_node:
+                            for fname in ("ca.pem", "cert.pem", "key.pem", "crl.pem"):
+                                src_f = ident_src / fname
+                                if not src_f.exists():
+                                    continue
+                                raw = read_regular_bytes(None, src_f, max_bytes=65536, allow_hardlinks=True)
+                                with offline.regular(dst_tls_node, fname, create=True) as tw:
+                                    tw.write(raw)
                 for nid in publish_ids:
                     with offline.directory(data_fd, f"node-{nid}", private=True) as src_node, \
                             offline.directory(target_fd, f"node-{nid}", create=True) as dst_node:
@@ -1242,7 +1402,8 @@ def cmd_restore(args: argparse.Namespace) -> int:
 
     mode = f"node={args.node}" if args.node is not None else f"nodes={len(publish_ids)}"
     print(
-        f"restore OK {mode} cut={receipt['cut_id']} files={files} bytes={total_bytes} sha256={digest}"
+        f"restore OK {mode} isolation={args.isolation} new_ca={new_ca_sha256[:12]} "
+        f"cut={receipt['cut_id']} files={files} bytes={total_bytes} sha256={digest}"
     )
     return 0
 
@@ -1408,6 +1569,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_restore.add_argument("--backup", required=True, type=Path, help="V2 backup bundle directory")
     p_restore.add_argument("--out", required=True, type=Path, help="New destination directory")
     p_restore.add_argument("--sha256", required=True, help="Expected V2 bundle SHA-256 digest")
+    p_restore.add_argument(
+        "--isolation",
+        required=True,
+        choices=("source-stopped", "isolated-network"),
+        help="Explicit B2 isolation confirmation (source cluster stopped or isolated network)",
+    )
+    p_restore.add_argument(
+        "--new-tls-dir",
+        required=True,
+        type=Path,
+        help="Fresh peer TLS directory issued from a new independent CA (never source CA)",
+    )
     p_restore.add_argument("--node", type=int, default=None, help="Optional single active node ID to publish")
     p_restore.add_argument("--hourwing-bin", type=Path, default=None, help="Trusted hourwing binary for backup-inspect")
     return parser

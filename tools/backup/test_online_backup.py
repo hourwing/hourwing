@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,61 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import offline  # noqa: E402
 import online  # noqa: E402
+
+
+def _der_tlv(tag: int, value: bytes) -> bytes:
+    n = len(value)
+    if n < 0x80:
+        length = bytes([n])
+    else:
+        lb = n.to_bytes((n.bit_length() + 7) // 8, "big")
+        length = bytes([0x80 | len(lb)]) + lb
+    return bytes([tag]) + length + value
+
+
+def _der_pem(label: str, der: bytes) -> bytes:
+    b64 = base64.b64encode(der).decode("ascii")
+    lines = [b64[i : i + 64] for i in range(0, len(b64), 64)]
+    return (f"-----BEGIN {label}-----\n" + "\n".join(lines) + f"\n-----END {label}-----\n").encode("ascii")
+
+
+def _make_synthetic_cert_der(dns_name: str, key_seed: bytes) -> tuple[bytes, str]:
+    """Minimal structurally valid X.509 DER carrying SubjectPublicKeyInfo and DNS SAN."""
+    spki = _der_tlv(0x30, _der_tlv(0x04, key_seed))
+    tbs_parts = [
+        _der_tlv(0xA0, _der_tlv(0x02, b"\x02")),  # v3
+        _der_tlv(0x02, b"\x01"),  # serial
+        _der_tlv(0x30, b""),  # sig alg
+        _der_tlv(0x30, b""),  # issuer
+        _der_tlv(0x30, b""),  # validity
+        _der_tlv(0x30, b""),  # subject
+        spki,  # SubjectPublicKeyInfo
+        _der_tlv(0xA3, _der_tlv(0x30, _der_tlv(0x82, dns_name.encode("ascii")))),  # SAN extension
+    ]
+    tbs = _der_tlv(0x30, b"".join(tbs_parts))
+    cert = _der_tlv(0x30, tbs + _der_tlv(0x30, b"") + _der_tlv(0x03, b"\x00"))
+    return cert, online.sha256_bytes(spki)
+
+
+def _make_synthetic_tls_dir(tls_root: Path, ca_seed: bytes, node_ids: tuple[int, ...] = (1, 2, 3)) -> tuple[str, dict[int, str]]:
+    tls_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ca_der, _ = _make_synthetic_cert_der("hourwing-ca", ca_seed)
+    ca_sha = online.sha256_bytes(ca_der)
+    ca_pem = _der_pem("CERTIFICATE", ca_der)
+    (tls_root / "ca.pem").write_bytes(ca_pem)
+    (tls_root / "ca.key").write_bytes(b"-----BEGIN PRIVATE KEY-----\nCAKEY\n-----END PRIVATE KEY-----\n")
+    os.chmod(tls_root / "ca.key", 0o600)
+    spkis: dict[int, str] = {}
+    for nid in node_ids:
+        nd = tls_root / f"node-{nid}"
+        nd.mkdir(mode=0o700)
+        cert_der, spki_sha = _make_synthetic_cert_der(f"node-{nid}.hourwing", ca_seed + f"-n{nid}".encode("ascii"))
+        spkis[nid] = spki_sha
+        (nd / "ca.pem").write_bytes(ca_pem)
+        (nd / "cert.pem").write_bytes(_der_pem("CERTIFICATE", cert_der))
+        (nd / "key.pem").write_bytes(b"-----BEGIN PRIVATE KEY-----\nNODEKEY\n-----END PRIVATE KEY-----\n")
+        os.chmod(nd / "key.pem", 0o600)
+    return ca_sha, spkis
 
 
 def _make_v2_manifest_and_catalog(store_dir: Path) -> None:
@@ -420,6 +476,8 @@ class OnlineBackupTests(unittest.TestCase):
 
                 # Full restore merges node-1 + node-2 cluster_meta.json into all founding nodes
                 # and emits separate derived-metadata-manifest.json without modifying bundle.
+                new_tls = root / "fresh-ca"
+                new_ca_sha, _ = _make_synthetic_tls_dir(new_tls, b"fresh-independent-ca-seed")
                 restored_all = root / "restored-all"
                 self.assertEqual(
                     online.main([
@@ -427,16 +485,23 @@ class OnlineBackupTests(unittest.TestCase):
                         "--backup", str(bundle),
                         "--sha256", checksum,
                         "--out", str(restored_all),
+                        "--isolation", "isolated-network",
+                        "--new-tls-dir", str(new_tls),
                         "--hourwing-bin", str(fake_bin),
                     ]),
                     0,
                 )
-                self.assertTrue((restored_all / "derived-metadata-manifest.json").is_file())
+                dm = json.loads((restored_all / "derived-metadata-manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(dm["isolation"], "isolated-network")
+                self.assertEqual(dm["new_ca_sha256"], new_ca_sha)
+                self.assertFalse((restored_all / "tls" / "ca.key").exists())
                 for nid in (1, 2, 3):
                     merged = json.loads((restored_all / f"node-{nid}" / "cluster_meta.json").read_text(encoding="utf-8"))
                     self.assertEqual(set(merged["metadata_by_scope"]["10"].keys()), {"m_a", "m_b"})
+                    self.assertTrue((restored_all / "tls" / f"node-{nid}" / "cert.pem").is_file())
+                    self.assertFalse((restored_all / "tls" / f"node-{nid}" / "ca.key").exists())
 
-                # Single-node restore publishes ONLY node-3 + cluster.json + derived manifest.
+                # Single-node restore publishes ONLY node-3 + its own TLS + cluster.json + derived manifest.
                 restored_3 = root / "restored-3"
                 self.assertEqual(
                     online.main([
@@ -445,12 +510,16 @@ class OnlineBackupTests(unittest.TestCase):
                         "--sha256", checksum,
                         "--node", "3",
                         "--out", str(restored_3),
+                        "--isolation", "source-stopped",
+                        "--new-tls-dir", str(new_tls / "node-3"),
                         "--hourwing-bin", str(fake_bin),
                     ]),
                     0,
                 )
                 self.assertTrue((restored_3 / "node-3" / "cluster_meta.json").is_file())
+                self.assertTrue((restored_3 / "tls" / "node-3" / "key.pem").is_file())
                 self.assertFalse((restored_3 / "node-1").exists())
+                self.assertFalse((restored_3 / "tls" / "node-1").exists())
 
                 # Source bundle remains byte-for-byte valid after restore.
                 self.assertEqual(
@@ -581,6 +650,46 @@ class OnlineBackupTests(unittest.TestCase):
                     "B2: restore must reject omitting --isolation and --new-tls-dir",
                 )
                 self.assertFalse(out_dir.exists())
+
+                # B2: reusing source CA fingerprint fails closed.
+                same_ca_dir = root / "reused-source-ca"
+                same_ca_sha, _ = _make_synthetic_tls_dir(same_ca_dir, b"reused-src")
+                receipt_same = json.loads(json.dumps(receipt))
+                receipt_same["source_ca_sha256"] = same_ca_sha
+                with self.assertRaises(offline.BackupError):
+                    online.validate_new_tls_dir_for_restore(
+                        same_ca_dir, [1, 2, 3], receipt_same, single_node_mode=False
+                    )
+
+                # B2: ca.key copied into a node directory fails closed.
+                bad_ca_key_dir = root / "bad-cakey"
+                _make_synthetic_tls_dir(bad_ca_key_dir, b"cakey-leak")
+                (bad_ca_key_dir / "node-1" / "ca.key").write_bytes(b"LEAKED")
+                with self.assertRaises(offline.BackupError):
+                    online.validate_new_tls_dir_for_restore(
+                        bad_ca_key_dir, [1, 2, 3], receipt, single_node_mode=False
+                    )
+
+                # B2: mixed CA across node-1 and node-2 fails closed.
+                mix_a = root / "mix-a"
+                mix_b = root / "mix-b"
+                _make_synthetic_tls_dir(mix_a, b"mix-a-seed")
+                _make_synthetic_tls_dir(mix_b, b"mix-b-seed")
+                for fname in ("ca.pem", "cert.pem", "key.pem"):
+                    (mix_a / "node-2" / fname).write_bytes((mix_b / "node-2" / fname).read_bytes())
+                with self.assertRaises(offline.BackupError):
+                    online.validate_new_tls_dir_for_restore(
+                        mix_a, [1, 2, 3], receipt, single_node_mode=False
+                    )
+
+                # B2: swapped node certificate (node-1 cert in node-2) fails closed.
+                swap_dir = root / "swap-node-cert"
+                _make_synthetic_tls_dir(swap_dir, b"swap-seed")
+                (swap_dir / "node-2" / "cert.pem").write_bytes((swap_dir / "node-1" / "cert.pem").read_bytes())
+                with self.assertRaises(offline.BackupError):
+                    online.validate_new_tls_dir_for_restore(
+                        swap_dir, [1, 2, 3], receipt, single_node_mode=False
+                    )
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ use rustls::pki_types::{
 use rustls::server::danger::ClientCertVerifier;
 use rustls::server::{ParsedCertificate, WebPkiClientVerifier};
 use rustls::{CertificateError, ClientConfig, RootCertStore, ServerConfig};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -663,6 +663,138 @@ pub fn extract_cert_spki_der(cert_der: &[u8]) -> Result<&[u8], String> {
     Ok(spki_tlv)
 }
 
+/// Public SHA-256 fingerprints of one peer TLS identity (`ca.pem` DER and leaf `cert.pem` SPKI).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerTlsFingerprints {
+    pub ca_sha256: String,
+    pub leaf_spki_sha256: String,
+}
+
+/// Public SHA-256 fingerprints of an isolated restored cluster's new peer TLS directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerTlsClusterFingerprints {
+    pub ca_sha256: String,
+    pub leaf_spki_sha256_by_node: BTreeMap<u64, String>,
+}
+
+/// Reads ONLY public `ca.pem` and `cert.pem` inside `identity_dir` and returns their SHA-256
+/// fingerprints (never reads `key.pem` or `ca.key`).
+pub fn inspect_peer_tls_fingerprints(identity_dir: &Path) -> Result<PeerTlsFingerprints, String> {
+    let ca_path = identity_dir.join(CA_FILE);
+    let cert_path = identity_dir.join(CERT_FILE);
+    let ca = CertificateDer::from_pem_file(&ca_path)
+        .map_err(|e| format!("read {}: {e}", ca_path.display()))?;
+    let chain = CertificateDer::pem_file_iter(&cert_path)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|e| format!("read {}: {e}", cert_path.display()))?;
+    let leaf = chain
+        .first()
+        .ok_or_else(|| format!("{} contains no certificate", cert_path.display()))?;
+    let spki = extract_cert_spki_der(leaf.as_ref())?;
+    Ok(PeerTlsFingerprints {
+        ca_sha256: sha256_hex(ca.as_ref()),
+        leaf_spki_sha256: sha256_hex(spki),
+    })
+}
+
+/// Validates a fresh peer TLS directory for an isolated B2 restore (§4.3):
+/// - Every `node-<id>` in `target_nodes` must load cleanly via `PeerTls::load` (verifying full
+///   CA signature chain, exact `node-<id>.hourwing` identity, and non-revocation).
+/// - All nodes must share one single new CA (rejects mixed CAs).
+/// - The new CA DER SHA-256 must differ from `source_ca_sha256` (rejects source CA reuse).
+/// - Every leaf SPKI SHA-256 must differ from every source leaf SPKI (rejects leaf key reuse).
+/// - No `node-<id>` identity directory may contain `ca.key` or unexpected files.
+pub fn verify_isolated_restore_tls_dir(
+    new_tls_dir: &Path,
+    target_nodes: &[u64],
+    source_ca_sha256: &str,
+    source_leaf_spki_by_node: &BTreeMap<u64, String>,
+) -> Result<PeerTlsClusterFingerprints, String> {
+    if target_nodes.is_empty() {
+        return Err("target_nodes must be non-empty".into());
+    }
+    let dir_meta = std::fs::symlink_metadata(new_tls_dir)
+        .map_err(|e| format!("stat {}: {e}", new_tls_dir.display()))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(format!(
+            "new TLS directory {} must be a real non-symlink directory",
+            new_tls_dir.display()
+        ));
+    }
+    let source_spkis: BTreeSet<&str> = source_leaf_spki_by_node
+        .values()
+        .map(String::as_str)
+        .collect();
+
+    let mut shared_new_ca: Option<String> = None;
+    let mut new_spki_by_node = BTreeMap::new();
+    for &nid in target_nodes {
+        let node_dir = new_tls_dir.join(PeerIdentity::Node(nid).dir_name());
+        let nmeta = std::fs::symlink_metadata(&node_dir)
+            .map_err(|e| format!("stat {}: {e}", node_dir.display()))?;
+        if nmeta.file_type().is_symlink() || !nmeta.is_dir() {
+            return Err(format!(
+                "node TLS directory {} must be a real non-symlink directory",
+                node_dir.display()
+            ));
+        }
+        // Reject ca.key or any unexpected files inside a node identity directory.
+        for entry in std::fs::read_dir(&node_dir)
+            .map_err(|e| format!("read_dir {}: {e}", node_dir.display()))?
+        {
+            let entry = entry.map_err(|e| format!("read_dir entry: {e}"))?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "non-UTF-8 file name in node TLS directory".to_owned())?;
+            if name == CA_KEY_FILE {
+                return Err(format!(
+                    "refusing node TLS directory {}: must not contain {CA_KEY_FILE}",
+                    node_dir.display()
+                ));
+            }
+            if !matches!(name.as_str(), CA_FILE | CERT_FILE | KEY_FILE | CRL_FILE) {
+                return Err(format!(
+                    "unexpected file '{name}' in node TLS directory {}",
+                    node_dir.display()
+                ));
+            }
+        }
+        let loaded = PeerTls::load(&node_dir, PeerIdentity::Node(nid), target_nodes)?;
+        let node_ca = loaded.ca_sha256().to_owned();
+        let node_spki = loaded.leaf_spki_sha256().to_owned();
+        if node_ca == source_ca_sha256 {
+            return Err(format!(
+                "refusing restore TLS in {}: node-{nid} reuses source cluster CA fingerprint ({source_ca_sha256})",
+                new_tls_dir.display()
+            ));
+        }
+        if source_spkis.contains(node_spki.as_str()) {
+            return Err(format!(
+                "refusing restore TLS in {}: node-{nid} reuses a source cluster leaf public key",
+                new_tls_dir.display()
+            ));
+        }
+        if let Some(prev_ca) = &shared_new_ca {
+            if prev_ca != &node_ca {
+                return Err(format!(
+                    "mixed CAs detected in {}: node-{nid} CA differs from sibling nodes",
+                    new_tls_dir.display()
+                ));
+            }
+        } else {
+            shared_new_ca = Some(node_ca);
+        }
+        new_spki_by_node.insert(nid, node_spki);
+    }
+
+    let ca_sha256 = shared_new_ca.ok_or_else(|| "no node identities validated".to_owned())?;
+    Ok(PeerTlsClusterFingerprints {
+        ca_sha256,
+        leaf_spki_sha256_by_node: new_spki_by_node,
+    })
+}
+
 /// Returns the single identity among the gateway and `nodes` that a CA-verified certificate names.
 pub(crate) fn identify(cert: &CertificateDer<'_>, nodes: &[u64]) -> Option<PeerIdentity> {
     let parsed = ParsedCertificate::try_from(cert).ok()?;
@@ -1273,5 +1405,74 @@ mod tests {
         let own_ca = out.join(CA_FILE);
         assert!(revoke_peer_certificate(&out, own_ca.to_str().unwrap()).is_err());
         assert!(revoke_peer_certificate(&out, "node-9").is_err());
+    }
+
+    #[test]
+    fn isolated_restore_tls_verification_rejects_source_ca_mixed_ca_mismatch_and_ca_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let src_dir = temp.path().join("src-ca");
+        let new_dir = temp.path().join("new-ca");
+        let third_dir = temp.path().join("third-ca");
+        create_peer_certificates(&src_dir).unwrap();
+        create_peer_certificates(&new_dir).unwrap();
+        create_peer_certificates(&third_dir).unwrap();
+
+        let src_n1 = inspect_peer_tls_fingerprints(&src_dir.join("node-1")).unwrap();
+        let src_n2 = inspect_peer_tls_fingerprints(&src_dir.join("node-2")).unwrap();
+        let src_n3 = inspect_peer_tls_fingerprints(&src_dir.join("node-3")).unwrap();
+        assert_eq!(src_n1.ca_sha256, src_n2.ca_sha256);
+        assert_ne!(src_n1.leaf_spki_sha256, src_n2.leaf_spki_sha256);
+        let src_spkis = BTreeMap::from([
+            (1u64, src_n1.leaf_spki_sha256.clone()),
+            (2u64, src_n2.leaf_spki_sha256.clone()),
+            (3u64, src_n3.leaf_spki_sha256.clone()),
+        ]);
+
+        // Fresh independent CA succeeds.
+        let ok = verify_isolated_restore_tls_dir(&new_dir, &[1, 2, 3], &src_n1.ca_sha256, &src_spkis)
+            .expect("fresh CA should pass B2 isolation verification");
+        assert_ne!(ok.ca_sha256, src_n1.ca_sha256);
+
+        // Reusing source CA fails closed.
+        let err = verify_isolated_restore_tls_dir(&src_dir, &[1, 2, 3], &src_n1.ca_sha256, &src_spkis)
+            .unwrap_err();
+        assert!(err.contains("reuses source cluster CA"), "err={err}");
+
+        // Copying ca.key into node-1 fails closed.
+        std::fs::copy(new_dir.join(CA_KEY_FILE), new_dir.join("node-1").join(CA_KEY_FILE)).unwrap();
+        let err = verify_isolated_restore_tls_dir(&new_dir, &[1, 2, 3], &src_n1.ca_sha256, &src_spkis)
+            .unwrap_err();
+        assert!(err.contains(CA_KEY_FILE), "err={err}");
+        std::fs::remove_file(new_dir.join("node-1").join(CA_KEY_FILE)).unwrap();
+
+        // Mixed CA (node-3 from third_dir) fails closed.
+        let mixed_dir = temp.path().join("mixed-ca");
+        create_peer_certificates(&mixed_dir).unwrap();
+        for f in [CA_FILE, CERT_FILE, KEY_FILE, CRL_FILE] {
+            std::fs::copy(
+                third_dir.join("node-3").join(f),
+                mixed_dir.join("node-3").join(f),
+            )
+            .unwrap();
+        }
+        let err =
+            verify_isolated_restore_tls_dir(&mixed_dir, &[1, 2, 3], &src_n1.ca_sha256, &src_spkis)
+                .unwrap_err();
+        assert!(err.contains("mixed CAs"), "err={err}");
+
+        // Node cert mismatch (node-1 cert/key placed in node-2) fails closed.
+        let swap_dir = temp.path().join("swap-ca");
+        create_peer_certificates(&swap_dir).unwrap();
+        for f in [CERT_FILE, KEY_FILE] {
+            std::fs::copy(
+                swap_dir.join("node-1").join(f),
+                swap_dir.join("node-2").join(f),
+            )
+            .unwrap();
+        }
+        assert!(
+            verify_isolated_restore_tls_dir(&swap_dir, &[1, 2, 3], &src_n1.ca_sha256, &src_spkis)
+                .is_err()
+        );
     }
 }

@@ -33,8 +33,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use crate::peer_tls::{
-    create_peer_certificates, create_peer_certificates_for_nodes, revoke_peer_certificate,
-    RevokedCertificate,
+    create_peer_certificates, create_peer_certificates_for_nodes, inspect_peer_tls_fingerprints,
+    revoke_peer_certificate, verify_isolated_restore_tls_dir, PeerTlsClusterFingerprints,
+    PeerTlsFingerprints, RevokedCertificate,
 };
 
 mod auth_config;
