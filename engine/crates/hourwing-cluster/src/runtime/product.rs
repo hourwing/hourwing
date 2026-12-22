@@ -178,6 +178,8 @@ pub(crate) struct ProductRuntime {
     pub repair: repair::RepairStats,
     /// Serializes per-node online backup directory creation, finalization, and cleanup.
     pub backup_op_lock: Mutex<()>,
+    /// Per-node and coordinator V2 online backup session & async Finalize state.
+    pub backup_v2: Mutex<backup::BackupV2RuntimeState>,
     pub backup_control: Option<Arc<BackupControlCallbacks>>,
     pub local_disk: Option<Arc<crate::control_plane::disk_watermarks::LocalDiskState>>,
     pub local_draining: Option<Arc<dyn Fn() -> bool + Send + Sync>>,

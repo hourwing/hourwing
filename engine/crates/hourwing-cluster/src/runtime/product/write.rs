@@ -2290,6 +2290,7 @@ mod tests {
                 maintenance_gate: Default::default(),
                 repair: Default::default(),
                 backup_op_lock: Mutex::new(()),
+                backup_v2: Mutex::default(),
                 backup_control: None,
                 local_disk: None,
                 local_draining: None,

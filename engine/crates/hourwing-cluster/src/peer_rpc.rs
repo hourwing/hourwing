@@ -92,8 +92,10 @@ pub(crate) const CARDINALITY_STATUS: u8 = 34;
 pub(crate) const PRE_VOTE: u8 = 35;
 /// Authenticated cluster node administration (drain / undrain / membership ops, Stage 2 S5-1/S5-2).
 pub(crate) const NODE_ADMIN: u8 = 36;
-/// Authenticated two-phase online consistent backup cut coordination (Stage 2 S5-3).
+/// Authenticated two-phase online consistent backup cut coordination (Stage 2 S5-3 / V2).
 pub(crate) const BACKUP_SNAPSHOT: u8 = 37;
+/// Maximum request body size for `BACKUP_SNAPSHOT` RPC frames (`64 KiB`).
+pub(crate) const BACKUP_SNAPSHOT_MAX_REQUEST_BYTES: usize = 64 << 10;
 
 /// Sender ID of stateless gateways (`--role=gateway`). Gateways prove the shared gateway
 /// certificate and may call only client-coordinator and status RPCs (never Raft or replication).
@@ -394,6 +396,10 @@ impl Drop for Mux {
 type PeerDirectory = Arc<RwLock<BTreeMap<u64, PeerAddr>>>;
 
 impl PeerRpc {
+    pub(crate) fn tls_fingerprints(&self) -> (&str, &str) {
+        (self.tls.ca_sha256(), self.tls.leaf_spki_sha256())
+    }
+
     pub(crate) fn addresses(&self) -> BTreeMap<u64, PeerAddr> {
         self.directory.read().clone()
     }
@@ -2223,7 +2229,8 @@ fn body_limit(method: u8) -> usize {
         // Each lists at most every tablet of the cluster.
         ENROLL | BACKFILL | DEPART | COVERAGE => 1 << 20,
         READ_WINDOW_NODE => 128 << 10,
-        CARDINALITY_STATUS | NODE_ADMIN | BACKUP_SNAPSHOT => 64 << 10,
+        CARDINALITY_STATUS | NODE_ADMIN => 64 << 10,
+        BACKUP_SNAPSHOT => BACKUP_SNAPSHOT_MAX_REQUEST_BYTES,
         READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
         // A Raft snapshot travels whole, so it shares the largest data limit.
         SNAPSHOT | PRIMARY_WRITE | REPLICATE | READ => MAX_BODY,

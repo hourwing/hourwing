@@ -109,6 +109,8 @@ fn is_identity_name(name: &str) -> bool {
 /// to the CRL in force.
 pub(crate) struct PeerTls {
     identity: PeerIdentity,
+    ca_sha256: String,
+    leaf_spki_sha256: String,
     material: Material,
     crl_path: Option<PathBuf>,
     state: RwLock<State>,
@@ -199,6 +201,7 @@ impl PeerTls {
         identity: PeerIdentity,
         nodes: &[u64],
     ) -> Result<Self, String> {
+        let ca_sha256 = sha256_hex(ca.as_ref());
         let mut roots = RootCertStore::empty();
         roots
             .add(ca)
@@ -214,6 +217,7 @@ impl PeerTls {
             .chain
             .split_first()
             .ok_or("certificate file holds no certificate")?;
+        let leaf_spki_sha256 = sha256_hex(extract_cert_spki_der(leaf.as_ref())?);
         if identify(leaf, nodes) != Some(identity) {
             return Err(format!(
                 "certificate must name exactly {} among the cluster identities",
@@ -238,6 +242,8 @@ impl PeerTls {
         }
         Ok(Self {
             identity,
+            ca_sha256,
+            leaf_spki_sha256,
             material,
             crl_path: None,
             state: RwLock::new(State {
@@ -248,6 +254,14 @@ impl PeerTls {
             }),
             changes: watch::channel(0).0,
         })
+    }
+
+    pub(crate) fn ca_sha256(&self) -> &str {
+        &self.ca_sha256
+    }
+
+    pub(crate) fn leaf_spki_sha256(&self) -> &str {
+        &self.leaf_spki_sha256
     }
 
     /// The client configuration for a new connection.
@@ -577,6 +591,76 @@ pub(crate) fn append_metrics(out: &mut String) {
 #[allow(deprecated)]
 pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Computes lowercase hex SHA-256 of arbitrary bytes.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8], &[u8]), String> {
+    let (&tag, rest) = input
+        .split_first()
+        .ok_or_else(|| "truncated DER TLV tag".to_owned())?;
+    let (&first_len, mut rest) = rest
+        .split_first()
+        .ok_or_else(|| "truncated DER TLV length".to_owned())?;
+    let len_bytes: usize;
+    let value_len: usize;
+    if first_len & 0x80 == 0 {
+        len_bytes = 1;
+        value_len = first_len as usize;
+    } else {
+        let count = (first_len & 0x7f) as usize;
+        if count == 0 || count > std::mem::size_of::<usize>() || rest.len() < count {
+            return Err("invalid DER long-form length".into());
+        }
+        let mut n = 0usize;
+        for &b in &rest[..count] {
+            n = (n << 8) | (b as usize);
+        }
+        len_bytes = 1 + count;
+        value_len = n;
+        rest = &rest[count..];
+    }
+    if rest.len() < value_len {
+        return Err("truncated DER TLV value".into());
+    }
+    let total_len = 1 + len_bytes + value_len;
+    Ok((tag, &input[..total_len], &rest[..value_len], &rest[value_len..]))
+}
+
+/// Extracts the exact DER-encoded `SubjectPublicKeyInfo` TLV bytes from an X.509 certificate DER.
+pub fn extract_cert_spki_der(cert_der: &[u8]) -> Result<&[u8], String> {
+    let (cert_tag, _, cert_val, trailing) = read_der_tlv(cert_der)?;
+    if cert_tag != 0x30 || !trailing.is_empty() {
+        return Err("X.509 certificate is not a single DER SEQUENCE".into());
+    }
+    let (tbs_tag, _, mut tbs, _) = read_der_tlv(cert_val)?;
+    if tbs_tag != 0x30 {
+        return Err("X.509 TBSCertificate is not a DER SEQUENCE".into());
+    }
+    // Optional [0] EXPLICIT version
+    if tbs.first().copied() == Some(0xA0) {
+        let (_, _, _, next) = read_der_tlv(tbs)?;
+        tbs = next;
+    }
+    // Skip serialNumber, signature, issuer, validity, subject (5 TLVs)
+    for _ in 0..5 {
+        let (_, _, _, next) = read_der_tlv(tbs)?;
+        tbs = next;
+    }
+    let (spki_tag, spki_tlv, _, _) = read_der_tlv(tbs)?;
+    if spki_tag != 0x30 {
+        return Err("X.509 SubjectPublicKeyInfo is not a DER SEQUENCE".into());
+    }
+    Ok(spki_tlv)
 }
 
 /// Returns the single identity among the gateway and `nodes` that a CA-verified certificate names.
