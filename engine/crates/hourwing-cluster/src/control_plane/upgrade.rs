@@ -788,4 +788,21 @@ mod tests {
         assert!(socket::newer_catalog(&reply(runs.max)).is_none());
         assert!(socket::newer_catalog(br#"{"Ok":{"Err":"x"}}"#).is_none());
     }
+
+    #[test]
+    fn w8_s10_old_and_v2_catalog_images_honor_serde_default_and_skip_empty_quota_ledger() {
+        let v1_catalog = bootstrapped();
+        let mut val = serde_json::to_value(&v1_catalog).unwrap();
+        val.as_object_mut()
+            .unwrap()
+            .insert("quota_ledger".to_owned(), serde_json::Value::Null);
+        let decoded: CpReplicatedCatalog = serde_json::from_value(val)
+            .expect("catalog must accept serde(default) quota_ledger field");
+        assert_eq!(decoded.cluster_version, FIRST_CLUSTER_VERSION);
+        let reencoded = serde_json::to_value(&decoded).unwrap();
+        assert!(
+            reencoded.get("quota_ledger").is_none(),
+            "inactive v1 catalog must skip serializing empty quota_ledger: {reencoded}"
+        );
+    }
 }
