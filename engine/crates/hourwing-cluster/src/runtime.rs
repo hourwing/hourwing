@@ -243,7 +243,7 @@ impl ClusterHttpError {
         }
     }
 
-    fn from_client_error(resp: ClientErrorResponse) -> Self {
+    pub(crate) fn from_client_error(resp: ClientErrorResponse) -> Self {
         let code = resp.status.code();
         let error_type = match resp.status {
             HttpStatus::BadRequest => "bad_data",
@@ -2694,18 +2694,25 @@ impl ClusterRuntime {
         &self,
         headers: &hyper::HeaderMap,
     ) -> Result<(), ClusterHttpError> {
+        let pairs: Vec<(&[u8], &[u8])> = headers
+            .iter()
+            .map(|(k, v)| (k.as_str().as_bytes(), v.as_bytes()))
+            .collect();
+        self.authorize_diagnostics_headers(&pairs)
+    }
+
+    pub(crate) fn authorize_diagnostics_headers(
+        &self,
+        headers: &[(&[u8], &[u8])],
+    ) -> Result<(), ClusterHttpError> {
         if !self.config.auth_policy.require_route_key {
             return Ok(());
         }
         let viewer = ViewerPrivilege::Tenant {
             authorized_scopes: &[],
         };
-        let token = extract_bearer_token(
-            headers
-                .iter()
-                .map(|(k, v)| (k.as_str().as_bytes(), v.as_bytes())),
-        )
-        .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(viewer)))?;
+        let token = extract_bearer_token(headers.iter().copied())
+            .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(viewer)))?;
         self.config
             .auth_policy
             .authorize_diagnostics(token.as_deref())
@@ -5450,23 +5457,29 @@ impl ClusterRuntime {
         ))
     }
 
-    /// Executes `GET /api/v1/status/cardinality` (global diagnostic or tenant-scoped under `/r/<route_key>/...`).
+    /// Executes `GET /api/v1/status/cardinality` (global diagnostic when unrouted, or tenant-scoped
+    /// whenever a `RouteKey` is supplied via `/r/<route_key>/...`, `X-Scope-OrgID`, or `X-Hourwing-Route-Key`).
     pub fn execute_cardinality_status(
         &self,
         raw_uri: &str,
         headers: &[(&[u8], &[u8])],
         params: &[(String, String)],
-        is_scoped: bool,
     ) -> Result<Vec<u8>, ClusterHttpError> {
         use product::cardinality::governance::{
             aggregate_cluster_governance, DEFAULT_GOVERNANCE_WINDOW_SECS, MAX_GOVERNANCE_LIMIT,
             MAX_GOVERNANCE_WINDOW_SECS, MIN_GOVERNANCE_WINDOW_SECS,
         };
-        let (scope_filter, snapshot) = if is_scoped {
+        let anon_viewer = ViewerPrivilege::Tenant {
+            authorized_scopes: &[],
+        };
+        let extracted = extract_http_route(raw_uri, headers.iter().copied())
+            .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(anon_viewer)))?;
+        let (scope_filter, snapshot) = if extracted.route_key.is_some() {
             let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
             let filter: BTreeSet<ScopeId> = auth.authorized_scopes.into_iter().collect();
             (Some(filter), snapshot)
         } else {
+            self.authorize_diagnostics_headers(headers)?;
             let snapshot = self.refresh_snapshot()?;
             (None, snapshot)
         };

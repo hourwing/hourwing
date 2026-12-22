@@ -630,8 +630,7 @@ impl ClusterHttpApp {
             (Method::POST, "/api/v1/read") => self.handle_remote_read(req, raw_uri).await,
             (_, "/api/v1/read") => method_not_allowed("POST"),
             (Method::GET, "/api/v1/status/cardinality") => {
-                self.handle_cardinality_status(req, raw_uri, has_route_prefix)
-                    .await
+                self.handle_cardinality_status(req, raw_uri).await
             }
             (_, "/api/v1/status/cardinality") => method_not_allowed("GET"),
             (Method::GET, "/api/v1/status/tsdb") => self.handle_tsdb_status(req, raw_uri).await,
@@ -1270,9 +1269,26 @@ impl ClusterHttpApp {
         &self,
         req: Request<B>,
         raw_uri: String,
-        is_scoped: bool,
     ) -> Response<Full<Bytes>> {
-        if !is_scoped {
+        let raw_headers = collect_raw_headers(req.headers());
+        let is_global = {
+            let borrowed_preview: Vec<(&[u8], &[u8])> = raw_headers
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            match extract_http_route(&raw_uri, borrowed_preview.iter().copied()) {
+                Ok(ext) => ext.route_key.is_none(),
+                Err(err) => {
+                    let anon = ViewerPrivilege::Tenant {
+                        authorized_scopes: &[],
+                    };
+                    return json_error_response(&ClusterHttpError::from_client_error(
+                        err.to_client_response(anon),
+                    ));
+                }
+            }
+        };
+        if is_global {
             if let Err(error) = self.runtime.authorize_diagnostics(req.headers()) {
                 return json_error_response(&error);
             }
@@ -1284,7 +1300,6 @@ impl ClusterHttpApp {
                 "too many concurrent inspection requests",
             );
         };
-        let raw_headers = collect_raw_headers(req.headers());
         let params: Vec<(String, String)> = req
             .uri()
             .query()
@@ -1297,7 +1312,7 @@ impl ClusterHttpApp {
                 .iter()
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
-            rt.execute_cardinality_status(&raw_uri, &borrowed_hdrs, &params, is_scoped)
+            rt.execute_cardinality_status(&raw_uri, &borrowed_hdrs, &params)
         })
         .await;
 
