@@ -2232,4 +2232,74 @@ mod tests {
         });
         assert!(matches!(resp, CpResponse::Rejected(_)), "{resp:?}");
     }
+
+    #[test]
+    fn repair_planner_skips_unstarted_copy_and_reepochs_revoked_handoff_for_draining_target() {
+        let mut catalog = CpReplicatedCatalog::default();
+        for (tid, pri, sec) in [(1, 1, 2), (2, 1, 4), (3, 2, 3), (4, 3, 2)] {
+            catalog
+                .insert_tablet_spec(&SerTabletSpec {
+                    scope_group: 0,
+                    tablet_id: tid,
+                    slot_start: ((tid - 1) * 1024) as u16,
+                    slot_end_inclusive: (tid * 1024 - 1) as u16,
+                    epoch: 1,
+                    primary: pri,
+                    secondary: Some(sec),
+                })
+                .unwrap();
+        }
+        for id in 1..=4 {
+            catalog.storage_nodes.insert(id, true);
+        }
+        // Committed rebalance plan targeting node 4: tablet 1 still needs copy, tablet 2 needs handoff.
+        catalog.expansion = Some(StorageExpansion {
+            node: 4,
+            primaries: BTreeSet::from([1, 2]),
+            secondaries: BTreeSet::new(),
+        });
+        // Target node 4 deteriorates (marked draining) after the plan was committed.
+        catalog.draining_nodes.insert(4);
+
+        let now = MonoInstant(10_000_000_000);
+        let timing = LeaseTimingConfig::default();
+        let mut vol = LeaderVolatileMemory::new();
+        for t in catalog.tablets.values() {
+            vol.installed
+                .insert((TabletId(t.tablet_id), NodeId(t.primary)), Epoch(t.epoch));
+            if let Some(sec) = t.secondary {
+                vol.installed
+                    .insert((TabletId(t.tablet_id), NodeId(sec)), Epoch(t.epoch));
+            }
+        }
+        // Primary 1 already revoked its lease for tablet 2's planned handoff onto node 4.
+        vol.primary_leases.insert(
+            TabletId(2),
+            PrimaryLeaseEntry {
+                holder: NodeId(1),
+                epoch: Epoch(1),
+                last_grant_mono: now,
+                revoked_at_mono: Some(now),
+            },
+        );
+        let up4: BTreeSet<u64> = [1, 2, 3, 4].into_iter().collect();
+        let empty = BTreeSet::new();
+        let (changes, stuck) =
+            catalog.plan_reconfigurations(&up4, &empty, &empty, &vol, now, timing);
+        assert!(stuck.is_empty(), "{stuck:?}");
+
+        // Tablet 1 must NOT start a new copy onto ineligible target node 4.
+        assert!(
+            !changes.iter().any(|c| c.tablet_id == 1),
+            "unstarted planned copy onto ineligible target 4 must be paused: {changes:?}"
+        );
+        // Tablet 2 had a revoked lease: must re-epoch primary 1 instead of promoting node 4 or stalling.
+        let t2 = changes
+            .iter()
+            .find(|c| c.tablet_id == 2)
+            .expect("revoked planned handoff must re-epoch original primary 1 instead of stalling");
+        assert_eq!(t2.new_primary, 1);
+        assert_eq!(t2.new_secondary, Some(4));
+        assert_eq!(t2.new_epoch, 2);
+    }
 }

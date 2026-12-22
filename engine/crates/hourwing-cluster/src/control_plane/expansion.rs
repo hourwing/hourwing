@@ -292,3 +292,59 @@ impl socket::SocketControlPlane {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expansion_placement_uses_active_storage_node_count_after_removal_hole() {
+        let mut catalog = CpReplicatedCatalog::default();
+        for spec in crate::runtime::build_uniform_shared_specs(4, 32).unwrap() {
+            catalog
+                .insert_tablet_spec(&SerTabletSpec::from(&spec))
+                .unwrap();
+        }
+        // Evacuate node 4 onto {1, 2, 3}, drain it, and remove it from catalog.
+        for tablet in catalog.tablets.values_mut() {
+            if tablet.primary == 4 {
+                tablet.primary = if tablet.secondary == Some(1) { 2 } else { 1 };
+            }
+            if tablet.secondary == Some(4) {
+                tablet.secondary = Some(if tablet.primary == 1 { 2 } else { 1 });
+            }
+            assert_ne!(Some(tablet.primary), tablet.secondary);
+        }
+        assert!(matches!(
+            catalog.apply_request(CpRequest::SetNodeDrain {
+                node_id: 4,
+                draining: true,
+            }),
+            CpResponse::CatalogVersion(_)
+        ));
+        let members: BTreeSet<u64> = [1, 2, 3, 4].into_iter().collect();
+        let voters: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+        assert!(matches!(
+            catalog.apply_entry(CpRequest::RemoveStorageNode { node_id: 4 }, &members, &voters),
+            CpResponse::CatalogVersion(_)
+        ));
+        assert_eq!(catalog.storage_nodes.len(), 3);
+        assert_eq!(catalog.removed_nodes, BTreeSet::from([4]));
+
+        // Next node ID is 5 due to removed node 4 hole, while active count after join is 3 + 1 = 4.
+        let plan = StorageExpansion::placement(&catalog, 5, &BTreeMap::new());
+        assert_eq!(plan.node, 5);
+        assert_eq!(
+            plan.primaries.len(),
+            8,
+            "share denominator must be storage_nodes.len() + 1 = 4, not node_id = 5"
+        );
+        assert_eq!(plan.secondaries.len(), 8);
+        let version = catalog.catalog_version;
+        let reply = catalog.start_expansion(version, plan);
+        assert!(
+            matches!(reply, CpResponse::CatalogVersion(_)),
+            "start_expansion must accept placement after node-ID hole: {reply:?}"
+        );
+    }
+}
