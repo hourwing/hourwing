@@ -12,7 +12,15 @@ Hourwing implements the standard Prometheus HTTP query API (`/api/v1/query`, `/a
 | Strict multi-tenant scope | `http://<gateway>:9201/r/<tenant>` (or `X-Scope-OrgID: <tenant>`) | Send `Authorization: Bearer <token>` matching `auth_tokens_file` with read permission for `<tenant>`. |
 | External Prometheus scrape of `/metrics` | `http://<node>:9201/metrics` | Every storage node and gateway exposes raw node counters/gauges (`hourwing_*`, `process_resident_memory_bytes`). |
 
-> **Freshness guarantee**: Every acknowledged Remote Write sample in Hourwing is immediately visible to subsequent `/api/v1/query` evaluations on the serving primary (`write -> query` visibility in single-digit milliseconds without memory-flush lag).
+> **Freshness & fail-closed guarantee**: Every **acknowledged** Remote Write sample in Hourwing is immediately visible to subsequent `/api/v1/query` evaluations on a healthy serving primary (`write -> query` visibility in single-digit milliseconds without memory-flush lag). During primary failover, storage-node crash recovery (roughly 8 s before an interim replica takes over; see [What clients see during cluster failures](../README.md#what-clients-see-during-cluster-failures)), or primary lease expiry, queries touching affected tablets return an explicit error (typically HTTP `503`) rather than silently serving stale or partial results.
+
+### Freshness, Failover & Cross-Tablet Visibility
+
+Keep two operational properties in mind when configuring alert rules against a multi-tablet cluster:
+
+1. **No cross-tablet atomic visibility for in-flight batches**: Remote Write routes each time series by its full canonical label set — including the `le` bucket label of classic histograms — so series in the same write request can land on different tablets and commit independently on their respective primaries. Once a write returns HTTP `204`, all of its samples are visible; however, a query evaluated **while a batch is still in flight** (or partially committed while waiting for a client retry after a partial `503`) can observe some tablets ahead of others. For classic histograms (`histogram_quantile(q, sum by (le, ...) (rate(..._bucket[...])))`), observing `le="+Inf"` committed before finite buckets can briefly skew the quantile upward toward the highest finite bucket with no monotonicity warning, while observing finite buckets before `le="+Inf"` can trigger monotonicity repair and briefly under-report a latency spike.
+   - **Recommendation**: Set a group-level `query_offset` (or equivalent evaluator offset, such as `eval_offset` in `vmalert` / PromQL `offset` when the evaluator does not support group-level `query_offset`) large enough to stay clear of the active ingestion and retry tail — typically `15s`–`30s` for a `15s` scrape interval — and pair it with a reasonable `for:` duration (for example `3m`–`5m`) so transient skew cannot page on a single evaluation.
+2. **Failover and lease expiry return errors instead of stale values**: Consistent with [What clients see during cluster failures](../README.md#what-clients-see-during-cluster-failures), Hourwing never serves stale values or silently drops unavailable tablets when a primary is switching or its lease has expired; affected queries fail with HTTP `503`. Configure your rule evaluator to monitor evaluation failures (for example `vmalert_alerting_rules_errors_total`, Grafana rule evaluation error metrics, and `HourwingQueryErrorRatioHigh` below) so sustained failover or query outages are surfaced explicitly.
 
 ---
 
@@ -23,6 +31,7 @@ Hourwing's distributed query planner pushes strong-reduction alert expressions d
 - Prefer **`rate(metric[5m])`** or **`increase(metric[5m])`** wrapped in **`sum by (...)`**, **`count by (...)`**, **`min by (...)`**, **`max by (...)`**, or **`histogram_quantile(q, sum by (le, ...) (rate(..._bucket[5m])))`**.
 - Keep grouping keys bounded (`<= 8` labels in `by (...)`, avoiding high-cardinality ephemeral labels such as `pod` or `instance` in the final aggregation key).
 - When a query exceeds the per-query pushdown group budget, Hourwing falls back cleanly to exact series evaluation within the configured memory budget (`hourwing_memory_query_limit_bytes`).
+- For classic histogram SLO rules (`histogram_quantile`), configure `query_offset` (or `eval_offset` in `vmalert`, e.g. `15s`–`30s`) and a `for:` duration to avoid the in-flight cross-tablet commit window described in [Freshness, Failover & Cross-Tablet Visibility](#freshness-failover--cross-tablet-visibility).
 
 Example application SLO alert rule that executes on the pushdown path:
 
@@ -30,6 +39,7 @@ Example application SLO alert rule that executes on the pushdown path:
 groups:
   - name: app.slo
     interval: 30s
+    query_offset: 30s # Prometheus/compatible evaluators (use `eval_offset` in vmalert)
     rules:
       - alert: ServiceLatencyP99High
         expr: histogram_quantile(0.99, sum by (le, service) (rate(http_request_duration_seconds_bucket[5m]))) > 0.5
