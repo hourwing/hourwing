@@ -263,6 +263,7 @@ pub struct OnlineMaintenance {
     clean_catalogs: BTreeMap<TabletId, CatalogVersion>,
     merge_turns: BTreeMap<TabletId, MergeTurns>,
     scope_windows: BTreeMap<(TabletId, ScopeId), TabletScopeWindows>,
+    max_tracked_tablet_scopes: Option<usize>,
     seeded_tablets: BTreeSet<TabletId>,
     scope_tiers: ScopeTierTracker,
 }
@@ -530,10 +531,20 @@ impl OnlineMaintenance {
         }
     }
 
+    fn max_tracked_tablet_scopes(&self) -> usize {
+        self.max_tracked_tablet_scopes
+            .unwrap_or(MAX_TRACKED_TABLET_SCOPES)
+    }
+
+    #[cfg(test)]
+    fn set_max_tracked_tablet_scopes(&mut self, limit: usize) {
+        self.max_tracked_tablet_scopes = Some(limit);
+    }
+
     fn record_scope_window(&mut self, tablet: TabletId, meta: &SingleScopePartMeta) {
         let key = (tablet, meta.scope_id);
         if !self.scope_windows.contains_key(&key)
-            && self.scope_windows.len() >= MAX_TRACKED_TABLET_SCOPES
+            && self.scope_windows.len() >= self.max_tracked_tablet_scopes()
         {
             return;
         }
@@ -790,7 +801,7 @@ impl OnlineMaintenance {
             let config = pool.config;
             self.scope_tiers
                 .flush(now_unix_ms, pool.tier_classifier_mut());
-            if self.scope_windows.len() >= MAX_TRACKED_TABLET_SCOPES {
+            if self.scope_windows.len() >= self.max_tracked_tablet_scopes() {
                 let tablets = &pool.tablets;
                 self.scope_windows
                     .retain(|(id, _), _| tablets.contains_key(id));
@@ -4243,20 +4254,41 @@ mod tests {
         ts: i64,
         define: bool,
     ) {
+        write_wave_with_defs(
+            pool,
+            scope,
+            seq,
+            base_series,
+            count,
+            ts,
+            define.then_some(base_series),
+        );
+    }
+
+    fn write_wave_with_defs(
+        pool: &Mutex<PersistentTabletPool<CrashFs, SimClock>>,
+        scope: ScopeId,
+        seq: u64,
+        base_series: u64,
+        count: u64,
+        ts: i64,
+        define_from: Option<u64>,
+    ) {
         let tablet_seq = TabletSeq(seq);
         let mut defs = Vec::new();
         let mut samples = Vec::new();
         for i in 0..count {
-            let sid = SeriesId::encode(SlotId(0), base_series + i).unwrap();
+            let local = base_series + i;
+            let sid = SeriesId::encode(SlotId(0), local).unwrap();
             let origin = OriginSeq::new(EPOCH, tablet_seq, i as u32);
-            if define {
+            if define_from.is_some_and(|from| local >= from) {
                 defs.push(
                     SeriesDef::new(
                         scope,
                         sid,
                         vec![
                             CanonicalLabel::new("__name__", "m").unwrap(),
-                            CanonicalLabel::new("id", format!("{}", base_series + i)).unwrap(),
+                            CanonicalLabel::new("id", format!("{local}")).unwrap(),
                         ],
                         origin,
                     )
@@ -4287,6 +4319,22 @@ mod tests {
             frames: vec![frame],
         });
         assert!(res.results[0].is_ok());
+    }
+
+    fn open_v2_single_tablet_pool(fs: CrashFs) -> Mutex<PersistentTabletPool<CrashFs, SimClock>> {
+        let mut raw = open_pool(fs);
+        raw.enable_catalog_v2();
+        let slots = SlotRange::new(0, 63).unwrap();
+        raw.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            TABLET,
+            slots,
+            EPOCH,
+            TabletRole::Secondary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, EPOCH),
+        ))
+        .unwrap();
+        Mutex::new(raw)
     }
 
     fn drain_online(
@@ -4412,5 +4460,79 @@ mod tests {
         assert_eq!(clf.tier_of(scope), ScopeTier::Medium);
         tracker.flush(4 * TIER_WINDOW_MS + 1_000, &mut clf);
         assert_eq!(clf.tier_of(scope), ScopeTier::Small);
+    }
+
+    #[test]
+    fn untracked_scope_with_minor_churn_keeps_bounded_l1_parts() {
+        let pool = open_v2_single_tablet_pool(CrashFs::new());
+        let mut worker = OnlineMaintenance::default();
+        worker.set_max_tracked_tablet_scopes(1);
+        let scope_a = ScopeId(101);
+        let scope_b = ScopeId(102);
+        let series_per_round = 100u64;
+        let rounds = 40u64;
+        let mut seq = 0u64;
+        for r in 0..rounds {
+            let ts = (r as i64) * BASE_WINDOW_MS + 1_000;
+            // Shift 1 out of 100 series (1% churn) every round.
+            let base = 1 + r;
+            let define_from = Some(if r == 0 {
+                base
+            } else {
+                base + series_per_round - 1
+            });
+            seq += 1;
+            write_wave_with_defs(&pool, scope_a, seq, base, series_per_round, ts, define_from);
+            drain_online(&mut worker, &pool);
+            seq += 1;
+            write_wave_with_defs(&pool, scope_b, seq, base, series_per_round, ts, define_from);
+            drain_online(&mut worker, &pool);
+        }
+        let parts = pool.lock().l1_parts(TABLET).unwrap();
+        let count_a = parts.iter().filter(|p| p.scope_id == scope_a).count();
+        let count_b = parts.iter().filter(|p| p.scope_id == scope_b).count();
+        let max_parts = CompactionPlannerConfig::default().max_parts_per_scope;
+        assert!(
+            count_a <= max_parts,
+            "first scope should stay bounded within {max_parts}, got {count_a} L1 parts"
+        );
+        assert!(
+            count_b <= max_parts,
+            "second scope past tracking cap must not grow linearly with rounds, got {count_b} L1 parts across {rounds} rounds"
+        );
+    }
+
+    #[test]
+    fn untracked_scope_with_fixed_series_still_merges_without_window_slot() {
+        let pool = open_v2_single_tablet_pool(CrashFs::new());
+        let mut worker = OnlineMaintenance::default();
+        worker.set_max_tracked_tablet_scopes(1);
+        let scope_a = ScopeId(103);
+        let scope_b = ScopeId(104);
+        let series_per_round = 100u64;
+        let rounds = 40u64;
+        let mut seq = 0u64;
+        for r in 0..rounds {
+            let ts = (r as i64) * BASE_WINDOW_MS + 1_000;
+            let define_from = (r == 0).then_some(1);
+            seq += 1;
+            write_wave_with_defs(&pool, scope_a, seq, 1, series_per_round, ts, define_from);
+            drain_online(&mut worker, &pool);
+            seq += 1;
+            write_wave_with_defs(&pool, scope_b, seq, 1, series_per_round, ts, define_from);
+            drain_online(&mut worker, &pool);
+        }
+        let parts = pool.lock().l1_parts(TABLET).unwrap();
+        let count_a = parts.iter().filter(|p| p.scope_id == scope_a).count();
+        let count_b = parts.iter().filter(|p| p.scope_id == scope_b).count();
+        let max_parts = CompactionPlannerConfig::default().max_parts_per_scope;
+        assert!(
+            count_a <= max_parts,
+            "tracked fixed-series scope should merge, got {count_a} L1 parts"
+        );
+        assert!(
+            count_b <= max_parts,
+            "untracked fixed-series scope should still merge at 1.0x, got {count_b} L1 parts"
+        );
     }
 }
