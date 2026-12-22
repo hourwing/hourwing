@@ -4005,4 +4005,108 @@ mod tests {
             assert!(!state.is_dominant_scope(quiet_scope, now));
         }
     }
+
+    #[test]
+    fn w8_s6_maintenance_backfills_recovered_zero_schema_series_without_resurrecting_expired() {
+        let temp = tempfile::tempdir().unwrap();
+        let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let peers = Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)]));
+        let rpc = PeerRpc::for_test(1, peers);
+        let specs = build_uniform_shared_specs(3, 2).unwrap();
+        let control = LocalControlPlane::new(
+            &[NodeId(1), NodeId(2), NodeId(3)],
+            &specs,
+            &[],
+            LeaseTimingConfig::default(),
+        )
+        .unwrap();
+        let primary = open_node(
+            temp.path(),
+            rpc,
+            Arc::new(control),
+            Arc::new(SystemMonoClock::new()),
+            &specs,
+            false,
+        );
+        let spec = specs
+            .iter()
+            .find(|s| s.primary == NodeId(1))
+            .expect("node 1 primary tablet");
+        let tablet = spec.tablet_id;
+        let slot = SlotId(spec.slot_range.start);
+        let scope = ScopeId::DEFAULT;
+
+        // Allocate 8 series directly in the primary directory (simulating post-restart disk directory).
+        let mut sids = Vec::new();
+        {
+            let mut pool = primary.product_node().unwrap().1.pool.write();
+            for i in 0..8usize {
+                let (def, _) = pool
+                    .allocate_series(
+                        tablet,
+                        scope,
+                        slot,
+                        vec![
+                            CanonicalLabel::new("__name__", "s6_recovered_total").unwrap(),
+                            CanonicalLabel::new("env", "prod").unwrap(),
+                            CanonicalLabel::new("pod", format!("p-{i}")).unwrap(),
+                        ],
+                        OriginSeq::ZERO,
+                    )
+                    .unwrap();
+                sids.push(def.series_id);
+            }
+        }
+
+        // Mark those 8 series active with schema_id=None (exact state produced by >200k recovery).
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let snap = write_test_snapshot();
+        {
+            let product = primary.product().unwrap();
+            let mut card = product.cardinality.write();
+            let view = card.for_tablet_at(tablet, now_ms);
+            let changes: Vec<_> = sids
+                .iter()
+                .map(|&sid| view.change(sid, false, now_ms).unwrap())
+                .collect();
+            let mut group = cardinality::CardinalityGroup::default();
+            group.settle(&mut card, &snap, scope, changes, MonoMillis(1));
+            let before = card.governance_snapshot(900_000, None);
+            assert_eq!(before.active_by_scope_total.get(&scope.0), Some(&8));
+            assert_eq!(before.overflow_active_by_scope.get(&scope.0), Some(&8));
+            assert!(before.active_schemas.is_empty());
+        }
+
+        // Running bounded maintenance must backfill all 8 schema_id==0 identities off-lock
+        // without changing active count, TTL, or creating phantom churn new-series counts.
+        let mut worker = OnlineMaintenance::default();
+        for _ in 0..4 {
+            primary.product_maintenance_step(&mut worker);
+        }
+
+        let after = {
+            let product = primary.product().unwrap();
+            let mut card = product.cardinality.write();
+            card.governance_snapshot(900_000, None)
+        };
+        assert_eq!(after.active_by_scope_total.get(&scope.0), Some(&8));
+        assert!(
+            after.overflow_active_by_scope.is_empty(),
+            "recovered schema_id==0 series must be backfilled out of overflow: {:?}",
+            after.overflow_active_by_scope
+        );
+        assert_eq!(after.active_schemas.len(), 1);
+        assert_eq!(after.active_schemas[0].metric, "s6_recovered_total");
+        assert_eq!(after.active_schemas[0].active_series, 8);
+        assert!(
+            after.churn_scopes.is_empty(),
+            "schema backfill must never fabricate churn new_series counts"
+        );
+    }
 }
