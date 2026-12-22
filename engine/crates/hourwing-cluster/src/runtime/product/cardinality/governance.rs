@@ -2576,4 +2576,64 @@ mod tests {
             "overflow metrics must not be merged into real metric named \"__other__\""
         );
     }
+
+    #[test]
+    fn w8_b1_initial_multi_dimension_load_must_not_use_d_minus_1_weighting() {
+        let mut gov = GovernanceState::new(true);
+        let scope = ScopeId(50);
+        let now_ms = 1_766_168_000_000i64;
+        // 2 pods x 12 le buckets x 5 paths = 120 brand-new series (initial load, no prior baseline).
+        // Under the broken D-1 heuristic, le gets weight 11 (82/120), path gets 4 (30/120),
+        // and pod gets 1 (8/120). Equal initial distribution must split 120 evenly: 40/40/40.
+        for p in 0..2usize {
+            let pod = format!("pod-{p}");
+            for l in 0..12usize {
+                let le = format!("0.{l:02}");
+                for pa in 0..5usize {
+                    let path = format!("/api/v{pa}");
+                    let packed = pack(&[
+                        ("__name__", "http_duration_bucket"),
+                        ("env", "prod"),
+                        ("le", &le),
+                        ("path", &path),
+                        ("pod", &pod),
+                    ]);
+                    let sid = gov.registry.intern_from_packed(scope, &packed);
+                    gov.registry.add_active(scope, sid, 1);
+                    gov.churn
+                        .record_new_series_packed(&mut gov.registry, now_ms, scope, &packed);
+                }
+            }
+        }
+        let active = FastHashMap::from([(scope, 120u64)]);
+        let snap = gov.snapshot(now_ms, 900_000, &active, None);
+        let names = BTreeMap::from([(scope.0, "acme:web".to_owned())]);
+        let report = aggregate_cluster_governance(
+            &[snap],
+            &names,
+            &CardinalityConfig::default(),
+            QuotaLimits::default(),
+            10,
+            900,
+            false,
+        );
+        let by_label = report["data"]["churn_attribution"]["by_label"]
+            .as_array()
+            .unwrap();
+        let mut votes = BTreeMap::new();
+        for row in by_label {
+            votes.insert(
+                row["label"].as_str().unwrap().to_owned(),
+                row["attributed_new_series"].as_u64().unwrap(),
+            );
+        }
+        assert_eq!(votes.get("env"), None, "static env must get 0: {votes:?}");
+        assert_eq!(
+            votes.get("pod"),
+            Some(&40),
+            "D-1 skew must be removed (expected equal initial split 40/40/40): {votes:?}"
+        );
+        assert_eq!(votes.get("le"), Some(&40), "{votes:?}");
+        assert_eq!(votes.get("path"), Some(&40), "{votes:?}");
+    }
 }
