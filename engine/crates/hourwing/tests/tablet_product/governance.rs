@@ -848,3 +848,76 @@ fn w8_s5_tenant_view_hides_global_internals_and_node_failure_classifies_partial(
         "dead peer must not be misclassified as unsupported: {reasons:?}"
     );
 }
+
+#[test]
+fn w8_s4_rpc34_exposes_coverage_fields_and_never_leaks_label_values() {
+    let temp = tempfile::tempdir().unwrap();
+    let (nodes, _, _) = start_nodes(temp.path(), json!({"cluster": "w8-s4-coverage"}));
+    wait_for_ready_ingresses(&nodes);
+
+    eventually("RouteKey registration", || {
+        match push(&nodes[0], "/r/acme:payments", &[]) {
+            Ok((503, _)) | Err(_) => None,
+            Ok((status, body)) => {
+                assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+                Some(())
+            }
+        }
+    });
+
+    let now_ms = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let rows: Vec<_> = (0..12)
+        .map(|i| {
+            (
+                vec![
+                    ("__name__", "s4_requests_total".to_owned()),
+                    ("env", "prod".to_owned()),
+                    ("pod", format!("secret-pod-val-{i:03}")),
+                ],
+                now_ms,
+                1.0,
+            )
+        })
+        .collect();
+    assert_eq!(
+        push_labeled(&nodes[0], "/r/acme:payments", &rows)
+            .unwrap()
+            .0,
+        204
+    );
+
+    let (st, body) = nodes[0]
+        .http("GET", "/api/v1/status/cardinality?window=15m&limit=10", &[])
+        .unwrap();
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let body_text = String::from_utf8_lossy(&body);
+    assert!(
+        !body_text.contains("secret-pod-val-"),
+        "HTTP cardinality status must NEVER expose raw label values: {body_text}"
+    );
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    let cov = payload["data"]["coverage"]
+        .as_object()
+        .expect("S4 coverage object must be present in /api/v1/status/cardinality");
+    assert_eq!(cov["requested_window_seconds"], 900);
+    let bucket_start = cov["bucket_start_ms"].as_i64().unwrap();
+    let effective_start = cov["effective_start_ms"].as_i64().unwrap();
+    let as_of = cov["as_of_ms"].as_i64().unwrap();
+    let covered_secs = cov["covered_seconds"].as_u64().unwrap();
+    let ratio = cov["coverage_ratio"].as_f64().unwrap();
+    assert_eq!(bucket_start.rem_euclid(60_000), 0);
+    assert!(effective_start >= bucket_start);
+    assert!(as_of >= effective_start);
+    assert!((0.0..=1.0).contains(&ratio), "ratio={ratio}");
+    // Freshly booted cluster cannot have full 15m (900s) coverage yet!
+    assert!(covered_secs < 900, "covered_secs={covered_secs}");
+    assert_eq!(cov["window_complete"], false);
+    assert!(cov.contains_key("continuous_since_ms"));
+    assert!(cov.contains_key("baseline_complete"));
+}

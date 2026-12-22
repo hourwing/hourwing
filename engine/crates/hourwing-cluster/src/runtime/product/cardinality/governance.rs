@@ -3732,4 +3732,34 @@ mod tests {
         assert!(attr_inc.by_label_churn.is_empty());
         assert!(attr_inc.initial_distribution.is_empty());
     }
+
+    #[test]
+    fn w8_s4_aggregate_emits_coverage_metadata_and_clamps_ratio() {
+        let now_ms = 1_766_168_002_000i64; // 2 seconds into a minute bucket
+        let snap = NodeGovernanceSnapshot {
+            enabled: true,
+            wall_ms: now_ms,
+            ..Default::default()
+        };
+        let report = aggregate_cluster_governance(
+            &[snap],
+            &BTreeMap::new(),
+            &CardinalityConfig::default(),
+            QuotaLimits::default(),
+            10,
+            60,
+            false,
+        );
+        let cov = report["data"]["coverage"]
+            .as_object()
+            .expect("S4 coverage object must be emitted");
+        assert_eq!(cov["requested_window_seconds"], 60);
+        assert!(cov.contains_key("bucket_start_ms"));
+        assert!(cov.contains_key("effective_start_ms"));
+        assert!(cov.contains_key("as_of_ms"));
+        assert!(cov.contains_key("covered_seconds"));
+        assert!(cov.contains_key("coverage_ratio"));
+        assert!(cov.contains_key("window_complete"));
+        assert!(cov.contains_key("baseline_complete"));
+    }
 }
