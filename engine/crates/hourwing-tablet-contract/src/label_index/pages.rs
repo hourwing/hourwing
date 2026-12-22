@@ -982,6 +982,14 @@ impl Pages {
         self.stats
     }
 
+    #[cfg(test)]
+    pub(super) fn image_shapes(&self) -> Vec<(usize, u8)> {
+        self.images
+            .iter()
+            .map(|img| (img.series_count, img.ordinal_width))
+            .collect()
+    }
+
     pub(super) fn append_metric(
         &self,
         scope: ScopeId,

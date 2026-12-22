@@ -1454,6 +1454,16 @@ impl LabelIndex {
         state.rollover_rows = Some(rows);
     }
 
+    #[cfg(test)]
+    pub(crate) fn paged_image_shapes(&self) -> Vec<(usize, u8)> {
+        self.state
+            .read()
+            .unwrap()
+            .pages
+            .as_ref()
+            .map_or_else(Vec::new, |pages| pages.image_shapes())
+    }
+
     /// A cold tablet should not hold a nearly full dictionary just
     /// because other tablets use little memory. Retain at least 8K rows
     /// to bound page fan-out. Never block on concurrent readers here.
@@ -3603,44 +3613,145 @@ mod tests {
 
     #[test]
     fn merged_label_pages_widen_ordinals_past_u16_boundary() {
-        // 18 generations x 4,096 rows = 73,728 series (> 65,536 u16 boundary),
-        // forcing LSM merge into a u32-ordinal multi-generation Image.
+        // Previously this test inserted 18 x 4,096 rows, which `plan_kept_runs`
+        // compacted into three u16 runs (28,672 / 24,576 / 20,480) and never
+        // reached `ordinal_width == 4`. Here we:
+        //   1. Write 7 generations of 11,000 rows -> single 77,000-row u32 page.
+        //   2. Write 6 more generations of 11,000 rows -> second 66,000-row u32 page.
+        //   3. Retune to 16,384 rows/gen and write 5 generations -> merges BOTH
+        //      u32 pages (base_ordinal 0 and 77,000) + four u16 pages + source
+        //      into a single 224,920-row u32 page.
+        //   4. Exhaustively verify every series and multi-label intersections.
         let cache = Arc::new(LabelCache::new(64 << 20));
         let index = Arc::new(LabelIndex::with_cache(Some(cache.clone())));
-        index.set_generation_rows(4096);
+        const PHASE1_GEN_ROWS: u64 = 11_000;
+        const PHASE2_GEN_ROWS: u64 = 16_384;
+        const FIRST_U32_ROWS: u64 = 7 * PHASE1_GEN_ROWS; // 77,000
+        const SECOND_U32_END: u64 = 13 * PHASE1_GEN_ROWS; // 143,000
+        const TOTAL_PAGED: u64 = SECOND_U32_END + 5 * PHASE2_GEN_ROWS; // 224,920
+
+        index.set_generation_rows(PHASE1_GEN_ROWS as usize);
         let scope = ScopeId(1);
-        let total = 18 * 4096u64;
-        for n in 0..total {
+        let insert_series = |n: u64| {
             let sid = id((n % 4) as u16, n / 4 + 1);
             let bucket = format!("b{}", n % 1024);
-            let row = labels(&[("__name__", "wide_metric"), ("bucket", &bucket)]);
+            let cohort = format!("c{}", n % 7);
+            let stage = if n < FIRST_U32_ROWS {
+                "u32_a"
+            } else if n < SECOND_U32_END {
+                "u32_b"
+            } else {
+                "u16_tail"
+            };
+            let row = labels(&[
+                ("__name__", "wide_metric"),
+                ("bucket", &bucket),
+                ("cohort", &cohort),
+                ("stage", stage),
+            ]);
             index.insert(scope, sid, &row);
-            if (n + 1) % 4096 == 0 {
-                while let Some(plan) = index.page_plan() {
-                    assert!(plan.publish(page_writer()).unwrap());
-                    assert!(index.stats().paged_images <= MAX_LABEL_RUNS as u64);
+        };
+        let publish_all = || {
+            while let Some(plan) = index.page_plan() {
+                assert!(plan.publish(page_writer()).unwrap());
+                assert!(index.stats().paged_images <= MAX_LABEL_RUNS as u64);
+            }
+        };
+
+        // Phase 1a + 1b: 13 generations of 11,000 rows, plus row 143,000 to seal gen 13.
+        for n in 0..=SECOND_U32_END {
+            insert_series(n);
+            if n > 0 && n % PHASE1_GEN_ROWS == 0 {
+                publish_all();
+                if n == FIRST_U32_ROWS {
+                    assert_eq!(
+                        index.paged_image_shapes(),
+                        vec![(FIRST_U32_ROWS as usize, 4)],
+                        "7 x 11,000 rows must widen into a single u32 page"
+                    );
+                    for probe in [0u64, 65_535, 65_536, FIRST_U32_ROWS - 1] {
+                        let expected_sid = id((probe % 4) as u16, probe / 4 + 1);
+                        let bucket = format!("b{}", probe % 1024);
+                        let cohort = format!("c{}", probe % 7);
+                        let got = index
+                            .candidates(
+                                scope,
+                                &[vec![
+                                    exact("__name__", "wide_metric"),
+                                    exact("bucket", &bucket),
+                                    exact("cohort", &cohort),
+                                    exact("stage", "u32_a"),
+                                ]],
+                            )
+                            .unwrap();
+                        assert!(
+                            got.binary_search(&expected_sid).is_ok(),
+                            "missing series at first u32 page ordinal {probe}"
+                        );
+                    }
                 }
             }
         }
-        // Flush the final sealed generation by inserting one sentinel row.
-        let sentinel = id(0, total + 10);
+        assert_eq!(
+            index.paged_image_shapes(),
+            vec![
+                (FIRST_U32_ROWS as usize, 4),
+                ((6 * PHASE1_GEN_ROWS) as usize, 4),
+            ],
+            "expected two u32 pages before re-merging them as inputs"
+        );
+
+        // Phase 2: row `SECOND_U32_END` is already row 0 of generation 14.
+        // Retune to 16,384 rows/gen so 4 generations fill MAX_LABEL_RUNS and the 5th
+        // (5 * 16,384 = 81,920 >= 77,000) folds both u32 inputs + four u16 inputs.
+        index.tune_generation((PHASE2_GEN_ROWS as usize) * 256);
+        for n in (SECOND_U32_END + 1)..TOTAL_PAGED {
+            insert_series(n);
+            if (n - SECOND_U32_END) % PHASE2_GEN_ROWS == 0 {
+                publish_all();
+            }
+        }
+        assert_eq!(
+            index.paged_image_shapes(),
+            vec![
+                (FIRST_U32_ROWS as usize, 4),
+                ((6 * PHASE1_GEN_ROWS) as usize, 4),
+                (PHASE2_GEN_ROWS as usize, 2),
+                (PHASE2_GEN_ROWS as usize, 2),
+                (PHASE2_GEN_ROWS as usize, 2),
+                (PHASE2_GEN_ROWS as usize, 2),
+            ],
+            "expected 2 u32 + 4 u16 runs right before the final fold"
+        );
+
+        // Seal the final 16,384-row generation with a sentinel row to trigger the u32 re-merge.
+        let sentinel = id(0, TOTAL_PAGED + 10);
         index.insert(
             scope,
             sentinel,
-            &labels(&[("__name__", "wide_metric"), ("bucket", "sentinel")]),
+            &labels(&[
+                ("__name__", "wide_metric"),
+                ("bucket", "sentinel"),
+                ("cohort", "c0"),
+                ("stage", "sentinel"),
+            ]),
         );
-        while let Some(plan) = index.page_plan() {
-            assert!(plan.publish(page_writer()).unwrap());
-        }
+        publish_all();
+
+        assert_eq!(
+            index.paged_image_shapes(),
+            vec![(TOTAL_PAGED as usize, 4)],
+            "final merge must fold both u32 inputs and four u16 inputs into one u32 page"
+        );
         let st = index.stats();
-        assert!(st.paged_images <= MAX_LABEL_RUNS as u64);
-        assert_eq!(st.paged_series, total);
+        assert_eq!(st.paged_images, 1);
+        assert_eq!(st.paged_series, TOTAL_PAGED);
+        assert_eq!(st.series, TOTAL_PAGED + 1);
         assert_eq!(cache.measured_bytes(), st.heap_bytes as usize);
 
-        // Verify ordinal 0, 65_535, 65_536, and 73_727 all resolve identically.
-        for probe in [0u64, 65_535, 65_536, total - 1] {
-            let expected_sid = id((probe % 4) as u16, probe / 4 + 1);
-            let bucket = format!("b{}", probe % 1024);
+        // Exhaustively verify every single series (0..TOTAL_PAGED) across all 1,024 buckets.
+        for b in 0..1024u64 {
+            let bucket = format!("b{b}");
             let got = index
                 .candidates(
                     scope,
@@ -3650,12 +3761,122 @@ mod tests {
                     ]],
                 )
                 .unwrap();
-            assert!(
-                got.binary_search(&expected_sid).is_ok(),
-                "missing series at ordinal {probe}"
-            );
-            assert_eq!(got.len(), (total / 1024) as usize);
+            let mut expected: Vec<SeriesId> = (b..TOTAL_PAGED)
+                .step_by(1024)
+                .map(|n| id((n % 4) as u16, n / 4 + 1))
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(got, expected, "bucket mismatch for {bucket}");
         }
+
+        // Verify multi-label exact intersections across u16/u32 and input-run boundaries.
+        for probe in [
+            0u64,
+            65_535,
+            65_536,
+            FIRST_U32_ROWS - 1,
+            FIRST_U32_ROWS,
+            SECOND_U32_END - 1,
+            SECOND_U32_END,
+            TOTAL_PAGED - 1,
+        ] {
+            let bucket_val = probe % 1024;
+            let cohort_val = probe % 7;
+            let (stage, range) = if probe < FIRST_U32_ROWS {
+                ("u32_a", 0..FIRST_U32_ROWS)
+            } else if probe < SECOND_U32_END {
+                ("u32_b", FIRST_U32_ROWS..SECOND_U32_END)
+            } else {
+                ("u16_tail", SECOND_U32_END..TOTAL_PAGED)
+            };
+            let bucket = format!("b{bucket_val}");
+            let cohort = format!("c{cohort_val}");
+            let got = index
+                .candidates(
+                    scope,
+                    &[vec![
+                        exact("__name__", "wide_metric"),
+                        exact("bucket", &bucket),
+                        exact("cohort", &cohort),
+                        exact("stage", stage),
+                    ]],
+                )
+                .unwrap();
+            let mut expected: Vec<SeriesId> = range
+                .filter(|&n| n % 1024 == bucket_val && n % 7 == cohort_val)
+                .map(|n| id((n % 4) as u16, n / 4 + 1))
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(
+                got, expected,
+                "multi-label intersection mismatch at probe {probe}"
+            );
+            let probe_sid = id((probe % 4) as u16, probe / 4 + 1);
+            assert!(got.binary_search(&probe_sid).is_ok());
+        }
+
+        // Verify cross-stage multi-label intersection, SlotLocalBounds pruning, and sentinel lookup.
+        let got_cross = index
+            .candidates(
+                scope,
+                &[vec![
+                    exact("__name__", "wide_metric"),
+                    exact("bucket", "b42"),
+                    exact("cohort", "c3"),
+                ]],
+            )
+            .unwrap();
+        let mut expected_cross: Vec<SeriesId> = (0..TOTAL_PAGED)
+            .filter(|&n| n % 1024 == 42 && n % 7 == 3)
+            .map(|n| id((n % 4) as u16, n / 4 + 1))
+            .collect();
+        expected_cross.sort_unstable();
+        assert_eq!(got_cross, expected_cross);
+
+        let mut bounds = crate::parts::SlotLocalBounds::new();
+        let sid_for = |n: u64| id((n % 4) as u16, n / 4 + 1);
+        let p_a = sid_for(65_536);
+        let p_b = sid_for(SECOND_U32_END);
+        bounds.record(p_a);
+        bounds.record(p_b);
+        let bounded = index
+            .candidates_if_bounds(
+                scope,
+                &[vec![
+                    exact("__name__", "wide_metric"),
+                    exact("bucket", "b0"),
+                ]],
+                Some(&bounds),
+                |_| true,
+            )
+            .unwrap();
+        assert!(bounded.binary_search(&p_a).is_ok());
+        assert!(bounded.binary_search(&sid_for(0)).is_err());
+        assert!(bounded.binary_search(&sid_for(224_256)).is_err());
+        assert!(bounded.iter().all(|&sid| bounds.may_contain(sid)));
+
+        assert_eq!(
+            index.candidates(
+                scope,
+                &[vec![
+                    exact("__name__", "wide_metric"),
+                    exact("bucket", "sentinel"),
+                ]],
+            ),
+            Some(vec![sentinel])
+        );
+        assert_eq!(
+            index.candidates(
+                scope,
+                &[vec![
+                    exact("__name__", "wide_metric"),
+                    exact("bucket", "b0"),
+                    exact("stage", "nonexistent"),
+                ]],
+            ),
+            Some(Vec::new())
+        );
+
         drop(index);
         assert_eq!((cache.stats().eager_bytes, cache.measured_bytes()), (0, 0));
     }
