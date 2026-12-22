@@ -1301,6 +1301,41 @@ impl SocketControlPlane {
             .require_leader_with_quorum(self.voter.clock.now())?;
         match req {
             NodeAdminRequest::SetDrain { node_id, draining } => {
+                if draining {
+                    let now = self.voter.clock.now();
+                    let blocked = {
+                        let vol = self.voter.volatile.lock();
+                        let state = self.voter.store.inner.read();
+                        let live_nodes: BTreeSet<u64> = state
+                            .catalog
+                            .storage_nodes
+                            .iter()
+                            .filter_map(|(&id, &healthy)| {
+                                if !healthy || vol.departing.contains(&NodeId(id)) {
+                                    return None;
+                                }
+                                let seen = vol
+                                    .heartbeat_seen_mono
+                                    .get(&NodeId(id))
+                                    .unwrap_or(&vol.elected_at);
+                                (now.0.saturating_sub(seen.0)
+                                    <= self.voter.lease_timing.t_detect_ns)
+                                    .then_some(id)
+                            })
+                            .collect();
+                        super::rebalance::drain_preflight_block(
+                            &state.catalog,
+                            node_id,
+                            &self.voter.slow_disk,
+                            &self.voter.disk_watermarks,
+                            &live_nodes,
+                            now,
+                        )
+                    };
+                    if let Some(reason) = blocked {
+                        return Err(ControlPlaneError::InvalidMutation(reason));
+                    }
+                }
                 let reply = self
                     .voter
                     .propose(CpRequest::SetNodeDrain { node_id, draining })?;
@@ -1599,6 +1634,13 @@ impl SocketControlPlane {
         let disk_watermarks = self.voter.disk_watermarks.status_json(&live_nodes, now);
         let draining_nodes: Vec<u64> = state.catalog.draining_nodes.iter().copied().collect();
         let removed_nodes: Vec<u64> = state.catalog.removed_nodes.iter().copied().collect();
+        let blocked_reason = super::rebalance::placement_blocked_reason(
+            &state.catalog,
+            &self.voter.slow_disk,
+            &self.voter.disk_watermarks,
+            &live_nodes,
+            now,
+        );
         serde_json::json!({
             "leader": m.current_leader, "term": m.current_term, "applied": state.last_applied_log,
             "committed": state.committed, "vote": state.vote, "snapshot": state.current_snapshot.as_ref().map(|(m, _)| m),
@@ -1609,6 +1651,7 @@ impl SocketControlPlane {
             "disk_watermarks": disk_watermarks,
             "draining_nodes": draining_nodes,
             "removed_nodes": removed_nodes,
+            "blocked_reason": blocked_reason,
             "members": state.last_membership.membership().voter_ids().collect::<Vec<_>>(),
             "storage_nodes": state.catalog.storage_nodes.keys().collect::<Vec<_>>(),
             "expansion": state.catalog.expansion.as_ref().map(StorageExpansion::status),
