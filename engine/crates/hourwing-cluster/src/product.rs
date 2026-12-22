@@ -296,7 +296,8 @@ impl ProductNode {
         }
         let cluster_name = identity.manifest.cluster.clone();
         let expansion = PeerExpansion::new(manifest_path, &identity.manifest, Some(&dir));
-        let rpc = PeerRpc::new(node, Arc::new(identity.manifest.peers), tls);
+        let rpc = PeerRpc::new(node, Arc::new(identity.manifest.peers), tls)
+            .with_query_lane(crate::runtime::product::write_admission_enabled());
         expansion.install(&rpc, &join_peers)?;
         let specs = product_specs(rpc.peers.len(), identity.manifest.tablets)?;
         let clock = Arc::new(SystemMonoClock::new());
@@ -763,7 +764,8 @@ impl GatewayNode {
         let cluster_name = manifest.cluster.clone();
         let peer_count = manifest.peers.len();
         let expansion = PeerExpansion::new(manifest_path, &manifest, None);
-        let rpc = PeerRpc::new(peer_rpc::GATEWAY_SENDER_ID, Arc::new(manifest.peers), tls);
+        let rpc = PeerRpc::new(peer_rpc::GATEWAY_SENDER_ID, Arc::new(manifest.peers), tls)
+            .with_query_lane(crate::runtime::product::write_admission_enabled());
         expansion.install(&rpc, &join_peers)?;
         let specs = product_specs(peer_count, manifest.tablets)?;
         let clock = Arc::new(SystemMonoClock::new());

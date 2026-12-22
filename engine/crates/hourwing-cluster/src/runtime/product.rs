@@ -25,7 +25,7 @@ mod write;
 pub(crate) use fanout::FanoutPool;
 pub(super) use partial_rate::{ProductPartialOutcome, RateReplies};
 pub(crate) use scheduler::StorageScheduler;
-pub(crate) use write::PrimaryWrites;
+pub(crate) use write::{write_admission_enabled, PrimaryWrites};
 
 pub(crate) type NodeAdminHandler = Arc<
     dyn Fn(
@@ -1741,6 +1741,22 @@ impl ClusterRuntime {
     }
 
     fn receive_replica_write(
+        &self,
+        from: NodeId,
+        batch: Vec<ReplicateWrite>,
+    ) -> Result<Vec<DurableReplica>, ClusterHttpError> {
+        let activity = self
+            .product
+            .as_ref()
+            .and_then(|p| p.writes.replica_activity(&batch));
+        let receipts = self.apply_replica_write(from, batch)?;
+        if let Some(a) = activity {
+            a.complete(&receipts);
+        }
+        Ok(receipts)
+    }
+
+    fn apply_replica_write(
         &self,
         from: NodeId,
         batch: Vec<ReplicateWrite>,

@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{mpsc, OnceLock, Weak};
 
+mod admission;
 mod colocated;
 mod membership;
 mod pressure;
@@ -88,6 +89,7 @@ impl ScopeWriteStats {
 }
 
 struct WriteQueueState {
+    admission: admission::Admission,
     pending: VecDeque<QueuedWrite>,
     active_tablets: BTreeSet<TabletId>,
     scope_stats: HashMap<ScopeId, ScopeWriteStats>,
@@ -99,6 +101,7 @@ struct WriteQueueState {
 
 impl WriteQueueState {
     fn prune_scopes(&mut self, now: Instant) {
+        self.admission.prune(now);
         self.scope_stats.retain(|scope, st| {
             self.pending.iter().any(|item| item.scope == *scope)
                 || now.saturating_duration_since(st.last_seen) < WRITE_SCOPE_TTL
@@ -165,6 +168,10 @@ impl WriteQueueState {
 }
 
 struct WriteQueue {
+    admission_enabled: bool,
+    replicating: AtomicUsize,
+    admission_waits: AtomicU64,
+    admission_grants: AtomicU64,
     byte_limit: usize,
     state: Mutex<WriteQueueState>,
     idle_ready: Condvar,
@@ -173,11 +180,20 @@ struct WriteQueue {
     dominant_paced: AtomicU64,
 }
 
+pub(crate) fn write_admission_enabled() -> bool {
+    std::env::var_os("HOURWING_WRITE_ADMISSION").is_some_and(|v| v == "1")
+}
+
 impl WriteQueue {
     fn new(byte_limit: usize) -> Self {
         Self {
+            admission_enabled: write_admission_enabled(),
+            replicating: AtomicUsize::new(0),
+            admission_waits: AtomicU64::new(0),
+            admission_grants: AtomicU64::new(0),
             byte_limit,
             state: Mutex::new(WriteQueueState {
+                admission: admission::Admission::default(),
                 pending: VecDeque::new(),
                 active_tablets: BTreeSet::new(),
                 scope_stats: HashMap::new(),
@@ -202,13 +218,43 @@ impl WriteQueue {
 }
 
 struct ActiveTabletsGuard {
+    budget: Option<(ScopeId, Instant, admission::Decision)>,
+    joined_light: Vec<ScopeId>,
+    accepted_scopes: BTreeSet<ScopeId>,
     queue: Arc<WriteQueue>,
     tablets: BTreeSet<TabletId>,
+}
+
+impl ActiveTabletsGuard {
+    fn record_accepted_scopes<'a>(
+        &mut self,
+        outcomes: impl IntoIterator<Item = (ScopeId, &'a Result<PrimaryReply, ClusterHttpError>)>,
+    ) {
+        for (scope, res) in outcomes {
+            if matches!(res, Ok(PrimaryReply::Accepted(_))) {
+                self.accepted_scopes.insert(scope);
+            }
+        }
+    }
 }
 
 impl Drop for ActiveTabletsGuard {
     fn drop(&mut self) {
         let mut state = self.queue.state.lock();
+        let now = Instant::now();
+        if let Some((scope, start, decision)) = self.budget {
+            // Finish joined light scopes first so an accepted seed retains its
+            // credit when both succeed; every scope releases `active` while only
+            // scopes with an actual `Accepted` reply update `service` and `credit`.
+            for joined in self.joined_light.drain(..) {
+                let accepted = self.accepted_scopes.contains(&joined);
+                state.admission.finish(joined, start, now, false, accepted);
+            }
+            let seed_accepted = self.accepted_scopes.contains(&scope);
+            state
+                .admission
+                .finish(scope, start, now, decision.reason != "light", seed_accepted);
+        }
         for tid in &self.tablets {
             state.active_tablets.remove(tid);
         }
@@ -252,6 +298,8 @@ struct WriteCredit {
     bytes: Arc<AtomicUsize>,
     amount: usize,
 }
+
+type PrimaryResponder = (ScopeId, WriteResponder, WriteCredit, Instant);
 
 impl Drop for WriteCredit {
     fn drop(&mut self) {
@@ -550,7 +598,16 @@ impl PrimaryWrites {
             return Err(ClusterHttpError::unavailable("primary write queue full"));
         }
         state.touch_scope(scope, queued_at);
-        let is_quiet = !state.is_dominant_scope(scope, queued_at);
+        let is_quiet = if queue.admission_enabled {
+            let queued = state
+                .pending
+                .iter()
+                .any(|w| w.scope == scope && !w.reply.is_closed() && queued_at < w.start_by);
+            state.admission.arrive(scope, queued_at, queued);
+            !state.admission.dominant(scope, queued_at)
+        } else {
+            !state.is_dominant_scope(scope, queued_at)
+        };
         state.pending.push_back(QueuedWrite {
             subs,
             tablets,
@@ -595,7 +652,7 @@ impl PrimaryWrites {
         cold_mode: impl FnOnce() -> bool,
     ) -> Option<(Vec<QueuedWrite>, ActiveTabletsGuard)> {
         let mut expired = Vec::new();
-        let (mut requests, mut claimed, mut amount, seed_quiet) = {
+        let (mut requests, mut claimed, mut amount, seed_quiet, budget) = {
             let mut state = queue.state.lock();
             loop {
                 let now = Instant::now();
@@ -641,6 +698,7 @@ impl PrimaryWrites {
                     }
                 }
                 state.prune_scopes(now);
+                let mut retry = None;
                 let mut blocked_by_scope: HashMap<ScopeId, BTreeSet<TabletId>> = HashMap::new();
                 let mut runnable: Vec<(usize, ScopeId, bool, u64, Instant, Instant, usize)> =
                     Vec::new();
@@ -664,7 +722,31 @@ impl PrimaryWrites {
                         .get(&scope)
                         .is_some_and(|set| has_overlap_set(tablets, set));
                     if !has_overlap_set(tablets, &state.active_tablets) && !same_scope_blocked {
-                        let dominant = state.is_dominant_scope(scope, now);
+                        let dominant = if queue.admission_enabled {
+                            state.admission.dominant(scope, now)
+                        } else {
+                            state.is_dominant_scope(scope, now)
+                        };
+                        let queued = state.pending[idx].queued_at;
+                        let defer = if queue.admission_enabled && dominant && !state.closed {
+                            state.admission.wait_until(
+                                scope,
+                                queued,
+                                now,
+                                state.active_tablets.is_empty()
+                                    && queue.replicating.load(Ordering::Acquire) == 0,
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(at) = defer {
+                            if at > now {
+                                retry = Some(retry.map_or(at, |t: Instant| t.min(at)));
+                            }
+                            add_to_set(tablets, blocked_by_scope.entry(scope).or_default());
+                            idx += 1;
+                            continue;
+                        }
                         let vcost = state.scope_vcost(scope);
                         runnable.push((
                             idx,
@@ -687,7 +769,8 @@ impl PrimaryWrites {
                     // and shared disk fsync storms stay bounded.
                     let all_dominant = runnable.iter().all(|r| r.2);
                     let runnable_bytes: usize = runnable.iter().map(|r| r.6).sum();
-                    if all_dominant
+                    if !queue.admission_enabled
+                        && all_dominant
                         && !state.closed
                         && runnable.len() < GROUP_REQUESTS.min(QUEUE_DEPTH / 2)
                         && runnable_bytes < GROUP_BYTES
@@ -720,7 +803,12 @@ impl PrimaryWrites {
                     }
                     let pick = runnable
                         .iter()
-                        .min_by_key(|r| (r.2, r.3, r.0))
+                        .min_by_key(|r| {
+                            let due = queue.admission_enabled
+                                && r.2
+                                && now >= admission::Admission::retry_at(r.4);
+                            (!due, r.2, r.3, r.0)
+                        })
                         .map(|r| (r.0, !r.2));
                     if let Some((pick_idx, is_quiet)) = pick {
                         if pick_idx > 0 {
@@ -730,10 +818,27 @@ impl PrimaryWrites {
                             let mut claimed = BTreeSet::new();
                             add_to_set(&first.tablets, &mut claimed);
                             add_to_set(&first.tablets, &mut state.active_tablets);
+                            let budget = queue.admission_enabled.then(|| {
+                                let reason = if is_quiet {
+                                    "light"
+                                } else {
+                                    queue.admission_grants.fetch_add(1, Ordering::Relaxed);
+                                    if state.closed {
+                                        "close"
+                                    } else if now >= admission::Admission::retry_at(first.queued_at)
+                                    {
+                                        "deadline"
+                                    } else {
+                                        "credit"
+                                    }
+                                };
+                                let decision = state.admission.claim(first.scope, now, reason);
+                                (first.scope, now, decision)
+                            });
                             state.record_claimed(now, first.scope, first.samples);
                             state.collecting += 1;
                             let amount = first.credit.amount;
-                            break (vec![first], claimed, amount, is_quiet);
+                            break (vec![first], claimed, amount, is_quiet, budget);
                         }
                     }
                 }
@@ -748,7 +853,16 @@ impl PrimaryWrites {
                 if state.closed {
                     return None;
                 }
-                if let Some(deadline) = state.pending.iter().map(|item| item.start_by).min() {
+                if retry.is_some() {
+                    queue.admission_waits.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(deadline) = state
+                    .pending
+                    .iter()
+                    .map(|item| item.start_by)
+                    .chain(retry)
+                    .min()
+                {
                     queue.idle_ready.wait_until(&mut state, deadline);
                 } else {
                     queue.idle_ready.wait(&mut state);
@@ -762,6 +876,9 @@ impl PrimaryWrites {
 
         // Guard ensures `claimed` is always released back to `active_tablets` even on early exit.
         let mut guard = ActiveTabletsGuard {
+            budget,
+            joined_light: Vec::new(),
+            accepted_scopes: BTreeSet::new(),
             queue: Arc::clone(queue),
             tablets: claimed.clone(),
         };
@@ -808,7 +925,14 @@ impl PrimaryWrites {
                     let same_scope_blocked = blocked_by_scope
                         .get(&scope)
                         .is_some_and(|set| has_overlap_set(tablets, set));
-                    let conflict = same_scope_blocked
+                    // Do not let a dominant scope bypass admission by riding another
+                    // scope's group, while still allowing non-dominant light scopes
+                    // (e.g., B1) to share a WAL sync cleanly.
+                    let separate = queue.admission_enabled
+                        && scope != requests[0].scope
+                        && (!seed_quiet || state.admission.dominant(scope, now));
+                    let conflict = separate
+                        || same_scope_blocked
                         || tablets.iter().any(|tid| {
                             !claimed.contains(tid) && state.active_tablets.contains(tid)
                         });
@@ -834,6 +958,13 @@ impl PrimaryWrites {
                         add_to_set(&write.tablets, &mut claimed);
                         add_to_set(&write.tablets, &mut guard.tablets);
                         add_to_set(&write.tablets, &mut state.active_tablets);
+                        if queue.admission_enabled
+                            && write.scope != requests[0].scope
+                            && !guard.joined_light.contains(&write.scope)
+                        {
+                            state.admission.join_light(write.scope, now);
+                            guard.joined_light.push(write.scope);
+                        }
                         state.record_claimed(now, write.scope, write.samples);
                         amount += write.credit.amount;
                         if dominant_sibling {
@@ -874,10 +1005,36 @@ impl PrimaryWrites {
         Some((requests, guard))
     }
 
+    fn collect_runnable_requests(
+        requests: Vec<QueuedWrite>,
+    ) -> (Vec<Vec<PrimaryWriteInput>>, Vec<PrimaryResponder>) {
+        let mut work = Vec::with_capacity(requests.len());
+        let mut responders = Vec::with_capacity(requests.len());
+        for request in requests {
+            let now = Instant::now();
+            request.record_wait(now);
+            if request.reply.is_closed() {
+                continue;
+            }
+            if now >= request.start_by {
+                request.reply_expired();
+            } else {
+                work.push(request.subs);
+                responders.push((
+                    request.scope,
+                    request.reply,
+                    request.credit,
+                    request.queued_at,
+                ));
+            }
+        }
+        (work, responders)
+    }
+
     fn work(runtime: Weak<ClusterRuntime>, queue: Arc<WriteQueue>, cold_mode: Arc<AtomicBool>) {
         // Never hold a strong `Arc<ClusterRuntime>` while sleeping in `take_group`, otherwise
         // `ClusterRuntime` cannot drop and call `PrimaryWrites::drop` to close the queue.
-        while let Some((requests, _active_guard)) = Self::take_group(&queue, &cold_mode) {
+        while let Some((requests, mut active_guard)) = Self::take_group(&queue, &cold_mode) {
             let Some(runtime_ref) = runtime.upgrade() else {
                 let now = Instant::now();
                 for request in requests {
@@ -885,33 +1042,37 @@ impl PrimaryWrites {
                 }
                 return;
             };
-            let mut work = Vec::with_capacity(requests.len());
-            let mut responders = Vec::with_capacity(requests.len());
-            for request in requests {
-                let now = Instant::now();
-                request.record_wait(now);
-                if request.reply.is_closed() {
-                    continue;
-                }
-                if now >= request.start_by {
-                    request.reply_expired();
-                } else {
-                    work.push(request.subs);
-                    responders.push((request.reply, request.credit, request.queued_at));
-                }
-            }
+            let (work, responders) = Self::collect_runnable_requests(requests);
             if work.is_empty() {
                 continue;
             }
-            match runtime_ref.run_primary_group(work) {
+            // This is solely a hint to lock-free maintenance pacing points.
+            // Keep the bulk WAL collection thresholds independent.
+            let result = {
+                let _protected = active_guard
+                    .budget
+                    .filter(|(_, _, d)| d.protect)
+                    .and_then(|_| runtime_ref.product.as_ref())
+                    .map(|p| p.writes.foreground.enter());
+                runtime_ref.run_primary_group(work)
+            };
+            match result {
                 Ok((results, lease_anchor, had_new_series)) => {
+                    if queue.admission_enabled {
+                        active_guard.record_accepted_scopes(
+                            responders
+                                .iter()
+                                .zip(&results)
+                                .map(|((scope, _, _, _), res)| (*scope, res)),
+                        );
+                    }
                     if let Some(product) = &runtime_ref.product {
                         product
                             .writes
                             .cold_mode
                             .store(had_new_series, Ordering::Relaxed);
                     }
-                    for ((reply, _credit, queued_at), mut result) in
+                    for ((_scope, reply, _credit, queued_at), mut result) in
                         responders.into_iter().zip(results)
                     {
                         if let Ok(response) = &mut result {
@@ -932,7 +1093,7 @@ impl PrimaryWrites {
                     }
                 }
                 Err(error) => {
-                    for (reply, _credit, _) in responders {
+                    for (_scope, reply, _credit, _) in responders {
                         reply.send(Err(error.clone()));
                     }
                 }
@@ -1028,6 +1189,18 @@ impl PrimaryWrites {
         for (name, value) in [
             ("write_fair_grants_total", fair_grants),
             ("write_tenant_throttled_total", dominant_paced),
+            (
+                "write_admission_waits_total",
+                self.queue
+                    .get()
+                    .map_or(0, |q| q.admission_waits.load(Ordering::Relaxed)),
+            ),
+            (
+                "write_admission_grants_total",
+                self.queue
+                    .get()
+                    .map_or(0, |q| q.admission_grants.load(Ordering::Relaxed)),
+            ),
         ] {
             let _ = writeln!(out, "# TYPE hourwing_storage_scheduler_{name} counter");
             let _ = writeln!(out, "hourwing_storage_scheduler_{name} {value}");
@@ -3780,6 +3953,9 @@ mod tests {
             .clone();
         assert!(queue.state.lock().active_tablets.insert(TabletId(1)));
         let active = ActiveTabletsGuard {
+            budget: None,
+            joined_light: Vec::new(),
+            accepted_scopes: BTreeSet::new(),
             queue,
             tablets: BTreeSet::from([TabletId(1)]),
         };
@@ -3909,8 +4085,302 @@ mod tests {
     }
 
     #[test]
+    fn admission_separates_groups_returns_permit_on_drop_and_drains_cancelled() {
+        let writes = PrimaryWrites::default();
+        let queue = Arc::new(WriteQueue {
+            admission_enabled: true,
+            ..WriteQueue::new(QUEUE_BYTES)
+        });
+        assert!(writes.queue.set(queue.clone()).is_ok());
+        let light = ScopeId(2);
+        let heavy = ScopeId(3);
+        {
+            let mut state = queue.state.lock();
+            let now = Instant::now();
+            state.record_claimed(now, light, 10);
+            state.record_claimed(now, light, 10);
+            state.record_claimed(now, heavy, 5_000);
+        }
+        let enqueue = |scope, id| {
+            let mut item = sub(id, id);
+            item.scope_id = scope;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            writes
+                .enqueue(
+                    vec![item],
+                    WriteResponder::Peer(tx),
+                    Instant::now() + QUEUE_WAIT,
+                )
+                .unwrap();
+            rx
+        };
+        let _heavy1 = enqueue(heavy, 1);
+        let _light = enqueue(light, 2);
+        let _heavy2 = enqueue(heavy, 3);
+        drop(enqueue(heavy, 4));
+        let (group, mut guard) = PrimaryWrites::claim_group(&queue, || false).unwrap();
+        assert_eq!(group.len(), 1);
+        assert_eq!(group[0].scope, light);
+        assert_eq!(queue.state.lock().pending.len(), 2);
+        guard.accepted_scopes.insert(light);
+        drop((guard, group));
+        let (group, guard) = PrimaryWrites::claim_group(&queue, || false).unwrap();
+        assert_eq!(group.len(), 2);
+        assert_eq!(group[0].subs[0].sub.sub_batch_id.0, 1);
+        assert_eq!(group[1].subs[0].sub.sub_batch_id.0, 3);
+        assert!(queue.state.lock().admission.busy);
+        drop((guard, group));
+        assert!(!queue.state.lock().admission.busy);
+        assert_eq!(writes.bytes.load(Ordering::Relaxed), 0);
+        let _remaining = enqueue(heavy, 5);
+        queue.close();
+        let (group, guard) = PrimaryWrites::claim_group(&queue, || false).unwrap();
+        assert_eq!(group.len(), 1);
+        drop((guard, group));
+        assert!(PrimaryWrites::claim_group(&queue, || false).is_none());
+    }
+
+    #[test]
+    fn admission_preempts_overlapping_dominant_on_same_tablet_and_guarantees_bounded_progress() {
+        let writes = PrimaryWrites::default();
+        let queue = Arc::new(WriteQueue {
+            admission_enabled: true,
+            ..WriteQueue::new(QUEUE_BYTES)
+        });
+        assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
+
+        let quiet_scope = ScopeId(10);
+        let noisy_scope = ScopeId(20);
+        let enqueue = |scope, id, tablet| {
+            let mut item = sub(id, id);
+            item.scope_id = scope;
+            item.tablet_id = TabletId(tablet);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            writes
+                .enqueue(
+                    vec![item],
+                    WriteResponder::Peer(tx),
+                    Instant::now() + QUEUE_WAIT,
+                )
+                .unwrap();
+            rx
+        };
+
+        // Establish a live quiet peer and real overlapping noisy arrivals without
+        // seeding legacy scope_stats.
+        let _seed_q = enqueue(quiet_scope, 1, 1);
+        let (seed_group, seed_guard) = PrimaryWrites::claim_group(&queue, || false).unwrap();
+        assert_eq!(seed_group[0].scope, quiet_scope);
+        // Do not mark completed so noisy has no credit yet when it starts overlapping.
+        drop((seed_guard, seed_group));
+
+        let _noisy1 = enqueue(noisy_scope, 2, 1);
+        let _noisy2 = enqueue(noisy_scope, 3, 1);
+        assert!(queue
+            .state
+            .lock()
+            .admission
+            .dominant(noisy_scope, Instant::now()));
+
+        // Worker waiting to admit dominant noisy_scope must NOT lock TabletId(1).
+        let q_clone = Arc::clone(&queue);
+        let worker = std::thread::spawn(move || {
+            let started = Instant::now();
+            let (group, mut guard) = PrimaryWrites::claim_group(&q_clone, || false).unwrap();
+            let elapsed = started.elapsed();
+            let scopes: Vec<ScopeId> = group.iter().map(|w| w.scope).collect();
+            guard.accepted_scopes.insert(scopes[0]);
+            drop((guard, group));
+            (scopes, elapsed)
+        });
+
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(
+            queue.state.lock().active_tablets.is_empty(),
+            "admission wait must not lock shared tablets"
+        );
+        assert!(queue.admission_waits.load(Ordering::Relaxed) >= 1);
+
+        // Early quiet arrival on the SAME tablet wakes immediately and stays isolated
+        // from the waiting dominant scope.
+        let wake_at = Instant::now();
+        let _quiet_early = enqueue(quiet_scope, 4, 1);
+        let (scopes, total_elapsed) = worker.join().unwrap();
+        assert!(
+            wake_at.elapsed() < Duration::from_millis(40),
+            "early quiet arrival on same tablet must preempt admission wait immediately"
+        );
+        assert!(
+            total_elapsed < DOMINANT_COLLECT_FOR.saturating_mul(2),
+            "quiet arrival must not wait for dominant fallback ({total_elapsed:?})"
+        );
+        assert_eq!(scopes, vec![quiet_scope]);
+
+        // After quiet completes with credit, waiting dominant noisy_scope drains cleanly.
+        let (noisy_group, noisy_guard) = PrimaryWrites::claim_group(&queue, || false).unwrap();
+        assert_eq!(noisy_group.len(), 2);
+        assert!(noisy_group.iter().all(|w| w.scope == noisy_scope));
+        assert!(queue.admission_grants.load(Ordering::Relaxed) >= 1);
+        drop((noisy_guard, noisy_group));
+
+        // Even without any further quiet completion/credit, dominant noisy_scope still
+        // makes bounded progress via the timed fallback (no starvation).
+        let _noisy3 = enqueue(noisy_scope, 5, 1);
+        let _noisy4 = enqueue(noisy_scope, 6, 1);
+        let fb_start = Instant::now();
+        let (fb_group, fb_guard) = PrimaryWrites::claim_group(&queue, || false).unwrap();
+        let fb_elapsed = fb_start.elapsed();
+        assert_eq!(fb_group.len(), 2);
+        assert!(fb_group.iter().all(|w| w.scope == noisy_scope));
+        assert!(
+            fb_elapsed < Duration::from_millis(300),
+            "dominant fallback must bound wait without starvation ({fb_elapsed:?})"
+        );
+        drop((fb_guard, fb_group));
+    }
+
+    #[test]
+    fn admission_coalesces_non_dominant_scopes_while_separating_dominant() {
+        let writes = PrimaryWrites::default();
+        let queue = Arc::new(WriteQueue {
+            admission_enabled: true,
+            ..WriteQueue::new(QUEUE_BYTES)
+        });
+        assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
+
+        let scope_a = ScopeId(2);
+        let scope_b = ScopeId(3);
+        let enqueue = |scope, id, tablet| {
+            let mut item = sub(id, id);
+            item.scope_id = scope;
+            item.tablet_id = TabletId(tablet);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            writes
+                .enqueue(
+                    vec![item],
+                    WriteResponder::Peer(tx),
+                    Instant::now() + QUEUE_WAIT,
+                )
+                .unwrap();
+            rx
+        };
+
+        // Two non-overlapping light scopes (e.g., B1) coalesce into one shared group
+        // and attribute acceptance strictly per scope on drop.
+        let _a = enqueue(scope_a, 1, 1);
+        let _b = enqueue(scope_b, 2, 2);
+        let (group, mut guard) = PrimaryWrites::claim_group(&queue, || false).unwrap();
+        let scopes: Vec<ScopeId> = group.iter().map(|w| w.scope).collect();
+        assert_eq!(scopes, vec![scope_a, scope_b]);
+        assert_eq!(guard.joined_light, vec![scope_b]);
+        let (_work, responders) = PrimaryWrites::collect_runnable_requests(group);
+        let outcomes = vec![
+            Ok(PrimaryReply::Accepted(Vec::new())),
+            Ok(PrimaryReply::Quota {
+                quota: "quota".into(),
+                rejected: WriteCounts::default(),
+                leases: Vec::new(),
+            }),
+        ];
+        guard.record_accepted_scopes(
+            responders
+                .iter()
+                .zip(&outcomes)
+                .map(|((s, _, _, _), r)| (*s, r)),
+        );
+        drop((guard, responders));
+        assert_eq!(writes.bytes.load(Ordering::Relaxed), 0);
+        {
+            let state = queue.state.lock();
+            assert_eq!(state.admission.flow_active(scope_a), 0);
+            assert_eq!(state.admission.flow_active(scope_b), 0);
+            assert!(state.admission.flow_service(scope_a).is_some());
+            assert!(state.admission.flow_service(scope_b).is_none());
+            assert_eq!(state.admission.credit_scope(), Some(scope_a));
+        }
+
+        // Reverse mixed outcome: seed rejected (Quota), joined light accepted ->
+        // ONLY joined updates service/credit while seed releases active without credit.
+        let scope_c = ScopeId(4);
+        let _a2 = enqueue(scope_a, 3, 1);
+        let _c = enqueue(scope_c, 4, 2);
+        let (group, mut guard) = PrimaryWrites::claim_group(&queue, || false).unwrap();
+        assert_eq!(group.len(), 2);
+        let (_work, responders) = PrimaryWrites::collect_runnable_requests(group);
+        let outcomes = vec![
+            Ok(PrimaryReply::Quota {
+                quota: "quota".into(),
+                rejected: WriteCounts::default(),
+                leases: Vec::new(),
+            }),
+            Ok(PrimaryReply::Accepted(Vec::new())),
+        ];
+        guard.record_accepted_scopes(
+            responders
+                .iter()
+                .zip(&outcomes)
+                .map(|((s, _, _, _), r)| (*s, r)),
+        );
+        drop((guard, responders));
+        {
+            let state = queue.state.lock();
+            assert_eq!(state.admission.flow_active(scope_a), 0);
+            assert_eq!(state.admission.flow_active(scope_c), 0);
+            assert!(state.admission.flow_service(scope_c).is_some());
+            assert_eq!(state.admission.credit_scope(), Some(scope_c));
+        }
+
+        // Cancelled & expired requests in a coalesced group release active without
+        // updating service or clobbering credit. Expire after claiming so there is
+        // no timing race against a short enqueue deadline.
+        let scope_d = ScopeId(5);
+        let scope_e = ScopeId(6);
+        let rx_d = enqueue(scope_d, 5, 1);
+        let _rx_e = enqueue(scope_e, 6, 2);
+        let (mut group, guard) = PrimaryWrites::claim_group(&queue, || false).unwrap();
+        assert_eq!(group.len(), 2);
+        drop(rx_d); // cancel scope_d before filtering
+        group[1].start_by = Instant::now() - Duration::from_millis(1); // expire scope_e deterministically
+        let (work, responders) = PrimaryWrites::collect_runnable_requests(group);
+        assert!(work.is_empty());
+        assert!(responders.is_empty());
+        drop(guard);
+        {
+            let state = queue.state.lock();
+            assert_eq!(state.admission.flow_active(scope_d), 0);
+            assert_eq!(state.admission.flow_active(scope_e), 0);
+            assert!(state.admission.flow_service(scope_d).is_none());
+            assert!(state.admission.flow_service(scope_e).is_none());
+            assert_eq!(state.admission.credit_scope(), Some(scope_c));
+        }
+
+        // All-failed group releases active for all scopes and leaves service/credit unchanged.
+        let scope_f = ScopeId(7);
+        let _f = enqueue(scope_f, 7, 1);
+        let (group, mut guard) = PrimaryWrites::claim_group(&queue, || false).unwrap();
+        let (_work, responders) = PrimaryWrites::collect_runnable_requests(group);
+        let outcomes = vec![Err(ClusterHttpError::unavailable("injected"))];
+        guard.record_accepted_scopes(
+            responders
+                .iter()
+                .zip(&outcomes)
+                .map(|((s, _, _, _), r)| (*s, r)),
+        );
+        drop((guard, responders));
+        {
+            let state = queue.state.lock();
+            assert_eq!(state.admission.flow_active(scope_f), 0);
+            assert!(state.admission.flow_service(scope_f).is_none());
+            assert_eq!(state.admission.credit_scope(), Some(scope_c));
+        }
+    }
+
+    #[test]
     fn quiet_scope_preempts_dominant_writer_and_dominant_coalesces_before_locking_tablets() {
-        let queue = Arc::new(WriteQueue::new(QUEUE_BYTES));
+        let queue = Arc::new(WriteQueue {
+            admission_enabled: false,
+            ..WriteQueue::new(QUEUE_BYTES)
+        });
         let writes = PrimaryWrites::default();
         assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
 

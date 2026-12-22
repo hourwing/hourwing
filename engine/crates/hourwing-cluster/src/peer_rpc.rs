@@ -330,15 +330,30 @@ fn is_connection_closed_err(err: &io::Error) -> bool {
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+fn is_query_method(method: u8) -> bool {
+    matches!(
+        method,
+        READ | READ_PARTIAL_RATE
+            | READ_WINDOW_NODE
+            | VERIFY
+            | VERIFY_BATCH
+            | METADATA_READ
+            | EXEMPLAR_READ
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Lane {
     Control,
     Data,
+    Query,
 }
 
-fn lane(method: u8) -> Lane {
+fn lane(method: u8, separate_query_lane: bool) -> Lane {
     if is_control_method(method) {
         Lane::Control
+    } else if separate_query_lane && is_query_method(method) {
+        Lane::Query
     } else {
         Lane::Data
     }
@@ -360,6 +375,7 @@ pub(crate) struct PeerRpc {
 struct Mux {
     state: Mutex<MuxState>,
     keepalive: Keepalive,
+    separate_query_lane: bool,
     opened: AtomicU64,
     // Completed coordinator reads only. Includes both bodies, not framing,
     // TLS, abandoned attempts or replication. Shared by clones of this mux.
@@ -373,10 +389,11 @@ struct MuxState {
 }
 
 impl Mux {
-    fn new(keepalive: Keepalive) -> Self {
+    fn new(keepalive: Keepalive, separate_query_lane: bool) -> Self {
         Self {
             state: Mutex::new(MuxState::default()),
             keepalive,
+            separate_query_lane,
             opened: AtomicU64::new(0),
             read_bytes: Default::default(),
         }
@@ -445,8 +462,16 @@ impl PeerRpc {
             reconfiguring: Arc::default(),
             peers,
             tls,
-            mux: Arc::new(Mux::new(KEEPALIVE)),
+            mux: Arc::new(Mux::new(KEEPALIVE, false)),
         }
+    }
+
+    /// Opt-in client-side separation of query and read-lease verification RPCs onto their own
+    /// `Lane::Query` TLS connection, speaking the identical `HWPEER` framing without affecting
+    /// the default two-lane (`Control` + `Data`) path.
+    pub(crate) fn with_query_lane(mut self, enabled: bool) -> Self {
+        self.mux = Arc::new(Mux::new(self.mux.keepalive, enabled));
+        self
     }
 
     /// A client or server with the shared test certificate of its identity.
@@ -720,8 +745,9 @@ impl PeerRpc {
         body: &Bytes,
         mut waiter: Waiter,
     ) -> io::Result<Started> {
+        let target_lane = lane(method, self.mux.separate_query_lane);
         for _ in 0..2 {
-            let link = self.link(target, lane(method))?;
+            let link = self.link(target, target_lane)?;
             match link.open(method, body.clone(), waiter) {
                 Ok(stream) => {
                     return Ok(Started {
@@ -850,7 +876,10 @@ impl PeerRpc {
 #[cfg(test)]
 impl PeerRpc {
     fn with_keepalive(mut self, interval: Duration, timeout: Duration) -> Self {
-        self.mux = Arc::new(Mux::new(Keepalive { interval, timeout }));
+        self.mux = Arc::new(Mux::new(
+            Keepalive { interval, timeout },
+            self.mux.separate_query_lane,
+        ));
         self
     }
 
@@ -3271,5 +3300,272 @@ mod tests {
                 .contains("without peer protocol negotiation"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn lane_mapping_covers_every_query_data_and_control_method() {
+        let query_methods = [
+            READ,
+            READ_PARTIAL_RATE,
+            READ_WINDOW_NODE,
+            VERIFY,
+            VERIFY_BATCH,
+            METADATA_READ,
+            EXEMPLAR_READ,
+        ];
+        let data_methods = [
+            PRIMARY_WRITE,
+            REPLICATE,
+            BACKFILL,
+            KNOWN_SERIES,
+            METADATA_WRITE,
+        ];
+        let control_methods = [
+            VOTE,
+            APPEND,
+            SNAPSHOT,
+            TRANSFER_LEADER,
+            PRE_VOTE,
+            ROUTING,
+            ENSURE_ROUTE,
+            HEARTBEAT,
+            STATUS,
+            CARDINALITY_STATUS,
+            ENROLL,
+            DEPART,
+            COVERAGE,
+            PRESENCE,
+            EXPANSION_PROBE,
+            NODE_ADMIN,
+            BACKUP_SNAPSHOT,
+        ];
+        for m in query_methods {
+            assert_eq!(lane(m, false), Lane::Data, "default off method {m}");
+            assert_eq!(lane(m, true), Lane::Query, "query lane on method {m}");
+        }
+        for m in data_methods {
+            assert_eq!(lane(m, false), Lane::Data, "data off method {m}");
+            assert_eq!(lane(m, true), Lane::Data, "data on method {m}");
+        }
+        for m in control_methods {
+            assert_eq!(lane(m, false), Lane::Control, "control off method {m}");
+            assert_eq!(lane(m, true), Lane::Control, "control on method {m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn query_lane_separates_reads_and_verifies_while_reusing_one_link() {
+        let (client, server) =
+            serve_test(
+                LIMITS,
+                |_, method, body| async move { echo(method, body.len()) },
+            )
+            .await;
+        let client = client.with_query_lane(true);
+        let mut calls = tokio::task::JoinSet::new();
+        for i in 0..32usize {
+            let client = client.clone();
+            let method = match i % 8 {
+                0 => STATUS,
+                1 => PRIMARY_WRITE,
+                2 => REPLICATE,
+                3 => READ,
+                4 => READ_PARTIAL_RATE,
+                5 => READ_WINDOW_NODE,
+                6 => VERIFY,
+                _ => VERIFY_BATCH,
+            };
+            calls.spawn(async move {
+                let payload = format!("m-{i}");
+                let reply: (u8, usize) = client
+                    .call_async(2, method, &payload, TIMEOUT)
+                    .await
+                    .unwrap();
+                assert_eq!(reply, (method, payload.len() + 2));
+            });
+        }
+        while let Some(joined) = calls.join_next().await {
+            joined.unwrap();
+        }
+        for extra in [METADATA_READ, EXEMPLAR_READ] {
+            let reply: (u8, usize) = client.call_async(2, extra, &(), TIMEOUT).await.unwrap();
+            assert_eq!(reply.0, extra);
+        }
+        assert_eq!(
+            client.links_opened(),
+            3,
+            "one control, one data, and one reused query connection"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn query_lane_cancellation_releases_budgets_and_reuses_connections() {
+        struct Dropped(Option<oneshot::Sender<()>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let (w_drop, w_aborted) = oneshot::channel();
+        let (r_started_tx, r_started) = oneshot::channel();
+        let (r_release_tx, r_release) = oneshot::channel();
+        let w_slot = Arc::new(Mutex::new(Some(w_drop)));
+        let r_start_slot = Arc::new(Mutex::new(Some(r_started_tx)));
+        let r_rel_slot = Arc::new(Mutex::new(Some(r_release)));
+        let limits = Limits {
+            reads: 1,
+            read_waiters: 0,
+            data_bytes: 2048,
+            primary_streams: 1,
+            ..TEST_LIMITS
+        };
+        let (client, server) = serve_test(limits, move |_, method, body| {
+            let w_guard = if method == PRIMARY_WRITE {
+                Dropped(w_slot.lock().take())
+            } else {
+                Dropped(None)
+            };
+            let r_pair = if method == READ {
+                r_rel_slot
+                    .lock()
+                    .take()
+                    .map(|rel| (r_start_slot.lock().take(), rel))
+            } else {
+                None
+            };
+            async move {
+                if w_guard.0.is_some() {
+                    let _guard = w_guard;
+                    std::future::pending::<()>().await;
+                }
+                if let Some((started, release)) = r_pair {
+                    if let Some(tx) = started {
+                        let _ = tx.send(());
+                    }
+                    let _ = release.await;
+                }
+                echo(method, body.len())
+            }
+        })
+        .await;
+        let client = client.with_query_lane(true);
+
+        // Cancel a stalled PRIMARY_WRITE on Lane::Data and a slow READ (> half data_bytes) on Lane::Query.
+        let half_budget_body = "r".repeat(1500);
+        let w_err = client
+            .call_async::<_, (u8, usize)>(2, PRIMARY_WRITE, &"w", Duration::from_millis(250))
+            .await
+            .unwrap_err();
+        assert_eq!(w_err.kind(), io::ErrorKind::TimedOut, "{w_err}");
+        timeout(TIMEOUT, w_aborted).await.unwrap().unwrap();
+
+        let r_err = client
+            .call_async::<_, (u8, usize)>(2, READ, &half_budget_body, Duration::from_millis(250))
+            .await
+            .unwrap_err();
+        assert_eq!(r_err.kind(), io::ErrorKind::TimedOut, "{r_err}");
+        timeout(TIMEOUT, r_started).await.unwrap().unwrap();
+
+        // While the detached READ handler is still running, the single read permit remains held.
+        let busy = client
+            .call_async::<_, (u8, usize)>(2, READ, &"second", TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(busy.to_string().contains("busy"), "{busy}");
+
+        // Release the cancelled READ handler; its discarded reply drains cleanly and releases
+        // both the read permit and the >50% data_bytes reservation without dropping the connection.
+        let _ = r_release_tx.send(());
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match client
+                .call_async::<_, (u8, usize)>(2, READ, &half_budget_body, TIMEOUT)
+                .await
+            {
+                Ok(r_ok) => {
+                    assert_eq!(r_ok, (READ, half_budget_body.len() + 2));
+                    break;
+                }
+                Err(e) if e.to_string().contains("busy") && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => panic!("expected released read permit and data_bytes budget: {e}"),
+            }
+        }
+        for method in [PRIMARY_WRITE, VERIFY_BATCH, READ_WINDOW_NODE] {
+            let reply: (u8, usize) = client.call_async(2, method, &"ok", TIMEOUT).await.unwrap();
+            assert_eq!(reply, (method, 4));
+        }
+        assert_eq!(
+            client.links_opened(),
+            2,
+            "data and query connections survive cancellation and release budgets"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn query_lane_keeps_large_frames_and_small_queries_making_progress() {
+        let large_reply_len = CHUNK * 3 + 123;
+        let (client, server) = serve_test(LIMITS, move |_, method, body| async move {
+            if method == READ && body.len() > 8 {
+                let payload = "q".repeat(large_reply_len);
+                return reply(Ok(payload)).map_err(|e| e.to_string());
+            }
+            echo(method, body.len())
+        })
+        .await;
+        let client = client.with_query_lane(true);
+        let big_write = vec![b'w'; CHUNK * 3 + 77];
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let c = client.clone();
+            let buf = big_write.clone();
+            calls.spawn(async move {
+                let frame = c.encode_raw(REPLICATE, &buf).unwrap();
+                let res: (u8, usize) = c.call_frame_async(2, frame, TIMEOUT).await.unwrap();
+                assert_eq!(res, (REPLICATE, buf.len()));
+            });
+            let c = client.clone();
+            let buf = big_write.clone();
+            calls.spawn(async move {
+                let frame = c.encode_raw(PRIMARY_WRITE, &buf).unwrap();
+                let res: (u8, usize) = c.call_frame_async(2, frame, TIMEOUT).await.unwrap();
+                assert_eq!(res, (PRIMARY_WRITE, buf.len()));
+            });
+            let c = client.clone();
+            calls.spawn(async move {
+                let res: String = c
+                    .call_async(2, READ, &"wide-scan-request", TIMEOUT)
+                    .await
+                    .unwrap();
+                assert_eq!(res.len(), large_reply_len);
+            });
+            let c = client.clone();
+            calls.spawn(async move {
+                let res: (u8, usize) = c
+                    .call_async(2, READ_WINDOW_NODE, &"q", TIMEOUT)
+                    .await
+                    .unwrap();
+                assert_eq!(res, (READ_WINDOW_NODE, 3));
+            });
+            let c = client.clone();
+            calls.spawn(async move {
+                let res: (u8, usize) = c.call_async(2, VERIFY_BATCH, &"v", TIMEOUT).await.unwrap();
+                assert_eq!(res, (VERIFY_BATCH, 3));
+            });
+        }
+        while let Some(joined) = calls.join_next().await {
+            joined.unwrap();
+        }
+        assert_eq!(
+            client.links_opened(),
+            2,
+            "one data link and one query link handle concurrent large and small frames"
+        );
+        server.abort();
     }
 }

@@ -520,6 +520,13 @@ def extract_isolation_metrics(node_metrics):
         "hourwing_storage_scheduler_maintenance_executed_total",
         "hourwing_storage_scheduler_write_fair_grants_total",
         "hourwing_storage_scheduler_write_tenant_throttled_total",
+        "hourwing_storage_scheduler_write_admission_waits_total",
+        "hourwing_storage_scheduler_write_admission_grants_total",
+        "hourwing_primary_write_maintenance_yield_microseconds_total",
+        "hourwing_tablet_maintenance_checkpoint_rows_total",
+        "hourwing_tablet_maintenance_pending_durable_staging_rows",
+        "hourwing_tablet_maintenance_closed_wal_segments",
+        "hourwing_tablet_maintenance_failed",
     )
     agg = {}
     for key in keys:

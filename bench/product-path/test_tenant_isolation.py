@@ -68,6 +68,14 @@ class TenantIsolationTests(unittest.TestCase):
         self.assertAlmostEqual(delta["stage_primary_group_sum_s"], 0.41)
         self.assertEqual(delta["stage_primary_group_avg_ms"], 10.25)
 
+    def test_maintenance_reports_wait_delta_and_end_backlog(self):
+        wait = "hourwing_primary_write_maintenance_yield_microseconds_total"
+        rows = "hourwing_tablet_maintenance_pending_durable_staging_rows"
+        before = MOD.extract_isolation_metrics({1: {wait: 200, rows: 35}})
+        after = MOD.extract_isolation_metrics({1: {wait: 210, rows: 4}, 2: {wait: 12, rows: 7}})
+        delta = MOD.delta_metrics(before, after)
+        self.assertEqual((delta[wait], delta[rows]), (22, 11))
+
     def test_stage_window_weights_nodes_by_count_and_excludes_idle_stages(self):
         def node(seconds, count):
             return {
