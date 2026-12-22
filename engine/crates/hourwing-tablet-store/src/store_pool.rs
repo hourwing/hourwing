@@ -94,11 +94,22 @@ pub use repair::{
 pub use selected_read::{ExemplarReadView, InspectionRead, SelectedReadView};
 use staging::StagingRows;
 
+/// Published on-disk file belonging to an online consistent snapshot of a tablet pool
+/// (`MANIFEST`, active/closed WAL segments including empty WALs, `l0-*.part`, `l1-*.part`,
+/// and live V2 `catalog-*.hwc` packs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedSnapshotFile {
+    pub relative_path: String,
+    pub bytes: u64,
+    pub kind: &'static str,
+}
+
 /// Per-tablet sequence and role receipt captured during an online consistent backup snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OnlineTabletSnapshotEntry {
     pub tablet_id: u64,
     pub epoch: u64,
+    pub fenced_epoch: u64,
     pub role: &'static str,
     pub durable_seq: u64,
     pub committed_seq: u64,
@@ -111,6 +122,7 @@ pub struct OnlineSnapshotSummary {
     pub files: usize,
     pub bytes: u64,
     pub tablets: Vec<OnlineTabletSnapshotEntry>,
+    pub published_files: Vec<PublishedSnapshotFile>,
 }
 
 fn create_private_dir_strict(path: &Path) -> Result<()> {
@@ -4367,34 +4379,140 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         Ok(())
     }
 
+    /// Enumerates every published on-disk file currently referenced by this pool's durable
+    /// `MANIFEST` and WAL state, including an empty active WAL segment, closed WAL segments,
+    /// `l0-*.part`, `l1-*.part`, and live V2 `catalog-*.hwc` pack files.
+    pub fn published_snapshot_files(&self) -> Result<Vec<PublishedSnapshotFile>> {
+        let mut by_name: BTreeMap<String, &'static str> = BTreeMap::new();
+        by_name.insert(crate::manifest::MANIFEST_FILENAME.to_string(), "manifest");
+        by_name.insert(
+            wal_segment_filename(self.published_active_segment_seq),
+            "wal",
+        );
+        for seg in &self.published_closed_segments {
+            by_name.insert(wal_segment_filename(seg.span.segment_seq), "wal");
+        }
+        for t in self.tablets.values() {
+            for &id in t.l0_parts.keys() {
+                by_name.insert(l0_part_filename(id), "l0_part");
+            }
+            for &id in t.l1_parts.keys() {
+                by_name.insert(l1_part_filename(id), "l1_part");
+            }
+        }
+        if let Some(catalog) = self.catalog_root.as_deref() {
+            catalog.visit_live_files(self.fs.as_ref(), &self.root, |path| {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or(ContractError::CorruptFormat("invalid catalog file name"))?;
+                by_name.insert(name.to_owned(), "catalog_pack");
+                Ok(())
+            })?;
+        }
+        let mut out = Vec::with_capacity(by_name.len());
+        for (name, kind) in by_name {
+            let meta = self.fs.metadata(&self.root.join(&name)).map_err(|e| {
+                ContractError::StorageIo(format!("stat published snapshot file {name}: {e}"))
+            })?;
+            if meta.is_dir {
+                return Err(ContractError::CorruptFormat(
+                    "published snapshot reference is a directory",
+                ));
+            }
+            out.push(PublishedSnapshotFile {
+                relative_path: name,
+                bytes: meta.len,
+                kind,
+            });
+        }
+        Ok(out)
+    }
+
     /// Captures a self-contained, consistent on-disk snapshot of this tablet pool into `dest_dir`
     /// (`Stage 2 S5-3`).
     ///
-    /// Must be called under exclusive WAL + pool locks with primary writes frozen:
-    /// 1. Advances any matching local `Secondary` tablets whose `durable_seq` already covers the
-    ///    primary's `committed_seq` in a single batched WAL sync so RF=2 pairs align cleanly.
-    /// 2. Checkpoints committed staging rows to immutable `l0-*.part` files, rotates the active WAL
-    ///    segment, and atomically publishes `MANIFEST` (+ V2 `catalog-*.hwc` packs).
-    /// 3. Copies mutable metadata (`MANIFEST`, live `wal-*.log`) with owner-only `0600` mode and
-    ///    hard-links immutable `l0-*.part`, `l1-*.part`, and `catalog-*.hwc` files (falling back to
-    ///    copy on cross-device links) into a freshly created `0700` `dest_dir`, then fsyncs.
+    /// Validates and filters `secondary_commit_hints` BEFORE advancing any secondary watermark.
     pub fn capture_online_snapshot(
         &mut self,
         dest_dir: &Path,
         secondary_commit_hints: &[(TabletId, Epoch, TabletSeq)],
     ) -> Result<OnlineSnapshotSummary> {
+        self.capture_online_snapshot_inner(dest_dir, secondary_commit_hints, false)
+    }
+
+    /// Strict V2 online snapshot capture: every hint in `local_secondary_hints` must target a
+    /// local `Secondary` tablet with matching `installed_epoch == fenced_epoch == epoch`,
+    /// `durable_seq >= target_seq >= committed_seq`, and zero duplicates; after checkpointing,
+    /// verifies every active local `Primary`/`Secondary` tablet has `installed_epoch == fenced_epoch`,
+    /// `durable_seq == committed_seq`, and `checkpoint_cut_seq <= committed_seq`.
+    pub fn capture_online_snapshot_strict(
+        &mut self,
+        dest_dir: &Path,
+        local_secondary_hints: &[(TabletId, Epoch, TabletSeq)],
+    ) -> Result<OnlineSnapshotSummary> {
+        self.capture_online_snapshot_inner(dest_dir, local_secondary_hints, true)
+    }
+
+    fn capture_online_snapshot_inner(
+        &mut self,
+        dest_dir: &Path,
+        secondary_commit_hints: &[(TabletId, Epoch, TabletSeq)],
+        strict_local_hints: bool,
+    ) -> Result<OnlineSnapshotSummary> {
         self.check_exclusive_storage()?;
 
+        // Filter and strictly validate secondary hints BEFORE advancing any tablet watermark.
+        let mut seen_hints = BTreeSet::new();
         let mut advances = Vec::new();
         for &(tid, epoch, target_seq) in secondary_commit_hints {
-            if let Some(state) = self.tablets.get(&tid) {
-                if state.fence.role == TabletRole::Secondary
-                    && state.fence.installed_epoch == epoch
-                    && state.fence.fenced_epoch == epoch
-                    && state.fence.durable_seq >= target_seq
-                    && target_seq > state.fence.committed_seq
-                {
-                    advances.push((tid, epoch, target_seq));
+            if !seen_hints.insert(tid) {
+                return Err(ContractError::InvalidArgument(
+                    "duplicate secondary commit hint for tablet",
+                ));
+            }
+            let Some(state) = self.tablets.get(&tid) else {
+                if strict_local_hints {
+                    return Err(ContractError::InvalidArgument(
+                        "secondary commit hint targets unknown local tablet",
+                    ));
+                }
+                continue;
+            };
+            match state.fence.role {
+                TabletRole::Secondary => {
+                    if state.fence.installed_epoch != epoch || state.fence.fenced_epoch != epoch {
+                        return Err(ContractError::InvalidArgument(
+                            "secondary commit hint epoch/fenced_epoch mismatch",
+                        ));
+                    }
+                    if state.fence.durable_seq < target_seq {
+                        return Err(ContractError::InvalidArgument(
+                            "secondary commit hint exceeds local durable_seq",
+                        ));
+                    }
+                    if target_seq < state.fence.committed_seq {
+                        return Err(ContractError::InvalidArgument(
+                            "secondary commit hint trails local committed_seq",
+                        ));
+                    }
+                    if target_seq > state.fence.committed_seq {
+                        advances.push((tid, epoch, target_seq));
+                    }
+                }
+                TabletRole::Primary => {
+                    if strict_local_hints {
+                        return Err(ContractError::InvalidArgument(
+                            "secondary commit hint targets local primary tablet",
+                        ));
+                    }
+                }
+                _ => {
+                    if strict_local_hints {
+                        return Err(ContractError::InvalidArgument(
+                            "secondary commit hint targets non-secondary tablet role",
+                        ));
+                    }
                 }
             }
         }
@@ -4404,50 +4522,54 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
         let _ = self.sim_step_checkpoint_l0()?;
 
+        if strict_local_hints {
+            for state in self.tablets.values() {
+                if matches!(state.fence.role, TabletRole::Primary | TabletRole::Secondary) {
+                    if state.fence.installed_epoch != state.fence.fenced_epoch {
+                        return Err(ContractError::InvalidArgument(
+                            "active tablet installed_epoch differs from fenced_epoch during backup capture",
+                        ));
+                    }
+                    if state.fence.durable_seq != state.fence.committed_seq {
+                        return Err(ContractError::InvalidArgument(
+                            "active tablet durable_seq differs from committed_seq during backup capture",
+                        ));
+                    }
+                    if state.fence.checkpoint_cut_seq > state.fence.committed_seq {
+                        return Err(ContractError::InvalidArgument(
+                            "active tablet checkpoint_cut_seq exceeds committed_seq during backup capture",
+                        ));
+                    }
+                }
+            }
+        }
+
+        let published_refs = self.published_snapshot_files()?;
         create_private_dir_strict(dest_dir)?;
-
-        let mut copy_names = BTreeSet::new();
-        copy_names.insert(crate::manifest::MANIFEST_FILENAME.to_string());
-        copy_names.insert(wal_segment_filename(self.published_active_segment_seq));
-        for seg in &self.published_closed_segments {
-            copy_names.insert(wal_segment_filename(seg.span.segment_seq));
-        }
-
-        let mut link_names = BTreeSet::new();
-        for t in self.tablets.values() {
-            for &id in t.l0_parts.keys() {
-                link_names.insert(l0_part_filename(id));
-            }
-            for &id in t.l1_parts.keys() {
-                link_names.insert(l1_part_filename(id));
-            }
-        }
-        if let Some(catalog) = self.catalog_root.as_deref() {
-            catalog.visit_live_files(self.fs.as_ref(), &self.root, |path| {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or(ContractError::CorruptFormat("invalid catalog file name"))?;
-                link_names.insert(name.to_owned());
-                Ok(())
-            })?;
-        }
 
         let mut files = 0usize;
         let mut bytes = 0u64;
-        for name in &copy_names {
-            let src = self.root.join(name);
-            let dst = dest_dir.join(name);
-            let copied = copy_private_file(&src, &dst)?;
+        let mut published_files = Vec::with_capacity(published_refs.len());
+        for entry in published_refs {
+            let src = self.root.join(&entry.relative_path);
+            let dst = dest_dir.join(&entry.relative_path);
+            let actual_bytes = match entry.kind {
+                "manifest" | "wal" => copy_private_file(&src, &dst)?,
+                _ => hard_link_or_copy_private(&src, &dst)?,
+            };
+            if actual_bytes != entry.bytes {
+                return Err(ContractError::StorageIo(format!(
+                    "published snapshot file {} changed size during capture ({} -> {})",
+                    entry.relative_path, entry.bytes, actual_bytes
+                )));
+            }
             files = files.saturating_add(1);
-            bytes = bytes.saturating_add(copied);
-        }
-        for name in &link_names {
-            let src = self.root.join(name);
-            let dst = dest_dir.join(name);
-            let linked = hard_link_or_copy_private(&src, &dst)?;
-            files = files.saturating_add(1);
-            bytes = bytes.saturating_add(linked);
+            bytes = bytes.saturating_add(actual_bytes);
+            published_files.push(PublishedSnapshotFile {
+                relative_path: entry.relative_path,
+                bytes: actual_bytes,
+                kind: entry.kind,
+            });
         }
         self.fs.sync_dir(dest_dir).map_err(|e| {
             ContractError::StorageIo(format!("sync snapshot dir {}: {e}", dest_dir.display()))
@@ -4459,6 +4581,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .map(|(&tid, state)| OnlineTabletSnapshotEntry {
                 tablet_id: tid.0,
                 epoch: state.fence.installed_epoch.0,
+                fenced_epoch: state.fence.fenced_epoch.0,
                 role: match state.fence.role {
                     TabletRole::Primary => "primary",
                     TabletRole::Secondary => "secondary",
@@ -4476,6 +4599,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             files,
             bytes,
             tablets,
+            published_files,
         })
     }
 
@@ -12462,5 +12586,36 @@ mod tests {
             .is_err(),
             "duplicate secondary hint for same tablet must fail closed"
         );
+
+        // Strict V2 capture with matching hint succeeds and exposes fenced_epoch + published_files
+        // including MANIFEST and empty active WAL segment.
+        let dest3 = dir.path().join("snap-ok");
+        let summary = pool
+            .capture_online_snapshot_strict(&dest3, &[(TabletId(1), Epoch(1), TabletSeq(0))])
+            .expect("matching secondary hint should succeed");
+        assert_eq!(summary.tablets.len(), 1);
+        assert_eq!(summary.tablets[0].epoch, 1);
+        assert_eq!(summary.tablets[0].fenced_epoch, 1);
+        assert_eq!(summary.tablets[0].role, "secondary");
+        assert!(
+            summary
+                .published_files
+                .iter()
+                .any(|f| f.kind == "manifest" && f.relative_path == "MANIFEST"),
+            "published_files must include MANIFEST"
+        );
+        assert!(
+            summary
+                .published_files
+                .iter()
+                .any(|f| f.kind == "wal" && f.relative_path.starts_with("wal-")),
+            "published_files must include active WAL segment even when empty"
+        );
+
+        // Strict V2 capture rejects unknown tablet hint.
+        let dest4 = dir.path().join("snap-unknown");
+        assert!(pool
+            .capture_online_snapshot_strict(&dest4, &[(TabletId(99), Epoch(1), TabletSeq(0))])
+            .is_err());
     }
 }

@@ -362,6 +362,34 @@ pub(crate) fn classify_relocate(
     }
 }
 
+/// Enforces that retiring `removing_node` retains a strict majority of `founding_peers` among
+/// active `storage_nodes` so fixed founding-quorum metadata (`cluster_meta.json`) remains readable
+/// and writable (§3.3). Returns `(active_founding, remaining_founding)`.
+pub(crate) fn check_founding_metadata_majority(
+    founding_peers: &BTreeSet<u64>,
+    active_storage_nodes: &BTreeSet<u64>,
+    removing_node: u64,
+) -> Result<(BTreeSet<u64>, BTreeSet<u64>), String> {
+    let active_founding: BTreeSet<u64> = founding_peers
+        .iter()
+        .copied()
+        .filter(|id| active_storage_nodes.contains(id))
+        .collect();
+    let mut remaining_founding = active_founding.clone();
+    remaining_founding.remove(&removing_node);
+    if founding_peers.contains(&removing_node)
+        && remaining_founding.len() <= founding_peers.len() / 2
+    {
+        return Err(format!(
+            "cannot remove founding peer {removing_node}: only {} of {} founding metadata peers ({remaining_founding:?}) would remain active; strict majority (> {}) is required",
+            remaining_founding.len(),
+            founding_peers.len(),
+            founding_peers.len() / 2
+        ));
+    }
+    Ok((active_founding, remaining_founding))
+}
+
 /// Classifies an M2 storage-node removal against the applied catalog and Raft membership view.
 pub(crate) fn classify_remove(view: &AppliedMemberView, node_id: u64) -> RemoveAction {
     if node_id == 0 {
@@ -772,6 +800,21 @@ impl OpenRaftVoterHandle {
         let view = self.settled_member_view()?;
         match classify_remove(&view, node_id) {
             RemoveAction::RemoveCatalogAndLearner => {
+                // Enforce strict founding metadata majority BEFORE proposing RemoveStorageNode
+                // (§3.3). Tombstone resume (`FinalizeLearnerRemoval`) intentionally skips this
+                // pre-removal step so it never depends on an already-retired node.
+                let (active_founding, remaining_founding) = check_founding_metadata_majority(
+                    &self.founding_peers,
+                    &view.storage_nodes,
+                    node_id,
+                )
+                .map_err(ControlPlaneError::InvalidMutation)?;
+                if self.founding_peers.contains(&node_id) {
+                    let hook = self.metadata_reconcile_hook.read().clone();
+                    if let Some(reconcile) = hook {
+                        reconcile(&active_founding, &remaining_founding, node_id)?;
+                    }
+                }
                 let reply = self.propose_if_with_permit(
                     &permit,
                     view.term,

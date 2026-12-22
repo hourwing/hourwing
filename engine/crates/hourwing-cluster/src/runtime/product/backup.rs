@@ -48,6 +48,21 @@ pub(crate) enum BackupRpcRequest {
     CleanupSnapshot {
         cut_id: String,
     },
+    MetadataFreezeV2 {
+        owner: String,
+        lease_ms: u64,
+    },
+    MetadataReadAllV2 {
+        owner: String,
+    },
+    MetadataControlledApplyV2 {
+        owner: String,
+        scope: u32,
+        families: crate::runtime::metadata::Families,
+    },
+    MetadataUnfreezeV2 {
+        owner: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,6 +95,14 @@ pub(crate) enum BackupRpcReply {
     Unfrozen,
     Cleaned {
         removed: bool,
+    },
+    MetadataFrozenV2(crate::runtime::metadata::MetadataFreezeSnapshot),
+    MetadataAllV2 {
+        by_scope: BTreeMap<u32, crate::runtime::metadata::Families>,
+    },
+    MetadataAppliedV2,
+    MetadataUnfrozenV2 {
+        released: bool,
     },
 }
 
@@ -333,6 +356,7 @@ impl ClusterRuntime {
                         mut files,
                         mut bytes,
                         tablets,
+                        published_files: _,
                     } = {
                         let mut pool = self.exclusive_pool(node)?;
                         pool.capture_online_snapshot(&store_dest, &hints)
@@ -406,6 +430,34 @@ impl ClusterRuntime {
                 let removed = cleanup_snapshot_dir(&self.config.cluster_dir, &cut_id)?;
                 Ok(BackupRpcReply::Cleaned { removed })
             }
+            BackupRpcRequest::MetadataFreezeV2 { owner, lease_ms } => {
+                let clamped = lease_ms.clamp(MIN_FREEZE_LEASE_MS, MAX_FREEZE_LEASE_MS);
+                let snap = self
+                    .freeze_local_metadata(&owner, Instant::now() + Duration::from_millis(clamped))?;
+                Ok(BackupRpcReply::MetadataFrozenV2(snap))
+            }
+            BackupRpcRequest::MetadataReadAllV2 { owner } => {
+                if !self.metadata_gate.is_frozen_by(&owner) {
+                    return Err(format!(
+                        "metadata read rejected: metadata gate not frozen by owner ({owner})"
+                    ));
+                }
+                Ok(BackupRpcReply::MetadataAllV2 {
+                    by_scope: self.local_all_metadata(),
+                })
+            }
+            BackupRpcRequest::MetadataControlledApplyV2 {
+                owner,
+                scope,
+                families,
+            } => {
+                self.apply_local_metadata_controlled(&owner, ScopeId(scope), &families)?;
+                Ok(BackupRpcReply::MetadataAppliedV2)
+            }
+            BackupRpcRequest::MetadataUnfreezeV2 { owner } => {
+                let released = self.unfreeze_local_metadata(&owner);
+                Ok(BackupRpcReply::MetadataUnfrozenV2 { released })
+            }
         }
     }
 
@@ -463,7 +515,7 @@ impl ClusterRuntime {
             .map_err(|e| format!("node-{target}: {e}"))
     }
 
-    fn fanout_backup_rpc(
+    pub(crate) fn fanout_backup_rpc(
         &self,
         nodes: &[u64],
         req: &BackupRpcRequest,

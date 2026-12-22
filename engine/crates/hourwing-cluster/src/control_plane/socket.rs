@@ -101,6 +101,32 @@ impl RaftDisk {
     pub(super) fn is_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
+}
+
+/// Pure read-only inspection of a `raft-state.json` file for V2 backup verification and
+/// `hourwing backup-inspect`. Never writes to disk, never truncates, and never starts Raft.
+pub fn inspect_raft_state_file_for_backup(
+    raft_state_path: &Path,
+    cluster_name: &str,
+    tablets: u16,
+    genesis_peers: &BTreeMap<u64, String>,
+) -> Result<BackupRaftInspection, String> {
+    let bytes = std::fs::read(raft_state_path)
+        .map_err(|e| format!("read {}: {e}", raft_state_path.display()))?;
+    let version = super::upgrade::probe_cluster_version(&bytes)
+        .map_err(|e| format!("probe {}: {e}", raft_state_path.display()))?;
+    let supported = cluster_versions();
+    if !supported.contains(version) {
+        return Err(format!(
+            "raft-state.json is at cluster version {version}, unsupported by this build ({supported})"
+        ));
+    }
+    let state: CpStoreInner = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("parse {}: {e}", raft_state_path.display()))?;
+    inspect_cp_store_inner_for_backup(&state, cluster_name, tablets, genesis_peers)
+}
+
+impl RaftDisk {
 
     pub(super) fn persist(&self, state: &CpStoreInner) -> io::Result<()> {
         if self.is_failed() {
@@ -885,6 +911,7 @@ impl SocketControlPlane {
         let id = rpc.id;
         // The genesis peers fix the voters: three, or node 1 alone in single-node mode.
         let voters = genesis_voters(rpc.peers.len()).to_vec();
+        let founding_peers: BTreeSet<u64> = rpc.peers.keys().copied().collect();
         let raft = executor
             .run_sync(async move { Raft::new(id, config, net, log, sm).await })
             .map_err(|e| e.to_string())?
@@ -893,6 +920,8 @@ impl SocketControlPlane {
             voter: OpenRaftVoterHandle {
                 voter_id: NodeId(id),
                 genesis_voters: voters,
+                founding_peers,
+                metadata_reconcile_hook: Arc::new(RwLock::new(None)),
                 raft,
                 store,
                 quorum_source: QuorumSource::Socket(contacts),
@@ -921,6 +950,50 @@ impl SocketControlPlane {
             leader_routing_cache: Mutex::new(None),
             routing_cache: RoutingCache::default(),
         }))
+    }
+
+    pub(crate) fn set_metadata_reconcile_hook(&self, hook: super::MetadataReconcileHook) {
+        *self.voter.metadata_reconcile_hook.write() = Some(hook);
+    }
+
+    pub(crate) fn begin_backup_barrier(
+        &self,
+        owner: &str,
+        lease: Duration,
+    ) -> Result<(u64, CpLogId), ControlPlaneError> {
+        self.voter.begin_backup_barrier(owner, lease)
+    }
+
+    pub(crate) fn verify_backup_barrier(
+        &self,
+        owner: &str,
+        expected_term: u64,
+        expected_l: CpLogId,
+    ) -> Result<CpLogId, ControlPlaneError> {
+        self.voter
+            .verify_backup_barrier(owner, expected_term, expected_l)
+    }
+
+    pub(crate) fn release_backup_barrier(&self, owner: &str) -> bool {
+        self.voter.release_backup_barrier(owner)
+    }
+
+    pub(crate) fn wait_applied_log(&self, target: CpLogId, deadline: Instant) -> Result<(), String> {
+        self.voter.wait_applied_log(target, deadline)
+    }
+
+    pub(crate) fn local_backup_inspection(
+        &self,
+        cluster_name: &str,
+        tablets: u16,
+        genesis_peers: &BTreeMap<u64, String>,
+    ) -> Result<super::BackupRaftInspection, String> {
+        self.voter
+            .local_backup_inspection(cluster_name, tablets, genesis_peers)
+    }
+
+    pub(crate) fn current_leader(&self) -> Option<u64> {
+        self.voter.raft_metrics().current_leader
     }
 
     pub(crate) async fn initialize_genesis_voter(&self) -> Result<(), String> {
