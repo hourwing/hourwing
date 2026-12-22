@@ -2377,4 +2377,44 @@ mod tests {
         assert_eq!(control.status()["pending_removals"], serde_json::json!([]));
         control.voter.raft.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn rpc36_rejects_legacy_ambiguous_relocate_voter_without_precondition() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr: std::net::SocketAddr = ([127, 0, 0, 1], 1).into();
+        let rpc = PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1u64, addr)])));
+        let clock = Arc::new(SimClock::new(10 * SECOND));
+        let local_disk = crate::control_plane::disk_watermarks::LocalDiskState::new(
+            dir.path().to_path_buf(),
+            Default::default(),
+        );
+        let control = SocketControlPlane::open(
+            rpc,
+            clock,
+            dir.path().join("raft-state.json"),
+            false,
+            BTreeMap::new(),
+            crate::control_plane::repair::DEFAULT_DEAD_NODE_DELAY_NS,
+            local_disk,
+        )
+        .unwrap();
+        control.initialize_genesis_voter().await.unwrap();
+        for _ in 0..100 {
+            if control.voter.is_raft_leader() && control.voter.settled_applied_log_id().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let err = control
+            .leader_node_admin(NodeAdminRequest::RelocateVoter {
+                old_voter: 1,
+                new_voter: 4,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, ControlPlaneError::InvalidMutation(ref m) if m.contains("legacy relocate_voter")),
+            "legacy RelocateVoter without precondition token must be rejected explicitly, got {err:?}"
+        );
+        control.voter.raft.shutdown().await.unwrap();
+    }
 }

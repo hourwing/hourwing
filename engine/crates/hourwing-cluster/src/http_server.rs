@@ -2099,4 +2099,61 @@ mod memory_tests {
         assert!(runtime.metrics_snapshot().query_cancelled >= 1);
         runtime.close().unwrap();
     }
+
+    #[tokio::test]
+    async fn http_voter_relocate_requires_precondition_token_and_rejects_legacy_body() {
+        let root = tempfile::tempdir().unwrap();
+        let config = ClusterRuntimeConfig::new(root.path());
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+
+        // Legacy ambiguous body omitting expected_membership_log_id / expected_voters must be
+        // rejected at JSON parse time before entering admin dispatch.
+        let legacy_req = Request::post("/api/v1/cluster/voters/relocate")
+            .body(Full::new(Bytes::from_static(
+                br#"{"old_voter":1,"new_voter":4}"#,
+            )))
+            .unwrap();
+        let legacy_resp = app.clone().handle(legacy_req).await;
+        assert_eq!(legacy_resp.status(), StatusCode::BAD_REQUEST);
+        let legacy_body = String::from_utf8(
+            legacy_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            legacy_body.contains("expected_membership_log_id")
+                || legacy_body.contains("expected_voters"),
+            "legacy relocate payload must fail schema validation for missing precondition token: {legacy_body}"
+        );
+
+        // V2 body with explicit (M0, A) precondition token must parse cleanly and reach admin dispatch.
+        let v2_req = Request::post("/api/v1/cluster/voters/relocate")
+            .body(Full::new(Bytes::from_static(
+                br#"{"old_voter":1,"new_voter":4,"expected_membership_log_id":{"leader_id":{"term":1,"node_id":1},"index":5},"expected_voters":[1,2,3]}"#,
+            )))
+            .unwrap();
+        let v2_resp = app.clone().handle(v2_req).await;
+        assert_eq!(v2_resp.status(), StatusCode::BAD_REQUEST);
+        let v2_body = String::from_utf8(
+            v2_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            v2_body.contains("multi-process product mode"),
+            "valid V2 relocate payload must pass schema validation and reach execute_node_admin: {v2_body}"
+        );
+        runtime.close().unwrap();
+    }
 }
