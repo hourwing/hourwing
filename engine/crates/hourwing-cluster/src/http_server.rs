@@ -970,6 +970,34 @@ impl ClusterHttpApp {
         };
 
         let raw_headers = collect_raw_headers(req.headers());
+        let slots = self.query_slots.clone();
+        let (tenant, scope) = {
+            let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            match extract_http_route(&raw_uri, borrowed_hdrs)
+                .ok()
+                .and_then(|ext| ext.route_key)
+            {
+                Some(rk) => (
+                    slots.tenant_id(Some(rk.namespace())),
+                    slots.scope_id(Some(rk.as_str())),
+                ),
+                None => (0, 0),
+            }
+        };
+        // Reserve against both product and tenant total caps before reading the
+        // request body so slow POST bodies cannot bypass tenant limits and fill
+        // global admission.
+        let reservation = match slots.reserve(tenant, scope) {
+            Ok(reservation) => reservation,
+            Err(TenantLimitExceeded) => {
+                return json_error_response(&ClusterHttpError::too_many_requests(
+                    "too many concurrent PromQL queries for tenant",
+                ));
+            }
+        };
         let params = match read_urlencoded_form(req).await {
             Ok(p) => p,
             Err(resp) => return resp,
@@ -991,38 +1019,21 @@ impl ClusterHttpApp {
         let deadline = started + timeout;
         // Smaller machines queue a bounded number of queries under the caller's deadline.
         // A cancelled worker signals cancellation cooperatively and keeps its permit until exit.
-        let slots = self.query_slots.clone();
         let key = slots.key(&raw_uri, &raw_headers, &params, is_range);
-        let (tenant, scope) = {
-            let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
-                .iter()
-                .map(|(k, v)| (k.as_slice(), v.as_slice()))
-                .collect();
-            match extract_http_route(&raw_uri, borrowed_hdrs)
-                .ok()
-                .and_then(|ext| ext.route_key)
-            {
-                Some(rk) => (
-                    slots.tenant_id(Some(rk.namespace())),
-                    slots.scope_id(Some(rk.as_str())),
-                ),
-                None => (0, 0),
-            }
-        };
-        let permit = match slots.try_acquire_or_enqueue_scoped(tenant, scope, key) {
-            Ok(SlotTicket::Ready(permit)) => permit,
-            Ok(SlotTicket::Queued(rx)) => {
-                let Ok(Ok(permit)) = tokio::time::timeout_at(deadline.into(), rx).await else {
+        let permit = match slots.enqueue(reservation, key) {
+            SlotTicket::Ready(permit) => permit,
+            SlotTicket::Queued(rx) => match tokio::time::timeout_at(deadline.into(), rx).await {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => {
+                    return json_error_response(&ClusterHttpError::too_many_requests(
+                        "too many concurrent PromQL queries for tenant",
+                    ));
+                }
+                Err(_) => {
                     self.runtime.record_query_error();
                     return json_error_response(&ClusterHttpError::timeout());
-                };
-                permit
-            }
-            Err(TenantLimitExceeded) => {
-                return json_error_response(&ClusterHttpError::too_many_requests(
-                    "too many concurrent PromQL queries for tenant",
-                ));
-            }
+                }
+            },
         };
         let rt = Arc::clone(&self.runtime);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2097,6 +2108,151 @@ mod memory_tests {
             MAX_INFLIGHT_QUERIES
         );
         assert!(runtime.metrics_snapshot().query_cancelled >= 1);
+        runtime.close().unwrap();
+    }
+
+    struct PendingBody;
+
+    impl hyper::body::Body for PendingBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_product_tenant_cap_and_sibling_eviction_preserve_other_tenants() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = ClusterRuntimeConfig::new(root.path());
+        config.memory = MemoryBudget::detect(60, Some(128)).unwrap();
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+        let request = |route: &str| {
+            Request::get("/api/v1/query?query=1&timeout=10s")
+                .header("X-Scope-OrgID", route)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        };
+
+        // 1 held active response + 8 acme:a + 7 acme:b = 16 (tenant cap).
+        let held = app.clone().handle(request("acme:held")).await;
+        assert_eq!(held.status(), StatusCode::OK);
+        let mut acme_a = Vec::new();
+        for _ in 0..8 {
+            acme_a.push(Box::pin(app.clone().handle(request("acme:a"))));
+            assert!(futures_util::poll!(acme_a.last_mut().unwrap()).is_pending());
+        }
+        let mut acme_b = Vec::new();
+        for _ in 0..7 {
+            acme_b.push(Box::pin(app.clone().handle(request("acme:b"))));
+            assert!(futures_util::poll!(acme_b.last_mut().unwrap()).is_pending());
+        }
+        assert_eq!(
+            app.query_admission.available_permits(),
+            MAX_INFLIGHT_QUERIES - 15
+        );
+
+        // acme:b (n=7 vs max sibling acme:a v=8 < 7+2) receives immediate 429.
+        assert_eq!(
+            app.clone().handle(request("acme:b")).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // acme:c (n=0 vs max sibling acme:a v=8 >= 2) queues by evicting acme:a's newest waiter with 429.
+        let mut acme_c = Box::pin(app.clone().handle(request("acme:c")));
+        assert!(futures_util::poll!(&mut acme_c).is_pending());
+        let evicted = acme_a.pop().unwrap().await;
+        assert_eq!(evicted.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Quiet tenant queues cleanly (no 503) and runs immediately when held drops.
+        let mut quiet = Box::pin(app.clone().handle(request("quiet")));
+        assert!(futures_util::poll!(&mut quiet).is_pending());
+        drop(held);
+        let quiet_resp = quiet.await;
+        assert_eq!(quiet_resp.status(), StatusCode::OK);
+        drop(quiet_resp);
+
+        drop(acme_c);
+        drop(acme_b);
+        drop(acme_a);
+        assert_eq!(app.query_admission.available_permits(), MAX_INFLIGHT_QUERIES);
+        assert_eq!(app.query_slots.available_permits(), 1);
+        assert_eq!(runtime.query_memory.used(), 0);
+        runtime.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_post_bodies_count_against_tenant_cap_and_release_on_disconnect() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = ClusterRuntimeConfig::new(root.path());
+        config.memory = MemoryBudget::detect(60, Some(128)).unwrap();
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+        let slow_post = |route: &str| {
+            Request::post("/api/v1/query")
+                .header("X-Scope-OrgID", route)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(PendingBody)
+                .unwrap()
+        };
+
+        let mut slow = Vec::new();
+        for i in 0..query_slots::MAX_TENANT_OUTSTANDING {
+            let route = if i % 2 == 0 { "acme:a" } else { "acme:b" };
+            let mut fut = Box::pin(app.clone().handle(slow_post(route)));
+            assert!(futures_util::poll!(&mut fut).is_pending());
+            slow.push(fut);
+        }
+        assert_eq!(
+            app.query_admission.available_permits(),
+            MAX_INFLIGHT_QUERIES - query_slots::MAX_TENANT_OUTSTANDING
+        );
+
+        // 17th request for acme (even on a third product) is rejected with 429 before body read.
+        let rejected = app
+            .clone()
+            .handle(
+                Request::get("/api/v1/query?query=1&timeout=10s")
+                    .header("X-Scope-OrgID", "acme:c")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Quiet tenant still succeeds 200 OK while acme's slow POSTs are stalled.
+        let quiet = app
+            .clone()
+            .handle(
+                Request::get("/api/v1/query?query=1&timeout=10s")
+                    .header("X-Scope-OrgID", "quiet")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(quiet.status(), StatusCode::OK);
+        drop(quiet);
+
+        // Dropping the stalled POSTs frees reading reservations and admission immediately.
+        drop(slow);
+        assert_eq!(app.query_admission.available_permits(), MAX_INFLIGHT_QUERIES);
+        assert_eq!(app.query_slots.available_permits(), 1);
+        let after = app
+            .clone()
+            .handle(
+                Request::get("/api/v1/query?query=1&timeout=10s")
+                    .header("X-Scope-OrgID", "acme:a")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(after.status(), StatusCode::OK);
+        drop(after);
         runtime.close().unwrap();
     }
 }
