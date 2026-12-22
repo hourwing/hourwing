@@ -94,6 +94,8 @@ pub(crate) const PRE_VOTE: u8 = 35;
 pub(crate) const NODE_ADMIN: u8 = 36;
 /// Authenticated two-phase online consistent backup cut coordination (Stage 2 S5-3).
 pub(crate) const BACKUP_SNAPSHOT: u8 = 37;
+/// Storage-node-only A1 internal dynamic quota scheduling & two-phase transfer coordination (W8 Step 11).
+pub(crate) const QUOTA_SCHEDULE: u8 = 38;
 
 /// Sender ID of stateless gateways (`--role=gateway`). Gateways prove the shared gateway
 /// certificate and may call only client-coordinator and status RPCs (never Raft or replication).
@@ -231,6 +233,7 @@ fn is_known_method(method: u8) -> bool {
             | PRE_VOTE
             | NODE_ADMIN
             | BACKUP_SNAPSHOT
+            | QUOTA_SCHEDULE
     )
 }
 
@@ -260,6 +263,7 @@ fn is_control_method(method: u8) -> bool {
             | EXPANSION_PROBE
             | NODE_ADMIN
             | BACKUP_SNAPSHOT
+            | QUOTA_SCHEDULE
     )
 }
 
@@ -2223,7 +2227,7 @@ fn body_limit(method: u8) -> usize {
         // Each lists at most every tablet of the cluster.
         ENROLL | BACKFILL | DEPART | COVERAGE => 1 << 20,
         READ_WINDOW_NODE => 128 << 10,
-        CARDINALITY_STATUS | NODE_ADMIN | BACKUP_SNAPSHOT => 64 << 10,
+        CARDINALITY_STATUS | NODE_ADMIN | BACKUP_SNAPSHOT | QUOTA_SCHEDULE => 64 << 10,
         READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
         // A Raft snapshot travels whole, so it shares the largest data limit.
         SNAPSHOT | PRIMARY_WRITE | REPLICATE | READ => MAX_BODY,
@@ -2235,7 +2239,7 @@ pub(crate) fn reply_limit(method: u8) -> usize {
     match method {
         KNOWN_SERIES => 4096,
         READ_PARTIAL_RATE | READ_WINDOW_NODE | CARDINALITY_STATUS | NODE_ADMIN
-        | BACKUP_SNAPSHOT => MAX_RATE_RPC_BODY,
+        | BACKUP_SNAPSHOT | QUOTA_SCHEDULE => MAX_RATE_RPC_BODY,
         _ => MAX_BODY,
     }
 }
@@ -3012,6 +3016,7 @@ mod tests {
             DEPART,
             COVERAGE,
             PRESENCE,
+            QUOTA_SCHEDULE,
         ] {
             let err = gateway
                 .call_async::<_, u8>(2, forbidden, &(), TIMEOUT)

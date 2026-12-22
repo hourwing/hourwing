@@ -1109,6 +1109,7 @@ impl ClusterRuntime {
         if !promoted.is_empty() {
             let mut card = product.cardinality.write();
             card.recover_selected(&pool, |tablet| promoted.contains(&tablet));
+            card.on_tablets_promoted(&promoted, self.clock.now_millis());
             product
                 .maintenance_backlog
                 .update_active_series(card.active_series_total());

@@ -1016,6 +1016,7 @@ impl ClusterRuntime {
             && !self.product_page_pressure()
         {
             self.product_schema_backfill_step(product, node);
+            self.product_quota_reconcile_step(product, node);
         }
         let step = match result {
             Ok(step) => step,
@@ -1138,6 +1139,246 @@ impl ClusterRuntime {
             card.apply_resolved_schema_backfill(tablet, &resolved);
             if processed < entries.len() {
                 card.requeue_schema_backfill(tablet, &entries[processed..]);
+            }
+        }
+    }
+
+    /// Handles storage-node-only RPC 38 (`peer_rpc::QUOTA_SCHEDULE`) without holding `pool` or
+    /// `cardinality` locks across network I/O (W8 Step 11).
+    pub(crate) fn handle_quota_schedule_rpc(
+        &self,
+        control: &crate::control_plane::socket::SocketControlPlane,
+        _peer: u64,
+        body: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        use cardinality::scheduler::{
+            build_borrow_command, reply_to_schedule_response, QuotaScheduleRequest,
+            QuotaScheduleResponse,
+        };
+        let req: QuotaScheduleRequest = crate::control_plane::socket::parse(body)?;
+        let resp: QuotaScheduleResponse = match req {
+            QuotaScheduleRequest::ReadLedger => match control.read_quota_ledger_linearizable() {
+                Ok((cluster_version, ledger)) => QuotaScheduleResponse::LedgerSnapshot {
+                    cluster_version,
+                    ledger,
+                },
+                Err(err) => QuotaScheduleResponse::Rejected {
+                    reason: err.to_string(),
+                },
+            },
+            QuotaScheduleRequest::RequestBorrow {
+                policy_version,
+                key,
+                to,
+                owner_epoch,
+                requested,
+                boot_id,
+            } => match control.read_quota_ledger_linearizable() {
+                Ok((cluster_version, ledger)) => {
+                    let reachable_donors: BTreeSet<crate::control_plane::quota_ledger::CpShardId> =
+                        ledger
+                            .as_ref()
+                            .map(|l| l.allocations.iter().map(|a| a.shard).collect())
+                            .unwrap_or_default();
+                    match build_borrow_command(
+                        cluster_version,
+                        ledger.as_ref(),
+                        policy_version,
+                        key,
+                        to,
+                        owner_epoch,
+                        requested,
+                        boot_id,
+                        &reachable_donors,
+                    ) {
+                        Ok(cmd) => match control.propose_quota_ledger(cmd) {
+                            Ok(reply) => reply_to_schedule_response(reply),
+                            Err(err) => QuotaScheduleResponse::Rejected {
+                                reason: err.to_string(),
+                            },
+                        },
+                        Err(reason) => QuotaScheduleResponse::Rejected { reason },
+                    }
+                }
+                Err(err) => QuotaScheduleResponse::Rejected {
+                    reason: err.to_string(),
+                },
+            },
+            QuotaScheduleRequest::FreezeSource {
+                tx_id,
+                policy_version,
+                key,
+                shard,
+                owner_epoch: _,
+                expected_generation,
+                requested,
+            } => {
+                let Ok(product) = self.product() else {
+                    return peer_rpc::reply(Ok(QuotaScheduleResponse::Rejected {
+                        reason: "product runtime unavailable".into(),
+                    }))
+                    .map_err(|e| e.to_string());
+                };
+                let mut card = product.cardinality.write();
+                let now = self.clock.now_millis();
+                card.handle_local_freeze_source(
+                    tx_id,
+                    policy_version,
+                    &key,
+                    shard,
+                    expected_generation,
+                    requested,
+                    now,
+                )
+            }
+            QuotaScheduleRequest::UnfreezeSource { tx_id, .. } => {
+                let Ok(product) = self.product() else {
+                    return peer_rpc::reply(Ok(QuotaScheduleResponse::Rejected {
+                        reason: "product runtime unavailable".into(),
+                    }))
+                    .map_err(|e| e.to_string());
+                };
+                let mut card = product.cardinality.write();
+                let now = self.clock.now_millis();
+                card.handle_local_unfreeze_after_abort(tx_id, now)
+            }
+            QuotaScheduleRequest::ReturnIdle {
+                policy_version,
+                key,
+                from,
+                expected_generation,
+                amount,
+            } => {
+                let cmd = crate::control_plane::quota_ledger::QuotaLedgerCommand::ReturnToIdle {
+                    policy_version,
+                    key,
+                    from,
+                    expected_generation,
+                    amount,
+                };
+                match control.propose_quota_ledger(cmd) {
+                    Ok(
+                        crate::control_plane::quota_ledger::QuotaLedgerReply::AllocationUpdated {
+                            shard,
+                            issued,
+                            generation,
+                            quota_epoch,
+                        },
+                    ) => QuotaScheduleResponse::Returned {
+                        shard,
+                        issued,
+                        generation,
+                        quota_epoch,
+                    },
+                    Ok(other) => QuotaScheduleResponse::Rejected {
+                        reason: format!("unexpected ReturnToIdle reply: {other:?}"),
+                    },
+                    Err(err) => QuotaScheduleResponse::Rejected {
+                        reason: err.to_string(),
+                    },
+                }
+            }
+        };
+        peer_rpc::reply(Ok(resp)).map_err(|e| e.to_string())
+    }
+
+    /// Bounded off-lock background A1 quota ledger reconciliation and coalesced borrow dispatch.
+    /// Never holds `pool` or `cardinality` locks while performing RPC 38 I/O.
+    fn product_quota_reconcile_step(&self, product: &ProductRuntime, node: &StorageNode) {
+        use cardinality::scheduler::{
+            to_cp_budget_key, to_cp_shard, QuotaScheduleRequest, QuotaScheduleResponse,
+        };
+        const MAX_BORROWS_PER_STEP: usize = 8;
+        const QUOTA_RPC_TIMEOUT: Duration = Duration::from_millis(250);
+
+        let (needs_reconcile, policy_version, boot_id, demands) = {
+            let Some(mut card) = product.cardinality.try_write() else {
+                return;
+            };
+            let needs = card.a1_state.needs_ledger_reconcile;
+            let pver = card.a1_state.policy_version;
+            let bid = card.a1_state.local_boot_id.clone();
+            let batch = if card.a1_state.is_active() {
+                card.a1_state.borrow_queue.drain_batch(MAX_BORROWS_PER_STEP)
+            } else {
+                Vec::new()
+            };
+            (needs, pver, bid, batch)
+        };
+        if !needs_reconcile && demands.is_empty() {
+            return;
+        }
+        let Some(leader_id) = product
+            .raft_status
+            .as_ref()
+            .and_then(|f| f().get("leader").and_then(serde_json::Value::as_u64))
+        else {
+            return;
+        };
+        if needs_reconcile {
+            if let Ok(QuotaScheduleResponse::LedgerSnapshot {
+                cluster_version,
+                ledger,
+            }) = product.rpc.call_with_timeout::<_, QuotaScheduleResponse>(
+                leader_id,
+                peer_rpc::QUOTA_SCHEDULE,
+                &QuotaScheduleRequest::ReadLedger,
+                QUOTA_RPC_TIMEOUT,
+            ) {
+                let local_primaries: BTreeSet<TabletId> = node
+                    .fences
+                    .watermarks()
+                    .into_iter()
+                    .filter_map(|(_, tid, _)| {
+                        node.fences
+                            .get(tid)
+                            .filter(|f| f.role == TabletRole::Primary)
+                            .map(|_| tid)
+                    })
+                    .collect();
+                let mut card = product.cardinality.write();
+                let now = self.clock.now_millis();
+                card.reconcile_from_a1_ledger(
+                    cluster_version,
+                    ledger.as_ref(),
+                    &local_primaries,
+                    now,
+                );
+            }
+        }
+        for (bkey, target, want) in demands {
+            let owner_epoch = node
+                .fences
+                .get(target.tablet_id)
+                .filter(|f| f.role == TabletRole::Primary)
+                .map_or(0, |f| f.installed_epoch.0);
+            if owner_epoch == 0 {
+                continue;
+            }
+            let req = QuotaScheduleRequest::RequestBorrow {
+                policy_version,
+                key: to_cp_budget_key(&bkey),
+                to: to_cp_shard(target),
+                owner_epoch,
+                requested: want,
+                boot_id: Some(boot_id.clone()),
+            };
+            if let Ok(QuotaScheduleResponse::BorrowGranted { issued, .. }) =
+                product.rpc.call_with_timeout::<_, QuotaScheduleResponse>(
+                    leader_id,
+                    peer_rpc::QUOTA_SCHEDULE,
+                    &req,
+                    QUOTA_RPC_TIMEOUT,
+                )
+            {
+                let mut card = product.cardinality.write();
+                let now = self.clock.now_millis();
+                card.apply_a1_shard_budget(
+                    bkey,
+                    target,
+                    cardinality::scheduler::amounts_to_slice(issued),
+                    now,
+                );
             }
         }
     }

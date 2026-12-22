@@ -100,6 +100,7 @@ impl ShardLedgerEntry {
 
 mod blocks;
 pub(crate) mod governance;
+pub(crate) mod scheduler;
 use blocks::{ActiveBlocks, DueBlocks, Update};
 
 /// Compact 64-ID bitmap tracking active `schema_id == 0` identities recovered from large tablets
@@ -315,6 +316,8 @@ pub(crate) struct PrimaryCardinality {
     /// Optional A1 control-plane committed per-shard budget overrides (Step 10/11).
     /// When absent, static conservative A0 shard allocation is derived from `RoutingTableSnapshot`.
     a1_shard_overrides: FastHashMap<(BudgetKey, ShardTarget), ShardBudgetSlice>,
+    /// Local A1 dynamic quota scheduling custody, monotonic release floor, and async borrow queue.
+    pub(in crate::runtime) a1_state: scheduler::LocalA1State,
     /// In-flight reservations across concurrent disjoint-tablet primary write groups so
     /// per-scope and per-tenant quotas remain strictly enforced while WAL flushes run in parallel.
     in_flight_by_scope: FastHashMap<ScopeId, Projected>,
@@ -357,6 +360,7 @@ impl PrimaryCardinality {
             scope_to_namespace: FastHashMap::new(),
             shard_ledger: FastHashMap::new(),
             a1_shard_overrides: FastHashMap::new(),
+            a1_state: scheduler::LocalA1State::default(),
             in_flight_by_scope: FastHashMap::new(),
             last_mono_now: empty_at.unwrap_or(MonoMillis(0)),
             governance: governance::GovernanceState::new(governance_enabled),
@@ -875,7 +879,8 @@ impl PrimaryCardinality {
 
     pub(in crate::runtime) fn expire(&mut self) {
         self.wall_ms = self.current_wall_ms();
-        if self.next_expiry > self.wall_ms {
+        let release_wall_ms = self.a1_state.effective_release_wall_ms(self.wall_ms);
+        if self.next_expiry > release_wall_ms {
             return;
         }
         let mut evicted = false;
@@ -886,7 +891,7 @@ impl PrimaryCardinality {
         let shard_ledger = &mut self.shard_ledger;
         let governance = &mut self.governance;
         let total = &mut self.total;
-        let wall_ms = self.wall_ms;
+        let wall_ms = release_wall_ms;
         let next_expiry = &mut self.next_expiry;
         self.tablets.retain(|&tablet_id, tablet| {
             let target = ShardTarget {
@@ -1605,6 +1610,27 @@ impl CardinalityGroup {
                     rate_estimate,
                 )) = rejected
                 {
+                    // Queue a bounded, coalesced background A1 borrow hint with zero network wait.
+                    if state.a1_state.is_active() {
+                        let want = crate::control_plane::quota_ledger::CpQuotaAmounts {
+                            active: if dimension == QuotaDimension::ActiveSeries {
+                                delta.active.max(1)
+                            } else {
+                                0
+                            },
+                            burst: if dimension == QuotaDimension::NewSeriesRate {
+                                delta.new.max(1)
+                            } else {
+                                0
+                            },
+                            rate_per_hour: 0,
+                        };
+                        let demand_key = match tenant_ns {
+                            Some(ns) => BudgetKey::Namespace(ns.into()),
+                            None => BudgetKey::Scope(scope),
+                        };
+                        state.a1_state.borrow_queue.enqueue(demand_key, target, want);
+                    }
                     return Err(build_429(
                         state,
                         tenant_ns,

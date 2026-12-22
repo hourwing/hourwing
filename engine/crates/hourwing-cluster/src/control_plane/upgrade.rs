@@ -41,7 +41,7 @@ pub(super) fn probe_cluster_version(bytes: &[u8]) -> io::Result<u16> {
 impl CpReplicatedCatalog {
     /// Applies one committed entry. `members` are the Raft voters and learners at its position
     /// in the log; `voters` are the active Raft voters at that position.
-    pub(super) fn apply_entry(
+    pub(crate) fn apply_entry(
         &mut self,
         req: CpRequest,
         members: &BTreeSet<u64>,
