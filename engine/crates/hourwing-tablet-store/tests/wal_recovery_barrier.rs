@@ -1745,13 +1745,62 @@ fn coalesced_super_frame_segment_retained_when_only_first_tablet_checkpointed() 
     drop(shared);
 
     // Power loss must preserve all uncheckpointed tablets from wal-2.
+    // Run OnlineMaintenance AFTER cold recovery and BEFORE committing tablets 2..=4
+    // (with a fresh committed write on tablet 1 to force manifest publication) to verify
+    // the recovery-reconstructed closed-segment span still retains wal-2 for tablets 2..=4.
     let cold = fs.crash_image().recover();
     let recovered_shared =
         parking_lot::Mutex::new(open_with_wal_limit(cold.clone(), 4096).unwrap());
     assert!(cold.metadata(&wal(2)).is_ok());
     {
         let mut recovered = recovered_shared.lock();
+        assert!(recovered
+            .submit_node_write_batch(primary_steady_batch(
+                &[1],
+                rows_per_tablet,
+                SCOPE,
+                EPOCH,
+                9_000,
+                900,
+                0.5,
+            ))
+            .results
+            .iter()
+            .all(Result::is_ok));
+        let t1_durable = recovered
+            .tablet_fence_state(TabletId(1))
+            .unwrap()
+            .durable_seq;
+        recovered
+            .advance_committed_seq(TabletId(1), EPOCH, t1_durable)
+            .unwrap();
+    }
+    let mut post_recovery_maint = OnlineMaintenance::default();
+    let pre_commit_step = post_recovery_maint.step(&recovered_shared).unwrap();
+    assert!(pre_commit_step.manifest_published);
+    assert!(
+        cold.metadata(&wal(2)).is_ok(),
+        "wal-2 MUST stay retained when maintenance runs after cold recovery before tablets 2..=4 commit"
+    );
+    {
+        let mut recovered = recovered_shared.lock();
+        let closed_wal2 = recovered
+            .closed_wal_segments()
+            .iter()
+            .find(|s| s.span.segment_seq == 2)
+            .expect("wal-2 must remain tracked after post-recovery maintenance");
         for t in [2u64, 3, 4] {
+            assert_eq!(
+                closed_wal2.span.per_tablet_max_seq.get(&TabletId(t)),
+                Some(&TabletSeq(2))
+            );
+            assert_eq!(
+                recovered
+                    .tablet_fence_state(TabletId(t))
+                    .unwrap()
+                    .checkpoint_cut_seq,
+                TabletSeq(1)
+            );
             assert_eq!(
                 recovered
                     .tablet_fence_state(TabletId(t))
@@ -1759,6 +1808,8 @@ fn coalesced_super_frame_segment_retained_when_only_first_tablet_checkpointed() 
                     .durable_seq,
                 TabletSeq(2)
             );
+        }
+        for t in [2u64, 3, 4] {
             recovered
                 .advance_committed_seq(TabletId(t), EPOCH, TabletSeq(2))
                 .unwrap();
@@ -2399,5 +2450,147 @@ fn coalesced_secondary_older_origin_epoch_and_primary_pending_prefix() {
 
         let cold_rep = open_with_wal_limit(fs_rep.crash_image().recover(), 1024 * 1024).unwrap();
         verify_pending(&cold_rep);
+    }
+}
+
+#[test]
+fn coalesced_super_frame_valid_crc_invalid_body_fails_closed_without_truncating() {
+    use hourwing_encoding::varint::{put_uvarint, put_varint};
+
+    let rows_per_tablet = COMPACT_FLOAT_MIN_BATCH as u64;
+    let build_base_disk = || {
+        let fs = CrashFs::new();
+        let mut pool = open_with_wal_limit(fs.clone(), 1024 * 1024).unwrap();
+        register_tablets_with_role(&mut pool, 2, TabletRole::Primary);
+        assert!(pool
+            .submit_node_write_batch(primary_define_batch(
+                &[1, 2],
+                rows_per_tablet,
+                SCOPE,
+                1_000,
+                10,
+            ))
+            .results
+            .iter()
+            .all(Result::is_ok));
+        pool.advance_committed_seq(TabletId(1), EPOCH, TabletSeq(1))
+            .unwrap();
+        pool.advance_committed_seq(TabletId(2), EPOCH, TabletSeq(1))
+            .unwrap();
+        drop(pool);
+        fs
+    };
+
+    let append_one_primary_sub = |body: &mut Vec<u8>, tid: u64, ep: u64, seq: u64, sb: u128| {
+        put_uvarint(body, tid);
+        put_uvarint(body, ep);
+        put_uvarint(body, seq);
+        body.extend_from_slice(&sb.to_le_bytes());
+        body.extend_from_slice(&[tid as u8; 32]);
+        put_uvarint(body, 1); // n_samples = 1
+        let slot = ((tid - 1) * 16) as u16;
+        body.extend_from_slice(&slot.to_le_bytes());
+        put_uvarint(body, 1); // local = 1
+        body.extend_from_slice(&1.0f64.to_bits().to_le_bytes());
+    };
+
+    // Build 4 valid-header-CRC + valid-payload-CRC kind-6 frames whose semantic contents are invalid.
+    // After seq 1 (LSN 1..=2) + 2 commits (LSN 3..=4), next expected LSN is 5.
+    let cases: Vec<(&str, u8, u32, Vec<u8>)> = vec![
+        // 1. Wrong flags (0 instead of WAL_FLAG_COMPACT_FLOATS) with intact kind-6 body.
+        {
+            let mut b = Vec::new();
+            b.extend_from_slice(&5u64.to_le_bytes());
+            b.push(1);
+            put_uvarint(&mut b, 2);
+            put_uvarint(&mut b, 1_000);
+            put_varint(&mut b, 2_000);
+            put_varint(&mut b, 0);
+            append_one_primary_sub(&mut b, 1, 1, 2, 101);
+            append_one_primary_sub(&mut b, 2, 1, 2, 102);
+            ("wrong_flags", 0u8, 2u32, b)
+        },
+        // 2. Invalid subkind (99).
+        {
+            let mut b = Vec::new();
+            b.extend_from_slice(&5u64.to_le_bytes());
+            b.push(99);
+            put_uvarint(&mut b, 2);
+            put_uvarint(&mut b, 1_000);
+            put_varint(&mut b, 2_000);
+            put_varint(&mut b, 0);
+            append_one_primary_sub(&mut b, 1, 1, 2, 101);
+            append_one_primary_sub(&mut b, 2, 1, 2, 102);
+            ("invalid_subkind", WAL_FLAG_COMPACT_FLOATS, 2u32, b)
+        },
+        // 3. Out-of-bounds record_count (1 < 2).
+        {
+            let mut b = Vec::new();
+            b.extend_from_slice(&5u64.to_le_bytes());
+            b.push(1);
+            put_uvarint(&mut b, 1);
+            put_uvarint(&mut b, 1_000);
+            put_varint(&mut b, 2_000);
+            put_varint(&mut b, 0);
+            append_one_primary_sub(&mut b, 1, 1, 2, 101);
+            ("record_count_too_small", WAL_FLAG_COMPACT_FLOATS, 1u32, b)
+        },
+        // 4. First sub-record tablet_id (2) disagrees with outer header tablet_id (1).
+        {
+            let mut b = Vec::new();
+            b.extend_from_slice(&5u64.to_le_bytes());
+            b.push(1);
+            put_uvarint(&mut b, 2);
+            put_uvarint(&mut b, 1_000);
+            put_varint(&mut b, 2_000);
+            put_varint(&mut b, 0);
+            append_one_primary_sub(&mut b, 2, 1, 2, 101);
+            append_one_primary_sub(&mut b, 1, 1, 2, 102);
+            ("first_subrecord_mismatch", WAL_FLAG_COMPACT_FLOATS, 2u32, b)
+        },
+    ];
+
+    for (label, flags, ordinal_count, body) in cases {
+        let fs = build_base_disk();
+        let header = TabletWalHeader::for_payload(
+            TabletId(1),
+            EPOCH,
+            TabletSeq(2),
+            SCOPE,
+            WalFrameKind::CoalescedBatch,
+            flags,
+            ordinal_count,
+            &body,
+        )
+        .unwrap();
+        let mut frame = Vec::new();
+        header.encode_frame(&body, &mut frame).unwrap();
+
+        let file = fs.open(&wal(1), Open::RW).unwrap();
+        let base_len = file.metadata().unwrap().len;
+        write_all_at(&file, &frame, base_len).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let before_bytes = read_raw_wal(&fs, 1);
+        assert_eq!(before_bytes.len() as u64, base_len + frame.len() as u64);
+
+        let cold = fs.crash_image().recover();
+        match open_with_wal_limit(cold.clone(), 1024 * 1024) {
+            Err(ContractError::CorruptFormat(_)) => {}
+            Ok(_) => panic!("{label}: expected CorruptFormat, but open succeeded"),
+            Err(other) => panic!("{label}: expected CorruptFormat, got {other:?}"),
+        }
+        // WAL must NOT be truncated or modified when rejecting a checksum-intact invalid kind-6 frame.
+        let after_bytes = read_raw_wal(&cold, 1);
+        assert_eq!(
+            after_bytes.len(),
+            before_bytes.len(),
+            "{label}: WAL length must remain unchanged"
+        );
+        assert_eq!(
+            after_bytes, before_bytes,
+            "{label}: WAL bytes must remain unchanged"
+        );
     }
 }

@@ -12724,7 +12724,8 @@ mod tests {
             ]
         );
 
-        // 3. Different scope_id, timestamp_ms, start_timestamp_ms, recorded_at, and interleaved Full frame.
+        // 3. Different scope_id, timestamp_ms, start_timestamp_ms, recorded_at, and interleaved Full frame
+        //    (verified for both Primary and Secondary).
         let mixed = vec![
             make_primary(0, ScopeId(2), 1_000, 2_000, 0, 2),
             make_primary(1, ScopeId(2), 1_000, 2_000, 0, 2),
@@ -12737,6 +12738,9 @@ mod tests {
             // Different start_timestamp_ms
             make_primary(6, ScopeId(3), 1_000, 2_500, 500, 2),
             make_primary(7, ScopeId(3), 1_000, 2_500, 500, 2),
+            // Different recorded_at (same scope, ts, start_ts) MUST split
+            make_primary(8, ScopeId(3), 2_000, 2_500, 500, 2),
+            make_primary(9, ScopeId(3), 2_000, 2_500, 500, 2),
             // Interleaved Full control frame splits identical adjacent runs
             PreparedWalRecord::Full(
                 TabletId(1),
@@ -12747,11 +12751,11 @@ mod tests {
                     min_epoch: Epoch(1),
                 },
             ),
-            make_primary(8, ScopeId(3), 1_000, 2_500, 500, 2),
-            make_primary(9, ScopeId(3), 1_000, 2_500, 500, 2),
+            make_primary(10, ScopeId(3), 2_000, 2_500, 500, 2),
+            make_primary(11, ScopeId(3), 2_000, 2_500, 500, 2),
         ];
         let (mixed_bytes, mixed_end, _) = encode_prepared_wal_batch(1, &mixed).unwrap();
-        assert_eq!(mixed_end, 11);
+        assert_eq!(mixed_end, 13);
         let mixed_kinds: Vec<_> = decode_frame_kinds(&mixed_bytes, 1)
             .into_iter()
             .map(|(k, _, c, _)| (k, c))
@@ -12763,7 +12767,41 @@ mod tests {
                 (WalFrameKind::CoalescedBatch, 2),
                 (WalFrameKind::CoalescedBatch, 2),
                 (WalFrameKind::CoalescedBatch, 2),
+                (WalFrameKind::CoalescedBatch, 2),
                 (WalFrameKind::Fence, 1),
+                (WalFrameKind::CoalescedBatch, 2),
+            ]
+        );
+
+        let mixed_sec = vec![
+            make_secondary(0, ScopeId(2), 1_000, 2_000, 0, 2),
+            make_secondary(1, ScopeId(2), 1_000, 2_000, 0, 2),
+            // Different scope
+            make_secondary(2, ScopeId(3), 1_000, 2_000, 0, 2),
+            make_secondary(3, ScopeId(3), 1_000, 2_000, 0, 2),
+            // Different timestamp_ms
+            make_secondary(4, ScopeId(3), 1_000, 2_500, 0, 2),
+            make_secondary(5, ScopeId(3), 1_000, 2_500, 0, 2),
+            // Different start_timestamp_ms
+            make_secondary(6, ScopeId(3), 1_000, 2_500, 500, 2),
+            make_secondary(7, ScopeId(3), 1_000, 2_500, 500, 2),
+            // Different recorded_at MUST split
+            make_secondary(8, ScopeId(3), 2_000, 2_500, 500, 2),
+            make_secondary(9, ScopeId(3), 2_000, 2_500, 500, 2),
+        ];
+        let (mixed_sec_bytes, mixed_sec_end, _) = encode_prepared_wal_batch(1, &mixed_sec).unwrap();
+        assert_eq!(mixed_sec_end, 10);
+        let mixed_sec_kinds: Vec<_> = decode_frame_kinds(&mixed_sec_bytes, 1)
+            .into_iter()
+            .map(|(k, _, c, _)| (k, c))
+            .collect();
+        assert_eq!(
+            mixed_sec_kinds,
+            vec![
+                (WalFrameKind::CoalescedBatch, 2),
+                (WalFrameKind::CoalescedBatch, 2),
+                (WalFrameKind::CoalescedBatch, 2),
+                (WalFrameKind::CoalescedBatch, 2),
                 (WalFrameKind::CoalescedBatch, 2),
             ]
         );

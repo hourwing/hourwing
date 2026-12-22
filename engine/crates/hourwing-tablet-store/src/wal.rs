@@ -2540,6 +2540,152 @@ mod encoding_tests {
                 exemplars: Vec::new(),
             }
         );
+
+        // 6. Lock encoder output byte-for-byte against all 5 hardcoded golden vectors.
+        let mut enc = Vec::new();
+        append_wal_frame_into(
+            &mut enc,
+            1,
+            TabletId(1),
+            Epoch(1),
+            TabletSeq(1),
+            ScopeId(2),
+            &WalRecordPayload::PrimaryWrite {
+                recorded_at: MonoMillis(1_000),
+                sub_batch_id: SubBatchId(1),
+                payload_sha256: [0xA1; 32],
+                series_defs: Vec::new(),
+                samples: vec![TimedSample {
+                    series_id: SeriesId::encode(SlotId(0), 1).unwrap(),
+                    timestamp_ms: 1_000,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(42.5),
+                    origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+                }],
+                exemplars: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(enc.as_slice(), GOLDEN_LEGACY_FULL_PRIMARY);
+
+        enc.clear();
+        append_compact_primary_floats_frame_into(
+            &mut enc,
+            2,
+            TabletId(1),
+            Epoch(1),
+            TabletSeq(2),
+            ScopeId(2),
+            MonoMillis(2_000),
+            SubBatchId(2),
+            &[0xB2; 32],
+            2_000,
+            0,
+            OriginSeq::new(Epoch(1), TabletSeq(2), 0),
+            &[
+                (SeriesId::encode(SlotId(0), 1).unwrap(), -0.0),
+                (SeriesId::encode(SlotId(0), 2).unwrap(), 12.25),
+            ],
+        )
+        .unwrap();
+        assert_eq!(enc.as_slice(), GOLDEN_LEGACY_COMPACT_PRIMARY);
+
+        enc.clear();
+        append_compact_secondary_floats_frame_into(
+            &mut enc,
+            3,
+            TabletId(2),
+            Epoch(3),
+            TabletSeq(5),
+            ScopeId(2),
+            MonoMillis(3_000),
+            SubBatchId(3),
+            &[0xC3; 32],
+            TabletSeq(4),
+            3_000,
+            500,
+            OriginSeq::new(Epoch(2), TabletSeq(5), 0),
+            &[
+                (SeriesId::encode(SlotId(16), 1).unwrap(), 7.5),
+                (SeriesId::encode(SlotId(16), 2).unwrap(), 8.25),
+            ],
+        )
+        .unwrap();
+        assert_eq!(enc.as_slice(), GOLDEN_LEGACY_COMPACT_SECONDARY);
+
+        enc.clear();
+        let sha_d1 = [0xD1; 32];
+        let sha_d2 = [0xD2; 32];
+        let p_rows_0 = [(SeriesId::encode(SlotId(0), 1).unwrap(), 1.25)];
+        let p_rows_1 = [(SeriesId::encode(SlotId(16), 1).unwrap(), 2.5)];
+        append_coalesced_primary_floats_super_frame_into(
+            &mut enc,
+            10,
+            ScopeId(2),
+            MonoMillis(5_000),
+            4_000,
+            0,
+            &[
+                CompactPrimaryEntry {
+                    tablet_id: TabletId(1),
+                    epoch: Epoch(1),
+                    tablet_seq: TabletSeq(3),
+                    sub_batch_id: SubBatchId(10),
+                    payload_sha256: &sha_d1,
+                    rows: &p_rows_0,
+                },
+                CompactPrimaryEntry {
+                    tablet_id: TabletId(2),
+                    epoch: Epoch(1),
+                    tablet_seq: TabletSeq(4),
+                    sub_batch_id: SubBatchId(11),
+                    payload_sha256: &sha_d2,
+                    rows: &p_rows_1,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(enc.as_slice(), GOLDEN_COALESCED_PRIMARY);
+
+        enc.clear();
+        let sha_e1 = [0xE1; 32];
+        let sha_e2 = [0xE2; 32];
+        let s_rows_0 = [(SeriesId::encode(SlotId(0), 1).unwrap(), 3.75)];
+        let s_rows_1 = [(SeriesId::encode(SlotId(16), 1).unwrap(), 4.25)];
+        append_coalesced_secondary_floats_super_frame_into(
+            &mut enc,
+            20,
+            ScopeId(2),
+            MonoMillis(6_000),
+            5_000,
+            1_000,
+            &[
+                CompactSecondaryEntry {
+                    tablet_id: TabletId(1),
+                    epoch: Epoch(3),
+                    tablet_seq: TabletSeq(5),
+                    piggybacked_committed_seq: TabletSeq(4),
+                    origin_epoch: Epoch(2),
+                    origin_seq: TabletSeq(5),
+                    sub_batch_id: SubBatchId(20),
+                    payload_sha256: &sha_e1,
+                    rows: &s_rows_0,
+                },
+                CompactSecondaryEntry {
+                    tablet_id: TabletId(2),
+                    epoch: Epoch(3),
+                    tablet_seq: TabletSeq(6),
+                    piggybacked_committed_seq: TabletSeq(6),
+                    origin_epoch: Epoch(3),
+                    origin_seq: TabletSeq(6),
+                    sub_batch_id: SubBatchId(21),
+                    payload_sha256: &sha_e2,
+                    rows: &s_rows_1,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(enc.as_slice(), GOLDEN_COALESCED_SECONDARY);
     }
 }
 
