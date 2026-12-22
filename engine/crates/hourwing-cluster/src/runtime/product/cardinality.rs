@@ -2833,4 +2833,169 @@ mod tests {
         assert_eq!(state.held_expiry_for_scope(scope), 0);
         assert!(state.in_flight_by_scope.is_empty());
     }
+
+    #[test]
+    fn w8_s9_three_primaries_enforce_cluster_wide_product_and_namespace_hard_ceilings() {
+        // 3 primaries owning 3 tablets that partition all 4096 slots of SHARED.
+        let ranges = [
+            SlotRange::new(0, 1364).unwrap(),
+            SlotRange::new(1365, 2729).unwrap(),
+            SlotRange::new(2730, 4095).unwrap(),
+        ];
+        let tablets: Vec<TabletRouteEntry> = ranges
+            .into_iter()
+            .enumerate()
+            .map(|(idx, slot_range)| {
+                let tid = TabletId((idx + 1) as u64);
+                let nid = NodeId((idx + 1) as u64);
+                TabletRouteEntry {
+                    scope_group: ScopeGroupId::SHARED,
+                    tablet_id: tid,
+                    slot_range,
+                    epoch: Epoch(1),
+                    primary: ReplicaRouteState::healthy_primary(
+                        nid,
+                        ScopeGroupId::SHARED,
+                        tid,
+                        slot_range,
+                        Epoch(1),
+                        TabletSeq::ZERO,
+                    ),
+                    secondary: None,
+                    retained_donors: Vec::new(),
+                }
+            })
+            .collect();
+        let mut builder = RoutingTableBuilder::new(1);
+        builder.add_scope_group(ScopeGroupTopology::new(ScopeGroupId::SHARED, tablets).unwrap());
+        let s_pay = ScopeId(2);
+        let s_ord = ScopeId(3);
+        // k = 32 makes all 3 tablets reachable in SHARED.
+        builder
+            .register_scope(
+                RouteKey::parse("acme:payments").unwrap(),
+                s_pay,
+                ScopePlacement::Shared { k: 32 },
+            )
+            .unwrap();
+        builder
+            .register_scope(
+                RouteKey::parse("acme:orders").unwrap(),
+                s_ord,
+                ScopePlacement::Shared { k: 32 },
+            )
+            .unwrap();
+        let snapshot = builder.build().unwrap();
+
+        let mut cfg = CardinalityConfig::default();
+        cfg.scopes.insert(
+            "acme:payments".to_owned(),
+            CardinalityLimits {
+                max_active_series: Some(50),
+                new_series_burst: Some(40),
+                max_new_series_per_hour: Some(0),
+            },
+        );
+        cfg.tenants.insert(
+            "acme".to_owned(),
+            CardinalityLimits {
+                max_active_series: Some(50),
+                new_series_burst: Some(40),
+                max_new_series_per_hour: Some(0),
+            },
+        );
+
+        let mut primaries = [
+            PrimaryCardinality::new(QuotaLimits::default(), cfg.clone(), None),
+            PrimaryCardinality::new(QuotaLimits::default(), cfg.clone(), None),
+            PrimaryCardinality::new(QuotaLimits::default(), cfg, None),
+        ];
+        let now = MonoMillis(1_000);
+        let ts = i64::MAX - ACTIVE_WINDOW_MS - 2 * EXPIRY_BUCKET_MS;
+
+        // Each of the 3 primaries attempts to admit 40 series for acme:payments independently.
+        let mut admitted_product = 0u64;
+        for (idx, state) in primaries.iter_mut().enumerate() {
+            let tid = TabletId((idx + 1) as u64);
+            for sid in 1..=40u64 {
+                let c = vec![state.for_tablet(tid).change(SeriesId(sid), true, ts).unwrap()];
+                let mut g = CardinalityGroup::default();
+                if g.reserve_with_labels(
+                    state,
+                    &snapshot,
+                    s_pay,
+                    ScopeGroupId::SHARED,
+                    tid,
+                    &c,
+                    &[],
+                    now,
+                )
+                .is_ok()
+                {
+                    g.settle_with_labels(
+                        state,
+                        &snapshot,
+                        s_pay,
+                        ScopeGroupId::SHARED,
+                        tid,
+                        c,
+                        &[],
+                        now,
+                    );
+                    g.release_reservations_at(state, now);
+                    admitted_product += 1;
+                }
+            }
+        }
+        assert!(
+            admitted_product <= 40,
+            "cluster-wide product burst B=40 must never be exceeded across 3 primaries: admitted={admitted_product}"
+        );
+        let total_active: u64 = primaries.iter().map(PrimaryCardinality::active_series_total).sum();
+        assert!(
+            total_active <= 50,
+            "cluster-wide product active L=50 must never be exceeded across 3 primaries: active={total_active}"
+        );
+
+        // Now also try admitting acme:orders across all 3 primaries under the same namespace cap (L=50, B=40).
+        let mut admitted_orders = 0u64;
+        for (idx, state) in primaries.iter_mut().enumerate() {
+            let tid = TabletId((idx + 1) as u64);
+            for sid in 101..=140u64 {
+                let c = vec![state.for_tablet(tid).change(SeriesId(sid), true, ts).unwrap()];
+                let mut g = CardinalityGroup::default();
+                if g.reserve_with_labels(
+                    state,
+                    &snapshot,
+                    s_ord,
+                    ScopeGroupId::SHARED,
+                    tid,
+                    &c,
+                    &[],
+                    now,
+                )
+                .is_ok()
+                {
+                    g.settle_with_labels(
+                        state,
+                        &snapshot,
+                        s_ord,
+                        ScopeGroupId::SHARED,
+                        tid,
+                        c,
+                        &[],
+                        now,
+                    );
+                    g.release_reservations_at(state, now);
+                    admitted_orders += 1;
+                }
+            }
+        }
+        assert!(
+            admitted_product + admitted_orders <= 40,
+            "cluster-wide namespace burst B=40 must bind payments + orders combined: {} + {}",
+            admitted_product,
+            admitted_orders
+        );
+    }
 }
