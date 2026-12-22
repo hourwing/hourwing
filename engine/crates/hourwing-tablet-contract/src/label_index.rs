@@ -35,6 +35,8 @@ pub use pages::{
     label_page_build_stats, label_page_query_stats, LabelPageBuildStats, LabelPagePlan,
     LabelPageQueryStats, MAX_LABEL_RUNS,
 };
+#[cfg(test)]
+mod w1b_s52_tests;
 
 /// Queued inserts beyond this count wait for the readers instead of growing the queue.
 const MAX_QUEUED: usize = 1 << 16;

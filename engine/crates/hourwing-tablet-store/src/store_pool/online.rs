@@ -18,6 +18,8 @@ use std::ops::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod activity;
+#[cfg(test)]
+mod w1b_repro_tests;
 
 /// Exclusive lock adapter so [`OnlineMaintenance::step`] works cleanly on both
 /// `parking_lot::Mutex` and `parking_lot::RwLock` pool handles.

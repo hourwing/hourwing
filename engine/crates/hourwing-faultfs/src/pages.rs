@@ -1089,4 +1089,295 @@ mod tests {
         assert_eq!(observer.metadata().unwrap().len(), 0);
         assert_eq!(root.path().read_dir().unwrap().count(), 0);
     }
+
+    fn make_s51_image_payload(index: usize, len: usize) -> Vec<u8> {
+        let mut payload = vec![((index * 31 + 7) & 0xff) as u8; len];
+        let tag = (index as u64).to_le_bytes();
+        let magic = 0x5731_4253_3531_0000u64.to_le_bytes();
+        payload[..8].copy_from_slice(&magic);
+        payload[8..16].copy_from_slice(&tag);
+        let mid = len / 2;
+        payload[mid..mid + 8].copy_from_slice(&tag);
+        payload[len - 8..].copy_from_slice(&tag);
+        payload
+    }
+
+    /// §5.1 batch helper: on Commit 2 (pre-§4A) seals each logical image into
+    /// its own anonymous file; on Commit 3 (§4A) coalesces into <=2 shared
+    /// page-aligned immutable anonymous backings.
+    fn seal_s51_batch(
+        fs: &RealFs,
+        root: &Path,
+        count: usize,
+        bytes_per_image: usize,
+        kind: PageKind,
+    ) -> io::Result<Vec<PageFile>> {
+        let mut images = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut w = fs
+                .page_writer(root)?
+                .ok_or_else(|| io::Error::other("real fs must provide page writer"))?;
+            let payload = make_s51_image_payload(i, bytes_per_image);
+            w.append(&payload)?;
+            images.push(w.seal_for_reads_with_kind(kind)?);
+        }
+        Ok(images)
+    }
+
+    #[test]
+    fn s51_conservative_no_fd_24x4mib_and_short_read_semantics() {
+        let _guard = MAPPING_TEST.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let fs = RealFs::default();
+        const COUNT: usize = 24;
+        const IMG_BYTES: usize = 4 << 20;
+
+        // First hold two real FD-backed images to verify freeing other FDs later
+        // cannot retroactively attach descriptors to already-uncaptured files.
+        let mut extra_fds = Vec::new();
+        for i in 0..2 {
+            let mut w = writer(&fs, root.path());
+            w.append(&make_s51_image_payload(100 + i, 64 << 10))
+                .unwrap();
+            let img = w.seal_for_reads_with_kind(PageKind::Bounds).unwrap();
+            assert!(img.has_backing_fd());
+            extra_fds.push(img);
+        }
+
+        let before = PageFile::metrics_snapshot();
+        // Verify per-kind totals reconcile with global counters.
+        assert_eq!(
+            before.by_kind.iter().map(|m| m.mapped_bytes).sum::<u64>(),
+            before.mapped_bytes
+        );
+        assert_eq!(
+            before.by_kind.iter().map(|m| m.touched_bytes).sum::<u64>(),
+            before.touched_bytes
+        );
+        assert_eq!(
+            before.by_kind.iter().map(|m| m.released_bytes).sum::<u64>(),
+            before.released_bytes
+        );
+
+        let mut images = {
+            let _cap0 = DescriptorLimitGuard::new(0);
+            let mut imgs = Vec::with_capacity(COUNT);
+            for i in 0..COUNT {
+                let mut w = writer(&fs, root.path());
+                w.append(&make_s51_image_payload(i, IMG_BYTES)).unwrap();
+                let img = w.seal_for_reads_with_kind(PageKind::Label).unwrap();
+                assert!(!img.has_backing_fd());
+                imgs.push(img);
+            }
+            imgs
+        };
+
+        let after_seal = PageFile::metrics_snapshot();
+        assert_eq!(
+            after_seal.kind(PageKind::Label).uncaptured_total
+                - before.kind(PageKind::Label).uncaptured_total,
+            COUNT as u64
+        );
+        assert_eq!(
+            after_seal.mapped_bytes - before.mapped_bytes,
+            (COUNT * IMG_BYTES) as u64
+        );
+        assert_eq!(after_seal.touched_bytes, before.touched_bytes);
+
+        // Read 16 B per image in 6 groups of 4 (384 B total request).
+        for group in 0..6 {
+            for k in 0..4 {
+                let idx = group * 4 + k;
+                let mut buf = [0u8; 16];
+                images[idx].copy_at(0, &mut buf);
+                assert_eq!(&buf[..8], &0x5731_4253_3531_0000u64.to_le_bytes());
+                assert_eq!(&buf[8..16], &(idx as u64).to_le_bytes());
+            }
+        }
+
+        let after_read = PageFile::metrics_snapshot();
+        assert_eq!(
+            after_read.touched_bytes - before.touched_bytes,
+            (COUNT * IMG_BYTES) as u64,
+            "384 B of no-FD copy_at requests must charge full 96 MiB conservatively"
+        );
+        assert_eq!(
+            after_read.kind(PageKind::Label).copy_at_no_fd_fallback_total
+                - before.kind(PageKind::Label).copy_at_no_fd_fallback_total,
+            COUNT as u64
+        );
+
+        // Two unpin passes on Darwin leave all 96 MiB charged (HintAttempted).
+        for _ in 0..2 {
+            for img in &mut images {
+                let retired = img.unpin();
+                #[cfg(target_os = "macos")]
+                assert!(!retired);
+                #[cfg(not(target_os = "macos"))]
+                let _ = retired;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for img in &images {
+                assert_eq!(img.try_is_touched(), None);
+            }
+            assert_eq!(
+                PageFile::touched_bytes() - before.touched_bytes,
+                (COUNT * IMG_BYTES) as u64
+            );
+            assert_eq!(PageFile::released_bytes(), before.released_bytes);
+            // Releasing other FDs cannot recover already-uncaptured anonymous files.
+            drop(extra_fds);
+            for img in &mut images {
+                assert!(!img.unpin());
+            }
+            assert_eq!(
+                PageFile::touched_bytes() - before.touched_bytes,
+                (COUNT * IMG_BYTES) as u64
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        drop(extra_fds);
+
+        // Dropping the mappings finally returns touched_bytes to baseline.
+        drop(images);
+        let after_drop = PageFile::metrics_snapshot();
+        assert_eq!(after_drop.touched_bytes, before.touched_bytes);
+        assert_eq!(after_drop.mapped_bytes, before.mapped_bytes - 2 * (64 << 10));
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            after_drop.kind(PageKind::Label).drop_while_touched_total
+                - before.kind(PageKind::Label).drop_while_touched_total,
+            COUNT as u64
+        );
+
+        // Verify FD-backed short-read fallback, live reader clone block, remap failure, and clean retire.
+        let mut w = writer(&fs, root.path());
+        w.append(&make_s51_image_payload(77, IMG_BYTES)).unwrap();
+        let mut fd_img = w.seal_for_reads_with_kind(PageKind::Directory).unwrap();
+        assert!(fd_img.has_backing_fd());
+        let snap0 = PageFile::metrics_snapshot();
+        let mut probe = [0u8; 16];
+        fd_img.copy_at(0, &mut probe);
+        assert_eq!(&probe[8..16], &77u64.to_le_bytes());
+        assert_eq!(fd_img.try_is_touched(), Some(false));
+        assert_eq!(
+            PageFile::metrics_snapshot()
+                .kind(PageKind::Directory)
+                .copy_at_ok_total
+                - snap0.kind(PageKind::Directory).copy_at_ok_total,
+            1
+        );
+
+        // Reader clone prevents retire until dropped.
+        let reader = fd_img.clone();
+        assert_eq!(&reader.as_ref()[8..16], &77u64.to_le_bytes());
+        assert!(!fd_img.unpin());
+        assert_eq!(
+            PageFile::metrics_snapshot()
+                .kind(PageKind::Directory)
+                .retire_not_last_reader_total
+                - snap0.kind(PageKind::Directory).retire_not_last_reader_total,
+            1
+        );
+        drop(reader);
+        // Forced remap failure keeps Touched.
+        assert!(!fd_img.retire(|_, _| PageUse::Touched));
+        assert_eq!(fd_img.try_is_touched(), Some(true));
+        // Real unpin succeeds with FD and no live reader.
+        assert!(fd_img.unpin());
+        assert_eq!(fd_img.try_is_touched(), Some(false));
+        assert_eq!(PageFile::touched_bytes(), before.touched_bytes);
+
+        // Forced short positional read falls back to intact original mapping.
+        {
+            let backing = Arc::get_mut(&mut fd_img.mapping)
+                .unwrap()
+                .backing
+                .as_mut()
+                .unwrap();
+            let mut short = tempfile::tempfile().unwrap();
+            short.write_all(b"bad").unwrap();
+            backing.0 = short;
+        }
+        let mut full = [0u8; 16];
+        fd_img.copy_at(0, &mut full);
+        assert_eq!(&full[8..16], &77u64.to_le_bytes());
+        assert_eq!(
+            PageFile::metrics_snapshot()
+                .kind(PageKind::Directory)
+                .copy_at_short_read_total
+                - snap0.kind(PageKind::Directory).copy_at_short_read_total,
+            1
+        );
+        drop(fd_img);
+        assert_eq!(PageFile::touched_bytes(), before.touched_bytes);
+    }
+
+    /// §5.1 Red->Green test:
+    /// Under an injected 2-FD budget, sealing 24 x 4 MiB logical images and
+    /// reading 16 B from each (384 B total) followed by 2 unpin rounds must
+    /// keep live FDs <= 2, 0 mmap fallbacks, 0 cross-range reads, and 0
+    /// residual touched bytes.
+    /// - Commit 2 (pre-§4A): RED (22 images fail FD capture -> 88 MiB stuck).
+    /// - Commit 3 (§4A shared backing): GREEN (<= 2 shared FDs, 0 fallbacks, 0 Tch).
+    #[test]
+    fn s51_fd_budget_2_24x4mib_384b_red_then_green() {
+        let _guard = MAPPING_TEST.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let fs = RealFs::default();
+        const COUNT: usize = 24;
+        const IMG_BYTES: usize = 4 << 20;
+
+        let before = PageFile::metrics_snapshot();
+        let _cap2 = DescriptorLimitGuard::new(2);
+        let mut images =
+            seal_s51_batch(&fs, root.path(), COUNT, IMG_BYTES, PageKind::Label).unwrap();
+        assert_eq!(images.len(), COUNT);
+
+        for group in 0..6 {
+            for k in 0..4 {
+                let idx = group * 4 + k;
+                let mut head = [0u8; 16];
+                let mut mid = [0u8; 8];
+                let mut tail = [0u8; 8];
+                images[idx].copy_at(0, &mut head);
+                images[idx].copy_at(IMG_BYTES / 2, &mut mid);
+                images[idx].copy_at(IMG_BYTES - 8, &mut tail);
+                assert_eq!(&head[..8], &0x5731_4253_3531_0000u64.to_le_bytes());
+                assert_eq!(&head[8..16], &(idx as u64).to_le_bytes());
+                assert_eq!(&mid, &(idx as u64).to_le_bytes());
+                assert_eq!(&tail, &(idx as u64).to_le_bytes());
+            }
+        }
+
+        for _ in 0..2 {
+            for img in &mut images {
+                let _ = img.unpin();
+            }
+        }
+
+        let after = PageFile::metrics_snapshot();
+        let fd_delta = after.live_fds.saturating_sub(before.live_fds);
+        let no_fd_fallbacks = after.kind(PageKind::Label).copy_at_no_fd_fallback_total
+            - before.kind(PageKind::Label).copy_at_no_fd_fallback_total;
+        let touched_delta = after.touched_bytes.saturating_sub(before.touched_bytes);
+
+        assert!(
+            fd_delta <= 2,
+            "shared backing must use at most 2 FDs, used {fd_delta}"
+        );
+        assert_eq!(
+            no_fd_fallbacks, 0,
+            "§5.1 RED on pre-§4A: {no_fd_fallbacks}/24 logical images lost FD capture and fell back to mmap"
+        );
+        assert_eq!(
+            touched_delta, 0,
+            "§5.1 RED on pre-§4A: 384 B positional reads left {} MiB touched after 2 unpin rounds",
+            touched_delta / (1 << 20)
+        );
+        drop(images);
+        assert_eq!(PageFile::touched_bytes(), before.touched_bytes);
+    }
 }
