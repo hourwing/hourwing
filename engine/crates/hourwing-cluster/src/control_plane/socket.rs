@@ -1070,6 +1070,27 @@ impl SocketControlPlane {
         self.leaving.load(Ordering::Acquire)
     }
 
+    /// Returns whether the A1 dynamic quota ledger is active at the current cluster version.
+    #[inline]
+    pub(crate) fn is_a1_quota_active(&self) -> bool {
+        self.voter.is_a1_quota_active()
+    }
+
+    /// Linearizable read of the committed A1 quota ledger on the current Raft leader.
+    pub(crate) fn read_quota_ledger_linearizable(
+        &self,
+    ) -> Result<(u16, Option<super::quota_ledger::CpQuotaLedger>), ControlPlaneError> {
+        self.voter.read_quota_ledger_linearizable()
+    }
+
+    /// Atomically proposes an A1 quota ledger command on the Raft leader.
+    pub(crate) fn propose_quota_ledger(
+        &self,
+        cmd: super::quota_ledger::QuotaLedgerCommand,
+    ) -> Result<super::quota_ledger::QuotaLedgerReply, ControlPlaneError> {
+        self.voter.propose_quota_ledger(cmd)
+    }
+
     fn storage_presence(&self, node: NodeId, presence: StoragePresence) {
         let now = self.voter.clock.now();
         self.voter.record_build(node, presence.build);
