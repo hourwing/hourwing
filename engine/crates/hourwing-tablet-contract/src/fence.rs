@@ -155,6 +155,9 @@ pub struct LineageHistory {
 }
 
 impl LineageHistory {
+    /// Maximum contiguous epoch spans accepted by the manifest decoder.
+    pub const MAX_SPANS: usize = 1 << 20;
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -170,6 +173,11 @@ impl LineageHistory {
 
     /// Constructs a validated lineage from pre-built contiguous non-decreasing `EpochSeqSpan`s.
     pub fn from_spans(base_seq: TabletSeq, spans: Vec<EpochSeqSpan>) -> Result<Self> {
+        if spans.len() > Self::MAX_SPANS {
+            return Err(ContractError::InvalidArgument(
+                "LineageHistory span count exceeds manifest limit",
+            ));
+        }
         let mut expected_start = base_seq;
         let mut prev_epoch = Epoch::ZERO;
         for sp in &spans {
@@ -232,6 +240,11 @@ impl LineageHistory {
                 last.end_seq = seq;
                 return Ok(());
             }
+        }
+        if self.spans.as_slice().len() >= Self::MAX_SPANS {
+            return Err(ContractError::InvalidArgument(
+                "LineageHistory span count exceeds manifest limit",
+            ));
         }
         self.spans.push(EpochSeqSpan {
             epoch,
@@ -685,17 +698,19 @@ impl TabletFenceState {
                 actual: seq,
             });
         }
-        for &(slot, local) in updated_slot_locals {
+        for &(slot, _) in updated_slot_locals {
             if !self.slot_range.contains(slot) {
                 return Err(ContractError::SlotOutOfRange {
                     slot,
                     expected: self.slot_range,
                 });
             }
+        }
+        self.lineage.record_seq(origin_epoch, seq)?;
+        for &(slot, local) in updated_slot_locals {
             let cur = self.max_local_by_slot.entry(slot).or_insert(0);
             *cur = (*cur).max(local);
         }
-        self.lineage.record_seq(origin_epoch, seq)?;
         self.durable_seq = seq;
         Ok(())
     }
