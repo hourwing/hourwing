@@ -151,6 +151,24 @@ pub(crate) fn read_manifest_with_bounds<F: Fs>(
     dir: &Path,
     visit: &mut dyn FnMut(&SeriesTimeIndex),
 ) -> Result<Option<OpenedManifest>> {
+    read_manifest_inner(fs, dir, visit, true)
+}
+
+/// Strictly read-only V1/V2 MANIFEST loader used by `hourwing backup-inspect`: never writes,
+/// never truncates, and never calls `sync_dir` / `stabilize_manifest`.
+pub(crate) fn read_manifest_readonly<F: Fs>(
+    fs: &F,
+    dir: &Path,
+) -> Result<Option<OpenedManifest>> {
+    read_manifest_inner(fs, dir, &mut |_| {}, false)
+}
+
+fn read_manifest_inner<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    visit: &mut dyn FnMut(&SeriesTimeIndex),
+    stabilize: bool,
+) -> Result<Option<OpenedManifest>> {
     let path = dir.join(MANIFEST_FILENAME);
     let file = match fs.open(&path, Open::READ) {
         Ok(file) => file,
@@ -162,7 +180,12 @@ pub(crate) fn read_manifest_with_bounds<F: Fs>(
         .map_err(|e| ContractError::StorageIo(format!("read MANIFEST magic: {e}")))?;
     if &magic == MANIFEST_MAGIC {
         drop(file);
-        return read_v1_with_bounds(fs, dir, visit).map(|entry| {
+        let res = if stabilize {
+            read_v1_with_bounds(fs, dir, visit)
+        } else {
+            super::read_v1_readonly(fs, dir, visit)
+        };
+        return res.map(|entry| {
             entry.map(|snapshot| OpenedManifest {
                 snapshot,
                 catalog: None,
@@ -184,10 +207,12 @@ pub(crate) fn read_manifest_with_bounds<F: Fs>(
         .map_err(|e| ContractError::StorageIo(format!("read V2 MANIFEST: {e}")))?;
     drop(file);
     let mut catalog = decode_root(&bytes)?;
-    // A process reopen can observe a rename whose directory fsync never ran.
-    // Reestablish the publication barrier before integration can unlink.
-    stabilize_manifest(fs, &path)
-        .map_err(|e| ContractError::StorageIo(format!("stabilize V2 MANIFEST: {e}")))?;
+    if stabilize {
+        // A process reopen can observe a rename whose directory fsync never ran.
+        // Reestablish the publication barrier before integration can unlink.
+        stabilize_manifest(fs, &path)
+            .map_err(|e| ContractError::StorageIo(format!("stabilize V2 MANIFEST: {e}")))?;
+    }
     for (&id, pack) in &catalog.packs {
         let path = dir.join(id.filename());
         let stat = fs.metadata(&path).map_err(|e| {

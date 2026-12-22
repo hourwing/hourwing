@@ -11,6 +11,7 @@
 //! hourwing relocate-voter --from OLD_ID --to NEW_ID [--url URL] [--bearer-token-file PATH]
 //! hourwing cert --out DIR [--nodes N]
 //! hourwing cert --out DIR --revoke node-N|gateway|CERT_FILE
+//! hourwing backup-inspect --node-dir DIR
 //! hourwing --version
 //! ```
 //!
@@ -73,6 +74,7 @@ fn usage() -> ! {
     );
     eprintln!("       hourwing cert --out DIR [--nodes N]");
     eprintln!("       hourwing cert --out DIR --revoke node-N|gateway|CERT_FILE");
+    eprintln!("       hourwing backup-inspect --node-dir DIR");
     eprintln!("       hourwing --version");
     eprintln!("{}", host::USAGE);
     eprintln!("{}", single::USAGE);
@@ -179,6 +181,10 @@ fn main() -> ExitCode {
     if args.peek().is_some_and(|arg| arg == "cert") {
         args.next();
         return cert(args);
+    }
+    if args.peek().is_some_and(|arg| arg == "backup-inspect") {
+        args.next();
+        return backup_inspect_cli(args);
     }
     while let Some(a) = args.next() {
         let (k, v) = match a.split_once('=') {
@@ -517,4 +523,38 @@ fn revoke_certificate(out: &std::path::Path, target: &str) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+fn backup_inspect_cli(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut node_dir: Option<PathBuf> = None;
+    while let Some(flag) = args.next() {
+        let (k, v) = match flag.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (flag, None),
+        };
+        match k.as_str() {
+            "--node-dir" if node_dir.is_none() => {
+                let value = v.or_else(|| args.next()).unwrap_or_else(|| usage());
+                node_dir = Some(PathBuf::from(value));
+            }
+            _ => usage(),
+        }
+    }
+    let node_dir = node_dir.unwrap_or_else(|| usage());
+    match hourwing_cluster::backup_inspect::inspect_backup_node_dir(&node_dir) {
+        Ok(report) => match serde_json::to_string_pretty(&report) {
+            Ok(json) => {
+                println!("{json}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("hourwing backup-inspect: serialize output: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(error) => {
+            eprintln!("hourwing backup-inspect: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }

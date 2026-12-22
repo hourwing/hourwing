@@ -125,6 +125,265 @@ pub struct OnlineSnapshotSummary {
     pub published_files: Vec<PublishedSnapshotFile>,
 }
 
+/// Read-only inspection summary of a node's tablet store directory (`hourwing backup-inspect`).
+/// Computed without opening locks, writing files, calling `sync_dir`, or truncating WAL tails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadonlyStoreInspection {
+    pub manifest_seq: u64,
+    pub is_v2_catalog: bool,
+    pub active_wal_segment_seq: u64,
+    pub closed_wal_segments: Vec<u64>,
+    pub tablets: Vec<OnlineTabletSnapshotEntry>,
+    pub referenced_files: Vec<String>,
+    pub extra_files: Vec<String>,
+}
+
+/// Strictly read-only inspection of a persisted tablet store directory (`node-<id>/`).
+///
+/// Reuses `manifest::v2::read_manifest_readonly`, `CatalogRoot::visit_live_files`,
+/// `CatalogRoot::visit_tablet_defs`, `L0PartReader::open`, `L1PartReader::open`, and
+/// `scan_wal_segment` without mutating or truncating anything on disk. Rejects any torn WAL
+/// header/tail, missing or corrupt pack/part/WAL, or broken reference closure.
+pub fn inspect_store_readonly(store_dir: &Path) -> Result<ReadonlyStoreInspection> {
+    let meta = std::fs::symlink_metadata(store_dir).map_err(|e| {
+        ContractError::StorageIo(format!("stat store dir {}: {e}", store_dir.display()))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(ContractError::CorruptFormat(
+            "store path must be a real non-symlink directory",
+        ));
+    }
+    let fs = hourwing_faultfs::RealFs::default();
+    let opened = crate::manifest::v2::read_manifest_readonly(&fs, store_dir)?
+        .ok_or(ContractError::CorruptFormat("MANIFEST missing in tablet store"))?;
+    let snapshot = opened.snapshot;
+    let is_v2_catalog = opened.catalog.is_some();
+
+    let mut referenced = BTreeSet::new();
+    referenced.insert(crate::manifest::MANIFEST_FILENAME.to_string());
+
+    // Verify all V2 catalog pack files, tree refs, and series definitions.
+    if let Some(catalog) = &opened.catalog {
+        catalog.visit_live_files(&fs, store_dir, |path| {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or(ContractError::CorruptFormat("invalid catalog pack filename"))?;
+            referenced.insert(name.to_owned());
+            Ok(())
+        })?;
+        for &tid in snapshot.tablets.keys() {
+            catalog.visit_tablet_defs(&fs, store_dir, tid, |_def| Ok(()))?;
+        }
+    }
+
+    // Verify every referenced L0 and L1 part file (magic, header, footer, CRC32C).
+    let mut fences: BTreeMap<TabletId, (ScopeGroupId, TabletFenceState)> = BTreeMap::new();
+    for (&tid, entry) in &snapshot.tablets {
+        fences.insert(tid, (entry.scope_group, entry.fence.clone()));
+        for l0 in &entry.l0_parts {
+            let name = l0_part_filename(l0.part_id);
+            let path = store_dir.join(&name);
+            let fmeta = std::fs::symlink_metadata(&path).map_err(|e| {
+                ContractError::StorageIo(format!("stat L0 part {}: {e}", path.display()))
+            })?;
+            if fmeta.file_type().is_symlink() || !fmeta.file_type().is_file() {
+                return Err(ContractError::CorruptFormat("L0 part is not a regular file"));
+            }
+            let file = fs.open(&path, Open::READ).map_err(|e| {
+                ContractError::StorageIo(format!("open L0 part {}: {e}", path.display()))
+            })?;
+            let _reader = L0PartReader::open(file)?;
+            referenced.insert(name);
+        }
+        for l1 in &entry.l1_parts {
+            let name = l1_part_filename(l1.part_id);
+            let path = store_dir.join(&name);
+            let fmeta = std::fs::symlink_metadata(&path).map_err(|e| {
+                ContractError::StorageIo(format!("stat L1 part {}: {e}", path.display()))
+            })?;
+            if fmeta.file_type().is_symlink() || !fmeta.file_type().is_file() {
+                return Err(ContractError::CorruptFormat("L1 part is not a regular file"));
+            }
+            let file = fs.open(&path, Open::READ).map_err(|e| {
+                ContractError::StorageIo(format!("open L1 part {}: {e}", path.display()))
+            })?;
+            let _reader = L1PartReader::open(file)?;
+            referenced.insert(name);
+        }
+    }
+
+    // Verify every referenced closed & active WAL segment strictly (reject any torn tail!).
+    let mut wal_seqs: Vec<u64> = snapshot
+        .closed_wal_segments
+        .iter()
+        .map(|s| s.span.segment_seq)
+        .collect();
+    wal_seqs.sort_unstable();
+    wal_seqs.dedup();
+    let closed_wal_segments = wal_seqs.clone();
+    if snapshot.active_wal_segment_seq > 0 {
+        wal_seqs.push(snapshot.active_wal_segment_seq);
+    }
+
+    for &seg_seq in &wal_seqs {
+        let name = wal_segment_filename(seg_seq);
+        let path = store_dir.join(&name);
+        let fmeta = std::fs::symlink_metadata(&path).map_err(|e| {
+            ContractError::StorageIo(format!("stat WAL segment {}: {e}", path.display()))
+        })?;
+        if fmeta.file_type().is_symlink() || !fmeta.file_type().is_file() {
+            return Err(ContractError::CorruptFormat("WAL segment is not a regular file"));
+        }
+        referenced.insert(name);
+        match scan_wal_segment(&fs, &path)? {
+            SegmentScanOutcome::TornSegmentHeader => {
+                return Err(ContractError::CorruptFormat(
+                    "torn WAL segment header in backup snapshot",
+                ));
+            }
+            SegmentScanOutcome::Valid {
+                records,
+                had_torn_tail,
+                ..
+            } => {
+                if had_torn_tail {
+                    return Err(ContractError::CorruptFormat(
+                        "torn WAL tail in backup snapshot; refusing silent truncation",
+                    ));
+                }
+                for rec in records {
+                    rec.verify_frame_sequence()?;
+                    let Some((_, fence)) = fences.get_mut(&rec.header.tablet_id) else {
+                        continue;
+                    };
+                    match rec.payload {
+                        WalRecordPayload::PrimaryWrite { .. } => {
+                            if rec.header.epoch >= fence.installed_epoch
+                                && rec.header.tablet_seq > fence.durable_seq
+                            {
+                                fence.durable_seq = rec.header.tablet_seq;
+                            }
+                        }
+                        WalRecordPayload::SecondaryReplicate {
+                            piggybacked_committed_seq,
+                            ..
+                        } => {
+                            if rec.header.epoch >= fence.installed_epoch {
+                                if rec.header.tablet_seq > fence.durable_seq {
+                                    fence.durable_seq = rec.header.tablet_seq;
+                                }
+                                if piggybacked_committed_seq > fence.committed_seq
+                                    && piggybacked_committed_seq <= fence.durable_seq
+                                {
+                                    fence.committed_seq = piggybacked_committed_seq;
+                                }
+                            }
+                        }
+                        WalRecordPayload::AdvanceCommitted { committed_seq } => {
+                            if rec.header.epoch >= fence.installed_epoch
+                                && committed_seq > fence.committed_seq
+                            {
+                                fence.committed_seq = committed_seq;
+                            }
+                        }
+                        WalRecordPayload::Fence { min_epoch } => {
+                            if min_epoch > fence.fenced_epoch {
+                                fence.fenced_epoch = min_epoch;
+                            }
+                            if fence.installed_epoch < min_epoch {
+                                fence.role = TabletRole::FencedIsolate;
+                            }
+                        }
+                        WalRecordPayload::MarkRetainedSource { min_epoch, .. } => {
+                            if min_epoch > fence.fenced_epoch {
+                                fence.fenced_epoch = min_epoch;
+                            }
+                            fence.role = TabletRole::RetainedSource;
+                        }
+                        WalRecordPayload::PromoteLearnerToSecondary { epoch } => {
+                            if epoch >= fence.fenced_epoch {
+                                fence.installed_epoch = epoch;
+                                fence.fenced_epoch = epoch;
+                                fence.role = TabletRole::Secondary;
+                            }
+                        }
+                        WalRecordPayload::PromoteToPrimary { new_epoch } => {
+                            if new_epoch >= fence.fenced_epoch {
+                                fence.installed_epoch = new_epoch;
+                                fence.fenced_epoch = new_epoch;
+                                fence.role = TabletRole::Primary;
+                            }
+                        }
+                        WalRecordPayload::AdvanceIncumbentEpoch { new_epoch } => {
+                            if new_epoch >= fence.fenced_epoch {
+                                fence.installed_epoch = new_epoch;
+                                fence.fenced_epoch = new_epoch;
+                            }
+                        }
+                        WalRecordPayload::InstallPortableRetryLedger { .. } => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Check directory file closure: reject symlinks/subdirs and list any unreferenced extra files.
+    let mut extra_files = Vec::new();
+    for entry in std::fs::read_dir(store_dir).map_err(|e| {
+        ContractError::StorageIo(format!("read_dir {}: {e}", store_dir.display()))
+    })? {
+        let entry = entry.map_err(|e| {
+            ContractError::StorageIo(format!("read_dir entry {}: {e}", store_dir.display()))
+        })?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| ContractError::CorruptFormat("non-UTF-8 file name in tablet store"))?;
+        let fmeta = std::fs::symlink_metadata(entry.path()).map_err(|e| {
+            ContractError::StorageIo(format!("stat {}: {e}", entry.path().display()))
+        })?;
+        if fmeta.file_type().is_symlink() || !fmeta.file_type().is_file() {
+            return Err(ContractError::CorruptFormat(
+                "unexpected symlink or subdirectory inside tablet store",
+            ));
+        }
+        if !referenced.contains(&name) {
+            extra_files.push(name);
+        }
+    }
+    extra_files.sort();
+
+    let tablets = fences
+        .into_iter()
+        .map(|(tid, (_, fence))| OnlineTabletSnapshotEntry {
+            tablet_id: tid.0,
+            epoch: fence.installed_epoch.0,
+            fenced_epoch: fence.fenced_epoch.0,
+            role: match fence.role {
+                TabletRole::Primary => "primary",
+                TabletRole::Secondary => "secondary",
+                TabletRole::Learner => "learner",
+                TabletRole::RetainedSource => "retained_source",
+                TabletRole::FencedIsolate => "fenced_isolate",
+            },
+            durable_seq: fence.durable_seq.0,
+            committed_seq: fence.committed_seq.0,
+            checkpoint_cut_seq: fence.checkpoint_cut_seq.0,
+        })
+        .collect();
+
+    Ok(ReadonlyStoreInspection {
+        manifest_seq: snapshot.manifest_seq,
+        is_v2_catalog,
+        active_wal_segment_seq: snapshot.active_wal_segment_seq,
+        closed_wal_segments,
+        tablets,
+        referenced_files: referenced.into_iter().collect(),
+        extra_files,
+    })
+}
+
 fn create_private_dir_strict(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {

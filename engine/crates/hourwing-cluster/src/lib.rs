@@ -33,6 +33,7 @@ pub use types::{
     NodeRole, SelfMonitoringConfig, DEFAULT_SELF_MONITORING_INTERVAL_MS, SELF_MONITORING_ROUTE_KEY,
 };
 
+pub mod backup_inspect;
 pub mod control_plane;
 pub mod http_server;
 mod latency;
