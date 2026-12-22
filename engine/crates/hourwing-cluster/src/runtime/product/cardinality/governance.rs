@@ -676,6 +676,7 @@ impl GovernanceState {
         limit: u64,
         observed: u64,
         limits: QuotaLimits,
+        rate_estimate: Option<hourwing_router::CardinalityRateEstimate>,
         batch_packed_labels: &[&[u8]],
         wall_ms: i64,
     ) -> String {
@@ -767,9 +768,32 @@ impl GovernanceState {
         let total_excess: u64 = changing.iter().map(|(_, d, _)| d.saturating_sub(1)).sum();
         changing.truncate(3);
 
-        let mut msg = format!(
-            "quota exceeded for {quota_desc} on {target_desc}: observed {observed} > limit {limit}"
-        );
+        let mut msg = if let Some(est) = rate_estimate {
+            let retry_str = match est.retry_after_ms {
+                Some(ms) => ms.to_string(),
+                None => "null".to_owned(),
+            };
+            let reason_str = match est.reason {
+                hourwing_router::RateRecoveryReason::Refillable => {
+                    "refillable_no_concurrency_estimate"
+                }
+                hourwing_router::RateRecoveryReason::ZeroRefillRate => "zero_refill_rate",
+                hourwing_router::RateRecoveryReason::ExceedsBurstCapacity => {
+                    "exceeds_burst_capacity"
+                }
+                hourwing_router::RateRecoveryReason::PendingInFlight => {
+                    "pending_inflight_reservations"
+                }
+            };
+            format!(
+                "quota exceeded for {quota_desc} on {target_desc}: requested={} available={} burst={} refill_per_hour={} retry_after_ms={} ({reason_str})",
+                est.requested, est.available, est.burst, est.refill_per_hour, retry_str
+            )
+        } else {
+            format!(
+                "quota exceeded for {quota_desc} on {target_desc}: observed {observed} > limit {limit}"
+            )
+        };
         if !top_metrics.is_empty() {
             let list: Vec<String> = top_metrics
                 .iter()
@@ -1480,6 +1504,7 @@ mod tests {
                 max_active_series: 100,
                 ..QuotaLimits::default()
             },
+            None,
             &refs,
             now_ms,
         );

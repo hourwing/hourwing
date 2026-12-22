@@ -673,6 +673,25 @@ impl CardinalityGroup {
                             label_arena.get(start as usize..start as usize + len as usize)
                         })
                         .collect();
+                    let rate_estimate = if *dimension == QuotaDimension::NewSeriesRate {
+                        let pending_new: u64 = match tenant_namespace.as_deref() {
+                            Some(ns) => snapshot
+                                .scopes_in_namespace(ns)
+                                .iter()
+                                .map(|s| state.in_flight_by_scope.get(s).map_or(0, |p| p.new))
+                                .sum(),
+                            None => state
+                                .in_flight_by_scope
+                                .get(&scope)
+                                .map_or(0, |p| p.new),
+                        };
+                        state
+                            .enforcer
+                            .cardinality_rate_preview(scope, tenant_namespace.as_deref(), now)
+                            .map(|preview| preview.estimate(delta.new, pending_new))
+                    } else {
+                        None
+                    };
                     let wall_ms = state.current_wall_ms();
                     let explained = state.governance.explain_quota_exceeded(
                         scope,
@@ -682,6 +701,7 @@ impl CardinalityGroup {
                         *limit,
                         *observed,
                         tripped_limits,
+                        rate_estimate,
                         &batch_labels,
                         wall_ms,
                     );

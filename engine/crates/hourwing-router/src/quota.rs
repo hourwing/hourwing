@@ -383,6 +383,91 @@ pub struct CardinalityCost {
     pub new_series: u64,
 }
 
+/// Reason describing whether and how a rejected `new_series_rate` batch can recover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateRecoveryReason {
+    /// Bucket will refill enough tokens after `retry_after_ms` (assuming no competing writers).
+    Refillable,
+    /// `max_new_series_per_hour == 0`: bucket does not refill automatically.
+    ZeroRefillRate,
+    /// Single sub-batch `requested > burst`: must split batch or increase burst capacity.
+    ExceedsBurstCapacity,
+    /// `pending_new + requested > burst` while `requested <= burst`: wait for in-flight reservations.
+    PendingInFlight,
+}
+
+/// Read-only snapshot of a `new_series_rate` token bucket at a specific monotonic timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardinalityRatePreview {
+    /// Refilled sub-units in the bucket (`1 token == window_ms` sub-units) before subtracting in-flight pending writes.
+    pub refilled_units: u128,
+    /// Sub-units per whole token (`3_600_000` for hourly buckets).
+    pub window_ms: u64,
+    /// Configured burst capacity (`new_series_burst`).
+    pub burst: u64,
+    /// Configured sustained refill rate (`max_new_series_per_hour`).
+    pub refill_per_hour: u64,
+}
+
+/// Tenant-safe, integer-exact rate-limit estimate for HTTP 429 explanations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardinalityRateEstimate {
+    /// Deduplicated new series requested by this sub-batch (`D`).
+    pub requested: u64,
+    /// Whole tokens currently available after subtracting in-flight pending reservations (`floor(free_units / W)`).
+    pub available: u64,
+    /// Configured burst capacity (`B`).
+    pub burst: u64,
+    /// Configured sustained refill rate per hour (`R`).
+    pub refill_per_hour: u64,
+    /// Estimated milliseconds until `requested` tokens become available (under no concurrent writes),
+    /// or `None` when automatic refill cannot satisfy the request (`R == 0`, `D > B`, or `P + D > B`).
+    pub retry_after_ms: Option<u64>,
+    /// Machine-readable recovery reason.
+    pub reason: RateRecoveryReason,
+}
+
+impl CardinalityRatePreview {
+    /// Computes exact remaining whole tokens and optional recovery delay from `requested_new` (`D`)
+    /// and already in-flight `pending_new` (`P`) reservations on the same bucket.
+    pub fn estimate(self, requested_new: u64, pending_new: u64) -> CardinalityRateEstimate {
+        let w = u128::from(self.window_ms.max(1));
+        let pending_units = u128::from(pending_new).saturating_mul(w);
+        let free_units = self.refilled_units.saturating_sub(pending_units);
+        let available = u64::try_from(free_units / w).unwrap_or(u64::MAX);
+
+        let (retry_after_ms, reason) = if requested_new > self.burst {
+            (None, RateRecoveryReason::ExceedsBurstCapacity)
+        } else if pending_new.saturating_add(requested_new) > self.burst {
+            (None, RateRecoveryReason::PendingInFlight)
+        } else if self.refill_per_hour == 0 {
+            (None, RateRecoveryReason::ZeroRefillRate)
+        } else {
+            let needed_units = u128::from(requested_new).saturating_mul(w);
+            let deficit_units = needed_units.saturating_sub(free_units);
+            let rate = u128::from(self.refill_per_hour);
+            let wait_ms = if deficit_units == 0 {
+                0
+            } else {
+                let ceil = deficit_units
+                    .saturating_add(rate.saturating_sub(1))
+                    / rate;
+                u64::try_from(ceil).unwrap_or(u64::MAX)
+            };
+            (Some(wait_ms), RateRecoveryReason::Refillable)
+        };
+
+        CardinalityRateEstimate {
+            requested: requested_new,
+            available,
+            burst: self.burst,
+            refill_per_hour: self.refill_per_hour,
+            retry_after_ms,
+            reason,
+        }
+    }
+}
+
 impl QuotaEnforcer {
     pub fn new(default_scope_limits: QuotaLimits) -> Self {
         Self {
@@ -436,6 +521,27 @@ impl QuotaEnforcer {
             }
         }
         Ok(())
+    }
+
+    /// Returns a read-only snapshot of the `new_series_rate` token bucket for either a scope
+    /// (`tenant == None`) or a `<tenant>:*` aggregate (`tenant == Some(ns)`) at `now`.
+    pub fn cardinality_rate_preview(
+        &self,
+        scope: ScopeId,
+        tenant: Option<&str>,
+        now: MonoMillis,
+    ) -> Option<CardinalityRatePreview> {
+        let state = match tenant {
+            Some(ns) => self.tenant_states.get(ns)?,
+            None => self.scope_states.get(&scope)?,
+        };
+        let bucket = &state.new_series_bucket;
+        Some(CardinalityRatePreview {
+            refilled_units: bucket.preview_refilled_units(now),
+            window_ms: bucket.window_ms,
+            burst: bucket.burst_capacity,
+            refill_per_hour: bucket.rate_per_window,
+        })
     }
 
     /// Settles previously checked new identities once they are locally durable.
@@ -964,5 +1070,58 @@ mod tests {
             remaining += 1;
         }
         assert_eq!(remaining, 5);
+    }
+
+    #[test]
+    fn cardinality_rate_preview_computes_exact_available_and_retry_after_ms() {
+        let limits = QuotaLimits {
+            max_active_series: 1000,
+            new_series_burst: 40,
+            max_new_series_per_hour: 3_600,
+            ..QuotaLimits::default()
+        };
+        let mut enforcer = QuotaEnforcer::new(limits);
+        let scope = ScopeId(10);
+        enforcer.init_cardinality(scope, limits, None, None);
+        enforcer.record_new_series(scope, None, 35, MonoMillis(1_000));
+
+        // After 500ms at R=3600/h (1 token/s), 0.5 tokens refilled -> 5.5 tokens.
+        let preview = enforcer
+            .cardinality_rate_preview(scope, None, MonoMillis(1_500))
+            .expect("preview");
+        let est = preview.estimate(10, 0);
+        assert_eq!(est.requested, 10);
+        assert_eq!(est.available, 5);
+        assert_eq!(est.burst, 40);
+        assert_eq!(est.refill_per_hour, 3_600);
+        assert_eq!(est.retry_after_ms, Some(4_500));
+        assert_eq!(est.reason, RateRecoveryReason::Refillable);
+
+        // Exceeds burst capacity -> None.
+        let over = preview.estimate(41, 0);
+        assert_eq!(over.retry_after_ms, None);
+        assert_eq!(over.reason, RateRecoveryReason::ExceedsBurstCapacity);
+
+        // Concurrent pending + requested > burst -> None (PendingInFlight).
+        let pending_block = preview.estimate(10, 31);
+        assert_eq!(pending_block.available, 0);
+        assert_eq!(pending_block.retry_after_ms, None);
+        assert_eq!(pending_block.reason, RateRecoveryReason::PendingInFlight);
+
+        // R = 0 -> None (ZeroRefillRate).
+        let zero_rate = QuotaLimits {
+            max_new_series_per_hour: 0,
+            ..limits
+        };
+        let mut zero_enforcer = QuotaEnforcer::new(zero_rate);
+        zero_enforcer.init_cardinality(scope, zero_rate, None, None);
+        zero_enforcer.record_new_series(scope, None, 35, MonoMillis(1_000));
+        let zp = zero_enforcer
+            .cardinality_rate_preview(scope, None, MonoMillis(1_000))
+            .expect("zero preview")
+            .estimate(10, 0);
+        assert_eq!(zp.available, 5);
+        assert_eq!(zp.retry_after_ms, None);
+        assert_eq!(zp.reason, RateRecoveryReason::ZeroRefillRate);
     }
 }
