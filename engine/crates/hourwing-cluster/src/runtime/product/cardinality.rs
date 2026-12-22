@@ -1201,4 +1201,260 @@ mod tests {
         );
         assert_eq!(card.active_series_total(), 1);
     }
+
+    #[test]
+    fn w8_s2_rate_429_reports_remaining_tokens_recovery_time_and_tenant_isolation() {
+        let make_changes = |state: &PrimaryCardinality, start_id: u64, count: u64, ts: i64| {
+            let view = state.for_tablet(TabletId(1));
+            (start_id..start_id + count)
+                .map(|id| view.change(SeriesId(id), true, ts).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let snapshot = write_test_snapshot();
+        let scope = ScopeId::DEFAULT;
+        let ts = i64::MAX - ACTIVE_WINDOW_MS - 2 * EXPIRY_BUCKET_MS;
+
+        // 1. Burst=40, R=0, spend 35, request 10 -> requested=10, available=5, retry_after_ms=null.
+        {
+            let limits = QuotaLimits {
+                max_active_series: 1000,
+                new_series_burst: 40,
+                max_new_series_per_hour: 0,
+                ..QuotaLimits::default()
+            };
+            let mut state = PrimaryCardinality::new(limits, Default::default(), None);
+            let now = MonoMillis(1_000);
+            let mut g1 = CardinalityGroup::default();
+            let c1 = make_changes(&state, 1, 35, ts);
+            g1.reserve(&mut state, &snapshot, scope, &c1, now).unwrap();
+            g1.settle(&mut state, &snapshot, scope, c1, now);
+            g1.release_reservations(&mut state);
+
+            let mut g2 = CardinalityGroup::default();
+            let c2 = make_changes(&state, 100, 10, ts);
+            let err = g2.reserve(&mut state, &snapshot, scope, &c2, now).unwrap_err();
+            assert_eq!(err.status_code, 429);
+            assert!(err.message.contains("requested=10"), "{}", err.message);
+            assert!(err.message.contains("available=5"), "{}", err.message);
+            assert!(err.message.contains("burst=40"), "{}", err.message);
+            assert!(err.message.contains("refill_per_hour=0"), "{}", err.message);
+            assert!(
+                err.message.contains("retry_after_ms=null"),
+                "{}",
+                err.message
+            );
+            assert!(
+                !err.message.contains("observed 10 > limit 40"),
+                "{}",
+                err.message
+            );
+        }
+
+        // 2. Burst=40, R=3600, spend 35 at t=1000, advance 500ms -> 5.5 tokens, request 10 -> retry_after_ms=4500.
+        {
+            let limits = QuotaLimits {
+                max_active_series: 1000,
+                new_series_burst: 40,
+                max_new_series_per_hour: 3_600,
+                ..QuotaLimits::default()
+            };
+            let mut state = PrimaryCardinality::new(limits, Default::default(), None);
+            let t0 = MonoMillis(1_000);
+            let mut g1 = CardinalityGroup::default();
+            let c1 = make_changes(&state, 1, 35, ts);
+            g1.reserve(&mut state, &snapshot, scope, &c1, t0).unwrap();
+            g1.settle(&mut state, &snapshot, scope, c1, t0);
+            g1.release_reservations(&mut state);
+
+            let t1 = MonoMillis(1_500);
+            let mut g2 = CardinalityGroup::default();
+            let c2 = make_changes(&state, 100, 10, ts);
+            let err = g2.reserve(&mut state, &snapshot, scope, &c2, t1).unwrap_err();
+            assert_eq!(err.status_code, 429);
+            assert!(err.message.contains("requested=10"), "{}", err.message);
+            assert!(err.message.contains("available=5"), "{}", err.message);
+            assert!(err.message.contains("burst=40"), "{}", err.message);
+            assert!(
+                err.message.contains("refill_per_hour=3600"),
+                "{}",
+                err.message
+            );
+            assert!(
+                err.message.contains("retry_after_ms=4500"),
+                "{}",
+                err.message
+            );
+        }
+
+        // 3. Exceeds burst capacity (requested=41 > burst=40) even with R=3600 -> retry_after_ms=null.
+        {
+            let limits = QuotaLimits {
+                max_active_series: 1000,
+                new_series_burst: 40,
+                max_new_series_per_hour: 3_600,
+                ..QuotaLimits::default()
+            };
+            let mut state = PrimaryCardinality::new(limits, Default::default(), None);
+            let mut g = CardinalityGroup::default();
+            let c = make_changes(&state, 1, 41, ts);
+            let err = g
+                .reserve(&mut state, &snapshot, scope, &c, MonoMillis(1_000))
+                .unwrap_err();
+            assert_eq!(err.status_code, 429);
+            assert!(err.message.contains("requested=41"), "{}", err.message);
+            assert!(err.message.contains("available=40"), "{}", err.message);
+            assert!(
+                err.message.contains("retry_after_ms=null"),
+                "{}",
+                err.message
+            );
+            assert!(
+                err.message.contains("exceeds_burst_capacity"),
+                "{}",
+                err.message
+            );
+        }
+
+        // 4. Concurrent pending reservations: g1 holds 35 in-flight, g2 requests 10 (35+10 > 40) -> retry_after_ms=null.
+        {
+            let limits = QuotaLimits {
+                max_active_series: 1000,
+                new_series_burst: 40,
+                max_new_series_per_hour: 3_600,
+                ..QuotaLimits::default()
+            };
+            let mut state = PrimaryCardinality::new(limits, Default::default(), None);
+            let now = MonoMillis(1_000);
+            let mut g1 = CardinalityGroup::default();
+            let c1 = make_changes(&state, 1, 35, ts);
+            g1.reserve(&mut state, &snapshot, scope, &c1, now).unwrap();
+
+            let mut g2 = CardinalityGroup::default();
+            let c2 = make_changes(&state, 100, 10, ts);
+            let err = g2.reserve(&mut state, &snapshot, scope, &c2, now).unwrap_err();
+            assert_eq!(err.status_code, 429);
+            assert!(err.message.contains("requested=10"), "{}", err.message);
+            assert!(err.message.contains("available=5"), "{}", err.message);
+            assert!(
+                err.message.contains("retry_after_ms=null"),
+                "{}",
+                err.message
+            );
+            assert!(
+                err.message.contains("pending_inflight_reservations"),
+                "{}",
+                err.message
+            );
+            g1.release_reservations(&mut state);
+        }
+
+        // 5. Empty-bucket restart: empty_at=1000, R=3600, at t=1500 (0.5 tokens) -> available=0, retry_after_ms=500.
+        {
+            let limits = QuotaLimits {
+                max_active_series: 1000,
+                new_series_burst: 40,
+                max_new_series_per_hour: 3_600,
+                ..QuotaLimits::default()
+            };
+            let mut state =
+                PrimaryCardinality::new(limits, Default::default(), Some(MonoMillis(1_000)));
+            let mut g = CardinalityGroup::default();
+            let c = make_changes(&state, 1, 1, ts);
+            let err = g
+                .reserve(&mut state, &snapshot, scope, &c, MonoMillis(1_500))
+                .unwrap_err();
+            assert_eq!(err.status_code, 429);
+            assert!(err.message.contains("requested=1"), "{}", err.message);
+            assert!(err.message.contains("available=0"), "{}", err.message);
+            assert!(
+                err.message.contains("retry_after_ms=500"),
+                "{}",
+                err.message
+            );
+        }
+
+        // 6. Tenant namespace rate 429 must not disclose sibling product names.
+        {
+            let mut builder = RoutingTableBuilder::new(1);
+            builder.add_scope_group(
+                ScopeGroupTopology::new(
+                    ScopeGroupId::SHARED,
+                    vec![TabletRouteEntry {
+                        scope_group: ScopeGroupId::SHARED,
+                        tablet_id: TabletId(1),
+                        slot_range: SlotRange::ALL,
+                        epoch: Epoch(1),
+                        primary: ReplicaRouteState::healthy_primary(
+                            NodeId(1),
+                            ScopeGroupId::SHARED,
+                            TabletId(1),
+                            SlotRange::ALL,
+                            Epoch(1),
+                            TabletSeq::ZERO,
+                        ),
+                        secondary: None,
+                        retained_donors: Vec::new(),
+                    }],
+                )
+                .unwrap(),
+            );
+            let s_pay = ScopeId(2);
+            let s_sib = ScopeId(3);
+            builder
+                .register_scope(
+                    RouteKey::parse("acme:payments").unwrap(),
+                    s_pay,
+                    ScopePlacement::shared_k4(),
+                )
+                .unwrap();
+            builder
+                .register_scope(
+                    RouteKey::parse("acme:secret-sibling").unwrap(),
+                    s_sib,
+                    ScopePlacement::shared_k4(),
+                )
+                .unwrap();
+            let multi_snap = builder.build().unwrap();
+
+            let mut cfg = CardinalityConfig::default();
+            cfg.tenants.insert(
+                "acme".to_owned(),
+                CardinalityLimits {
+                    max_active_series: Some(1000),
+                    new_series_burst: Some(10),
+                    max_new_series_per_hour: Some(0),
+                },
+            );
+            let mut state = PrimaryCardinality::new(QuotaLimits::default(), cfg, None);
+            let now = MonoMillis(1_000);
+            let mut g_sib = CardinalityGroup::default();
+            let c_sib = make_changes(&state, 1, 7, ts);
+            g_sib
+                .reserve(&mut state, &multi_snap, s_sib, &c_sib, now)
+                .unwrap();
+            g_sib.settle(&mut state, &multi_snap, s_sib, c_sib, now);
+            g_sib.release_reservations(&mut state);
+
+            let mut g_pay = CardinalityGroup::default();
+            let c_pay = make_changes(&state, 100, 5, ts);
+            let err = g_pay
+                .reserve(&mut state, &multi_snap, s_pay, &c_pay, now)
+                .unwrap_err();
+            assert_eq!(err.status_code, 429);
+            assert!(err.message.contains("acme:payments"), "{}", err.message);
+            assert!(err.message.contains("requested=5"), "{}", err.message);
+            assert!(err.message.contains("available=3"), "{}", err.message);
+            assert!(
+                err.message.contains("retry_after_ms=null"),
+                "{}",
+                err.message
+            );
+            assert!(
+                !err.message.contains("secret-sibling"),
+                "sibling product leaked: {}",
+                err.message
+            );
+        }
+    }
 }
