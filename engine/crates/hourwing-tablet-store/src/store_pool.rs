@@ -2596,6 +2596,7 @@ impl StagedTablets {
 pub struct PreparedWalFlush<F: Fs> {
     fs: Arc<F>,
     wal_io: Arc<WalIo<F>>,
+    poisoned_flag: Arc<AtomicBool>,
     collect_until: Option<std::time::Instant>,
     start_lsn: u64,
     end_lsn: u64,
@@ -2610,6 +2611,7 @@ impl<F: Fs> PreparedWalFlush<F> {
     fn new(
         fs: Arc<F>,
         wal_io: Arc<WalIo<F>>,
+        poisoned_flag: Arc<AtomicBool>,
         start_lsn: u64,
         end_lsn: u64,
         records: Vec<PreparedWalRecord>,
@@ -2617,6 +2619,7 @@ impl<F: Fs> PreparedWalFlush<F> {
         Self {
             fs,
             wal_io,
+            poisoned_flag,
             collect_until: None,
             start_lsn,
             end_lsn,
@@ -2632,10 +2635,16 @@ impl<F: Fs> PreparedWalFlush<F> {
         self
     }
 
-    fn wait_only(fs: Arc<F>, wal_io: Arc<WalIo<F>>, target_lsn: u64) -> Self {
+    fn wait_only(
+        fs: Arc<F>,
+        wal_io: Arc<WalIo<F>>,
+        poisoned_flag: Arc<AtomicBool>,
+        target_lsn: u64,
+    ) -> Self {
         Self {
             fs,
             wal_io,
+            poisoned_flag,
             collect_until: None,
             start_lsn: target_lsn,
             end_lsn: target_lsn,
@@ -2643,6 +2652,30 @@ impl<F: Fs> PreparedWalFlush<F> {
             _deferred_batch: None,
             completed: false,
         }
+    }
+
+    fn poison_wal_and_store(&self, err: &ContractError) {
+        self.poisoned_flag.store(true, Ordering::Release);
+        self.wal_io.poison(err.clone());
+    }
+
+    fn encode_and_verify(&self) -> Result<EncodedWalBatch> {
+        let (bytes, encoded_end_lsn, seq_updates) =
+            match encode_prepared_wal_batch(self.start_lsn, &self.records) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.poison_wal_and_store(&err);
+                    return Err(err);
+                }
+            };
+        if encoded_end_lsn != self.end_lsn {
+            let err = ContractError::CorruptFormat(
+                "encoded WAL batch end_lsn disagrees with reserved end_lsn",
+            );
+            self.poison_wal_and_store(&err);
+            return Err(err);
+        }
+        Ok((bytes, encoded_end_lsn, seq_updates))
     }
 
     /// Number of newly staged secondary samples. Retries waiting for an
@@ -2680,15 +2713,7 @@ impl<F: Fs> PreparedWalFlush<F> {
         if self.records.is_empty() {
             return self.wal_io.wait_flushed(self.end_lsn);
         }
-        let (bytes, encoded_end_lsn, seq_updates) =
-            match encode_prepared_wal_batch(self.start_lsn, &self.records) {
-                Ok(v) => v,
-                Err(err) => {
-                    self.wal_io.poison(err.clone());
-                    return Err(err);
-                }
-            };
-        debug_assert_eq!(encoded_end_lsn, self.end_lsn);
+        let (bytes, _, seq_updates) = self.encode_and_verify()?;
         self.wal_io.flush_ready(
             self.fs.as_ref(),
             self.start_lsn,
@@ -2709,15 +2734,7 @@ impl<F: Fs> PreparedWalFlush<F> {
             let meta = self.wal_io.wait_flushed(self.end_lsn)?;
             return Ok((meta, Vec::new()));
         }
-        let (bytes, encoded_end_lsn, seq_updates) =
-            match encode_prepared_wal_batch(self.start_lsn, &self.records) {
-                Ok(v) => v,
-                Err(err) => {
-                    self.wal_io.poison(err.clone());
-                    return Err(err);
-                }
-            };
-        debug_assert_eq!(encoded_end_lsn, self.end_lsn);
+        let (bytes, _, seq_updates) = self.encode_and_verify()?;
         let meta = self.wal_io.flush_ready(
             self.fs.as_ref(),
             self.start_lsn,
@@ -2756,9 +2773,10 @@ impl<F: Fs> PreparedWalFlush<F> {
 impl<F: Fs> Drop for PreparedWalFlush<F> {
     fn drop(&mut self) {
         if !self.completed && !self.records.is_empty() {
-            self.wal_io.poison(ContractError::StorageIo(
+            let err = ContractError::StorageIo(
                 "prepared WAL flush dropped before completion".to_string(),
-            ));
+            );
+            self.poison_wal_and_store(&err);
         }
     }
 }
@@ -4322,7 +4340,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
     #[inline]
     fn check_not_poisoned(&self) -> Result<()> {
-        if self.poisoned {
+        if self.is_poisoned() {
             Err(ContractError::StorageIo(
                 "storage session is fail-stop poisoned after prior I/O or sync failure".to_string(),
             ))
@@ -4547,7 +4565,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     /// (`checkpoint_cut_seq`, `l0_parts`, `l1_parts`, prefix-trimmed `staging_samples` / `dirty_defs`).
     pub fn publish_wal_up_to(&mut self, meta: &WalFlushMeta) {
         self.inflight_wal_flushes = self.inflight_wal_flushes.saturating_sub(1);
-        if self.poisoned {
+        if self.is_poisoned() {
+            self.poisoned = true;
             self.pending_wal_queue.clear();
             self.pending_tablets.clear_hard();
             self.reclaimed_closed_segments.clear();
@@ -5432,6 +5451,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 return Ok(PreparedCommitAdvance::Pending(PreparedWalFlush::wait_only(
                     Arc::clone(&self.fs),
                     Arc::clone(&self.wal),
+                    Arc::clone(&self.poisoned_flag),
                     lsn,
                 )));
             }
@@ -5446,6 +5466,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         Ok(PreparedCommitAdvance::Pending(PreparedWalFlush::new(
             Arc::clone(&self.fs),
             Arc::clone(&self.wal),
+            Arc::clone(&self.poisoned_flag),
             start_lsn,
             end_lsn,
             records,
@@ -5513,8 +5534,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     }
 
     #[inline]
-    pub const fn is_poisoned(&self) -> bool {
-        self.poisoned
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned || self.poisoned_flag.load(Ordering::Acquire)
     }
 
     /// Returns a lock-free mirror of the fail-stop poison bit for `/metrics` and probes.
@@ -5700,13 +5721,15 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         digest: &[u8; 32],
         epoch: Epoch,
     ) -> bool {
+        if self.is_poisoned() {
+            return false;
+        }
         let now = self.clock.now_millis();
         let Some(state) = self.tablets.get_mut(&tablet) else {
             return false;
         };
         let fence = &state.fence;
-        if self.poisoned
-            || fence.role != TabletRole::Primary
+        if fence.role != TabletRole::Primary
             || epoch != fence.installed_epoch
             || epoch != fence.fenced_epoch
         {
@@ -6441,6 +6464,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     flush: PreparedWalFlush::wait_only(
                         Arc::clone(&self.fs),
                         Arc::clone(&self.wal),
+                        Arc::clone(&self.poisoned_flag),
                         max_wait_lsn,
                     ),
                     tentative_results,
@@ -6485,6 +6509,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             flush: PreparedWalFlush::new(
                 Arc::clone(&self.fs),
                 Arc::clone(&self.wal),
+                Arc::clone(&self.poisoned_flag),
                 start_lsn,
                 end_lsn,
                 wal_records,
@@ -8142,6 +8167,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     flush: PreparedWalFlush::wait_only(
                         Arc::clone(&self.fs),
                         Arc::clone(&self.wal),
+                        Arc::clone(&self.poisoned_flag),
                         max_wait_lsn,
                     ),
                     tentative_results,
@@ -8162,6 +8188,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             flush: PreparedWalFlush::new(
                 Arc::clone(&self.fs),
                 Arc::clone(&self.wal),
+                Arc::clone(&self.poisoned_flag),
                 start_lsn,
                 end_lsn,
                 wal_records,
@@ -12415,5 +12442,518 @@ mod tests {
                 .collect::<Vec<_>>(),
             oracle
         );
+    }
+
+    #[test]
+    fn prepared_wal_flush_lsn_mismatch_poisons_store_and_wal_without_writing() {
+        for for_replicate in [false, true] {
+            let fs = CrashFs::new();
+            let clock = Arc::new(SimClock::new(1_000));
+            let mut pool = PersistentTabletPool::open(
+                fs.clone(),
+                "/lsn-mismatch",
+                clock,
+                TabletPoolConfig::default(),
+            )
+            .unwrap();
+            let slots = SlotRange::new(0, 15).unwrap();
+            pool.register_tablet(TabletRegistration::standard(
+                ScopeGroupId::SHARED,
+                TabletId(1),
+                slots,
+                Epoch(1),
+                TabletRole::Primary,
+                CoverageManifest::new_full(ScopeGroupId::SHARED, TabletId(1), slots, Epoch(1)),
+            ))
+            .unwrap();
+
+            let sid = SeriesId::encode(SlotId(0), 1).unwrap();
+            let chunk = Arc::new(staging::Chunk::Floats(
+                staging::FloatHeader::new(
+                    ScopeId(2),
+                    2_000,
+                    0,
+                    OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+                ),
+                vec![(sid, 1.0); staging::MIN_FLOAT_BATCH],
+            ));
+            let record = PreparedWalRecord::CompactPrimaryFloats {
+                tablet_id: TabletId(1),
+                epoch: Epoch(1),
+                tablet_seq: TabletSeq(1),
+                scope_id: ScopeId(2),
+                recorded_at: MonoMillis(1_000),
+                sub_batch_id: SubBatchId(1),
+                payload_sha256: [0x11; 32],
+                chunk,
+            };
+            let flush = PreparedWalFlush::new(
+                Arc::clone(&pool.fs),
+                Arc::clone(&pool.wal),
+                Arc::clone(&pool.poisoned_flag),
+                1,
+                2, // Deliberate mismatch: 1 record encodes end_lsn == 1, not 2.
+                vec![record],
+            );
+
+            fs.start_recording(64).unwrap();
+            let err = if for_replicate {
+                flush.flush_durable_for_replicate().unwrap_err()
+            } else {
+                flush.flush_durable().unwrap_err()
+            };
+            assert!(matches!(err, ContractError::CorruptFormat(_)), "{err:?}");
+            assert!(pool.is_poisoned(), "store must be poisoned immediately");
+            assert!(
+                pool.poisoned_handle().load(Ordering::Acquire),
+                "lock-free poison flag must be set"
+            );
+            assert!(
+                pool.check_not_poisoned().is_err(),
+                "store must refuse subsequent calls"
+            );
+            assert!(
+                pool.wal.wait_flushed(1).is_err(),
+                "WalIo must be poisoned immediately"
+            );
+            assert!(
+                !fs.steps()
+                    .iter()
+                    .any(|s| matches!(s.op, Op::WriteAt | Op::SyncData | Op::SyncAll)),
+                "LSN mismatch must abort before any disk write or sync"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_prepared_wal_batch_splitting_caps_and_boundaries() {
+        use hourwing_tablet_contract::{TabletWalHeader, WalFrameKind, WAL_FLAG_COMPACT_FLOATS};
+
+        fn decode_frame_kinds(bytes: &[u8], start_lsn: u64) -> Vec<(WalFrameKind, u8, u64, u32)> {
+            let mut cursor = 0usize;
+            let mut expected_lsn = start_lsn;
+            let mut out = Vec::new();
+            while cursor < bytes.len() {
+                let (hdr, body, consumed) =
+                    TabletWalHeader::decode_frame(&bytes[cursor..]).unwrap();
+                let mut decoded = Vec::new();
+                let count = WalRecordPayload::decode_records_with_lsn(
+                    hdr,
+                    body,
+                    expected_lsn,
+                    &mut decoded,
+                )
+                .unwrap();
+                out.push((hdr.kind, hdr.flags, count, hdr.ordinal_count));
+                expected_lsn += count;
+                cursor += consumed;
+            }
+            assert_eq!(cursor, bytes.len());
+            out
+        }
+
+        let make_primary =
+            |idx: u64, scope: ScopeId, recorded_at: u64, ts: i64, start_ts: i64, rows: usize| {
+                let sid = SeriesId::encode(SlotId(0), 1).unwrap();
+                let origin = OriginSeq::new(Epoch(1), TabletSeq(idx + 1), 0);
+                let chunk = Arc::new(staging::Chunk::Floats(
+                    staging::FloatHeader::new(scope, ts, start_ts, origin),
+                    vec![(sid, idx as f64); rows],
+                ));
+                PreparedWalRecord::CompactPrimaryFloats {
+                    tablet_id: TabletId(idx + 1),
+                    epoch: Epoch(1),
+                    tablet_seq: TabletSeq(idx + 1),
+                    scope_id: scope,
+                    recorded_at: MonoMillis(recorded_at),
+                    sub_batch_id: SubBatchId(u128::from(idx + 1)),
+                    payload_sha256: [(idx as u8); 32],
+                    chunk,
+                }
+            };
+
+        let make_secondary =
+            |idx: u64, scope: ScopeId, recorded_at: u64, ts: i64, start_ts: i64, rows: usize| {
+                let sid = SeriesId::encode(SlotId(0), 1).unwrap();
+                let origin = OriginSeq::new(Epoch(1), TabletSeq(idx + 1), 0);
+                let chunk = Arc::new(staging::Chunk::Floats(
+                    staging::FloatHeader::new(scope, ts, start_ts, origin),
+                    vec![(sid, idx as f64); rows],
+                ));
+                PreparedWalRecord::CompactSecondaryFloats {
+                    tablet_id: TabletId(idx + 1),
+                    epoch: Epoch(1),
+                    tablet_seq: TabletSeq(idx + 1),
+                    scope_id: scope,
+                    recorded_at: MonoMillis(recorded_at),
+                    sub_batch_id: SubBatchId(u128::from(idx + 1)),
+                    payload_sha256: [(idx as u8); 32],
+                    piggybacked_committed_seq: TabletSeq(idx + 1),
+                    chunk,
+                }
+            };
+
+        // 1. 256 / 257 / 258 sub-record cap (Primary & Secondary).
+        for (n, expected_counts) in [
+            (256usize, vec![(WalFrameKind::CoalescedBatch, 256u64)]),
+            (
+                257usize,
+                vec![
+                    (WalFrameKind::CoalescedBatch, 256u64),
+                    (WalFrameKind::Samples, 1u64),
+                ],
+            ),
+            (
+                258usize,
+                vec![
+                    (WalFrameKind::CoalescedBatch, 256u64),
+                    (WalFrameKind::CoalescedBatch, 2u64),
+                ],
+            ),
+        ] {
+            let recs: Vec<_> = (0..n as u64)
+                .map(|i| make_primary(i, ScopeId(2), 1_000, 2_000, 0, 1))
+                .collect();
+            let (bytes, end_lsn, updates) = encode_prepared_wal_batch(10, &recs).unwrap();
+            assert_eq!(end_lsn, 10 + n as u64 - 1);
+            assert_eq!(updates.len(), n);
+            let frames = decode_frame_kinds(&bytes, 10);
+            let actual: Vec<_> = frames.iter().map(|&(k, _, c, _)| (k, c)).collect();
+            assert_eq!(actual, expected_counts, "primary cap n={n}");
+            assert!(frames
+                .iter()
+                .all(|&(_, f, _, _)| f == WAL_FLAG_COMPACT_FLOATS));
+
+            let sec_recs: Vec<_> = (0..n as u64)
+                .map(|i| make_secondary(i, ScopeId(2), 1_000, 2_000, 0, 1))
+                .collect();
+            let (sec_bytes, sec_end, sec_updates) =
+                encode_prepared_wal_batch(10, &sec_recs).unwrap();
+            assert_eq!(sec_end, 10 + n as u64 - 1);
+            assert_eq!(sec_updates.len(), n);
+            let sec_frames = decode_frame_kinds(&sec_bytes, 10);
+            let sec_actual: Vec<_> = sec_frames.iter().map(|&(k, _, c, _)| (k, c)).collect();
+            assert_eq!(sec_actual, expected_counts, "secondary cap n={n}");
+        }
+
+        // 2. 4 MiB estimated cap:
+        // Primary: 96 + 4096 * 14 = 57,440 B/entry -> 73 fit (4,193,120 <= 4,194,304), 74th splits!
+        let big_sid = SeriesId::encode(SlotId(0), 1).unwrap();
+        let big_rows: Vec<(SeriesId, f64)> = vec![(big_sid, 1.5); staging::STAGING_CHUNK_CAP];
+        let big_primary_chunk = Arc::new(staging::Chunk::Floats(
+            staging::FloatHeader::new(
+                ScopeId(2),
+                3_000,
+                0,
+                OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+            ),
+            big_rows,
+        ));
+        let make_big_primary = |n: usize| -> Vec<PreparedWalRecord> {
+            (0..n as u64)
+                .map(|i| PreparedWalRecord::CompactPrimaryFloats {
+                    tablet_id: TabletId(i + 1),
+                    epoch: Epoch(1),
+                    tablet_seq: TabletSeq(1),
+                    scope_id: ScopeId(2),
+                    recorded_at: MonoMillis(1_000),
+                    sub_batch_id: SubBatchId(u128::from(i + 1)),
+                    payload_sha256: [i as u8; 32],
+                    chunk: Arc::clone(&big_primary_chunk),
+                })
+                .collect()
+        };
+        let (p73_bytes, p73_end, _) = encode_prepared_wal_batch(1, &make_big_primary(73)).unwrap();
+        assert_eq!(p73_end, 73);
+        let p73 = decode_frame_kinds(&p73_bytes, 1);
+        assert_eq!(p73.len(), 1);
+        assert_eq!(
+            (p73[0].0, p73[0].2, p73[0].3),
+            (WalFrameKind::CoalescedBatch, 73, 73 * 4096)
+        );
+        let (p75_bytes, p75_end, _) = encode_prepared_wal_batch(1, &make_big_primary(75)).unwrap();
+        assert_eq!(p75_end, 75);
+        let p75: Vec<_> = decode_frame_kinds(&p75_bytes, 1)
+            .into_iter()
+            .map(|(k, _, c, _)| (k, c))
+            .collect();
+        assert_eq!(
+            p75,
+            vec![
+                (WalFrameKind::CoalescedBatch, 73),
+                (WalFrameKind::CoalescedBatch, 2),
+            ]
+        );
+
+        // Secondary: 128 + 4096 * 14 = 57,472 B/entry -> 72 fit (4,137,984 <= 4,194,304), 73rd splits!
+        let make_big_secondary = |n: usize| -> Vec<PreparedWalRecord> {
+            (0..n as u64)
+                .map(|i| PreparedWalRecord::CompactSecondaryFloats {
+                    tablet_id: TabletId(i + 1),
+                    epoch: Epoch(1),
+                    tablet_seq: TabletSeq(1),
+                    scope_id: ScopeId(2),
+                    recorded_at: MonoMillis(1_000),
+                    sub_batch_id: SubBatchId(u128::from(i + 1)),
+                    payload_sha256: [i as u8; 32],
+                    piggybacked_committed_seq: TabletSeq(1),
+                    chunk: Arc::clone(&big_primary_chunk),
+                })
+                .collect()
+        };
+        let (s72_bytes, s72_end, _) =
+            encode_prepared_wal_batch(1, &make_big_secondary(72)).unwrap();
+        assert_eq!(s72_end, 72);
+        let s72: Vec<_> = decode_frame_kinds(&s72_bytes, 1)
+            .into_iter()
+            .map(|(k, _, c, _)| (k, c))
+            .collect();
+        assert_eq!(s72, vec![(WalFrameKind::CoalescedBatch, 72)]);
+        let (s74_bytes, s74_end, _) =
+            encode_prepared_wal_batch(1, &make_big_secondary(74)).unwrap();
+        assert_eq!(s74_end, 74);
+        let s74: Vec<_> = decode_frame_kinds(&s74_bytes, 1)
+            .into_iter()
+            .map(|(k, _, c, _)| (k, c))
+            .collect();
+        assert_eq!(
+            s74,
+            vec![
+                (WalFrameKind::CoalescedBatch, 72),
+                (WalFrameKind::CoalescedBatch, 2),
+            ]
+        );
+
+        // 3. Different scope_id, timestamp_ms, start_timestamp_ms, recorded_at, and interleaved Full frame.
+        let mixed = vec![
+            make_primary(0, ScopeId(2), 1_000, 2_000, 0, 2),
+            make_primary(1, ScopeId(2), 1_000, 2_000, 0, 2),
+            // Different scope
+            make_primary(2, ScopeId(3), 1_000, 2_000, 0, 2),
+            make_primary(3, ScopeId(3), 1_000, 2_000, 0, 2),
+            // Different timestamp_ms
+            make_primary(4, ScopeId(3), 1_000, 2_500, 0, 2),
+            make_primary(5, ScopeId(3), 1_000, 2_500, 0, 2),
+            // Different start_timestamp_ms
+            make_primary(6, ScopeId(3), 1_000, 2_500, 500, 2),
+            make_primary(7, ScopeId(3), 1_000, 2_500, 500, 2),
+            // Interleaved Full control frame splits identical adjacent runs
+            PreparedWalRecord::Full(
+                TabletId(1),
+                Epoch(1),
+                TabletSeq::ZERO,
+                ScopeId::DEFAULT,
+                WalRecordPayload::Fence {
+                    min_epoch: Epoch(1),
+                },
+            ),
+            make_primary(8, ScopeId(3), 1_000, 2_500, 500, 2),
+            make_primary(9, ScopeId(3), 1_000, 2_500, 500, 2),
+        ];
+        let (mixed_bytes, mixed_end, _) = encode_prepared_wal_batch(1, &mixed).unwrap();
+        assert_eq!(mixed_end, 11);
+        let mixed_kinds: Vec<_> = decode_frame_kinds(&mixed_bytes, 1)
+            .into_iter()
+            .map(|(k, _, c, _)| (k, c))
+            .collect();
+        assert_eq!(
+            mixed_kinds,
+            vec![
+                (WalFrameKind::CoalescedBatch, 2),
+                (WalFrameKind::CoalescedBatch, 2),
+                (WalFrameKind::CoalescedBatch, 2),
+                (WalFrameKind::CoalescedBatch, 2),
+                (WalFrameKind::Fence, 1),
+                (WalFrameKind::CoalescedBatch, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesced_secondary_super_frame_restores_retained_replica_proof() {
+        use hourwing_tablet_contract::retry_ledger::DEFAULT_RETRY_LEDGER_TTL_MS;
+        use hourwing_tablet_contract::{TabletWalHeader, WalFrameKind};
+
+        let fs = CrashFs::new();
+        let clock = Arc::new(SimClock::new(10_000));
+        let config = TabletPoolConfig {
+            max_wal_segment_bytes: 1024 * 1024,
+            ..TabletPoolConfig::default()
+        };
+        let mut pool =
+            PersistentTabletPool::open(fs.clone(), "/retained-proof", clock.clone(), config)
+                .unwrap();
+        let scope = ScopeId(2);
+        let rows_per_tablet = staging::MIN_FLOAT_BATCH as u64;
+        for t in 1..=2u64 {
+            let lo = ((t - 1) * 16) as u16;
+            let slots = SlotRange::new(lo, lo + 15).unwrap();
+            pool.register_tablet(TabletRegistration::standard(
+                ScopeGroupId::SHARED,
+                TabletId(t),
+                slots,
+                Epoch(1),
+                TabletRole::Secondary,
+                CoverageManifest::new_full(ScopeGroupId::SHARED, TabletId(t), slots, Epoch(1)),
+            ))
+            .unwrap();
+        }
+
+        // Seq 1: define 64 series on each secondary tablet at Epoch(1).
+        let seq1 = NodeReplicateBatch {
+            frames: (1..=2u64)
+                .map(|t| {
+                    let origin = OriginSeq::new(Epoch(1), TabletSeq(1), 0);
+                    let mut defs = Vec::new();
+                    let mut samples = Vec::new();
+                    for j in 0..rows_per_tablet {
+                        let slot = SlotId(((t - 1) * 16 + (j / 4)) as u16);
+                        let sid = SeriesId::encode(slot, (j % 4) + 1).unwrap();
+                        defs.push(
+                            SeriesDef::new(
+                                scope,
+                                sid,
+                                vec![
+                                    CanonicalLabel::new("__name__", "proof_metric").unwrap(),
+                                    CanonicalLabel::new("j", j.to_string()).unwrap(),
+                                    CanonicalLabel::new("t", t.to_string()).unwrap(),
+                                ],
+                                origin,
+                            )
+                            .unwrap(),
+                        );
+                        samples.push(TimedSample {
+                            series_id: sid,
+                            timestamp_ms: 1_000,
+                            start_timestamp_ms: 0,
+                            value: SampleValue::Float(j as f64),
+                            origin,
+                        });
+                    }
+                    TabletReplicateFrame {
+                        tablet_id: TabletId(t),
+                        epoch: Epoch(1),
+                        tablet_seq: TabletSeq(1),
+                        scope_id: scope,
+                        sub_batch_id: SubBatchId(u128::from(t)),
+                        payload_sha256: [t as u8; 32],
+                        piggybacked_committed_seq: TabletSeq(1),
+                        inline_series_defs: defs,
+                        samples,
+                        exemplars: Vec::new(),
+                    }
+                })
+                .collect(),
+        };
+        assert!(pool
+            .apply_node_replicate_batch(seq1)
+            .results
+            .iter()
+            .all(Result::is_ok));
+
+        // Advance both tablets to Epoch(3), then replicate seq 2 with older origin epochs (1 and 2)
+        // so both tablets coalesce into ONE CoalescedBatch secondary super-frame.
+        for t in 1..=2u64 {
+            pool.advance_incumbent_epoch(TabletId(t), Epoch(3)).unwrap();
+        }
+        let seq2_frames: Vec<TabletReplicateFrame> = (1..=2u64)
+            .map(|t| {
+                let origin = OriginSeq::new(Epoch(t), TabletSeq(2), 0);
+                let samples = (0..rows_per_tablet)
+                    .map(|j| {
+                        let slot = SlotId(((t - 1) * 16 + (j / 4)) as u16);
+                        let sid = SeriesId::encode(slot, (j % 4) + 1).unwrap();
+                        TimedSample {
+                            series_id: sid,
+                            timestamp_ms: 2_000,
+                            start_timestamp_ms: 0,
+                            value: SampleValue::Float((t * 100 + j) as f64),
+                            origin,
+                        }
+                    })
+                    .collect();
+                TabletReplicateFrame {
+                    tablet_id: TabletId(t),
+                    epoch: Epoch(3),
+                    tablet_seq: TabletSeq(2),
+                    scope_id: scope,
+                    sub_batch_id: SubBatchId(200 + u128::from(t)),
+                    payload_sha256: [(t + 0x40) as u8; 32],
+                    piggybacked_committed_seq: TabletSeq(2),
+                    inline_series_defs: Vec::new(),
+                    samples,
+                    exemplars: Vec::new(),
+                }
+            })
+            .collect();
+        let seq2 = NodeReplicateBatch {
+            frames: seq2_frames.clone(),
+        };
+        assert!(pool
+            .apply_node_replicate_batch(seq2)
+            .results
+            .iter()
+            .all(Result::is_ok));
+
+        // Confirm on-disk WAL carries a CoalescedBatch super-frame for seq 2.
+        let seg_path = Path::new("/retained-proof").join(wal_segment_filename(1));
+        let raw_file = fs.open(&seg_path, Open::READ).unwrap();
+        let raw_len = raw_file.metadata().unwrap().len as usize;
+        let mut raw_bytes = vec![0u8; raw_len];
+        hourwing_faultfs::read_exact_at(&raw_file, &mut raw_bytes, 0).unwrap();
+        drop(raw_file);
+        let mut cursor = WAL_SEGMENT_HEADER_LEN;
+        let mut coalesced = 0usize;
+        while cursor < raw_bytes.len() {
+            let (hdr, _, consumed) = TabletWalHeader::decode_frame(&raw_bytes[cursor..]).unwrap();
+            if hdr.kind == WalFrameKind::CoalescedBatch {
+                coalesced += 1;
+            }
+            cursor += consumed;
+        }
+        assert_eq!(coalesced, 1);
+
+        // Expire client ledger, clear local replication proofs, and publish manifest covering
+        // the WAL LSN while leaving the WAL segment retained on disk (triggers restore_retained_replica_proof).
+        clock.advance_ms(DEFAULT_RETRY_LEDGER_TTL_MS + 1);
+        for receiver in pool.tablets.values_mut() {
+            Arc::make_mut(&mut receiver.retry_ledger).clear_local_replications();
+        }
+        pool.publish_manifest_with_files(
+            pool.tablets.clone(),
+            None,
+            pool.next_part_id,
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(pool.replica_replay_count(), 0);
+        drop(pool);
+
+        let mut reopened = PersistentTabletPool::open(
+            fs.crash_image().recover(),
+            "/retained-proof",
+            clock,
+            config,
+        )
+        .unwrap();
+        // Both tablets' seq 2 proofs must be restored from the retained WAL
+        // (seq 1 had Epoch(1) != installed_epoch Epoch(3), so only the 2 seq 2 CoalescedBatch entries restore).
+        assert_eq!(reopened.replica_replay_count(), 2);
+        for orig in seq2_frames {
+            let mut wrong = orig.clone();
+            wrong.payload_sha256[0] ^= 1;
+            let PreparedReplicateBatch::Immediate(checked) = reopened
+                .prepare_verified_primary_batch(NodeReplicateBatch {
+                    frames: vec![wrong, orig],
+                })
+            else {
+                panic!("duplicate confirmation from restored proof must be Immediate");
+            };
+            assert_eq!(checked.wal_sync_ops, 0);
+            assert!(checked.results[0].is_err());
+            assert!(checked.results[1].is_ok());
+        }
     }
 }

@@ -220,7 +220,7 @@ Three alternating pairs (`Base -> Cand`, `Cand -> Base`, `Base -> Cand`) of `cap
 ## 9. Multi-Tablet WAL Super-Frame (`WalFrameKind::CoalescedBatch = 6`) & Fixed Linux Host Re-Test (2026-12-21)
 
 - **Design & format change** (`hourwing-tablet-contract/src/format.rs`, `hourwing-tablet-store/src/{codec,wal,store_pool}.rs`):
-  - Added `WalFrameKind::CoalescedBatch = 6` (backward-compatible on read; older builds fail closed on the intact header without truncating the WAL segment).
+  - Added `WalFrameKind::CoalescedBatch = 6` (backward-compatible on read; builds including `c79ecccb` (2026-12-13) or later fail closed on the intact header without truncating the WAL segment, while builds predating `c79ecccb` treat kind `6` in the active tail segment as a torn tail and silently truncate it).
   - Contiguous runs of `>= 2` homogeneous `CompactPrimaryFloats` or `CompactSecondaryFloats` sub-batches sharing `(scope_id, recorded_at, timestamp_ms, start_timestamp_ms)` inside one `encode_prepared_wal_batch` batch (bounded to `<= 256` entries and `<= 4 MiB` per frame) now serialize under **one** 48-byte `TabletWalHeader` and **two** CRC32C passes instead of 32 headers and 64 CRC32C passes, preserving lossless per-tablet `(tablet_id, epoch, tablet_seq, sub_batch_id, payload_sha256, rows)` and contiguous `node_lsn = base_node_lsn + i`.
   - Verified with CrashFs power-loss, torn-tail truncation, and `RetryLedger` idempotency tests for both primary and secondary paths (`wal_recovery_barrier.rs` 12/12, `wal::wait_tests::coalesced_*` 2/2).
 - **Linux release binaries**:
@@ -231,15 +231,20 @@ Three alternating pairs (`Base -> Cand`, `Cand -> Base`, `Base -> Cand`) of `cap
 
 ### 9.1 Five Consecutive Real-Disk Runs (`shared_wal_bench`, Linux ext4, Active Background Demo)
 
-| `c` | Scenario | Median samples/s (5-run range) | p50 (ms) | p99 (ms) | Syncs/req | WAL B/sample (vs `c649f37c`) | `g3_gate.py` Median Ratio (Throughput / p99 / Fsync) |
+**`tools/g3_gate.py` verdict: FAIL (`9/12` checks passed, `3/12` failed).** The three failing checks were:
+- `c=1 shared_wal_32_coalesced` p99 ratio: **`1.1055` FAIL** (limit `≤ 1.10`; per-receipt `0.966, 0.665, 1.105, 1.228, 1.297`)
+- `c=8 shared_wal_32_coalesced` throughput ratio: **`0.939` FAIL** (limit `≥ 0.95`; per-receipt `0.932, 0.939, 1.047, 0.898, 0.974`)
+- `c=8 shared_wal_32_coalesced` fsync excess: **`+0.0039` FAIL** (limit `≤ 0`; `g3_gate.py` already subtracts the `1/256` allowance, so median `60` vs baseline `58` fsyncs exceeded the allowed `59` by `1` fsync — `2` fsyncs above baseline; per-receipt `+0.004, +0.004, +0.004, +0.012, +0.004`)
+
+| `c` | Scenario | Median samples/s (5-run range) | p50 (ms) | p99 (ms) | Syncs/req | WAL B/sample (vs `c649f37c`) | `g3_gate.py` Median Ratio (Throughput / p99 / Fsync excess) |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | 1 | `1_tablet_baseline` | 904.8k (838.7k–921.4k) | 2.04 | 5.06 | 1.000 | 11.06 (unchanged) | baseline |
 | 1 | **`shared_wal_16_coalesced`** | **925.2k** (846.9k–952.9k) | **2.02** | **4.79** | 1.000 | **11.45** (`11.93`, overhead halved `+7.9% -> +3.5%`) | **`1.021` PASS / `0.828` PASS / `-0.004` PASS** |
-| 1 | **`shared_wal_32_coalesced`** | **876.1k** (833.3k–927.9k) | **2.02** | 5.17 | 1.000 | **11.85** (`12.85`, overhead halved `+16.2% -> +7.1%`) | **`1.000` PASS** (`0.948 -> 1.000`) / `1.105` (noisy) / `-0.004` PASS |
-| 8 | `1_tablet_baseline` | 2,512.8k (2,421.0k–2,611.8k) | 6.46 | 11.54 | 0.227 | 11.06 | baseline |
-| 8 | **`shared_wal_16_coalesced`** | **2,417.4k** (2,380.3k–2,476.1k) | 6.53 | **10.84** | 0.230 | **11.45** | **`0.967` PASS / `0.931` PASS / `0.000` PASS** |
-| 8 | **`shared_wal_32_coalesced`** | **2,345.7k** (2,335.1k–2,534.6k) | 6.66 | **10.79** | 0.234 | **11.85** | `0.939` (noisy) / **`0.956` PASS** / `+0.004` (1 fsync/256) |
+| 1 | **`shared_wal_32_coalesced`** | **876.1k** (833.3k–927.9k) | **2.02** | 5.17 | 1.000 | **11.85** (`12.85`, overhead halved `+16.2% -> +7.1%`) | **`1.000` PASS** / **`1.1055` FAIL** / `-0.004` PASS |
+| 8 | `1_tablet_baseline` | 2,512.8k (2,421.0k–2,611.8k) | 6.46 | 11.54 | 0.227 (`58/256`) | 11.06 | baseline |
+| 8 | **`shared_wal_16_coalesced`** | **2,417.4k** (2,380.3k–2,476.1k) | 6.53 | **10.84** | 0.230 (`59/256`) | **11.45** | **`0.967` PASS / `0.931` PASS / `0.000` PASS** |
+| 8 | **`shared_wal_32_coalesced`** | **2,345.7k** (2,335.1k–2,534.6k) | 6.66 | **10.79** | 0.234 (`60/256`) | **11.85** | **`0.939` FAIL** / **`0.956` PASS** / **`+0.0039` FAIL** (`60` vs `58`, allowed `59`) |
 
 - **What this establishes**:
-  1. The structural WAL overhead that caused Dec 15's single-writer 32-tablet failure (`0.948×`) is closed: WAL bytes dropped from `12.85` to **`11.85 B/sample`**, `c=1` p50 matched/beat `1_tablet_baseline` (`2.02` vs `2.04 ms`), and `c=1 shared_wal_32_coalesced` throughput jumped from `0.948×` to **`1.000×` PASS** (`1.000, 1.099, 0.968, 1.014, 0.904`) even under heavy background CPU contention.
-  2. **Formal 12/12 `M1-G3` & Linux `CAPACITY 2M` acceptance** remains pending a quiet-host replay (either on an idle Linux box or after explicitly authorizing a brief pause of the unrelated demo feeder on the fixed host) and independent-session verification (`hourwing-verify`).
+  1. WAL volume on 32 tablets dropped from `12.85` to **`11.85 B/sample`**, and under the active background demo `c=1 shared_wal_32_coalesced` throughput ratio measured **`1.000×` PASS** (`1.000, 1.099, 0.968, 1.014, 0.904`); Dec 15's `0.948×` was measured on a quiet host with the demo paused, so the two figures compare different host states rather than a paired A/B.
+  2. **Overall `M1-G3` remains FAIL (`9/12` under busy host conditions)**; formal 12/12 `M1-G3` & Linux `CAPACITY 2M` acceptance requires interleaved quiet-host replay (before vs after under identical idle host conditions) and independent-session verification (`hourwing-verify`).

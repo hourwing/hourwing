@@ -2243,6 +2243,304 @@ mod encoding_tests {
         assert_eq!(end, 129);
         assert_eq!(updates, [(TabletId(1), seq), (TabletId(2), seq)]);
     }
+
+    #[test]
+    fn golden_bytes_direct_decode_legacy_full_compact_and_coalesced_frames() {
+        use hourwing_tablet_contract::ids::SlotId;
+
+        // Hardcoded wire-format golden vectors (decoded directly without self-encoding).
+        const GOLDEN_LEGACY_FULL_PRIMARY: &[u8] = &[
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+            0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x4d, 0x00, 0x00, 0x00, 0xc2, 0xd1,
+            0xee, 0xec, 0x86, 0xc8, 0x8c, 0xe9, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0xe8, 0x07, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1,
+            0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1,
+            0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0x00, 0x01, 0x01, 0xd0, 0x0f,
+            0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x45, 0x40,
+        ];
+        const GOLDEN_LEGACY_COMPACT_PRIMARY: &[u8] = &[
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+            0x02, 0x04, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x59, 0x00, 0x00, 0x00, 0x9b, 0x2c,
+            0x2f, 0x7e, 0x1c, 0x20, 0x3c, 0xb4, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0xd0, 0x0f, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2,
+            0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2,
+            0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0x00, 0x02, 0xa0, 0x1f, 0x00,
+            0x01, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+            0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x28, 0x40,
+        ];
+        const GOLDEN_LEGACY_COMPACT_SECONDARY: &[u8] = &[
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+            0x02, 0x04, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x5b, 0x00, 0x00, 0x00, 0x0b, 0x8d,
+            0x78, 0x33, 0x70, 0x22, 0x78, 0xb1, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x02, 0xb8, 0x17, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3,
+            0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3,
+            0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0x04, 0x00, 0x02, 0xf0, 0x2e,
+            0xe8, 0x07, 0x02, 0x05, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x1e, 0x40, 0x10, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x20, 0x40,
+        ];
+        const GOLDEN_COALESCED_PRIMARY: &[u8] = &[
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+            0x06, 0x04, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x8d, 0x00, 0x00, 0x00, 0xd6, 0x21,
+            0x84, 0x74, 0x45, 0x24, 0x55, 0xe5, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0x02, 0x88, 0x27, 0xc0, 0x3e, 0x00, 0x01, 0x01, 0x03, 0x0a, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd1, 0xd1,
+            0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1,
+            0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1, 0xd1,
+            0xd1, 0xd1, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0x3f,
+            0x02, 0x01, 0x04, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2,
+            0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2,
+            0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0xd2, 0x01, 0x10, 0x00, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x40,
+        ];
+        const GOLDEN_COALESCED_SECONDARY: &[u8] = &[
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+            0x06, 0x04, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x94, 0x00, 0x00, 0x00, 0x3e, 0xc7,
+            0xcc, 0x81, 0x26, 0xe7, 0xb8, 0xcf, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x02, 0x02, 0xf0, 0x2e, 0x90, 0x4e, 0xd0, 0x0f, 0x01, 0x03, 0x05, 0x04, 0x02, 0x05,
+            0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1,
+            0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1,
+            0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0xe1, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x0e, 0x40, 0x02, 0x03, 0x06, 0x06, 0x03, 0x06, 0x15, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe2, 0xe2,
+            0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2,
+            0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2, 0xe2,
+            0xe2, 0xe2, 0x01, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x40,
+        ];
+
+        // 1. Legacy full-row PrimaryWrite frame.
+        let (hdr, body, consumed) =
+            TabletWalHeader::decode_frame(GOLDEN_LEGACY_FULL_PRIMARY).unwrap();
+        assert_eq!(consumed, GOLDEN_LEGACY_FULL_PRIMARY.len());
+        assert_eq!(hdr.kind, WalFrameKind::Samples);
+        assert_eq!(hdr.flags, 0);
+        let mut out = Vec::new();
+        assert_eq!(
+            WalRecordPayload::decode_records_with_lsn(hdr, body, 1, &mut out).unwrap(),
+            1
+        );
+        assert_eq!(out[0].node_lsn, 1);
+        assert_eq!(out[0].header.tablet_id, TabletId(1));
+        assert_eq!(out[0].header.epoch, Epoch(1));
+        assert_eq!(out[0].header.tablet_seq, TabletSeq(1));
+        assert_eq!(out[0].header.scope_id, ScopeId(2));
+        assert_eq!(
+            out[0].payload,
+            WalRecordPayload::PrimaryWrite {
+                recorded_at: MonoMillis(1_000),
+                sub_batch_id: SubBatchId(1),
+                payload_sha256: [0xA1; 32],
+                series_defs: Vec::new(),
+                samples: vec![TimedSample {
+                    series_id: SeriesId::encode(SlotId(0), 1).unwrap(),
+                    timestamp_ms: 1_000,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(42.5),
+                    origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+                }],
+                exemplars: Vec::new(),
+            }
+        );
+
+        // 2. Legacy compact float PrimaryWrite frame (including -0.0 sign bit).
+        let (hdr, body, consumed) =
+            TabletWalHeader::decode_frame(GOLDEN_LEGACY_COMPACT_PRIMARY).unwrap();
+        assert_eq!(consumed, GOLDEN_LEGACY_COMPACT_PRIMARY.len());
+        assert_eq!(hdr.kind, WalFrameKind::Samples);
+        assert_eq!(hdr.flags, WAL_FLAG_COMPACT_FLOATS);
+        let rec = WalRecordPayload::decode_with_lsn(hdr, body).unwrap();
+        assert_eq!(rec.node_lsn, 2);
+        let WalRecordPayload::PrimaryWrite {
+            recorded_at,
+            sub_batch_id,
+            payload_sha256,
+            samples,
+            ..
+        } = rec.payload
+        else {
+            panic!("expected PrimaryWrite");
+        };
+        assert_eq!(recorded_at, MonoMillis(2_000));
+        assert_eq!(sub_batch_id, SubBatchId(2));
+        assert_eq!(payload_sha256, [0xB2; 32]);
+        assert_eq!(samples.len(), 2);
+        assert_eq!(
+            samples[0].series_id,
+            SeriesId::encode(SlotId(0), 1).unwrap()
+        );
+        assert_eq!(samples[0].timestamp_ms, 2_000);
+        assert_eq!(samples[0].origin, OriginSeq::new(Epoch(1), TabletSeq(2), 0));
+        let SampleValue::Float(neg_zero) = samples[0].value else {
+            panic!("expected Float");
+        };
+        assert_eq!(neg_zero.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(
+            samples[1].series_id,
+            SeriesId::encode(SlotId(0), 2).unwrap()
+        );
+        assert_eq!(samples[1].value, SampleValue::Float(12.25));
+
+        // 3. Legacy compact float SecondaryReplicate frame with retagged older origin_epoch.
+        let (hdr, body, consumed) =
+            TabletWalHeader::decode_frame(GOLDEN_LEGACY_COMPACT_SECONDARY).unwrap();
+        assert_eq!(consumed, GOLDEN_LEGACY_COMPACT_SECONDARY.len());
+        assert_eq!(hdr.kind, WalFrameKind::Samples);
+        assert_eq!(hdr.flags, WAL_FLAG_COMPACT_FLOATS);
+        let rec = WalRecordPayload::decode_with_lsn(hdr, body).unwrap();
+        assert_eq!(rec.node_lsn, 3);
+        assert_eq!(rec.header.tablet_id, TabletId(2));
+        assert_eq!(rec.header.epoch, Epoch(3));
+        assert_eq!(rec.header.tablet_seq, TabletSeq(5));
+        assert_eq!(
+            rec.payload,
+            WalRecordPayload::SecondaryReplicate {
+                recorded_at: MonoMillis(3_000),
+                sub_batch_id: SubBatchId(3),
+                payload_sha256: [0xC3; 32],
+                piggybacked_committed_seq: TabletSeq(4),
+                inline_series_defs: Vec::new(),
+                samples: vec![
+                    TimedSample {
+                        series_id: SeriesId::encode(SlotId(16), 1).unwrap(),
+                        timestamp_ms: 3_000,
+                        start_timestamp_ms: 500,
+                        value: SampleValue::Float(7.5),
+                        origin: OriginSeq::new(Epoch(2), TabletSeq(5), 0),
+                    },
+                    TimedSample {
+                        series_id: SeriesId::encode(SlotId(16), 2).unwrap(),
+                        timestamp_ms: 3_000,
+                        start_timestamp_ms: 500,
+                        value: SampleValue::Float(8.25),
+                        origin: OriginSeq::new(Epoch(2), TabletSeq(5), 0),
+                    },
+                ],
+                exemplars: Vec::new(),
+            }
+        );
+
+        // 4. Kind 6 CoalescedBatch primary super-frame.
+        let (hdr, body, consumed) =
+            TabletWalHeader::decode_frame(GOLDEN_COALESCED_PRIMARY).unwrap();
+        assert_eq!(consumed, GOLDEN_COALESCED_PRIMARY.len());
+        assert_eq!(hdr.kind, WalFrameKind::CoalescedBatch);
+        assert_eq!(hdr.flags, WAL_FLAG_COMPACT_FLOATS);
+        assert_eq!(hdr.ordinal_count, 2);
+        assert!(WalRecordPayload::decode_with_lsn(hdr, body).is_err());
+        out.clear();
+        assert_eq!(
+            WalRecordPayload::decode_records_with_lsn(hdr, body, 10, &mut out).unwrap(),
+            2
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].node_lsn, 10);
+        assert_eq!(out[0].header.tablet_id, TabletId(1));
+        assert_eq!(out[0].header.tablet_seq, TabletSeq(3));
+        assert_eq!(
+            out[0].payload,
+            WalRecordPayload::PrimaryWrite {
+                recorded_at: MonoMillis(5_000),
+                sub_batch_id: SubBatchId(10),
+                payload_sha256: [0xD1; 32],
+                series_defs: Vec::new(),
+                samples: vec![TimedSample {
+                    series_id: SeriesId::encode(SlotId(0), 1).unwrap(),
+                    timestamp_ms: 4_000,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(1.25),
+                    origin: OriginSeq::new(Epoch(1), TabletSeq(3), 0),
+                }],
+                exemplars: Vec::new(),
+            }
+        );
+        assert_eq!(out[1].node_lsn, 11);
+        assert_eq!(out[1].header.tablet_id, TabletId(2));
+        assert_eq!(out[1].header.tablet_seq, TabletSeq(4));
+        assert_eq!(
+            out[1].payload,
+            WalRecordPayload::PrimaryWrite {
+                recorded_at: MonoMillis(5_000),
+                sub_batch_id: SubBatchId(11),
+                payload_sha256: [0xD2; 32],
+                series_defs: Vec::new(),
+                samples: vec![TimedSample {
+                    series_id: SeriesId::encode(SlotId(16), 1).unwrap(),
+                    timestamp_ms: 4_000,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(2.5),
+                    origin: OriginSeq::new(Epoch(1), TabletSeq(4), 0),
+                }],
+                exemplars: Vec::new(),
+            }
+        );
+
+        // 5. Kind 6 CoalescedBatch secondary super-frame with retagged older origin_epoch.
+        let (hdr, body, consumed) =
+            TabletWalHeader::decode_frame(GOLDEN_COALESCED_SECONDARY).unwrap();
+        assert_eq!(consumed, GOLDEN_COALESCED_SECONDARY.len());
+        assert_eq!(hdr.kind, WalFrameKind::CoalescedBatch);
+        assert_eq!(hdr.flags, WAL_FLAG_COMPACT_FLOATS);
+        assert_eq!(hdr.ordinal_count, 2);
+        out.clear();
+        assert_eq!(
+            WalRecordPayload::decode_records_with_lsn(hdr, body, 20, &mut out).unwrap(),
+            2
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].node_lsn, 20);
+        assert_eq!(out[0].header.tablet_id, TabletId(1));
+        assert_eq!(out[0].header.epoch, Epoch(3));
+        assert_eq!(out[0].header.tablet_seq, TabletSeq(5));
+        assert_eq!(
+            out[0].payload,
+            WalRecordPayload::SecondaryReplicate {
+                recorded_at: MonoMillis(6_000),
+                sub_batch_id: SubBatchId(20),
+                payload_sha256: [0xE1; 32],
+                piggybacked_committed_seq: TabletSeq(4),
+                inline_series_defs: Vec::new(),
+                samples: vec![TimedSample {
+                    series_id: SeriesId::encode(SlotId(0), 1).unwrap(),
+                    timestamp_ms: 5_000,
+                    start_timestamp_ms: 1_000,
+                    value: SampleValue::Float(3.75),
+                    origin: OriginSeq::new(Epoch(2), TabletSeq(5), 0),
+                }],
+                exemplars: Vec::new(),
+            }
+        );
+        assert_eq!(out[1].node_lsn, 21);
+        assert_eq!(out[1].header.tablet_id, TabletId(2));
+        assert_eq!(out[1].header.epoch, Epoch(3));
+        assert_eq!(out[1].header.tablet_seq, TabletSeq(6));
+        assert_eq!(
+            out[1].payload,
+            WalRecordPayload::SecondaryReplicate {
+                recorded_at: MonoMillis(6_000),
+                sub_batch_id: SubBatchId(21),
+                payload_sha256: [0xE2; 32],
+                piggybacked_committed_seq: TabletSeq(6),
+                inline_series_defs: Vec::new(),
+                samples: vec![TimedSample {
+                    series_id: SeriesId::encode(SlotId(16), 1).unwrap(),
+                    timestamp_ms: 5_000,
+                    start_timestamp_ms: 1_000,
+                    value: SampleValue::Float(4.25),
+                    origin: OriginSeq::new(Epoch(3), TabletSeq(6), 0),
+                }],
+                exemplars: Vec::new(),
+            }
+        );
+    }
 }
 
 #[cfg(test)]

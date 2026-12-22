@@ -5,18 +5,19 @@ use hourwing_faultfs::{
     write_all_at, Action, CrashFs, FaultFs, File, Fs, Op, Open, PathMatch, Rule,
 };
 use hourwing_tablet_contract::{
-    CanonicalLabel, CommittedReadView, ContractError, CoverageManifest, Epoch, NodeReplicateBatch,
-    OriginSeq, ReadWatermark, SampleValue, ScopeGroupId, ScopeId, SeriesDef, SeriesId, SimClock,
-    SlotId, SlotRange, SubBatchId, TabletId, TabletRegistration, TabletReplicateFrame, TabletRole,
-    TabletSeq, TabletStorageEngine, TabletWalSegmentHeader, TimedSample,
+    CanonicalLabel, CommittedReadView, ContractError, CoverageManifest, Epoch, NodeId,
+    NodeReplicateBatch, OriginSeq, ReadWatermark, SampleValue, ScopeGroupId, ScopeId, SeriesDef,
+    SeriesId, SimClock, SimStepEngine, SlotId, SlotRange, SubBatchId, TabletId, TabletRegistration,
+    TabletReplicateFrame, TabletRole, TabletSeq, TabletStorageEngine, TabletWalSegmentHeader,
+    TimedSample, WAL_FLAG_COMPACT_FLOATS,
 };
 use hourwing_tablet_contract::{
     Histogram, HistogramCounts, NodeWriteBatch, ResetHint, TabletWalHeader, TabletWriteSubBatch,
     WalFrameKind,
 };
 use hourwing_tablet_store::{
-    scan_wal_segment, wal_segment_filename, PersistentTabletPool, SegmentScanOutcome,
-    TabletPoolConfig,
+    scan_wal_segment, wal_segment_filename, OnlineMaintenance, PersistentTabletPool, Rejoin,
+    RoleChange, SegmentScanOutcome, TabletPoolConfig, COMPACT_FLOAT_MIN_BATCH,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -885,5 +886,1518 @@ fn multi_tablet_secondary_batch_persists_coalesced_super_frame_and_recovers_clea
             .unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].value, SampleValue::Float((t * 2000) as f64 + 0.25));
+    }
+}
+
+fn open_with_wal_limit<F: Fs>(
+    fs: F,
+    max_wal_segment_bytes: u64,
+) -> Result<PersistentTabletPool<F, SimClock>, ContractError> {
+    PersistentTabletPool::open(
+        fs,
+        ROOT,
+        Arc::new(SimClock::new(1_000)),
+        TabletPoolConfig {
+            max_wal_segment_bytes,
+            ..TabletPoolConfig::default()
+        },
+    )
+}
+
+fn register_tablets_with_role<F: Fs>(
+    pool: &mut PersistentTabletPool<F, SimClock>,
+    tablet_count: u64,
+    role: TabletRole,
+) {
+    for t in 1..=tablet_count {
+        let lo = ((t - 1) * 16) as u16;
+        let hi = lo + 15;
+        let slots = SlotRange::new(lo, hi).unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            TabletId(t),
+            slots,
+            EPOCH,
+            role,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, TabletId(t), slots, EPOCH),
+        ))
+        .unwrap();
+    }
+}
+
+fn series_id_for(tablet: u64, row_idx: u64) -> SeriesId {
+    let slot = SlotId(((tablet - 1) * 16 + (row_idx / 4)) as u16);
+    SeriesId::encode(slot, (row_idx % 4) + 1).unwrap()
+}
+
+fn primary_define_batch(
+    tablets: &[u64],
+    rows_per_tablet: u64,
+    scope: ScopeId,
+    ts: i64,
+    sb_base: u128,
+) -> NodeWriteBatch {
+    NodeWriteBatch {
+        sub_batches: tablets
+            .iter()
+            .map(|&t| {
+                let mut defs = Vec::new();
+                let mut samples = Vec::new();
+                for j in 0..rows_per_tablet {
+                    let sid = series_id_for(t, j);
+                    defs.push(
+                        SeriesDef::new(
+                            scope,
+                            sid,
+                            vec![
+                                CanonicalLabel::new("__name__", "w2b_metric").unwrap(),
+                                CanonicalLabel::new("j", j.to_string()).unwrap(),
+                                CanonicalLabel::new("t", t.to_string()).unwrap(),
+                            ],
+                            OriginSeq::ZERO,
+                        )
+                        .unwrap(),
+                    );
+                    samples.push((sid, ts, SampleValue::Float((t * 100 + j) as f64)));
+                }
+                TabletWriteSubBatch {
+                    tablet_id: TabletId(t),
+                    epoch: EPOCH,
+                    scope_id: scope,
+                    sub_batch_id: SubBatchId(sb_base + u128::from(t)),
+                    payload_sha256: [(t as u8).wrapping_add(sb_base as u8); 32],
+                    series_defs: defs,
+                    samples,
+                    exemplars: Vec::new(),
+                }
+            })
+            .collect(),
+    }
+}
+
+fn primary_steady_batch(
+    tablets: &[u64],
+    rows_per_tablet: u64,
+    scope: ScopeId,
+    epoch: Epoch,
+    ts: i64,
+    sb_base: u128,
+    val_scale: f64,
+) -> NodeWriteBatch {
+    NodeWriteBatch {
+        sub_batches: tablets
+            .iter()
+            .map(|&t| {
+                let samples = (0..rows_per_tablet)
+                    .map(|j| {
+                        let sid = series_id_for(t, j);
+                        (
+                            sid,
+                            ts,
+                            SampleValue::Float((t * 1000 + j) as f64 * val_scale),
+                        )
+                    })
+                    .collect();
+                TabletWriteSubBatch {
+                    tablet_id: TabletId(t),
+                    epoch,
+                    scope_id: scope,
+                    sub_batch_id: SubBatchId(sb_base + u128::from(t)),
+                    payload_sha256: [(t as u8).wrapping_add(sb_base as u8); 32],
+                    series_defs: Vec::new(),
+                    samples,
+                    exemplars: Vec::new(),
+                }
+            })
+            .collect(),
+    }
+}
+
+fn read_raw_wal(fs: &CrashFs, seg_seq: u64) -> Vec<u8> {
+    let path = wal(seg_seq);
+    let file = fs.open(&path, Open::READ).unwrap();
+    let len = file.metadata().unwrap().len as usize;
+    let mut bytes = vec![0u8; len];
+    hourwing_faultfs::read_exact_at(&file, &mut bytes, 0).unwrap();
+    bytes
+}
+
+fn list_raw_frames(raw_bytes: &[u8]) -> Vec<(usize, usize, TabletWalHeader)> {
+    let mut cursor = hourwing_tablet_contract::WAL_SEGMENT_HEADER_LEN;
+    let mut out = Vec::new();
+    while cursor < raw_bytes.len() {
+        let (hdr, _, consumed) = TabletWalHeader::decode_frame(&raw_bytes[cursor..]).unwrap();
+        out.push((cursor, cursor + consumed, hdr));
+        cursor += consumed;
+    }
+    assert_eq!(cursor, raw_bytes.len());
+    out
+}
+
+#[test]
+fn legacy_segment_fixed_frames_open_append_super_frame_and_recover_after_power_loss() {
+    // Hardcoded legacy frames for segment 2 starting at first_node_lsn = 5:
+    // - LSN 5: legacy full-row PrimaryWrite (kind=2, flags=0) for TabletId(1) seq=2, (SlotId(0), 1) -> 11.5 @ ts=2000
+    // - LSN 6: legacy compact PrimaryWrite (kind=2, flags=4) for TabletId(2) seq=2, (SlotId(16), 1) -> 22.5 @ ts=2000
+    const GOLDEN_CONTINUE_LEGACY_FULL_T1: &[u8] = &[
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x4d, 0x00, 0x00, 0x00, 0x89, 0x5f, 0x35, 0xa0, 0xb3,
+        0x5d, 0x83, 0xc9, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xe8, 0x07, 0xf5,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51,
+        0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51,
+        0x51, 0x51, 0x00, 0x01, 0x01, 0xa0, 0x1f, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x27, 0x40,
+    ];
+    const GOLDEN_CONTINUE_LEGACY_COMPACT_T2: &[u8] = &[
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x04,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x00, 0x00, 0x3c, 0x58, 0x6a, 0x00, 0x1b,
+        0x2f, 0x75, 0x12, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xe8, 0x07, 0xf6,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52,
+        0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52, 0x52,
+        0x52, 0x52, 0x00, 0x01, 0xa0, 0x1f, 0x00, 0x01, 0x02, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x80, 0x36, 0x40,
+    ];
+
+    let fs = CrashFs::new();
+    let rows_per_tablet = COMPACT_FLOAT_MIN_BATCH as u64;
+    {
+        let mut pool = open_with_wal_limit(fs.clone(), 1024 * 1024).unwrap();
+        register_tablets_with_role(&mut pool, 2, TabletRole::Primary);
+        let def_out = pool.submit_node_write_batch(primary_define_batch(
+            &[1, 2],
+            rows_per_tablet,
+            SCOPE,
+            1_000,
+            10,
+        ));
+        assert!(def_out.results.iter().all(Result::is_ok));
+        pool.advance_committed_seq(TabletId(1), EPOCH, TabletSeq(1))
+            .unwrap();
+        pool.advance_committed_seq(TabletId(2), EPOCH, TabletSeq(1))
+            .unwrap();
+        pool.sim_step_checkpoint_l0().unwrap();
+        assert_eq!(pool.active_wal_segment_seq(), 2);
+    }
+
+    // Write the two hardcoded legacy frames directly into segment 2 after its 32-byte header.
+    let seg2 = wal(2);
+    let file = fs.open(&seg2, Open::RW).unwrap();
+    let seg_hdr = TabletWalSegmentHeader::read_from(&file).unwrap();
+    assert_eq!(seg_hdr.segment_seq, 2);
+    assert_eq!(seg_hdr.first_node_lsn, 5);
+    assert_eq!(
+        file.metadata().unwrap().len,
+        hourwing_tablet_contract::WAL_SEGMENT_HEADER_LEN as u64
+    );
+    let mut legacy_bytes = Vec::new();
+    legacy_bytes.extend_from_slice(GOLDEN_CONTINUE_LEGACY_FULL_T1);
+    legacy_bytes.extend_from_slice(GOLDEN_CONTINUE_LEGACY_COMPACT_T2);
+    write_all_at(
+        &file,
+        &legacy_bytes,
+        hourwing_tablet_contract::WAL_SEGMENT_HEADER_LEN as u64,
+    )
+    .unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    // Open with the current build, confirm legacy frames recovered, and append a CoalescedBatch super-frame.
+    let after_legacy = fs.crash_image().recover();
+    let mut pool = open_with_wal_limit(after_legacy.clone(), 1024 * 1024).unwrap();
+    assert_eq!(pool.active_wal_segment_seq(), 2);
+    for t in [1u64, 2] {
+        let fence = pool.tablet_fence_state(TabletId(t)).unwrap();
+        assert_eq!(fence.durable_seq, TabletSeq(2));
+        assert_eq!(fence.committed_seq, TabletSeq(1));
+    }
+
+    let steady = primary_steady_batch(&[1, 2], rows_per_tablet, SCOPE, EPOCH, 3_000, 3_000, 0.5);
+    let steady_out = pool.submit_node_write_batch(steady);
+    assert!(steady_out.results.iter().all(Result::is_ok));
+    pool.advance_committed_seq(TabletId(1), EPOCH, TabletSeq(3))
+        .unwrap();
+    pool.advance_committed_seq(TabletId(2), EPOCH, TabletSeq(3))
+        .unwrap();
+    drop(pool);
+
+    // Verify segment 2 on disk contains the legacy full-row frame, legacy compact frame, and new super-frame.
+    let raw = read_raw_wal(&after_legacy, 2);
+    let frames = list_raw_frames(&raw);
+    assert_eq!(frames.len(), 5);
+    assert_eq!(
+        (frames[0].2.kind, frames[0].2.flags),
+        (WalFrameKind::Samples, 0)
+    );
+    assert_eq!(
+        (frames[1].2.kind, frames[1].2.flags),
+        (WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS)
+    );
+    assert_eq!(
+        (
+            frames[2].2.kind,
+            frames[2].2.flags,
+            frames[2].2.ordinal_count
+        ),
+        (
+            WalFrameKind::CoalescedBatch,
+            WAL_FLAG_COMPACT_FLOATS,
+            (2 * rows_per_tablet) as u32
+        )
+    );
+
+    // Sudden power loss and full recovery verification.
+    let cold = after_legacy.crash_image().recover();
+    let recovered = open_with_wal_limit(cold, 1024 * 1024).unwrap();
+    for (t, legacy_val) in [(1u64, 11.5f64), (2u64, 22.5f64)] {
+        let fence = recovered.tablet_fence_state(TabletId(t)).unwrap();
+        assert_eq!(fence.durable_seq, TabletSeq(3));
+        assert_eq!(fence.committed_seq, TabletSeq(3));
+        let view = recovered
+            .open_read_view(TabletId(t), SCOPE, ReadWatermark::new(EPOCH, TabletSeq(3)))
+            .unwrap();
+        let first_rows = view
+            .query_series_samples(series_id_for(t, 0), CoverageManifest::ALL_TIME)
+            .unwrap();
+        assert_eq!(first_rows.len(), 3);
+        assert_eq!(first_rows[1].timestamp_ms, 2_000);
+        assert_eq!(first_rows[1].value, SampleValue::Float(legacy_val));
+        assert_eq!(first_rows[2].timestamp_ms, 3_000);
+        assert_eq!(
+            first_rows[2].value,
+            SampleValue::Float((t * 1000) as f64 * 0.5)
+        );
+        for j in 1..rows_per_tablet {
+            let rows = view
+                .query_series_samples(series_id_for(t, j), CoverageManifest::ALL_TIME)
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].timestamp_ms, 3_000);
+            assert_eq!(
+                rows[1].value,
+                SampleValue::Float((t * 1000 + j) as f64 * 0.5)
+            );
+        }
+    }
+}
+
+/// Finds the exact byte offset of the second sub-record inside an encoded primary `CoalescedBatch`
+/// frame (relative to the start of the frame).
+fn primary_coalesced_second_subrecord_offset(frame: &[u8]) -> usize {
+    let payload = &frame[hourwing_tablet_contract::TABLET_WAL_HEADER_LEN..];
+    let mut r = hourwing_encoding::varint::Reader::new(payload);
+    let _base_lsn = r.u64_le().unwrap();
+    let subkind = r.u8().unwrap();
+    assert_eq!(subkind, 1);
+    let count = r.uvarint().unwrap();
+    assert!(count >= 2);
+    let _recorded_at = r.uvarint().unwrap();
+    let _ts = r.varint().unwrap();
+    let _start_ts = r.varint().unwrap();
+    // Skip sub-record 0.
+    let _tid = r.uvarint().unwrap();
+    let _ep = r.uvarint().unwrap();
+    let _seq = r.uvarint().unwrap();
+    let _sb = r.bytes(16).unwrap();
+    let _sha = r.bytes(32).unwrap();
+    let n_samples = r.uvarint().unwrap() as usize;
+    for _ in 0..n_samples {
+        let _slot = r.bytes(2).unwrap();
+        let _local = r.uvarint().unwrap();
+        let _val = r.u64_le().unwrap();
+    }
+    hourwing_tablet_contract::TABLET_WAL_HEADER_LEN + r.pos()
+}
+
+#[test]
+fn coalesced_super_frame_intra_frame_tear_and_bit_flip_recover_via_store_pool() {
+    let rows_per_tablet = COMPACT_FLOAT_MIN_BATCH as u64;
+    let build_base_disk = || {
+        let fs = CrashFs::new();
+        let mut pool = open_with_wal_limit(fs.clone(), 1024 * 1024).unwrap();
+        register_tablets_with_role(&mut pool, 2, TabletRole::Primary);
+        assert!(pool
+            .submit_node_write_batch(primary_define_batch(
+                &[1, 2],
+                rows_per_tablet,
+                SCOPE,
+                1_000,
+                10,
+            ))
+            .results
+            .iter()
+            .all(Result::is_ok));
+        pool.advance_committed_seq(TabletId(1), EPOCH, TabletSeq(1))
+            .unwrap();
+        pool.advance_committed_seq(TabletId(2), EPOCH, TabletSeq(1))
+            .unwrap();
+        assert!(pool
+            .submit_node_write_batch(primary_steady_batch(
+                &[1, 2],
+                rows_per_tablet,
+                SCOPE,
+                EPOCH,
+                2_000,
+                200,
+                1.0,
+            ))
+            .results
+            .iter()
+            .all(Result::is_ok));
+        drop(pool);
+        fs
+    };
+
+    let template_fs = build_base_disk();
+    let raw = read_raw_wal(&template_fs, 1);
+    let frames = list_raw_frames(&raw);
+    let (super_start, super_end, hdr) = *frames
+        .iter()
+        .find(|(_, _, h)| h.kind == WalFrameKind::CoalescedBatch)
+        .expect("expected CoalescedBatch super-frame");
+    assert_eq!(super_end, raw.len());
+    assert_eq!(hdr.ordinal_count, (2 * rows_per_tablet) as u32);
+    let sub1_rel = primary_coalesced_second_subrecord_offset(&raw[super_start..super_end]);
+
+    let corruption_points = [
+        ("frame_header", super_start + 20),
+        (
+            "common_header",
+            super_start + hourwing_tablet_contract::TABLET_WAL_HEADER_LEN + 4,
+        ),
+        ("sub_record_boundary", super_start + sub1_rel),
+        ("last_byte", super_end - 1),
+    ];
+
+    // Part A: Active-tail truncation and single-bit flip at every boundary must roll back
+    // the entire super-frame atomically through PersistentTabletPool::open (zero partial tablet apply).
+    for (label, offset) in corruption_points {
+        for bit_flip in [false, true] {
+            let fs = build_base_disk();
+            let file = fs.open(&wal(1), Open::RW).unwrap();
+            if bit_flip {
+                let mut byte = [0u8; 1];
+                hourwing_faultfs::read_exact_at(&file, &mut byte, offset as u64).unwrap();
+                byte[0] ^= 0x01;
+                write_all_at(&file, &byte, offset as u64).unwrap();
+            } else {
+                file.set_len(offset as u64).unwrap();
+            }
+            file.sync_all().unwrap();
+            drop(file);
+
+            let cold = fs.crash_image().recover();
+            let recovered = open_with_wal_limit(cold.clone(), 1024 * 1024)
+                .unwrap_or_else(|e| panic!("{label} bit_flip={bit_flip}: {e:?}"));
+            assert_eq!(
+                cold.metadata(&wal(1)).unwrap().len,
+                super_start as u64,
+                "{label} bit_flip={bit_flip} must truncate tail back to super_start"
+            );
+            for t in [1u64, 2] {
+                let fence = recovered.tablet_fence_state(TabletId(t)).unwrap();
+                assert_eq!(
+                    fence.durable_seq,
+                    TabletSeq(1),
+                    "{label} bit_flip={bit_flip} tablet {t} must not partially apply seq 2"
+                );
+                assert_eq!(fence.committed_seq, TabletSeq(1));
+                let view = recovered
+                    .open_read_view(TabletId(t), SCOPE, ReadWatermark::new(EPOCH, TabletSeq(1)))
+                    .unwrap();
+                let rows = view
+                    .query_series_samples(series_id_for(t, 0), CoverageManifest::ALL_TIME)
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].timestamp_ms, 1_000);
+            }
+        }
+    }
+
+    // Part B: Closed-segment single-bit flip in a rotated super-frame must fail closed (CorruptFormat).
+    for (label, offset) in corruption_points {
+        let fs = build_base_disk();
+        // Reopen with a tight segment cap so a follow-up batch rotates wal-1 into closed_segments.
+        let mut pool = open_with_wal_limit(fs.clone(), 4096).unwrap();
+        assert!(pool
+            .submit_node_write_batch(primary_steady_batch(
+                &[1, 2],
+                rows_per_tablet,
+                SCOPE,
+                EPOCH,
+                3_000,
+                300,
+                1.0,
+            ))
+            .results
+            .iter()
+            .all(Result::is_ok));
+        assert_eq!(pool.active_wal_segment_seq(), 2);
+        drop(pool);
+
+        let file = fs.open(&wal(1), Open::RW).unwrap();
+        let mut byte = [0u8; 1];
+        hourwing_faultfs::read_exact_at(&file, &mut byte, offset as u64).unwrap();
+        byte[0] ^= 0x01;
+        write_all_at(&file, &byte, offset as u64).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let cold = fs.crash_image().recover();
+        assert!(
+            matches!(
+                open_with_wal_limit(cold, 4096),
+                Err(ContractError::CorruptFormat(_))
+            ),
+            "closed-segment bit flip at {label} must fail closed"
+        );
+    }
+}
+
+#[test]
+fn coalesced_super_frame_fsync_failure_restart_retry_and_power_loss() {
+    let rows_per_tablet = COMPACT_FLOAT_MIN_BATCH as u64;
+    let tablet_count = 4u64;
+    let tablets = [1u64, 2, 3, 4];
+
+    // Primary super-frame fsync failure -> process restart -> retry -> power loss.
+    {
+        let fs = CrashFs::new();
+        {
+            let mut pool = open_with_wal_limit(fs.clone(), 1024 * 1024).unwrap();
+            register_tablets_with_role(&mut pool, tablet_count, TabletRole::Primary);
+            assert!(pool
+                .submit_node_write_batch(primary_define_batch(
+                    &tablets,
+                    rows_per_tablet,
+                    SCOPE,
+                    1_000,
+                    10,
+                ))
+                .results
+                .iter()
+                .all(Result::is_ok));
+            for t in tablets {
+                pool.advance_committed_seq(TabletId(t), EPOCH, TabletSeq(1))
+                    .unwrap();
+            }
+        }
+
+        let seq2_batch =
+            primary_steady_batch(&tablets, rows_per_tablet, SCOPE, EPOCH, 2_000, 200, 0.25);
+        let faulty = fail_sync(&fs, Op::SyncData, wal(1));
+        let mut pool = open_with_wal_limit(faulty.clone(), 1024 * 1024).unwrap();
+        let failed = pool.submit_node_write_batch(seq2_batch.clone());
+        assert_eq!(failed.results.len(), 4);
+        assert!(failed
+            .results
+            .iter()
+            .all(|r| matches!(r, Err(ContractError::StorageIo(_)))));
+        assert_eq!(faulty.faults().len(), 1);
+        assert!(pool.is_poisoned());
+        for t in tablets {
+            assert_eq!(
+                pool.tablet_fence_state(TabletId(t)).unwrap().durable_seq,
+                TabletSeq(1)
+            );
+        }
+        drop(pool);
+
+        // Process restart sees the complete super-frame in page cache; immediate power loss does not.
+        let restarted = fs.process_restart();
+        let SegmentScanOutcome::Valid {
+            records: cached_recs,
+            had_torn_tail: false,
+            ..
+        } = scan_wal_segment(&restarted, &wal(1)).unwrap()
+        else {
+            panic!("expected valid cached WAL segment");
+        };
+        let SegmentScanOutcome::Valid {
+            records: durable_recs,
+            had_torn_tail: false,
+            ..
+        } = scan_wal_segment(&fs.crash_image().recover(), &wal(1)).unwrap()
+        else {
+            panic!("expected valid durable WAL segment");
+        };
+        assert_eq!(cached_recs.len(), durable_recs.len() + 4);
+
+        // Reopen on restarted host (stabilizes the super-frame), retry exact batch, commit, power loss.
+        let mut recovered = open_with_wal_limit(restarted.clone(), 1024 * 1024).unwrap();
+        for t in tablets {
+            assert_eq!(
+                recovered
+                    .tablet_fence_state(TabletId(t))
+                    .unwrap()
+                    .durable_seq,
+                TabletSeq(2)
+            );
+        }
+        restarted.start_recording(128).unwrap();
+        let retry_out = recovered.submit_node_write_batch(seq2_batch);
+        assert_eq!(retry_out.wal_sync_ops, 0);
+        for res in retry_out.results {
+            let ack = res.unwrap();
+            assert!(ack.deduplicated_from_ledger);
+            assert_eq!(ack.receipt.tablet_seq, TabletSeq(2));
+        }
+        assert!(!restarted
+            .steps()
+            .iter()
+            .any(|s| matches!(s.op, Op::WriteAt | Op::SyncData | Op::SyncAll | Op::SyncDir)));
+        for t in tablets {
+            recovered
+                .advance_committed_seq(TabletId(t), EPOCH, TabletSeq(2))
+                .unwrap();
+        }
+        drop(recovered);
+
+        let cold = restarted.crash_image().recover();
+        let after_power_loss = open_with_wal_limit(cold, 1024 * 1024).unwrap();
+        for t in tablets {
+            let fence = after_power_loss.tablet_fence_state(TabletId(t)).unwrap();
+            assert_eq!(fence.durable_seq, TabletSeq(2));
+            assert_eq!(fence.committed_seq, TabletSeq(2));
+            let view = after_power_loss
+                .open_read_view(TabletId(t), SCOPE, ReadWatermark::new(EPOCH, TabletSeq(2)))
+                .unwrap();
+            for j in 0..rows_per_tablet {
+                let rows = view
+                    .query_series_samples(series_id_for(t, j), CoverageManifest::ALL_TIME)
+                    .unwrap();
+                assert_eq!(rows.len(), 2);
+                assert_eq!(
+                    rows[1].value,
+                    SampleValue::Float((t * 1000 + j) as f64 * 0.25)
+                );
+            }
+        }
+    }
+
+    // Secondary super-frame fsync failure -> process restart -> retry -> power loss.
+    {
+        let fs = CrashFs::new();
+        {
+            let mut pool = open_with_wal_limit(fs.clone(), 1024 * 1024).unwrap();
+            register_tablets_with_role(&mut pool, tablet_count, TabletRole::Secondary);
+            let seq1 = NodeReplicateBatch {
+                frames: tablets
+                    .iter()
+                    .map(|&t| {
+                        let origin = OriginSeq::new(EPOCH, TabletSeq(1), 0);
+                        let mut defs = Vec::new();
+                        let mut samples = Vec::new();
+                        for j in 0..rows_per_tablet {
+                            let sid = series_id_for(t, j);
+                            defs.push(
+                                SeriesDef::new(
+                                    SCOPE,
+                                    sid,
+                                    vec![
+                                        CanonicalLabel::new("__name__", "sec_fsync").unwrap(),
+                                        CanonicalLabel::new("j", j.to_string()).unwrap(),
+                                        CanonicalLabel::new("t", t.to_string()).unwrap(),
+                                    ],
+                                    origin,
+                                )
+                                .unwrap(),
+                            );
+                            samples.push(TimedSample {
+                                series_id: sid,
+                                timestamp_ms: 1_000,
+                                start_timestamp_ms: 0,
+                                value: SampleValue::Float(j as f64),
+                                origin,
+                            });
+                        }
+                        TabletReplicateFrame {
+                            tablet_id: TabletId(t),
+                            epoch: EPOCH,
+                            tablet_seq: TabletSeq(1),
+                            scope_id: SCOPE,
+                            sub_batch_id: SubBatchId(u128::from(t)),
+                            payload_sha256: [t as u8; 32],
+                            piggybacked_committed_seq: TabletSeq(1),
+                            inline_series_defs: defs,
+                            samples,
+                            exemplars: Vec::new(),
+                        }
+                    })
+                    .collect(),
+            };
+            assert!(pool
+                .apply_node_replicate_batch(seq1)
+                .results
+                .iter()
+                .all(Result::is_ok));
+        }
+
+        let seq2 = NodeReplicateBatch {
+            frames: tablets
+                .iter()
+                .map(|&t| {
+                    let origin = OriginSeq::new(EPOCH, TabletSeq(2), 0);
+                    let samples = (0..rows_per_tablet)
+                        .map(|j| TimedSample {
+                            series_id: series_id_for(t, j),
+                            timestamp_ms: 2_000,
+                            start_timestamp_ms: 0,
+                            value: SampleValue::Float((t * 500 + j) as f64),
+                            origin,
+                        })
+                        .collect();
+                    TabletReplicateFrame {
+                        tablet_id: TabletId(t),
+                        epoch: EPOCH,
+                        tablet_seq: TabletSeq(2),
+                        scope_id: SCOPE,
+                        sub_batch_id: SubBatchId(2_000 + u128::from(t)),
+                        payload_sha256: [(t + 30) as u8; 32],
+                        piggybacked_committed_seq: TabletSeq(2),
+                        inline_series_defs: Vec::new(),
+                        samples,
+                        exemplars: Vec::new(),
+                    }
+                })
+                .collect(),
+        };
+
+        let faulty = fail_sync(&fs, Op::SyncData, wal(1));
+        let mut pool = open_with_wal_limit(faulty.clone(), 1024 * 1024).unwrap();
+        let failed = pool.apply_node_replicate_batch(seq2.clone());
+        assert!(failed
+            .results
+            .iter()
+            .all(|r| matches!(r, Err(ContractError::StorageIo(_)))));
+        assert_eq!(faulty.faults().len(), 1);
+        assert!(pool.is_poisoned());
+        drop(pool);
+
+        let restarted = fs.process_restart();
+        let mut recovered = open_with_wal_limit(restarted.clone(), 1024 * 1024).unwrap();
+        restarted.start_recording(128).unwrap();
+        let retry_out = recovered.apply_node_replicate_batch(seq2);
+        assert_eq!(retry_out.wal_sync_ops, 0);
+        for res in retry_out.results {
+            let ack = res.unwrap();
+            assert_eq!(ack.durable_seq, TabletSeq(2));
+            assert_eq!(ack.visible_committed_seq, TabletSeq(2));
+        }
+        assert!(!restarted
+            .steps()
+            .iter()
+            .any(|s| matches!(s.op, Op::WriteAt | Op::SyncData | Op::SyncAll | Op::SyncDir)));
+        drop(recovered);
+
+        let cold = restarted.crash_image().recover();
+        let after_power_loss = open_with_wal_limit(cold, 1024 * 1024).unwrap();
+        for t in tablets {
+            let fence = after_power_loss.tablet_fence_state(TabletId(t)).unwrap();
+            assert_eq!(fence.durable_seq, TabletSeq(2));
+            assert_eq!(fence.committed_seq, TabletSeq(2));
+            let view = after_power_loss
+                .open_read_view(TabletId(t), SCOPE, ReadWatermark::new(EPOCH, TabletSeq(2)))
+                .unwrap();
+            let rows = view
+                .query_series_samples(series_id_for(t, 0), CoverageManifest::ALL_TIME)
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].value, SampleValue::Float((t * 500) as f64));
+        }
+    }
+}
+
+#[test]
+fn coalesced_super_frame_segment_retained_when_only_first_tablet_checkpointed() {
+    let fs = CrashFs::new();
+    let rows_per_tablet = COMPACT_FLOAT_MIN_BATCH as u64;
+    let tablets = [1u64, 2, 3, 4];
+
+    // Seq 1: define series on all 4 tablets, commit, checkpoint -> rotates cleanly to wal-2.
+    {
+        let mut pool = open_with_wal_limit(fs.clone(), 1024 * 1024).unwrap();
+        register_tablets_with_role(&mut pool, 4, TabletRole::Primary);
+        assert!(pool
+            .submit_node_write_batch(primary_define_batch(
+                &tablets,
+                rows_per_tablet,
+                SCOPE,
+                1_000,
+                10,
+            ))
+            .results
+            .iter()
+            .all(Result::is_ok));
+        for t in tablets {
+            pool.advance_committed_seq(TabletId(t), EPOCH, TabletSeq(1))
+                .unwrap();
+        }
+        pool.sim_step_checkpoint_l0().unwrap();
+        assert_eq!(pool.active_wal_segment_seq(), 2);
+    }
+
+    // Reopen with a tight WAL segment limit so writing after the super-frame forces segment rotation.
+    let shared = parking_lot::Mutex::new(open_with_wal_limit(fs.clone(), 4096).unwrap());
+    {
+        let mut pool = shared.lock();
+        // Seq 2: steady-state 4-tablet batch -> 1 CoalescedBatch super-frame in wal-2
+        // whose outer TabletWalHeader carries TabletId(1).
+        assert!(pool
+            .submit_node_write_batch(primary_steady_batch(
+                &tablets,
+                rows_per_tablet,
+                SCOPE,
+                EPOCH,
+                2_000,
+                200,
+                0.5,
+            ))
+            .results
+            .iter()
+            .all(Result::is_ok));
+        assert_eq!(pool.active_wal_segment_seq(), 2);
+        let raw_wal2 = read_raw_wal(&fs, 2);
+        let frames_wal2 = list_raw_frames(&raw_wal2);
+        assert_eq!(frames_wal2.len(), 1);
+        assert_eq!(frames_wal2[0].2.kind, WalFrameKind::CoalescedBatch);
+        assert_eq!(frames_wal2[0].2.tablet_id, TabletId(1));
+
+        // Drive rotation of wal-2 into closed_segments using follow-up writes on TabletId(1) only,
+        // and commit ONLY TabletId(1) so Tablets 2..=4 stay uncommitted/uncheckpointed at seq 1.
+        let mut sb = 300u128;
+        let mut ts = 3_000i64;
+        while pool.active_wal_segment_seq() == 2 {
+            assert!(pool
+                .submit_node_write_batch(primary_steady_batch(
+                    &[1],
+                    rows_per_tablet,
+                    SCOPE,
+                    EPOCH,
+                    ts,
+                    sb,
+                    0.5,
+                ))
+                .results
+                .iter()
+                .all(Result::is_ok));
+            sb += 10;
+            ts += 1_000;
+        }
+        let t1_durable = pool.tablet_fence_state(TabletId(1)).unwrap().durable_seq;
+        pool.advance_committed_seq(TabletId(1), EPOCH, t1_durable)
+            .unwrap();
+    }
+
+    // OnlineMaintenance checkpoints ONLY committed TabletId(1) and publishes a new manifest.
+    let mut maint = OnlineMaintenance::default();
+    let step = maint.step(&shared).unwrap();
+    assert!(step.manifest_published);
+
+    {
+        let pool = shared.lock();
+        let t1_cut = pool
+            .tablet_fence_state(TabletId(1))
+            .unwrap()
+            .checkpoint_cut_seq;
+        assert!(
+            t1_cut >= TabletSeq(2),
+            "tablet 1 must be checkpointed past seq 2, got {t1_cut:?}"
+        );
+        for t in [2u64, 3, 4] {
+            assert_eq!(
+                pool.tablet_fence_state(TabletId(t))
+                    .unwrap()
+                    .checkpoint_cut_seq,
+                TabletSeq(1),
+                "tablet {t} must remain uncheckpointed at seq 1"
+            );
+        }
+        assert!(pool.active_wal_segment_seq() >= 3);
+        assert!(
+            fs.metadata(&wal(2)).is_ok(),
+            "wal-2 containing uncheckpointed tablets 2..=4 in the super-frame MUST be retained"
+        );
+        let closed_wal2 = pool
+            .closed_wal_segments()
+            .iter()
+            .find(|s| s.span.segment_seq == 2)
+            .expect("wal-2 must remain tracked in closed_wal_segments");
+        assert!(
+            closed_wal2
+                .span
+                .per_tablet_max_seq
+                .get(&TabletId(1))
+                .is_some_and(|&seq| seq >= TabletSeq(2)),
+            "wal-2 span must cover tablet 1 at or past seq 2"
+        );
+        for t in [2u64, 3, 4] {
+            assert_eq!(
+                closed_wal2.span.per_tablet_max_seq.get(&TabletId(t)),
+                Some(&TabletSeq(2)),
+                "wal-2 span must record tablet {t} seq 2 from CoalescedBatch"
+            );
+        }
+    }
+    drop(shared);
+
+    // Power loss must preserve all uncheckpointed tablets from wal-2.
+    let cold = fs.crash_image().recover();
+    let recovered_shared =
+        parking_lot::Mutex::new(open_with_wal_limit(cold.clone(), 4096).unwrap());
+    assert!(cold.metadata(&wal(2)).is_ok());
+    {
+        let mut recovered = recovered_shared.lock();
+        for t in [2u64, 3, 4] {
+            assert_eq!(
+                recovered
+                    .tablet_fence_state(TabletId(t))
+                    .unwrap()
+                    .durable_seq,
+                TabletSeq(2)
+            );
+            recovered
+                .advance_committed_seq(TabletId(t), EPOCH, TabletSeq(2))
+                .unwrap();
+        }
+        for t in tablets {
+            let wm_seq = recovered
+                .tablet_fence_state(TabletId(t))
+                .unwrap()
+                .committed_seq;
+            let view = recovered
+                .open_read_view(TabletId(t), SCOPE, ReadWatermark::new(EPOCH, wm_seq))
+                .unwrap();
+            for j in 0..rows_per_tablet {
+                let rows = view
+                    .query_series_samples(series_id_for(t, j), CoverageManifest::ALL_TIME)
+                    .unwrap();
+                assert!(rows.len() >= 2);
+                assert_eq!(rows[1].timestamp_ms, 2_000);
+                assert_eq!(
+                    rows[1].value,
+                    SampleValue::Float((t * 1000 + j) as f64 * 0.5)
+                );
+            }
+        }
+    }
+
+    // Once tablets 2..=4 are also committed and checkpointed, wal-2 is safely reclaimed.
+    let mut maint2 = OnlineMaintenance::default();
+    let step2 = maint2.step(&recovered_shared).unwrap();
+    assert!(step2.manifest_published);
+    let recovered = recovered_shared.lock();
+    for t in [2u64, 3, 4] {
+        assert_eq!(
+            recovered
+                .tablet_fence_state(TabletId(t))
+                .unwrap()
+                .checkpoint_cut_seq,
+            TabletSeq(2)
+        );
+    }
+    assert!(
+        cold.metadata(&wal(2)).is_err(),
+        "wal-2 should be reclaimed once all tablets in the super-frame are checkpointed"
+    );
+    assert!(recovered
+        .closed_wal_segments()
+        .iter()
+        .all(|s| s.span.segment_seq != 2));
+}
+
+#[test]
+fn coalesced_super_frame_splitting_boundaries_end_to_end() {
+    let fs = CrashFs::new();
+    let rows_64 = COMPACT_FLOAT_MIN_BATCH as u64;
+    let rows_63 = rows_64 - 1;
+    let scope_b = ScopeId(3);
+
+    let mut pool = open_with_wal_limit(fs.clone(), 4 * 1024 * 1024).unwrap();
+    register_tablets_with_role(&mut pool, 5, TabletRole::Primary);
+
+    // Define 64 series on ScopeId(2) for T1..=T5, and also 64 series on ScopeId(3) for T3..=T4.
+    assert!(pool
+        .submit_node_write_batch(primary_define_batch(
+            &[1, 2, 3, 4, 5],
+            rows_64,
+            SCOPE,
+            1_000,
+            10,
+        ))
+        .results
+        .iter()
+        .all(Result::is_ok));
+    let scope_b_defs = NodeWriteBatch {
+        sub_batches: [3u64, 4]
+            .into_iter()
+            .map(|t| {
+                let mut defs = Vec::new();
+                let mut samples = Vec::new();
+                for j in 0..rows_64 {
+                    let slot = SlotId(((t - 1) * 16 + (j / 4)) as u16);
+                    let sid = SeriesId::encode(slot, 100 + (j % 4) + 1).unwrap();
+                    defs.push(
+                        SeriesDef::new(
+                            scope_b,
+                            sid,
+                            vec![
+                                CanonicalLabel::new("__name__", "w2b_scope_b").unwrap(),
+                                CanonicalLabel::new("j", j.to_string()).unwrap(),
+                                CanonicalLabel::new("t", t.to_string()).unwrap(),
+                            ],
+                            OriginSeq::ZERO,
+                        )
+                        .unwrap(),
+                    );
+                    samples.push((sid, 1_000, SampleValue::Float(j as f64)));
+                }
+                TabletWriteSubBatch {
+                    tablet_id: TabletId(t),
+                    epoch: EPOCH,
+                    scope_id: scope_b,
+                    sub_batch_id: SubBatchId(50 + u128::from(t)),
+                    payload_sha256: [(t + 50) as u8; 32],
+                    series_defs: defs,
+                    samples,
+                    exemplars: Vec::new(),
+                }
+            })
+            .collect(),
+    };
+    assert!(pool
+        .submit_node_write_batch(scope_b_defs)
+        .results
+        .iter()
+        .all(Result::is_ok));
+
+    let count_frames_since = |fs: &CrashFs, prev_count: usize| -> Vec<(WalFrameKind, u8, u32)> {
+        let raw = read_raw_wal(fs, 1);
+        list_raw_frames(&raw)[prev_count..]
+            .iter()
+            .map(|(_, _, h)| (h.kind, h.flags, h.ordinal_count))
+            .collect()
+    };
+    let mut seen = list_raw_frames(&read_raw_wal(&fs, 1)).len();
+
+    // 1. 63-row threshold: below MIN_FLOAT_BATCH (64) -> full-row Samples frames, no super-frame.
+    assert!(pool
+        .submit_node_write_batch(primary_steady_batch(
+            &[1, 2],
+            rows_63,
+            SCOPE,
+            EPOCH,
+            2_000,
+            200,
+            1.0,
+        ))
+        .results
+        .iter()
+        .all(Result::is_ok));
+    let new_63 = count_frames_since(&fs, seen);
+    assert_eq!(
+        new_63,
+        vec![
+            (WalFrameKind::Samples, 0, rows_63 as u32),
+            (WalFrameKind::Samples, 0, rows_63 as u32),
+        ]
+    );
+    seen += new_63.len();
+
+    // 2. 64-row threshold: hits MIN_FLOAT_BATCH -> coalesces into 1 CoalescedBatch super-frame.
+    assert!(pool
+        .submit_node_write_batch(primary_steady_batch(
+            &[1, 2],
+            rows_64,
+            SCOPE,
+            EPOCH,
+            3_000,
+            300,
+            1.0,
+        ))
+        .results
+        .iter()
+        .all(Result::is_ok));
+    let new_64 = count_frames_since(&fs, seen);
+    assert_eq!(
+        new_64,
+        vec![(
+            WalFrameKind::CoalescedBatch,
+            WAL_FLAG_COMPACT_FLOATS,
+            (2 * rows_64) as u32,
+        )]
+    );
+    seen += new_64.len();
+
+    // 3. Different scopes in one batch (T1,T2 on SCOPE; T3,T4 on scope_b) -> 2 super-frames.
+    let mut diff_scope_subs =
+        primary_steady_batch(&[1, 2], rows_64, SCOPE, EPOCH, 4_000, 400, 1.0).sub_batches;
+    for t in [3u64, 4] {
+        let samples = (0..rows_64)
+            .map(|j| {
+                let slot = SlotId(((t - 1) * 16 + (j / 4)) as u16);
+                let sid = SeriesId::encode(slot, 100 + (j % 4) + 1).unwrap();
+                (sid, 4_000, SampleValue::Float((t * 10 + j) as f64))
+            })
+            .collect();
+        diff_scope_subs.push(TabletWriteSubBatch {
+            tablet_id: TabletId(t),
+            epoch: EPOCH,
+            scope_id: scope_b,
+            sub_batch_id: SubBatchId(400 + u128::from(t)),
+            payload_sha256: [(t + 80) as u8; 32],
+            series_defs: Vec::new(),
+            samples,
+            exemplars: Vec::new(),
+        });
+    }
+    assert!(pool
+        .submit_node_write_batch(NodeWriteBatch {
+            sub_batches: diff_scope_subs,
+        })
+        .results
+        .iter()
+        .all(Result::is_ok));
+    let new_scope = count_frames_since(&fs, seen);
+    assert_eq!(
+        new_scope,
+        vec![
+            (
+                WalFrameKind::CoalescedBatch,
+                WAL_FLAG_COMPACT_FLOATS,
+                (2 * rows_64) as u32,
+            ),
+            (
+                WalFrameKind::CoalescedBatch,
+                WAL_FLAG_COMPACT_FLOATS,
+                (2 * rows_64) as u32,
+            ),
+        ]
+    );
+    seen += new_scope.len();
+
+    // 4. Different timestamps in one batch (T1,T2 @ 5_000; T3,T4 @ 6_000) -> 2 super-frames.
+    let mut diff_ts_subs =
+        primary_steady_batch(&[1, 2], rows_64, SCOPE, EPOCH, 5_000, 500, 1.0).sub_batches;
+    diff_ts_subs
+        .extend(primary_steady_batch(&[3, 4], rows_64, SCOPE, EPOCH, 6_000, 510, 1.0).sub_batches);
+    assert!(pool
+        .submit_node_write_batch(NodeWriteBatch {
+            sub_batches: diff_ts_subs,
+        })
+        .results
+        .iter()
+        .all(Result::is_ok));
+    let new_ts = count_frames_since(&fs, seen);
+    assert_eq!(
+        new_ts,
+        vec![
+            (
+                WalFrameKind::CoalescedBatch,
+                WAL_FLAG_COMPACT_FLOATS,
+                (2 * rows_64) as u32,
+            ),
+            (
+                WalFrameKind::CoalescedBatch,
+                WAL_FLAG_COMPACT_FLOATS,
+                (2 * rows_64) as u32,
+            ),
+        ]
+    );
+    seen += new_ts.len();
+
+    // 5. New series inserted in the middle (T1,T2 steady; T3 introduces a brand-new series; T4,T5 steady)
+    //    -> splits cleanly into CoalescedBatch(T1,T2) + SamplesWithDefs(T3) + CoalescedBatch(T4,T5).
+    let mut mid_new_subs =
+        primary_steady_batch(&[1, 2], rows_64, SCOPE, EPOCH, 7_000, 700, 1.0).sub_batches;
+    let new_sid = SeriesId::encode(SlotId(32), 999).unwrap();
+    let new_def = SeriesDef::new(
+        SCOPE,
+        new_sid,
+        vec![CanonicalLabel::new("__name__", "mid_new_series").unwrap()],
+        OriginSeq::ZERO,
+    )
+    .unwrap();
+    let mut t3_samples: Vec<_> = (0..rows_64)
+        .map(|j| (series_id_for(3, j), 7_000, SampleValue::Float(j as f64)))
+        .collect();
+    t3_samples.push((new_sid, 7_000, SampleValue::Float(999.5)));
+    mid_new_subs.push(TabletWriteSubBatch {
+        tablet_id: TabletId(3),
+        epoch: EPOCH,
+        scope_id: SCOPE,
+        sub_batch_id: SubBatchId(703),
+        payload_sha256: [0x73; 32],
+        series_defs: vec![new_def],
+        samples: t3_samples,
+        exemplars: Vec::new(),
+    });
+    mid_new_subs
+        .extend(primary_steady_batch(&[4, 5], rows_64, SCOPE, EPOCH, 7_000, 700, 1.0).sub_batches);
+    assert!(pool
+        .submit_node_write_batch(NodeWriteBatch {
+            sub_batches: mid_new_subs,
+        })
+        .results
+        .iter()
+        .all(Result::is_ok));
+    let new_mid = count_frames_since(&fs, seen);
+    assert_eq!(
+        new_mid,
+        vec![
+            (
+                WalFrameKind::CoalescedBatch,
+                WAL_FLAG_COMPACT_FLOATS,
+                (2 * rows_64) as u32,
+            ),
+            (
+                WalFrameKind::SamplesWithDefs,
+                hourwing_tablet_contract::WAL_FLAG_HAS_INLINE_SERIES_DEFS,
+                (rows_64 + 1) as u32,
+            ),
+            (
+                WalFrameKind::CoalescedBatch,
+                WAL_FLAG_COMPACT_FLOATS,
+                (2 * rows_64) as u32,
+            ),
+        ]
+    );
+
+    for t in 1..=5u64 {
+        let durable = pool.tablet_fence_state(TabletId(t)).unwrap().durable_seq;
+        pool.advance_committed_seq(TabletId(t), EPOCH, durable)
+            .unwrap();
+    }
+    drop(pool);
+
+    // Cold recovery verifies every split batch and the mid-inserted new series.
+    let recovered = open_with_wal_limit(fs.crash_image().recover(), 4 * 1024 * 1024).unwrap();
+    let t3_seq = recovered
+        .tablet_fence_state(TabletId(3))
+        .unwrap()
+        .committed_seq;
+    let view = recovered
+        .open_read_view(TabletId(3), SCOPE, ReadWatermark::new(EPOCH, t3_seq))
+        .unwrap();
+    let new_rows = view
+        .query_series_samples(new_sid, CoverageManifest::ALL_TIME)
+        .unwrap();
+    assert_eq!(new_rows.len(), 1);
+    assert_eq!(new_rows[0].value, SampleValue::Float(999.5));
+}
+
+#[test]
+fn coalesced_secondary_older_origin_epoch_and_primary_pending_prefix() {
+    let rows_per_tablet = COMPACT_FLOAT_MIN_BATCH as u64;
+
+    // Part A: Secondary tablets at Epoch(3) receiving coalesced float replication carrying older
+    // origin_epochs (Epoch(1) and Epoch(2)) survive crash recovery with exact per-tablet origins.
+    {
+        let fs = CrashFs::new();
+        let mut pool = open_with_wal_limit(fs.clone(), 1024 * 1024).unwrap();
+        register_tablets_with_role(&mut pool, 2, TabletRole::Secondary);
+
+        let seq1 = NodeReplicateBatch {
+            frames: [1u64, 2]
+                .into_iter()
+                .map(|t| {
+                    let origin = OriginSeq::new(Epoch(1), TabletSeq(1), 0);
+                    let mut defs = Vec::new();
+                    let mut samples = Vec::new();
+                    for j in 0..rows_per_tablet {
+                        let sid = series_id_for(t, j);
+                        defs.push(
+                            SeriesDef::new(
+                                SCOPE,
+                                sid,
+                                vec![
+                                    CanonicalLabel::new("__name__", "retag_sec").unwrap(),
+                                    CanonicalLabel::new("j", j.to_string()).unwrap(),
+                                    CanonicalLabel::new("t", t.to_string()).unwrap(),
+                                ],
+                                origin,
+                            )
+                            .unwrap(),
+                        );
+                        samples.push(TimedSample {
+                            series_id: sid,
+                            timestamp_ms: 1_000,
+                            start_timestamp_ms: 0,
+                            value: SampleValue::Float(j as f64),
+                            origin,
+                        });
+                    }
+                    TabletReplicateFrame {
+                        tablet_id: TabletId(t),
+                        epoch: Epoch(1),
+                        tablet_seq: TabletSeq(1),
+                        scope_id: SCOPE,
+                        sub_batch_id: SubBatchId(u128::from(t)),
+                        payload_sha256: [t as u8; 32],
+                        piggybacked_committed_seq: TabletSeq(1),
+                        inline_series_defs: defs,
+                        samples,
+                        exemplars: Vec::new(),
+                    }
+                })
+                .collect(),
+        };
+        assert!(pool
+            .apply_node_replicate_batch(seq1)
+            .results
+            .iter()
+            .all(Result::is_ok));
+
+        for t in [1u64, 2] {
+            pool.advance_incumbent_epoch(TabletId(t), Epoch(3)).unwrap();
+        }
+        let seq2 = NodeReplicateBatch {
+            frames: [(1u64, Epoch(1)), (2u64, Epoch(2))]
+                .into_iter()
+                .map(|(t, orig_ep)| {
+                    let origin = OriginSeq::new(orig_ep, TabletSeq(2), 0);
+                    let samples = (0..rows_per_tablet)
+                        .map(|j| TimedSample {
+                            series_id: series_id_for(t, j),
+                            timestamp_ms: 2_000,
+                            start_timestamp_ms: 500,
+                            value: SampleValue::Float((t * 100 + j) as f64 + 0.75),
+                            origin,
+                        })
+                        .collect();
+                    TabletReplicateFrame {
+                        tablet_id: TabletId(t),
+                        epoch: Epoch(3),
+                        tablet_seq: TabletSeq(2),
+                        scope_id: SCOPE,
+                        sub_batch_id: SubBatchId(200 + u128::from(t)),
+                        payload_sha256: [(t + 20) as u8; 32],
+                        piggybacked_committed_seq: TabletSeq(2),
+                        inline_series_defs: Vec::new(),
+                        samples,
+                        exemplars: Vec::new(),
+                    }
+                })
+                .collect(),
+        };
+        assert!(pool
+            .apply_node_replicate_batch(seq2)
+            .results
+            .iter()
+            .all(Result::is_ok));
+        drop(pool);
+
+        let frames = list_raw_frames(&read_raw_wal(&fs, 1));
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|(_, _, h)| h.kind == WalFrameKind::CoalescedBatch)
+                .count(),
+            1
+        );
+
+        let recovered = open_with_wal_limit(fs.crash_image().recover(), 1024 * 1024).unwrap();
+        for (t, orig_ep) in [(1u64, Epoch(1)), (2u64, Epoch(2))] {
+            let fence = recovered.tablet_fence_state(TabletId(t)).unwrap();
+            assert_eq!(fence.lineage.epoch_of(TabletSeq(2)), Some(orig_ep));
+            let view = recovered
+                .open_read_view(
+                    TabletId(t),
+                    SCOPE,
+                    ReadWatermark::new(Epoch(3), TabletSeq(2)),
+                )
+                .unwrap();
+            let rows = view
+                .query_series_samples(series_id_for(t, 0), CoverageManifest::ALL_TIME)
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].origin, OriginSeq::new(orig_ep, TabletSeq(2), 0));
+            assert_eq!(rows[1].start_timestamp_ms, 500);
+            assert_eq!(rows[1].value, SampleValue::Float((t * 100) as f64 + 0.75));
+        }
+    }
+
+    // Part B: Pending primary prefix read (`pending_primary_replication`) over CoalescedBatch
+    // super-frames, including skipping a superseded older-epoch SecondaryReplicate super-frame
+    // after rejoin + promotion and reading across an incumbent epoch change + cold crash recovery.
+    {
+        let fs_src = CrashFs::new();
+        let fs_rep = CrashFs::new();
+        let mut src = open_with_wal_limit(fs_src.clone(), 1024 * 1024).unwrap();
+        let mut rep = open_with_wal_limit(fs_rep.clone(), 1024 * 1024).unwrap();
+        register_tablets_with_role(&mut src, 2, TabletRole::Primary);
+        register_tablets_with_role(&mut rep, 2, TabletRole::Secondary);
+
+        // Seq 1: define 64 series per tablet, replicate to secondary, commit seq 1.
+        assert!(src
+            .submit_node_write_batch(primary_define_batch(
+                &[1, 2],
+                rows_per_tablet,
+                SCOPE,
+                1_000,
+                10,
+            ))
+            .results
+            .iter()
+            .all(Result::is_ok));
+        let mut seq1_frames = Vec::new();
+        for t in [1u64, 2] {
+            seq1_frames.extend(src.pending_primary_replication(TabletId(t), EPOCH).unwrap());
+            src.advance_committed_seq(TabletId(t), EPOCH, TabletSeq(1))
+                .unwrap();
+        }
+        assert!(rep
+            .apply_node_replicate_batch(NodeReplicateBatch {
+                frames: seq1_frames,
+            })
+            .results
+            .iter()
+            .all(Result::is_ok));
+
+        let enrollments: Vec<_> = [1u64, 2]
+            .into_iter()
+            .map(|t| src.export_enrollment(TabletId(t), EPOCH).unwrap())
+            .collect();
+
+        // Seq 2 on source (uncommitted -> CoalescedBatch primary super-frame), replicate uncommitted
+        // to secondary (CoalescedBatch secondary super-frame with piggybacked_committed_seq = 1).
+        assert!(src
+            .submit_node_write_batch(primary_steady_batch(
+                &[1, 2],
+                rows_per_tablet,
+                SCOPE,
+                EPOCH,
+                2_000,
+                200,
+                1.0,
+            ))
+            .results
+            .iter()
+            .all(Result::is_ok));
+        let mut seq2_frames = Vec::new();
+        for t in [1u64, 2] {
+            let pending = src.pending_primary_replication(TabletId(t), EPOCH).unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].tablet_seq, TabletSeq(2));
+            assert_eq!(pending[0].samples.len(), rows_per_tablet as usize);
+            assert_eq!(
+                pending[0].inline_series_defs.len(),
+                rows_per_tablet as usize
+            );
+            for mut frame in pending {
+                frame.piggybacked_committed_seq = TabletSeq(1);
+                seq2_frames.push(frame);
+            }
+        }
+        assert!(rep
+            .apply_node_replicate_batch(NodeReplicateBatch {
+                frames: seq2_frames,
+            })
+            .results
+            .iter()
+            .all(Result::is_ok));
+        // Confirm secondary persisted its uncommitted seq 2 as a CoalescedBatch super-frame.
+        assert_eq!(
+            list_raw_frames(&read_raw_wal(&fs_rep, 1))
+                .iter()
+                .filter(|(_, _, h)| h.kind == WalFrameKind::CoalescedBatch)
+                .count(),
+            1
+        );
+
+        // Rejoin `rep` back to the committed seq 1 cut (discarding its Epoch(1) seq 2 super-frame
+        // in lineage while leaving those bytes in the shared WAL), promote to Primary at Epoch(4),
+        // write a new seq 2 super-frame at Epoch(4), advance to Epoch(5), and write seq 3 super-frame.
+        for (idx, t) in [1u64, 2].into_iter().enumerate() {
+            let tid = TabletId(t);
+            let enr = &enrollments[idx];
+            rep.apply_role_changes(&[RoleChange::Retain(tid, Epoch(2))])
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap();
+            let rejoin = Rejoin {
+                epoch: Epoch(3),
+                cut: enr.cut,
+                authoritative: enr.lineage.clone(),
+                max_local_by_slot: enr.max_local_by_slot.clone(),
+                retry_ledger: enr.retry_ledger.clone(),
+                source: NodeId(3),
+            };
+            assert!(rep.rejoin_secondary(tid, &rejoin).unwrap());
+            assert_eq!(rep.promote_to_primary(tid, Epoch(4)).unwrap(), TabletSeq(1));
+        }
+
+        assert!(rep
+            .submit_node_write_batch(primary_steady_batch(
+                &[1, 2],
+                rows_per_tablet,
+                SCOPE,
+                Epoch(4),
+                3_000,
+                400,
+                2.0,
+            ))
+            .results
+            .iter()
+            .all(Result::is_ok));
+        for t in [1u64, 2] {
+            rep.advance_incumbent_epoch(TabletId(t), Epoch(5)).unwrap();
+        }
+        assert!(rep
+            .submit_node_write_batch(primary_steady_batch(
+                &[1, 2],
+                rows_per_tablet,
+                SCOPE,
+                Epoch(5),
+                4_000,
+                500,
+                3.0,
+            ))
+            .results
+            .iter()
+            .all(Result::is_ok));
+
+        // Verify pending_primary_replication skips the superseded Epoch(1) secondary super-frame
+        // and recovers both Epoch(4) seq 2 and Epoch(5) seq 3 super-frame records cleanly,
+        // both before and after sudden power loss.
+        let verify_pending = |pool: &PersistentTabletPool<CrashFs, SimClock>| {
+            for t in [1u64, 2] {
+                let frames = pool
+                    .pending_primary_replication(TabletId(t), Epoch(5))
+                    .unwrap();
+                assert_eq!(frames.len(), 2);
+                assert_eq!(frames[0].epoch, Epoch(5));
+                assert_eq!(frames[0].tablet_seq, TabletSeq(2));
+                assert_eq!(frames[0].samples.len(), rows_per_tablet as usize);
+                assert_eq!(
+                    frames[0].samples[0].origin,
+                    OriginSeq::new(Epoch(4), TabletSeq(2), 0)
+                );
+                assert_eq!(
+                    frames[0].samples[0].value,
+                    SampleValue::Float((t * 1000) as f64 * 2.0)
+                );
+                assert_eq!(frames[1].epoch, Epoch(5));
+                assert_eq!(frames[1].tablet_seq, TabletSeq(3));
+                assert_eq!(frames[1].samples.len(), rows_per_tablet as usize);
+                assert_eq!(
+                    frames[1].samples[0].origin,
+                    OriginSeq::new(Epoch(5), TabletSeq(3), 0)
+                );
+                assert_eq!(
+                    frames[1].samples[0].value,
+                    SampleValue::Float((t * 1000) as f64 * 3.0)
+                );
+            }
+        };
+        verify_pending(&rep);
+        drop(rep);
+
+        let cold_rep = open_with_wal_limit(fs_rep.crash_image().recover(), 1024 * 1024).unwrap();
+        verify_pending(&cold_rep);
     }
 }
