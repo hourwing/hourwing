@@ -1376,220 +1376,13 @@ impl SocketControlPlane {
                     ))),
                 }
             }
-            NodeAdminRequest::RemoveNode { node_id } => {
-                let voter_configs = self.voter.voter_configs();
-                if voter_configs.len() != 1 {
-                    return Err(ControlPlaneError::InvalidMutation(
-                        "cannot remove node while a Raft membership change is in progress".into(),
-                    ));
-                }
-                if voter_configs[0].contains(&node_id) {
-                    return Err(ControlPlaneError::InvalidMutation(format!(
-                        "cannot remove node {node_id}: node is an active Raft voter; relocate its voter role first"
-                    )));
-                }
-                let reply = self
-                    .voter
-                    .propose(CpRequest::RemoveStorageNode { node_id })?;
-                let catalog_version = match reply {
-                    CpResponse::CatalogVersion(v) => v,
-                    CpResponse::Rejected(reason) => {
-                        return Err(ControlPlaneError::InvalidMutation(reason))
-                    }
-                    other => {
-                        return Err(ControlPlaneError::Internal(format!(
-                            "unexpected RemoveStorageNode response: {other:?}"
-                        )))
-                    }
-                };
-                // Remove the node from OpenRaft learners (preserving all active voters and any
-                // other learners).
-                let is_raft_member = self
-                    .voter
-                    .raft_metrics()
-                    .membership_config
-                    .membership()
-                    .nodes()
-                    .any(|(&id, _)| id == node_id);
-                if is_raft_member {
-                    let raft = self.voter.raft.clone();
-                    let change = openraft::ChangeMembers::RemoveNodes(BTreeSet::from([node_id]));
-                    self.voter
-                        .executor
-                        .run_sync(async move {
-                            tokio::time::timeout(
-                                Duration::from_secs(8),
-                                raft.change_membership(change, false),
-                            )
-                            .await
-                        })?
-                        .map_err(|_| {
-                            ControlPlaneError::QuorumUnavailable(
-                                "timed out removing learner from Raft membership".into(),
-                            )
-                        })?
-                        .map_err(|e| ControlPlaneError::QuorumUnavailable(e.to_string()))?;
-                }
-                let metrics = self.voter.raft_metrics();
-                let mem = metrics.membership_config.membership();
-                let state = self.voter.store.inner.read();
-                Ok(serde_json::json!({
-                    "node_id": node_id,
-                    "removed": true,
-                    "catalog_version": catalog_version,
-                    "storage_nodes": state.catalog.storage_nodes.keys().copied().collect::<Vec<_>>(),
-                    "removed_nodes": state.catalog.removed_nodes.iter().copied().collect::<Vec<_>>(),
-                    "members": mem.voter_ids().collect::<Vec<_>>(),
-                    "learners": mem.non_write_voter_ids().collect::<Vec<_>>(),
-                }))
-            }
+            NodeAdminRequest::RemoveNode { node_id } => self.voter.execute_remove_node(node_id),
             NodeAdminRequest::RelocateVoter {
                 old_voter,
                 new_voter,
-            } => {
-                if old_voter == 0 || new_voter == 0 || old_voter == new_voter {
-                    return Err(ControlPlaneError::InvalidMutation(
-                        "old_voter and new_voter must be distinct node IDs >= 1".into(),
-                    ));
-                }
-                let voter_configs = self.voter.voter_configs();
-                if voter_configs.len() != 1 {
-                    return Err(ControlPlaneError::InvalidMutation(
-                        "cannot relocate voter while another Raft membership change is in progress"
-                            .into(),
-                    ));
-                }
-                let current_voters = &voter_configs[0];
-                if current_voters.len() < 3 {
-                    return Err(ControlPlaneError::InvalidMutation(
-                        "voter relocation requires a multi-voter cluster (>= 3 voters)".into(),
-                    ));
-                }
-                if !current_voters.contains(&old_voter) {
-                    return Err(ControlPlaneError::InvalidMutation(format!(
-                        "old_voter {old_voter} is not an active Raft voter (voters={current_voters:?})"
-                    )));
-                }
-                if current_voters.contains(&new_voter) {
-                    return Err(ControlPlaneError::InvalidMutation(format!(
-                        "new_voter {new_voter} is already an active Raft voter"
-                    )));
-                }
-                {
-                    let metrics = self.voter.raft_metrics();
-                    let is_learner = metrics
-                        .membership_config
-                        .membership()
-                        .non_write_voter_ids()
-                        .any(|id| id == new_voter);
-                    if !is_learner {
-                        return Err(ControlPlaneError::InvalidMutation(format!(
-                            "new_voter {new_voter} must already be an enrolled Raft learner"
-                        )));
-                    }
-                    let state = self.voter.store.inner.read();
-                    if !state.catalog.storage_nodes.contains_key(&new_voter) {
-                        return Err(ControlPlaneError::InvalidMutation(format!(
-                            "new_voter {new_voter} is not an active storage node"
-                        )));
-                    }
-                    if state.catalog.draining_nodes.contains(&new_voter) {
-                        return Err(ControlPlaneError::InvalidMutation(format!(
-                            "cannot promote draining node {new_voter} to Raft voter"
-                        )));
-                    }
-                }
-                let mut target_voters = current_voters.clone();
-                target_voters.remove(&old_voter);
-                target_voters.insert(new_voter);
-                // Guard against concurrent cluster-version raise and verify `new_voter` is live
-                // and runs the cluster version in force before committing joint consensus.
-                let raft = self.voter.raft.clone();
-                let exec = self.voter.executor.clone();
-                let target_clone = target_voters.clone();
-                self.voter
-                    .join_learner(NodeId(new_voter), move || {
-                        exec.run_sync(async move {
-                            tokio::time::timeout(
-                                Duration::from_secs(10),
-                                raft.change_membership(target_clone, true),
-                            )
-                            .await
-                        })
-                        .map_err(|e| e.to_string())?
-                        .map_err(|_| "voter relocation timed out".to_owned())?
-                        .map_err(|e| e.to_string())
-                    })
-                    .map_err(|msg| {
-                        if msg.contains("cluster version") || msg.contains("applied its whole log")
-                        {
-                            ControlPlaneError::InvalidMutation(msg)
-                        } else {
-                            ControlPlaneError::QuorumUnavailable(msg)
-                        }
-                    })?;
-                // If the departing voter was also the Raft leader, OpenRaft may keep it leading
-                // as a retained learner until leadership moves. Immediately hand off leadership
-                // to an up-to-date voter in `target_voters` so the departing node can be drained,
-                // removed, and stopped without an election-timeout stall.
-                if old_voter == self.rpc.id {
-                    let raft = self.voter.raft.clone();
-                    let me = self.rpc.id;
-                    let voters_after = target_voters.clone();
-                    let _ = self.voter.executor.run_sync(async move {
-                        let metrics = raft.metrics().borrow_watched().clone();
-                        if metrics.state == ServerState::Leader {
-                            let target = metrics
-                                .replication
-                                .as_ref()
-                                .and_then(|rep| {
-                                    rep.iter()
-                                        .filter(|(&id, _)| id != me && voters_after.contains(&id))
-                                        .max_by_key(|(&id, matched)| {
-                                            (matched.map(|log| log.index), std::cmp::Reverse(id))
-                                        })
-                                        .map(|(&id, _)| id)
-                                })
-                                .or_else(|| voters_after.iter().copied().find(|&id| id != me));
-                            if let Some(target) = target {
-                                if raft.trigger().transfer_leader(target).await.is_ok() {
-                                    let _ = raft
-                                        .wait(Some(Duration::from_secs(5)))
-                                        .metrics(
-                                            |m| {
-                                                m.current_leader.is_some_and(|l| {
-                                                    voters_after.contains(&l)
-                                                        && m.last_applied.is_some_and(|log| {
-                                                            log.leader_id.term == m.current_term
-                                                                && log.leader_id.node_id == l
-                                                        })
-                                                })
-                                            },
-                                            "leadership transferred and committed in relocated voter set",
-                                        )
-                                        .await;
-                                }
-                            }
-                        }
-                    });
-                }
-                let metrics = self.voter.raft_metrics();
-                let mem = metrics.membership_config.membership();
-                tracing::info!(
-                    old_voter,
-                    new_voter,
-                    leader = ?metrics.current_leader,
-                    voters = ?target_voters,
-                    "relocated Raft voter role via joint consensus"
-                );
-                Ok(serde_json::json!({
-                    "old_voter": old_voter,
-                    "new_voter": new_voter,
-                    "leader": metrics.current_leader,
-                    "members": mem.voter_ids().collect::<Vec<_>>(),
-                    "learners": mem.non_write_voter_ids().collect::<Vec<_>>(),
-                }))
-            }
+            } => self
+                .voter
+                .execute_relocate_voter(old_voter, new_voter, None),
         }
     }
 
@@ -1653,6 +1446,8 @@ impl SocketControlPlane {
             &live_nodes,
             now,
         );
+        let (applied_voter_configs, membership_log_id, pending_removals, pending_handoff) =
+            super::member_ops::applied_status_fields(&state, m.current_leader);
         serde_json::json!({
             "leader": m.current_leader, "term": m.current_term, "applied": state.last_applied_log,
             "committed": state.committed, "vote": state.vote, "snapshot": state.current_snapshot.as_ref().map(|(m, _)| m),
@@ -1664,6 +1459,10 @@ impl SocketControlPlane {
             "draining_nodes": draining_nodes,
             "removed_nodes": removed_nodes,
             "blocked_reason": blocked_reason,
+            "applied_voter_configs": applied_voter_configs,
+            "membership_log_id": membership_log_id,
+            "pending_removals": pending_removals,
+            "pending_handoff": pending_handoff,
             "members": state.last_membership.membership().voter_ids().collect::<Vec<_>>(),
             "storage_nodes": state.catalog.storage_nodes.keys().collect::<Vec<_>>(),
             "expansion": state.catalog.expansion.as_ref().map(StorageExpansion::status),

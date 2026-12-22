@@ -27,6 +27,7 @@
 pub(crate) mod disk_watermarks;
 pub(crate) mod election;
 mod expansion;
+pub(crate) mod member_ops;
 mod rebalance;
 pub use disk_watermarks::{DiskWatermarkConfig, DiskWatermarkLevel};
 pub use expansion::StorageExpansion;
