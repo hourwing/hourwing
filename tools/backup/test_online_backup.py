@@ -245,6 +245,62 @@ class OnlineBackupTests(unittest.TestCase):
                     online.create_online_backup(args_ok)
             self.assertTrue(bundle_ok.is_dir(), "published bundle must not be revoked on cleanup error")
 
+    def test_v2_verify_rejects_v1_bundle_by_default_and_requires_legacy_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.chmod(root, 0o700)
+            bundle = root / "v1-bundle"
+            bundle.mkdir(mode=0o700)
+            data = bundle / "data"
+            data.mkdir(mode=0o700)
+            _make_node_snapshot(data / "node-1", 1)
+            _make_node_snapshot(data / "node-2", 2)
+            (data / "cluster.json").write_text('{"cluster":"t","tablets":2}', encoding="utf-8")
+            os.chmod(data / "cluster.json", 0o600)
+            receipt = {
+                "cut_id": "cut-v1-legacy",
+                "nodes": [
+                    {
+                        "node_id": 1,
+                        "tablets": [
+                            {"tablet_id": 1, "epoch": 1, "role": "primary", "durable_seq": 5, "committed_seq": 5},
+                        ],
+                    },
+                    {
+                        "node_id": 2,
+                        "tablets": [
+                            {"tablet_id": 1, "epoch": 1, "role": "secondary", "durable_seq": 5, "committed_seq": 5},
+                        ],
+                    },
+                ],
+            }
+            (data / "cut-receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+            os.chmod(data / "cut-receipt.json", 0o600)
+            with offline.directory(None, bundle, private=True) as bfd, \
+                    offline.regular(bfd, "manifest.jsonl", create=True) as m_out, \
+                    offline.directory(bfd, "data", private=True) as dfd:
+                checksum, _, _ = online.inventory_online(dfd, write=m_out, private=True)
+
+            # Default verify MUST reject legacy hourwing-online-v1 bundles.
+            self.assertEqual(
+                online.main(["verify", "--backup", str(bundle), "--sha256", checksum]),
+                1,
+                "verify must refuse V1 bundle by default",
+            )
+            # Explicit --legacy-integrity-only succeeds for file integrity only.
+            self.assertEqual(
+                online.main([
+                    "verify",
+                    "--backup",
+                    str(bundle),
+                    "--sha256",
+                    checksum,
+                    "--legacy-integrity-only",
+                ]),
+                0,
+                "verify --legacy-integrity-only should report file integrity for V1 bundle",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
