@@ -248,10 +248,13 @@ pub(super) fn stitched_bytes(labels: &Vec<CanonicalLabel>, rows: usize) -> usize
 }
 
 pub(super) fn query_rpc_error(context: &str, err: impl std::fmt::Display) -> ClusterHttpError {
-    if err.to_string() == QUERY_BUSY {
+    let msg = err.to_string();
+    if msg == QUERY_BUSY {
         QueryBusy.into()
+    } else if msg == "peer RPC cancelled" || msg == "query cancelled" {
+        ClusterHttpError::cancelled()
     } else {
-        ClusterHttpError::unavailable(format!("{context}: {err}"))
+        ClusterHttpError::unavailable(format!("{context}: {msg}"))
     }
 }
 

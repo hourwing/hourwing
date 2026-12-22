@@ -126,6 +126,7 @@ const MAX_RATE_RPC_BODY: usize = 8 << 20;
 const TIMEOUT: Duration = Duration::from_secs(4);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const DATA_TIMEOUT: Duration = Duration::from_secs(10);
+const CANCEL_POLL_STEP: Duration = Duration::from_millis(25);
 // Optional membership checks only help during the primary's short preflight.
 const KNOWN_SERIES_TIMEOUT: Duration = Duration::from_millis(250);
 const KNOWN_SERIES_SLOTS: usize = 2;
@@ -185,10 +186,60 @@ struct Keepalive {
     timeout: Duration,
 }
 
+/// Cooperative cancellation token attached to cancellable read RPC streams on
+/// the storage server. Triggered when `KIND_CANCEL` arrives, the connection
+/// closes, or the stream finishes/times out.
+pub(crate) struct StreamCancel {
+    flag: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl StreamCancel {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            flag: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+
+    pub(crate) fn trigger(&self) {
+        if !self.flag.swap(true, Ordering::Release) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// Resolves when this stream is cancelled, registering the waiter before
+    /// reading `flag` so a concurrent `trigger()` cannot lose a wakeup.
+    pub(crate) async fn cancelled(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.flag.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+}
+
 pub(crate) struct PeerBody {
     bytes: Vec<u8>,
     /// Memory and decoder reservations that end with the body.
     _held: [Option<OwnedSemaphorePermit>; 2],
+    cancel: Option<Arc<StreamCancel>>,
+}
+
+impl PeerBody {
+    pub(crate) fn cancel(&self) -> Option<Arc<StreamCancel>> {
+        self.cancel.clone()
+    }
 }
 
 impl std::ops::Deref for PeerBody {
@@ -197,6 +248,13 @@ impl std::ops::Deref for PeerBody {
     fn deref(&self) -> &[u8] {
         &self.bytes
     }
+}
+
+fn is_cancellable_read_method(method: u8) -> bool {
+    matches!(
+        method,
+        READ | READ_PARTIAL_RATE | READ_WINDOW_NODE | VERIFY_BATCH
+    )
 }
 
 /// The body of one request, encoded and checked against the limit of its method.
@@ -364,6 +422,7 @@ struct Mux {
     // Completed coordinator reads only. Includes both bodies, not framing,
     // TLS, abandoned attempts or replication. Shared by clones of this mux.
     read_bytes: [AtomicU64; 3],
+    read_cancelled_before_dispatch: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -379,6 +438,7 @@ impl Mux {
             keepalive,
             opened: AtomicU64::new(0),
             read_bytes: Default::default(),
+            read_cancelled_before_dispatch: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -540,6 +600,19 @@ impl PeerRpc {
         self.call_frame(target, frame)
     }
 
+    pub(crate) fn call_with_cancel<Q: Serialize + ?Sized, R: DeserializeOwned>(
+        &self,
+        target: u64,
+        method: u8,
+        request: &Q,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<R> {
+        let frame = self.encode_json(method, request)?;
+        let timeout = client_timeout(frame.method);
+        let (body, _) = self.exchange(target, frame, timeout, None, cancel)?;
+        decode_reply(&body)
+    }
+
     pub(crate) fn call_reply_bytes<Q: Serialize + ?Sized>(
         &self,
         target: u64,
@@ -558,9 +631,20 @@ impl PeerRpc {
         request: &Q,
         memory: &Arc<QueryMemory>,
     ) -> io::Result<Bytes> {
+        self.call_query_with_cancel(target, method, request, memory, None)
+    }
+
+    pub(crate) fn call_query_with_cancel<Q: Serialize + ?Sized>(
+        &self,
+        target: u64,
+        method: u8,
+        request: &Q,
+        memory: &Arc<QueryMemory>,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<Bytes> {
         let frame = self.encode_json(method, request)?;
         let (body, reservation) =
-            self.exchange(target, frame, client_timeout(method), Some(memory))?;
+            self.exchange(target, frame, client_timeout(method), Some(memory), cancel)?;
         Ok(reservation
             .ok_or_else(|| invalid("missing query reservation"))?
             .bind(body)?)
@@ -586,7 +670,7 @@ impl PeerRpc {
         timeout: Duration,
     ) -> io::Result<Vec<u8>> {
         let frame = self.encode_json(method, request)?;
-        self.exchange(target, frame, timeout, None)
+        self.exchange(target, frame, timeout, None, None)
             .map(|(body, _)| body)
     }
 
@@ -612,7 +696,7 @@ impl PeerRpc {
     /// Sends `frame` from a blocking thread and returns the raw reply body.
     pub(crate) fn call_frame_bytes(&self, target: u64, frame: Frame) -> io::Result<Vec<u8>> {
         let timeout = client_timeout(frame.method);
-        self.exchange(target, frame, timeout, None)
+        self.exchange(target, frame, timeout, None, None)
             .map(|(body, _)| body)
     }
 
@@ -667,24 +751,49 @@ impl PeerRpc {
         frame: Frame,
         timeout: Duration,
         memory: Option<&Arc<QueryMemory>>,
+        cancel: Option<&AtomicBool>,
     ) -> io::Result<Received> {
         let deadline = Instant::now() + timeout;
         let Frame { method, body } = frame;
         let body = Bytes::from(body);
         let mut retry = is_retryable(method);
         loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(rpc_cancelled());
+            }
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let mut started =
                 self.start(target, method, &body, Waiter::Sync(tx, memory.cloned()))?;
-            let result = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(result) => result,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(timed_out()),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(lost()),
+            let result = if let Some(flag) = cancel {
+                loop {
+                    if flag.load(Ordering::Relaxed) {
+                        // Dropping `started` while armed sends `KIND_CANCEL`.
+                        return Err(rpc_cancelled());
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(timed_out());
+                    }
+                    match rx.recv_timeout(rem.min(CANCEL_POLL_STEP)) {
+                        Ok(result) => break result,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Err(lost()),
+                    }
+                }
+            } else {
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(result) => result,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(timed_out()),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(lost()),
+                }
             };
             started.armed = false;
             match result {
                 Err(err)
-                    if retry && is_connection_closed_err(&err) && Instant::now() < deadline =>
+                    if retry
+                        && is_connection_closed_err(&err)
+                        && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+                        && Instant::now() < deadline =>
                 {
                     retry = false;
                 }
@@ -703,6 +812,12 @@ impl PeerRpc {
                 }
             }
         }
+    }
+
+    pub(crate) fn read_cancelled_before_dispatch(&self) -> u64 {
+        self.mux
+            .read_cancelled_before_dispatch
+            .load(Ordering::Relaxed)
     }
 
     pub(crate) fn read_body_bytes(&self) -> [u64; 3] {
@@ -812,7 +927,12 @@ impl PeerRpc {
             let call = handle(sender, method, body);
             Box::pin(async move { call.await.map(Into::into) })
         });
-        let server = Arc::new(Server::new(handler, self.directory.clone(), limits));
+        let server = Arc::new(Server::new(
+            handler,
+            self.directory.clone(),
+            limits,
+            Arc::clone(&self.mux.read_cancelled_before_dispatch),
+        ));
         let open_sockets = Arc::new(Semaphore::new(MAX_OPEN_SOCKETS));
         let handshakes = Arc::new(Semaphore::new(HANDSHAKES));
         let mut tasks = tokio::task::JoinSet::new();
@@ -1613,6 +1733,7 @@ struct Server {
     control_bytes: Arc<Semaphore>,
     replica_bytes: Arc<Semaphore>,
     data_bytes: Arc<Semaphore>,
+    read_cancelled_before_dispatch: Arc<AtomicU64>,
 }
 
 /// What a stream holds from admission until it ends.
@@ -1623,11 +1744,23 @@ enum Gate {
     Waiter(OwnedSemaphorePermit),
 }
 
+struct Running {
+    _cancel: oneshot::Sender<()>,
+    stream_cancel: Arc<StreamCancel>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stream_cancel.trigger();
+    }
+}
+
 /// One accepted connection: its writer and the streams whose handlers run.
 struct Conn {
     out: mpsc::UnboundedSender<Out>,
-    /// Dropping a sender cancels its stream: a primary write aborts, others lose their reply.
-    running: Mutex<HashMap<u32, oneshot::Sender<()>>>,
+    /// Dropping a `Running` entry cancels its stream: primary writes abort,
+    /// cancellable reads observe `StreamCancel`, and other streams lose their reply.
+    running: Mutex<HashMap<u32, Running>>,
 }
 
 impl Conn {
@@ -1646,9 +1779,22 @@ impl Conn {
         });
     }
 
-    /// Answers a stream that its client has not cancelled.
-    fn finish(&self, stream: u32, method: u8, outcome: Option<Reply>) {
-        let live = self.running.lock().remove(&stream).is_some();
+    /// Answers a stream that its client has not cancelled. Checks `Arc::ptr_eq`
+    /// so an old cancelled task cannot remove or answer a reused stream ID.
+    fn finish(&self, stream: u32, method: u8, cancel: &Arc<StreamCancel>, outcome: Option<Reply>) {
+        let removed = {
+            let mut running = self.running.lock();
+            if running
+                .get(&stream)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.stream_cancel, cancel))
+            {
+                running.remove(&stream)
+            } else {
+                None
+            }
+        };
+        let live = removed.is_some();
+        drop(removed);
         if let (true, Some(result)) = (live, outcome) {
             self.reply(stream, method, result);
         }
@@ -1712,7 +1858,12 @@ async fn accept_peer(
 }
 
 impl Server {
-    fn new(handle: Handler, nodes: PeerDirectory, limits: Limits) -> Self {
+    fn new(
+        handle: Handler,
+        nodes: PeerDirectory,
+        limits: Limits,
+        read_cancelled_before_dispatch: Arc<AtomicU64>,
+    ) -> Self {
         let semaphore = |permits| Arc::new(Semaphore::new(permits));
         Self {
             handle,
@@ -1734,6 +1885,7 @@ impl Server {
             control_bytes: semaphore(limits.control_bytes),
             replica_bytes: semaphore(limits.replica_bytes),
             data_bytes: semaphore(limits.data_bytes),
+            read_cancelled_before_dispatch,
         }
     }
 
@@ -1762,8 +1914,9 @@ impl Server {
                 Err(revoked_peer())
             }
         };
-        // Cancels every primary write of the connection; other replies have nowhere to go.
-        conn.running.lock().clear();
+        // Cancels every running stream of the connection outside the lock.
+        let drained = std::mem::take(&mut *conn.running.lock());
+        drop(drained);
         result
     }
 
@@ -1841,7 +1994,8 @@ impl Server {
             }
             KIND_CANCEL if len == 0 => {
                 receiving.remove(&stream);
-                conn.running.lock().remove(&stream);
+                let removed = conn.running.lock().remove(&stream);
+                drop(removed);
             }
             KIND_PING if len == 0 => {
                 let _ = conn.out.send(Out::Signal {
@@ -1879,7 +2033,14 @@ impl Server {
         let (deliver, body) = oneshot::channel();
         let granted = needs_grant(method).then(|| Arc::new(AtomicBool::new(false)));
         let (cancel, cancelled) = oneshot::channel();
-        conn.running.lock().insert(stream, cancel);
+        let stream_cancel = StreamCancel::new();
+        conn.running.lock().insert(
+            stream,
+            Running {
+                _cancel: cancel,
+                stream_cancel: Arc::clone(&stream_cancel),
+            },
+        );
         let task = StreamTask {
             server: Arc::clone(self),
             conn: Arc::clone(conn),
@@ -1893,6 +2054,7 @@ impl Server {
             body,
             granted: granted.clone(),
             cancelled,
+            stream_cancel,
         };
         tokio::spawn(task.run());
         Some(Receiving {
@@ -1983,6 +2145,7 @@ struct StreamTask {
     body: oneshot::Receiver<Vec<u8>>,
     granted: Option<Arc<AtomicBool>>,
     cancelled: oneshot::Receiver<()>,
+    stream_cancel: Arc<StreamCancel>,
 }
 
 fn deadline_outcome(result: Result<Option<Reply>, tokio::time::error::Elapsed>) -> Option<Reply> {
@@ -1991,7 +2154,12 @@ fn deadline_outcome(result: Result<Option<Reply>, tokio::time::error::Elapsed>) 
 
 impl StreamTask {
     async fn run(self) {
-        let (conn, stream, method) = (Arc::clone(&self.conn), self.stream, self.method);
+        let (conn, stream, method, stream_cancel) = (
+            Arc::clone(&self.conn),
+            self.stream,
+            self.method,
+            Arc::clone(&self.stream_cancel),
+        );
         let outcome = if method == PRIMARY_WRITE {
             self.primary().await
         } else if method == KNOWN_SERIES {
@@ -2001,7 +2169,7 @@ impl StreamTask {
         } else {
             self.data().await
         };
-        conn.finish(stream, method, outcome);
+        conn.finish(stream, method, &stream_cancel, outcome);
     }
 
     async fn control(self) -> Option<Reply> {
@@ -2031,6 +2199,7 @@ impl StreamTask {
             let body = PeerBody {
                 bytes,
                 _held: [credit, None],
+                cancel: None,
             };
             Some((server.handle)(sender, method, body).await)
         };
@@ -2072,6 +2241,7 @@ impl StreamTask {
                 let body = PeerBody {
                     bytes,
                     _held: [credit, None],
+                    cancel: None,
                 };
                 (server.handle)(sender, KNOWN_SERIES, body).await
             });
@@ -2092,14 +2262,38 @@ impl StreamTask {
             gate,
             credit,
             body,
+            stream_cancel,
             ..
         } = self;
+        let cancellable = is_cancellable_read_method(method);
         let work = async move {
-            let bytes = body.await.ok()?;
+            let bytes = if cancellable {
+                tokio::select! {
+                    biased;
+                    () = stream_cancel.cancelled() => {
+                        server.read_cancelled_before_dispatch.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                    res = body => res.ok()?,
+                }
+            } else {
+                body.await.ok()?
+            };
             // A stream waits for its method permit before a data slot, never the reverse.
             let permit = match gate {
                 Gate::Waiter(waiting) => {
-                    let permit = Arc::clone(&server.reads).acquire_owned().await.ok()?;
+                    let permit = if cancellable {
+                        tokio::select! {
+                            biased;
+                            () = stream_cancel.cancelled() => {
+                                server.read_cancelled_before_dispatch.fetch_add(1, Ordering::Relaxed);
+                                return None;
+                            }
+                            res = Arc::clone(&server.reads).acquire_owned() => res.ok()?,
+                        }
+                    } else {
+                        Arc::clone(&server.reads).acquire_owned().await.ok()?
+                    };
                     drop(waiting);
                     Some(permit)
                 }
@@ -2110,19 +2304,36 @@ impl StreamTask {
             // competes with scans or backfills for shared `data` slots.
             let slot = if method == REPLICATE {
                 None
+            } else if cancellable {
+                Some(tokio::select! {
+                    biased;
+                    () = stream_cancel.cancelled() => {
+                        server.read_cancelled_before_dispatch.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                    res = Arc::clone(&server.data).acquire_owned() => res.ok()?,
+                })
             } else {
                 Some(Arc::clone(&server.data).acquire_owned().await.ok()?)
             };
+            if cancellable && stream_cancel.is_cancelled() {
+                server
+                    .read_cancelled_before_dispatch
+                    .fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
             let body = PeerBody {
                 bytes,
                 _held: [credit, None],
+                cancel: cancellable.then(|| Arc::clone(&stream_cancel)),
             };
             let call = (server.handle)(sender, method, body);
             if matches!(
                 method,
-                REPLICATE | READ | READ_PARTIAL_RATE | READ_WINDOW_NODE | BACKFILL
+                REPLICATE | READ | READ_PARTIAL_RATE | READ_WINDOW_NODE | BACKFILL | VERIFY_BATCH
             ) {
-                // A deadline must not release the slots while blocking work runs.
+                // Never `select!` around the dispatched handler: a timeout or
+                // cancel must not release `slot`/`permit` while blocking work runs.
                 let task = tokio::spawn(async move {
                     let result = call.await;
                     drop((slot, permit));
@@ -2172,6 +2383,7 @@ impl StreamTask {
             Some(PeerBody {
                 bytes,
                 _held: [Some(credit), Some(decoder)],
+                cancel: None,
             })
         };
         let run = async {
@@ -2253,6 +2465,10 @@ fn too_large() -> io::Error {
 
 fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "peer RPC timed out")
+}
+
+fn rpc_cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "peer RPC cancelled")
 }
 
 fn lost() -> io::Error {
@@ -2573,6 +2789,7 @@ mod tests {
                 data: 2,
                 ..TEST_LIMITS
             },
+            Arc::new(AtomicU64::new(0)),
         ));
         let (out, mut replies) = mpsc::unbounded_channel();
         let conn = Arc::new(Conn {
@@ -2637,7 +2854,12 @@ mod tests {
             observed.fetch_add(1, Ordering::Relaxed);
             Box::pin(async { Ok(Bytes::from_static(b"unexpected")) })
         });
-        let server = Arc::new(Server::new(handler, PeerDirectory::default(), TEST_LIMITS));
+        let server = Arc::new(Server::new(
+            handler,
+            PeerDirectory::default(),
+            TEST_LIMITS,
+            Arc::new(AtomicU64::new(0)),
+        ));
         let (out, mut replies) = mpsc::unbounded_channel();
         let conn = Arc::new(Conn {
             out,
@@ -3271,5 +3493,336 @@ mod tests {
                 .contains("without peer protocol negotiation"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_sync_exchange_returns_promptly_and_signals_remote_read() {
+        let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+        let (client, server) = serve_test(TEST_LIMITS, move |_, method, body| {
+            let entered_tx = entered_tx.clone();
+            let observed_tx = observed_tx.clone();
+            async move {
+                let cancel = body.cancel().expect("cancellable read should carry cancel");
+                let _ = entered_tx.send(method);
+                cancel.cancelled().await;
+                let _ = observed_tx.send(method);
+                Err("query cancelled".into())
+            }
+        })
+        .await;
+
+        for method in [READ, READ_PARTIAL_RATE, READ_WINDOW_NODE, VERIFY_BATCH] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let c = client.clone();
+            let f = Arc::clone(&flag);
+            let call = tokio::task::spawn_blocking(move || {
+                let started = Instant::now();
+                let res = c.call_with_cancel::<_, u8>(2, method, &1u8, Some(f.as_ref()));
+                (res, started.elapsed())
+            });
+            assert_eq!(
+                timeout(TIMEOUT, entered_rx.recv()).await.unwrap(),
+                Some(method)
+            );
+            flag.store(true, Ordering::Relaxed);
+            let (res, elapsed) = timeout(TIMEOUT, call).await.unwrap().unwrap();
+            let err = res.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "cancelled exchange took {elapsed:?}"
+            );
+            assert_eq!(
+                timeout(Duration::from_secs(1), observed_rx.recv())
+                    .await
+                    .unwrap(),
+                Some(method)
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn queued_read_cancelled_before_dispatch_skips_handler_and_preserves_permits() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let calls_ref = Arc::clone(&calls);
+        let pre_cancel = Arc::new(AtomicU64::new(0));
+        let handler: Handler = Arc::new(move |_, _, _| {
+            calls_ref.fetch_add(1, Ordering::Relaxed);
+            let started_tx = started_tx.clone();
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                let _ = started_tx.send(());
+                if let Some(rx) = release.lock().await.take() {
+                    let _ = rx.await;
+                }
+                Ok(reply(Ok(1u8)).unwrap().into())
+            })
+        });
+        let server = Arc::new(Server::new(
+            handler,
+            PeerDirectory::default(),
+            Limits {
+                reads: 1,
+                read_waiters: 2,
+                ..TEST_LIMITS
+            },
+            Arc::clone(&pre_cancel),
+        ));
+        let (out, mut replies) = mpsc::unbounded_channel();
+        let conn = Arc::new(Conn {
+            out,
+            running: Mutex::default(),
+        });
+
+        let now = tokio::time::Instant::now();
+        let first = server.admit(&conn, 1, 1, READ, 1, now).unwrap();
+        first.deliver.unwrap().send(vec![0]).unwrap();
+        timeout(TIMEOUT, started_rx.recv()).await.unwrap().unwrap();
+
+        // Second read sits in read_waiters waiting for the single read permit.
+        let second = server.admit(&conn, 2, 1, READ, 1, now).unwrap();
+        second.deliver.unwrap().send(vec![0]).unwrap();
+        tokio::task::yield_now().await;
+
+        // Cancel stream 2 before dispatch: handler must NOT run a second time.
+        let removed = conn.running.lock().remove(&2);
+        drop(removed);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(pre_cancel.load(Ordering::Relaxed), 1);
+
+        let _ = release_tx.send(());
+        let Some(Out::Message { stream: 1, .. }) = timeout(TIMEOUT, replies.recv()).await.unwrap()
+        else {
+            panic!("expected reply for stream 1");
+        };
+        drop(
+            timeout(TIMEOUT, server.reads.acquire())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(replies.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn dispatched_read_holds_permits_until_handler_exits_and_timeout_triggers_cancel() {
+        let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let handler: Handler = Arc::new(move |_, _, body| {
+            let entered_tx = entered_tx.clone();
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                let cancel = body.cancel().expect("READ should receive cancel");
+                let _ = entered_tx.send(Arc::clone(&cancel));
+                if let Some(rx) = release.lock().await.take() {
+                    let _ = rx.await;
+                }
+                Ok(reply(Ok(1u8)).unwrap().into())
+            })
+        });
+        let server = Arc::new(Server::new(
+            handler,
+            PeerDirectory::default(),
+            Limits {
+                reads: 1,
+                data: 1,
+                ..TEST_LIMITS
+            },
+            Arc::new(AtomicU64::new(0)),
+        ));
+        let (out, _replies) = mpsc::unbounded_channel();
+        let conn = Arc::new(Conn {
+            out,
+            running: Mutex::default(),
+        });
+
+        // Admit with an already-expired timestamp so DATA_TIMEOUT triggers immediately
+        // after dispatch while the handler is still blocked.
+        let incoming = server
+            .admit(
+                &conn,
+                1,
+                1,
+                READ,
+                1,
+                tokio::time::Instant::now() - DATA_TIMEOUT + Duration::from_millis(40),
+            )
+            .unwrap();
+        incoming.deliver.unwrap().send(vec![0]).unwrap();
+        let cancel = timeout(TIMEOUT, entered_rx.recv()).await.unwrap().unwrap();
+
+        // Wait for DATA_TIMEOUT to fire `finish` and trigger `StreamCancel`.
+        timeout(Duration::from_secs(1), cancel.cancelled())
+            .await
+            .unwrap();
+        assert!(cancel.is_cancelled());
+        // Permits must NOT be released while the dispatched handler is still blocked!
+        assert_eq!(server.reads.available_permits(), 0);
+        assert_eq!(server.data.available_permits(), 0);
+
+        // Once the handler exits, both permits return cleanly.
+        let _ = release_tx.send(());
+        timeout(TIMEOUT, async {
+            while server.reads.available_permits() == 0 || server.data.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reused_stream_id_is_not_removed_or_answered_by_stale_cancelled_task() {
+        let (old_entered_tx, mut old_entered_rx) = mpsc::unbounded_channel();
+        let (old_release_tx, old_release_rx) = oneshot::channel::<()>();
+        let old_release = Arc::new(tokio::sync::Mutex::new(Some(old_release_rx)));
+        let call_num = Arc::new(AtomicU32::new(0));
+        let handler: Handler = Arc::new(move |_, _, _| {
+            let n = call_num.fetch_add(1, Ordering::Relaxed);
+            let old_entered_tx = old_entered_tx.clone();
+            let old_release = Arc::clone(&old_release);
+            Box::pin(async move {
+                if n == 0 {
+                    let _ = old_entered_tx.send(());
+                    if let Some(rx) = old_release.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    Ok(reply(Ok(11u8)).unwrap().into())
+                } else {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    Ok(reply(Ok(22u8)).unwrap().into())
+                }
+            })
+        });
+        let server = Arc::new(Server::new(
+            handler,
+            PeerDirectory::default(),
+            TEST_LIMITS,
+            Arc::new(AtomicU64::new(0)),
+        ));
+        let (out, mut replies) = mpsc::unbounded_channel();
+        let conn = Arc::new(Conn {
+            out,
+            running: Mutex::default(),
+        });
+
+        let now = tokio::time::Instant::now();
+        let s1 = server.admit(&conn, 7, 1, READ, 1, now).unwrap();
+        s1.deliver.unwrap().send(vec![0]).unwrap();
+        timeout(TIMEOUT, old_entered_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Cancel stream 7 and immediately reopen stream 7 for a fresh request.
+        let removed = conn.running.lock().remove(&7);
+        drop(removed);
+        let s2 = server.admit(&conn, 7, 1, READ, 1, now).unwrap();
+        s2.deliver.unwrap().send(vec![0]).unwrap();
+
+        // Let the stale first task finish BEFORE the second task finishes.
+        let _ = old_release_tx.send(());
+        let Some(Out::Message {
+            stream: 7, body, ..
+        }) = timeout(TIMEOUT, replies.recv()).await.unwrap()
+        else {
+            panic!("expected reply for reopened stream 7");
+        };
+        assert_eq!(decode_reply::<u8>(&body).unwrap(), 22u8);
+        assert!(replies.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn replicate_and_backfill_receive_no_cancel_token_and_complete_on_cancel() {
+        let saw_none = Arc::new(AtomicU32::new(0));
+        let saw_none_ref = Arc::clone(&saw_none);
+        let handler: Handler = Arc::new(move |_, method, body| {
+            assert!(
+                body.cancel().is_none(),
+                "non-read method {method} must not receive cancel token"
+            );
+            saw_none_ref.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(reply(Ok(method)).unwrap().into())
+            })
+        });
+        let server = Arc::new(Server::new(
+            handler,
+            PeerDirectory::default(),
+            TEST_LIMITS,
+            Arc::new(AtomicU64::new(0)),
+        ));
+        let (out, _replies) = mpsc::unbounded_channel();
+        let conn = Arc::new(Conn {
+            out,
+            running: Mutex::default(),
+        });
+
+        let now = tokio::time::Instant::now();
+        for (stream, method) in [(1, REPLICATE), (2, BACKFILL)] {
+            let incoming = server.admit(&conn, stream, 1, method, 1, now).unwrap();
+            let removed = conn.running.lock().remove(&stream);
+            drop(removed);
+            incoming.deliver.unwrap().send(vec![0]).unwrap();
+        }
+        timeout(TIMEOUT, async {
+            while saw_none.load(Ordering::Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(saw_none.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn randomized_cancel_and_completion_races_leave_clean_permits_and_memory() {
+        let (client, server) = serve_test(TEST_LIMITS, move |_, _, body| async move {
+            let cancel = body.cancel();
+            if let Some(c) = cancel {
+                tokio::select! {
+                    () = c.cancelled() => return Err("query cancelled".into()),
+                    () = tokio::time::sleep(Duration::from_millis(2)) => {}
+                }
+            }
+            Ok(reply(Ok(99u8)).unwrap())
+        })
+        .await;
+        let memory = QueryMemory::new(4 << 20);
+        let mut set = tokio::task::JoinSet::new();
+        for worker in 0..8u64 {
+            let c = client.clone();
+            let mem = Arc::clone(&memory);
+            set.spawn_blocking(move || {
+                for i in 0..128u64 {
+                    let cancel = Arc::new(AtomicBool::new((worker + i) % 3 == 0));
+                    let _ = c.call_query_with_cancel(2, READ, &i, &mem, Some(cancel.as_ref()));
+                }
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.unwrap();
+        }
+        // Subsequent clean call returns exact value and retained query memory is zero.
+        let ok = tokio::task::spawn_blocking(move || {
+            let raw = client
+                .call_query_with_cancel(2, READ, &7u64, &memory, None)
+                .unwrap();
+            let val: u8 = decode_reply(&raw).unwrap();
+            drop(raw);
+            (val, memory.used())
+        })
+        .await
+        .unwrap();
+        assert_eq!(ok, (99u8, 0));
+        server.abort();
     }
 }

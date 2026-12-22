@@ -107,11 +107,12 @@ impl PartialFanout {
         };
         let response = self
             .rpc
-            .call_query(
+            .call_query_with_cancel(
                 target.0,
                 peer_rpc::READ_WINDOW_NODE,
                 &request,
                 &self.query_memory,
+                Some(&self.cancel),
             )
             .and_then(|raw| decode(&raw, n, &self.query_memory));
         match response {
@@ -135,12 +136,13 @@ impl PartialFanout {
 }
 
 impl ClusterRuntime {
-    pub(in crate::runtime::product) fn reply_node_window(
+    pub(in crate::runtime::product) fn reply_node_window_with_cancel(
         &self,
         request: NodeWindow,
+        cancel: Option<&AtomicBool>,
     ) -> io::Result<bytes::Bytes> {
         let result = self
-            .node_window(request)
+            .node_window(request, cancel)
             .map_err(|e| self.after_storage_failure(e));
         let decline = match result {
             Ok(Ok(bytes)) => return Ok(bytes),
@@ -158,6 +160,7 @@ impl ClusterRuntime {
     fn node_window(
         &self,
         request: NodeWindow,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Result<bytes::Bytes, Decline>, ClusterHttpError> {
         let NodeWindow { plan, more } = request;
         if more.len() >= WIDTH || plan.expression.len() > MAX_PLAN_BYTES {
@@ -166,6 +169,14 @@ impl ClusterRuntime {
             ));
         }
         let deadline = Instant::now() + Duration::from_nanos(plan.remaining_ns.min(PEER_RATE_NS));
+        if let Some(flag) = cancel {
+            if let Err(err) = check_deadline_or_cancel(deadline, flag) {
+                if err.error_type == "cancelled" {
+                    self.record_storage_read_cancelled_in_scan();
+                }
+                return Err(err);
+            }
+        }
         let mut inputs = vec![(plan.group, plan.tablet, plan.minimum)];
         for (group, tablet, minimum) in more {
             if inputs.iter().any(|&(g, t, _)| (g, t) == (group, tablet)) {
@@ -176,7 +187,16 @@ impl ClusterRuntime {
         let mut parts = Vec::with_capacity(inputs.len());
         let mut output = self.query_memory.reservation();
         for (group, tablet, minimum) in inputs {
-            check_deadline(deadline)?;
+            if let Some(flag) = cancel {
+                if let Err(err) = check_deadline_or_cancel(deadline, flag) {
+                    if err.error_type == "cancelled" {
+                        self.record_storage_read_cancelled_in_scan();
+                    }
+                    return Err(err);
+                }
+            } else {
+                check_deadline(deadline)?;
+            }
             let remaining_ns = deadline
                 .saturating_duration_since(Instant::now())
                 .as_nanos() as u64;
@@ -187,7 +207,7 @@ impl ClusterRuntime {
                 remaining_ns,
                 ..plan.clone()
             };
-            match self.window_partial(read, true, None)? {
+            match self.window_partial(read, true, cancel)? {
                 RateReply::Partial {
                     lease,
                     batch,
@@ -225,7 +245,16 @@ impl ClusterRuntime {
             put(&mut raw, &p.receipt);
             put(&mut raw, &p.batch);
         }
-        check_deadline(deadline)?;
+        if let Some(flag) = cancel {
+            if let Err(err) = check_deadline_or_cancel(deadline, flag) {
+                if err.error_type == "cancelled" {
+                    self.record_storage_read_cancelled_in_scan();
+                }
+                return Err(err);
+            }
+        } else {
+            check_deadline(deadline)?;
+        }
         Ok(Ok(output.bind(raw)?))
     }
 }

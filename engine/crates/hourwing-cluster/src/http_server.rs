@@ -738,6 +738,24 @@ impl ClusterHttpApp {
         self.query_slots.append_metrics(&mut out);
         let _ = writeln!(out, "# TYPE hourwing_promql_cancelled_total counter");
         let _ = writeln!(out, "hourwing_promql_cancelled_total {}", m.query_cancelled);
+        let _ = writeln!(
+            out,
+            "# TYPE hourwing_storage_read_cancelled_pre_dispatch_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "hourwing_storage_read_cancelled_pre_dispatch_total {}",
+            m.storage_read_cancelled_pre_dispatch
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE hourwing_storage_read_cancelled_in_scan_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "hourwing_storage_read_cancelled_in_scan_total {}",
+            m.storage_read_cancelled_in_scan
+        );
         self.runtime.append_exemplar_metrics(&mut out);
         crate::peer_tls::append_metrics(&mut out);
         self.runtime.append_product_maintenance_metrics(&mut out);
@@ -2180,7 +2198,10 @@ mod memory_tests {
         drop(acme_c);
         drop(acme_b);
         drop(acme_a);
-        assert_eq!(app.query_admission.available_permits(), MAX_INFLIGHT_QUERIES);
+        assert_eq!(
+            app.query_admission.available_permits(),
+            MAX_INFLIGHT_QUERIES
+        );
         assert_eq!(app.query_slots.available_permits(), 1);
         assert_eq!(runtime.query_memory.used(), 0);
         runtime.close().unwrap();
@@ -2240,7 +2261,10 @@ mod memory_tests {
 
         // Dropping the stalled POSTs frees reading reservations and admission immediately.
         drop(slow);
-        assert_eq!(app.query_admission.available_permits(), MAX_INFLIGHT_QUERIES);
+        assert_eq!(
+            app.query_admission.available_permits(),
+            MAX_INFLIGHT_QUERIES
+        );
         assert_eq!(app.query_slots.available_permits(), 1);
         let after = app
             .clone()

@@ -22,15 +22,18 @@
 //! - `Maintenance`: strictly bounded low-weight worker lane for backfill,
 //!   enrollment, and periodic compaction/checkpoint steps.
 
+use crate::peer_rpc::StreamCancel;
 use hourwing_tablet_contract::ScopeId;
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
+
+const CANCEL_WAIT_STEP: Duration = Duration::from_millis(25);
 
 const CONTROL_WORKERS: usize = 2;
 const REPLICATION_WORKERS: usize = 4;
@@ -210,6 +213,7 @@ impl ScopeReadStats {
 }
 
 struct SyncWaiter {
+    abandoned: AtomicBool,
     slot: Mutex<Option<Result<StorageReadPermit, String>>>,
     wake: Condvar,
 }
@@ -223,7 +227,7 @@ impl ReadWaiter {
     fn is_closed(&self) -> bool {
         match self {
             Self::Async(tx) => tx.is_closed(),
-            Self::Sync(_) => false,
+            Self::Sync(waiter) => waiter.abandoned.load(Ordering::Acquire),
         }
     }
 
@@ -231,9 +235,12 @@ impl ReadWaiter {
         match self {
             Self::Async(tx) => tx.send(permit),
             Self::Sync(waiter) => {
+                if waiter.abandoned.load(Ordering::Acquire) {
+                    return Err(permit);
+                }
                 let mut guard = waiter.slot.lock();
-                if guard.is_some() {
-                    // Timed out already.
+                if waiter.abandoned.load(Ordering::Acquire) || guard.is_some() {
+                    // Timed out or cancelled already.
                     return Err(permit);
                 }
                 *guard = Some(Ok(permit));
@@ -494,10 +501,22 @@ impl StorageReadQueue {
         Err(rx)
     }
 
+    #[cfg(test)]
     pub(crate) async fn acquire_async(
         self: &Arc<Self>,
         scope: ScopeId,
     ) -> Result<StorageReadPermit, String> {
+        self.acquire_async_with_cancel(scope, None).await
+    }
+
+    pub(crate) async fn acquire_async_with_cancel(
+        self: &Arc<Self>,
+        scope: ScopeId,
+        cancel: Option<&StreamCancel>,
+    ) -> Result<StorageReadPermit, String> {
+        if cancel.is_some_and(StreamCancel::is_cancelled) {
+            return Err("query cancelled".to_owned());
+        }
         // Apply mClock-style proportional work-share pacing ONLY to a heavy
         // wide-scan scope while a lightweight scope is actively competing on
         // this storage node (zero delay for single-tenant or light scopes, and
@@ -518,21 +537,45 @@ impl StorageReadQueue {
             }
         };
         if let Some(until) = pace_until {
-            tokio::time::sleep_until(until.into()).await;
+            if let Some(c) = cancel {
+                tokio::select! {
+                    biased;
+                    () = c.cancelled() => return Err("query cancelled".to_owned()),
+                    () = tokio::time::sleep_until(until.into()) => {}
+                }
+            } else {
+                tokio::time::sleep_until(until.into()).await;
+            }
+        }
+        if cancel.is_some_and(StreamCancel::is_cancelled) {
+            return Err("query cancelled".to_owned());
         }
         match self.try_acquire_or_enqueue_async(scope) {
             Ok(permit) => Ok(permit),
-            Err(rx) => rx
-                .await
-                .map_err(|_| "storage read scheduler cancelled".to_owned()),
+            Err(rx) => {
+                if let Some(c) = cancel {
+                    tokio::select! {
+                        biased;
+                        () = c.cancelled() => Err("query cancelled".to_owned()),
+                        res = rx => res.map_err(|_| "storage read scheduler cancelled".to_owned()),
+                    }
+                } else {
+                    rx.await
+                        .map_err(|_| "storage read scheduler cancelled".to_owned())
+                }
+            }
         }
     }
 
-    pub(crate) fn acquire_blocking(
+    pub(crate) fn acquire_blocking_with_cancel(
         self: &Arc<Self>,
         scope: ScopeId,
         deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<StorageReadPermit, String> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("query cancelled".into());
+        }
         let waiter = {
             let now = Instant::now();
             let mut state = self.state.lock();
@@ -546,6 +589,7 @@ impl StorageReadQueue {
                 state.throttled_total += 1;
             }
             let waiter = Arc::new(SyncWaiter {
+                abandoned: AtomicBool::new(false),
                 slot: Mutex::new(None),
                 wake: Condvar::new(),
             });
@@ -556,13 +600,47 @@ impl StorageReadQueue {
         let mut guard = waiter.slot.lock();
         loop {
             if let Some(result) = guard.take() {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    // Drop any concurrently delivered permit outside the slot lock.
+                    drop(guard);
+                    drop(result);
+                    return Err("query cancelled".into());
+                }
                 return result;
             }
-            if let Some(limit) = deadline {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                waiter.abandoned.store(true, Ordering::Release);
+                *guard = Some(Err("query cancelled".into()));
+                return Err("query cancelled".into());
+            }
+            if let Some(flag) = cancel {
+                let step = Instant::now() + CANCEL_WAIT_STEP;
+                let until = deadline.map_or(step, |limit| limit.min(step));
+                let timed = waiter.wake.wait_until(&mut guard, until).timed_out();
+                if let Some(result) = guard.take() {
+                    if flag.load(Ordering::Relaxed) {
+                        drop(guard);
+                        drop(result);
+                        return Err("query cancelled".into());
+                    }
+                    return result;
+                }
+                if flag.load(Ordering::Relaxed) {
+                    waiter.abandoned.store(true, Ordering::Release);
+                    *guard = Some(Err("query cancelled".into()));
+                    return Err("query cancelled".into());
+                }
+                if timed && deadline.is_some_and(|limit| Instant::now() >= limit) {
+                    waiter.abandoned.store(true, Ordering::Release);
+                    *guard = Some(Err("storage read queue deadline exceeded".into()));
+                    return Err("storage read queue deadline exceeded".into());
+                }
+            } else if let Some(limit) = deadline {
                 if waiter.wake.wait_until(&mut guard, limit).timed_out() {
                     if let Some(result) = guard.take() {
                         return result;
                     }
+                    waiter.abandoned.store(true, Ordering::Release);
                     *guard = Some(Err("storage read queue deadline exceeded".into()));
                     return Err("storage read queue deadline exceeded".into());
                 }
@@ -686,29 +764,65 @@ impl StorageScheduler {
     /// Acquires a per-`ScopeId` weighted fair read permit asynchronously
     /// before dispatching the blocking scan onto the dedicated `Read` worker
     /// lane. Cancelled RPCs drop their queued waiter without tying up a worker.
+    #[cfg(test)]
     pub(crate) async fn run_read<T, F>(&self, scope: ScopeId, work: F) -> Result<T, String>
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let permit = self.read_queue.acquire_async(scope).await?;
+        self.run_read_with_cancel(scope, None, work).await
+    }
+
+    pub(crate) async fn run_read_with_cancel<T, F>(
+        &self,
+        scope: ScopeId,
+        cancel: Option<Arc<StreamCancel>>,
+        work: F,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let permit = self
+            .read_queue
+            .acquire_async_with_cancel(scope, cancel.as_deref())
+            .await?;
+        if cancel.as_deref().is_some_and(StreamCancel::is_cancelled) {
+            drop(permit);
+            return Err("query cancelled".to_owned());
+        }
+        let check = cancel;
         self.read_workers
             .run(move || {
                 let _permit = permit;
-                work()
+                if check.as_deref().is_some_and(StreamCancel::is_cancelled) {
+                    return Err("query cancelled".to_owned());
+                }
+                Ok(work())
             })
-            .await
+            .await?
     }
 
     /// Acquires a per-`ScopeId` weighted fair read permit for an in-process
     /// local tablet read so local and remote scans share the same isolation
     /// boundary.
+    #[cfg(test)]
     pub(crate) fn acquire_local_read(
         &self,
         scope: ScopeId,
         deadline: Option<Instant>,
     ) -> Result<StorageReadPermit, String> {
-        self.read_queue.acquire_blocking(scope, deadline)
+        self.acquire_local_read_with_cancel(scope, deadline, None)
+    }
+
+    pub(crate) fn acquire_local_read_with_cancel(
+        &self,
+        scope: ScopeId,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<StorageReadPermit, String> {
+        self.read_queue
+            .acquire_blocking_with_cancel(scope, deadline, cancel)
     }
 
     pub(crate) fn append_metrics(&self, out: &mut String) {
@@ -946,5 +1060,52 @@ mod tests {
         // Verify permit was cleanly returned.
         let final_permit = queue.acquire_async(quiet).await.unwrap();
         drop(final_permit);
+    }
+
+    #[test]
+    fn blocking_local_read_waiter_cancels_promptly_and_hands_slot_to_next_waiter() {
+        let sched = StorageScheduler::new(1);
+        let held = sched
+            .acquire_local_read_with_cancel(ScopeId(10), None, None)
+            .unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let s1 = Arc::clone(&sched);
+        let c1 = Arc::clone(&cancel);
+        let cancelled_waiter = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = s1.acquire_local_read_with_cancel(
+                ScopeId(11),
+                Some(Instant::now() + Duration::from_secs(10)),
+                Some(c1.as_ref()),
+            );
+            (res.err(), t0.elapsed())
+        });
+
+        let s2 = Arc::clone(&sched);
+        let next_waiter = std::thread::spawn(move || {
+            let p = s2
+                .acquire_local_read_with_cancel(
+                    ScopeId(12),
+                    Some(Instant::now() + Duration::from_secs(5)),
+                    None,
+                )
+                .expect("subsequent waiter should receive freed slot");
+            drop(p);
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        cancel.store(true, Ordering::Relaxed);
+        let (err, elapsed) = cancelled_waiter.join().unwrap();
+        assert_eq!(err.as_deref(), Some("query cancelled"));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "blocking local read cancel took {elapsed:?}"
+        );
+
+        drop(held);
+        next_waiter.join().unwrap();
+        let final_p = sched.acquire_local_read(ScopeId(10), None).unwrap();
+        drop(final_p);
     }
 }

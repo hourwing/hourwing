@@ -325,6 +325,28 @@ impl<F: Fs> SelectedReadView<F> {
         candidates: Option<&[SeriesId]>,
         select: impl Fn(&SeriesDef, &mut Vec<TimeRange>) -> bool,
         storage_error: impl Fn(ContractError) -> E,
+        visit: impl FnMut(&SeriesDef, Vec<TimedSample>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        self.visit_series_selected_with_stop(
+            windows,
+            candidates,
+            select,
+            || None,
+            storage_error,
+            visit,
+        )
+    }
+
+    /// Same as [`Self::visit_series_selected`], checking `stop()` cooperatively
+    /// before opening each part, every 4096 staging rows, and every 256 candidates
+    /// (before matcher filtering so all-miss scans still terminate promptly).
+    pub fn visit_series_selected_with_stop<E>(
+        self,
+        windows: &[TimeRange],
+        candidates: Option<&[SeriesId]>,
+        select: impl Fn(&SeriesDef, &mut Vec<TimeRange>) -> bool,
+        stop: impl Fn() -> Option<E>,
+        storage_error: impl Fn(ContractError) -> E,
         mut visit: impl FnMut(&SeriesDef, Vec<TimedSample>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         let Self {
@@ -352,6 +374,9 @@ impl<F: Fs> SelectedReadView<F> {
             l1_files.len() + l0_files.len()
         });
         for (part_id, file) in l1_files {
+            if let Some(err) = stop() {
+                return Err(err);
+            }
             let meta = l1_parts
                 .get(&part_id)
                 .ok_or_else(missing_part)
@@ -363,6 +388,9 @@ impl<F: Fs> SelectedReadView<F> {
             }
         }
         for (part_id, file) in l0_files {
+            if let Some(err) = stop() {
+                return Err(err);
+            }
             let meta = l0_parts
                 .get(&part_id)
                 .ok_or_else(missing_part)
@@ -383,7 +411,12 @@ impl<F: Fs> SelectedReadView<F> {
         // scan stores only an index per match. Matcher checks still run once per ID.
         let mut staging: BTreeMap<SeriesId, Vec<staging::RowIndex>> = BTreeMap::new();
         let visible = staged_in(scope, watermark, windows);
-        for row in staged_rows.indexed_chunks(&visible) {
+        for (staged_idx, row) in staged_rows.indexed_chunks(&visible).enumerate() {
+            if staged_idx & 4095 == 0 {
+                if let Some(err) = stop() {
+                    return Err(err);
+                }
+            }
             #[cfg(test)]
             tests::STAGED_VISITS.set(tests::STAGED_VISITS.get() + 1);
             if !visible(row.scope, row.origin, row.timestamp_ms)
@@ -422,6 +455,12 @@ impl<F: Fs> SelectedReadView<F> {
         let mut scratch = ScanScratch::default();
         let mut examined = 0u64;
         for id in candidate_order {
+            if examined & 255 == 0 {
+                if let Some(err) = stop() {
+                    record_candidates_examined(examined);
+                    return Err(err);
+                }
+            }
             examined += 1;
             if probe.is_some()
                 && !staging.contains_key(&id)
@@ -2262,6 +2301,86 @@ mod tests {
                 (id(1), vec![row(1, 200, 2.5, 4), row(1, 300, 3.9, 7)]),
                 (id(2), vec![row(2, 100, 10.0, 1), row(2, 300, 35.0, 6)]),
             ]
+        );
+    }
+
+    #[test]
+    fn selected_read_stop_aborts_all_miss_scan_within_256_candidates() {
+        let fs = CrashFs::new();
+        let scope = ScopeId(1);
+        let watermark = ReadWatermark::new(Epoch(1), TabletSeq(2000));
+        let mut directory =
+            ReplicaSeriesDirectory::new(TabletId(1), SlotRange::new(0, 127).unwrap());
+        let mut staged = Vec::new();
+        for i in 1..=1024u64 {
+            let sid = SeriesId::encode(SlotId(0), i).unwrap();
+            directory
+                .apply_series_def(
+                    SeriesDef::new(
+                        scope,
+                        sid,
+                        vec![
+                            CanonicalLabel::new("__name__", "miss_metric").unwrap(),
+                            CanonicalLabel::new("id", i.to_string()).unwrap(),
+                        ],
+                        OriginSeq::new(Epoch(1), TabletSeq(i), 0),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            staged.push((
+                scope,
+                TimedSample {
+                    series_id: sid,
+                    timestamp_ms: 100,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(i as f64),
+                    origin: OriginSeq::new(Epoch(1), TabletSeq(i), 0),
+                },
+            ));
+        }
+        let part_pages = Arc::new(PartPagesCache::new(DEFAULT_PART_PAGES_CACHE_BYTES));
+        let view = pinned_view(
+            &fs,
+            (scope, watermark),
+            Arc::new(directory),
+            StagingRows::from_iter(staged),
+            &[],
+            &[],
+            &part_pages,
+        );
+        let checked = std::cell::Cell::new(0usize);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let err = view
+            .visit_series_selected_with_stop(
+                &[TimeRange {
+                    min_ts: 0,
+                    max_ts: 200,
+                }],
+                None,
+                |_, _out| {
+                    // All-miss matcher: flips cancel after first candidate check.
+                    let n = checked.get() + 1;
+                    checked.set(n);
+                    if n == 1 {
+                        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    false
+                },
+                || {
+                    cancelled
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .then_some("cancelled")
+                },
+                |_| "storage",
+                |_, _| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(err, "cancelled");
+        assert!(
+            checked.get() <= 256,
+            "expected all-miss scan to stop within 256 candidates, checked {}",
+            checked.get()
         );
     }
 }

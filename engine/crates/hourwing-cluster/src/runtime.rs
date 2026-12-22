@@ -933,6 +933,8 @@ pub struct ClusterMetricsSnapshot {
     pub query_requests: u64,
     pub query_errors: u64,
     pub query_cancelled: u64,
+    pub storage_read_cancelled_pre_dispatch: u64,
+    pub storage_read_cancelled_in_scan: u64,
     pub pushdown_queries_executed: u64,
     pub storage_rate_queries: u64,
     pub storage_window_queries: u64,
@@ -948,6 +950,8 @@ struct ClusterAtomicMetrics {
     query_requests: AtomicU64,
     query_errors: AtomicU64,
     query_cancelled: AtomicU64,
+    storage_read_cancelled_pre_dispatch: AtomicU64,
+    storage_read_cancelled_in_scan: AtomicU64,
     pushdown_queries_executed: AtomicU64,
     storage_rate_queries: AtomicU64,
     storage_window_queries: AtomicU64,
@@ -1765,7 +1769,23 @@ impl ClusterRuntime {
         self.metrics.query_cancelled.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn record_storage_read_cancelled_pre_dispatch(&self) {
+        self.metrics
+            .storage_read_cancelled_pre_dispatch
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_storage_read_cancelled_in_scan(&self) {
+        self.metrics
+            .storage_read_cancelled_in_scan
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn metrics_snapshot(&self) -> ClusterMetricsSnapshot {
+        let rpc_pre_dispatch = self
+            .product
+            .as_ref()
+            .map_or(0, |p| p.rpc.read_cancelled_before_dispatch());
         ClusterMetricsSnapshot {
             write_requests: self.metrics.write_requests.load(Ordering::Relaxed),
             write_errors: self.metrics.write_errors.load(Ordering::Relaxed),
@@ -1774,6 +1794,15 @@ impl ClusterRuntime {
             query_requests: self.metrics.query_requests.load(Ordering::Relaxed),
             query_errors: self.metrics.query_errors.load(Ordering::Relaxed),
             query_cancelled: self.metrics.query_cancelled.load(Ordering::Relaxed),
+            storage_read_cancelled_pre_dispatch: self
+                .metrics
+                .storage_read_cancelled_pre_dispatch
+                .load(Ordering::Relaxed)
+                + rpc_pre_dispatch,
+            storage_read_cancelled_in_scan: self
+                .metrics
+                .storage_read_cancelled_in_scan
+                .load(Ordering::Relaxed),
             pushdown_queries_executed: self
                 .metrics
                 .pushdown_queries_executed
@@ -2575,9 +2604,13 @@ impl ClusterRuntime {
     }
 
     /// A refused write or read may come from a placement this node has not seen yet, so the
-    /// next request consults the control-plane leader.
+    /// next request consults the control-plane leader. Never invalidate routing cache on
+    /// client cancellation or memory backpressure.
     fn after_storage_failure(&self, err: ClusterHttpError) -> ClusterHttpError {
-        if err.status_code == 503 && err.error_type != "query_memory" {
+        if err.status_code == 503
+            && err.error_type != "query_memory"
+            && err.error_type != "cancelled"
+        {
             self.control_plane.invalidate_routing_cache();
         }
         err
@@ -4546,12 +4579,23 @@ impl ClusterRuntime {
         &self,
         tickets: &[PinnedReadTicket],
     ) -> Result<(), ClusterHttpError> {
+        self.verify_tickets_before_return_with_cancel(tickets, None)
+    }
+
+    fn verify_tickets_before_return_with_cancel(
+        &self,
+        tickets: &[PinnedReadTicket],
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<(), ClusterHttpError> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(ClusterHttpError::cancelled());
+        }
         if tickets.is_empty() {
             return Ok(());
         }
         if self.product.is_some() {
             return self
-                .verify_product_tickets(tickets)
+                .verify_product_tickets_with_cancel(tickets, cancel)
                 .map_err(|err| self.after_storage_failure(err));
         }
         // A control-plane revoke can occur while the engine evaluates a pinned read.
@@ -4754,7 +4798,7 @@ impl ClusterRuntime {
                     annotations,
                     deadline,
                 )?;
-                self.verify_tickets_before_return(&tickets)?;
+                self.verify_tickets_before_return_with_cancel(&tickets, Some(cancel))?;
                 if let Some(plan) = sample_next {
                     plan.sample_next(&self.window_planner);
                 }
@@ -4873,7 +4917,7 @@ impl ClusterRuntime {
                         annotations,
                         deadline,
                     )?;
-                    self.verify_tickets_before_return(&pinned.tickets)?;
+                    self.verify_tickets_before_return_with_cancel(&pinned.tickets, Some(cancel))?;
                     if let Some(plan) = ordinary_window {
                         plan.verified(&self.window_planner);
                     }
@@ -4925,7 +4969,7 @@ impl ClusterRuntime {
             evaluator.annotations(expression),
             deadline,
         )?;
-        self.verify_tickets_before_return(&pinned.tickets)?;
+        self.verify_tickets_before_return_with_cancel(&pinned.tickets, Some(cancel))?;
         Ok((bytes, auth.passthrough_scope_org_id))
     }
 
@@ -9370,5 +9414,35 @@ mod budget_tests {
             "expected actual discovery label limit in error, got: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn cancelled_error_maps_without_invalidating_routing_cache_or_retrying() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = ClusterRuntime::open(ClusterRuntimeConfig::new(root.path())).unwrap();
+        let mapped = query_rpc_error(
+            "node window RPC",
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "peer RPC cancelled"),
+        );
+        assert_eq!(mapped.status_code, 503);
+        assert_eq!(mapped.error_type, "cancelled");
+        let after = runtime.after_storage_failure(mapped);
+        assert_eq!(after.error_type, "cancelled");
+
+        let attempts = std::cell::Cell::new(0usize);
+        let cancel = AtomicBool::new(false);
+        let err = runtime
+            .retry_during_handoff_with_cancel(
+                Some(Instant::now() + Duration::from_secs(2)),
+                Some(&cancel),
+                || {
+                    attempts.set(attempts.get() + 1);
+                    Err::<(), _>(ClusterHttpError::cancelled())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.error_type, "cancelled");
+        assert_eq!(attempts.get(), 1);
+        runtime.close().unwrap();
     }
 }

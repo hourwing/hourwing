@@ -396,7 +396,14 @@ impl PartialFanout {
                         batch_sent = sent;
                         pending = replies.into_iter();
                     }
-                    Ok(None) => use_node = false,
+                    Ok(None) => {
+                        use_node = false;
+                        // Re-check cancellation before falling back from RPC 33 to RPC 12.
+                        if let Err(err) = check_deadline_or_cancel(deadline, &self.cancel) {
+                            let _ = self.restart.set(err.clone());
+                            return Err(err);
+                        }
+                    }
                     Err(e) => {
                         if e.error_type == "unavailable" {
                             let _ = self.restart.set(e.clone());
@@ -414,18 +421,31 @@ impl PartialFanout {
                 let _read_permit = local_rt
                     .product()
                     .ok()
-                    .map(|p| p.scheduler.acquire_local_read(scope, Some(deadline)))
+                    .map(|p| {
+                        p.scheduler.acquire_local_read_with_cancel(
+                            scope,
+                            Some(deadline),
+                            Some(&self.cancel),
+                        )
+                    })
                     .transpose()
-                    .map_err(|_| ClusterHttpError::timeout())?;
+                    .map_err(|msg| {
+                        if msg == "query cancelled" {
+                            ClusterHttpError::cancelled()
+                        } else {
+                            ClusterHttpError::timeout()
+                        }
+                    })?;
                 local_rt.window_partial(request, compact, Some(&self.cancel))
             } else {
                 match self
                     .rpc
-                    .call_query(
+                    .call_query_with_cancel(
                         planned.target_node.0,
                         peer_rpc::READ_PARTIAL_RATE,
                         &request,
                         &self.query_memory,
+                        Some(&self.cancel),
                     )
                     .and_then(|raw| {
                         let mut reply: RateReply = peer_rpc::decode_reply(&raw)?;
@@ -726,9 +746,13 @@ impl ClusterRuntime {
         })
     }
 
-    pub(super) fn reply_rate_partial(&self, request: RateRequest) -> std::io::Result<bytes::Bytes> {
+    pub(super) fn reply_rate_partial_with_cancel(
+        &self,
+        request: RateRequest,
+        cancel: Option<&AtomicBool>,
+    ) -> std::io::Result<bytes::Bytes> {
         let response = self
-            .rate_partial(request)
+            .window_partial(request, false, cancel)
             .map_err(|error| self.after_storage_failure(error))
             .map_or_else(
                 |error| match error.error_type {
@@ -765,6 +789,7 @@ impl ClusterRuntime {
         Ok(())
     }
 
+    #[cfg(test)]
     fn rate_partial(&self, request: RateRequest) -> Result<RateReply, ClusterHttpError> {
         self.window_partial(request, false, None)
     }
@@ -805,7 +830,12 @@ impl ClusterRuntime {
         let deadline =
             Instant::now() + Duration::from_nanos(request.remaining_ns.min(PEER_RATE_NS));
         if let Some(flag) = cancel {
-            check_deadline_or_cancel(deadline, flag)?;
+            if let Err(err) = check_deadline_or_cancel(deadline, flag) {
+                if err.error_type == "cancelled" {
+                    self.record_storage_read_cancelled_in_scan();
+                }
+                return Err(err);
+            }
         } else {
             check_deadline(deadline)?;
         }
@@ -844,6 +874,10 @@ impl ClusterRuntime {
 
         let mut commit_wait_deadline = deadline.min(Instant::now() + IN_FLIGHT_COMMIT_WAIT);
         let (ticket, disk) = loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                self.record_storage_read_cancelled_in_scan();
+                return Err(ClusterHttpError::cancelled());
+            }
             let commit_gen = node.commit_notify.current();
             let outcome = {
                 let pool = node.pool.read();
@@ -926,9 +960,16 @@ impl ClusterRuntime {
                         }
                         commit_wait_deadline = deadline.min(now + IN_FLIGHT_COMMIT_WAIT);
                     }
-                    let _ = node
-                        .commit_notify
-                        .wait_until(commit_gen, commit_wait_deadline);
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        self.record_storage_read_cancelled_in_scan();
+                        return Err(ClusterHttpError::cancelled());
+                    }
+                    let wait_cap = if cancel.is_some() {
+                        commit_wait_deadline.min(Instant::now() + Duration::from_millis(25))
+                    } else {
+                        commit_wait_deadline
+                    };
+                    let _ = node.commit_notify.wait_until(commit_gen, wait_cap);
                 }
             }
         };
@@ -938,7 +979,12 @@ impl ClusterRuntime {
             lease.ticket.rate_scope = Some((request.scope, range));
             self.receive_verify(&lease.ticket)?;
             if let Some(flag) = cancel {
-                check_deadline_or_cancel(deadline, flag)?;
+                if let Err(err) = check_deadline_or_cancel(deadline, flag) {
+                    if err.error_type == "cancelled" {
+                        self.record_storage_read_cancelled_in_scan();
+                    }
+                    return Err(err);
+                }
             } else {
                 check_deadline(deadline)?;
             }
@@ -974,7 +1020,8 @@ impl ClusterRuntime {
             Ok(scan) => scan,
             Err(RateReadError::Ineligible) => return Ok(RateReply::UseRawEvaluator),
             Err(RateReadError::Timeout) if is_cancelled() => {
-                return Err(ClusterHttpError::cancelled())
+                self.record_storage_read_cancelled_in_scan();
+                return Err(ClusterHttpError::cancelled());
             }
             Err(error) => return Err(map_rate_read_error(error)),
         };
@@ -1038,6 +1085,7 @@ impl ClusterRuntime {
             {
                 let result = extrema::scan(&mut cursor, eval, spec.agg_op, label, &mut held);
                 if is_cancelled() {
+                    self.record_storage_read_cancelled_in_scan();
                     return Err(ClusterHttpError::cancelled());
                 }
                 if let Some(reply) = cursor.check_refusal()? {
@@ -1065,6 +1113,7 @@ impl ClusterRuntime {
             _ => execute_tablet_partial(&spec, &symbols, &mut cursor, &budget),
         };
         if is_cancelled() {
+            self.record_storage_read_cancelled_in_scan();
             return Err(ClusterHttpError::cancelled());
         }
         if let Some(reply) = cursor.check_refusal()? {

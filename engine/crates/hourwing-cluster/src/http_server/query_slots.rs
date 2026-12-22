@@ -633,6 +633,7 @@ impl QuerySlots {
         self.enqueue_locked(&mut state, tenant, scope, key, now)
     }
 
+    #[cfg(test)]
     pub(super) fn try_acquire_or_enqueue_scoped(
         self: &Arc<Self>,
         tenant: u64,

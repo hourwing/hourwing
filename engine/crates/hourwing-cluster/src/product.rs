@@ -518,10 +518,32 @@ impl ProductNode {
                                     .map(bytes::Bytes::from)
                             })
                             .await?,
-                        peer_rpc::REPLICATE | peer_rpc::VERIFY | peer_rpc::VERIFY_BATCH => {
+                        peer_rpc::REPLICATE | peer_rpc::VERIFY => scheduler
+                            .run_replication(move || {
+                                runtime.product_rpc_response(peer, method, &body)
+                            })
+                            .await?,
+                        peer_rpc::VERIFY_BATCH => {
+                            let cancel = body.cancel();
+                            if cancel.as_deref().is_some_and(peer_rpc::StreamCancel::is_cancelled) {
+                                runtime.record_storage_read_cancelled_pre_dispatch();
+                                return Err("query cancelled".to_owned());
+                            }
                             scheduler
                                 .run_replication(move || {
-                                    runtime.product_rpc_response(peer, method, &body)
+                                    if cancel
+                                        .as_deref()
+                                        .is_some_and(peer_rpc::StreamCancel::is_cancelled)
+                                    {
+                                        runtime.record_storage_read_cancelled_pre_dispatch();
+                                        return Err("query cancelled".to_owned());
+                                    }
+                                    runtime.product_rpc_response_with_cancel(
+                                        peer,
+                                        method,
+                                        &body,
+                                        cancel.as_deref(),
+                                    )
                                 })
                                 .await?
                         }
@@ -547,11 +569,26 @@ impl ProductNode {
                                 crate::runtime::product::scheduler::extract_read_scope(
                                     method, &body,
                                 );
-                            scheduler
-                                .run_read(scope, move || {
-                                    runtime.product_rpc_response(peer, method, &body)
+                            let cancel = body.cancel();
+                            let rt = Arc::clone(&runtime);
+                            match scheduler
+                                .run_read_with_cancel(scope, cancel.clone(), move || {
+                                    rt.product_rpc_response_with_cancel(
+                                        peer,
+                                        method,
+                                        &body,
+                                        cancel.as_deref(),
+                                    )
                                 })
-                                .await?
+                                .await
+                            {
+                                Ok(reply) => reply,
+                                Err(err) if err == "query cancelled" => {
+                                    runtime.record_storage_read_cancelled_pre_dispatch();
+                                    Err(err)
+                                }
+                                Err(err) => Err(err),
+                            }
                         }
                     }
                 }
