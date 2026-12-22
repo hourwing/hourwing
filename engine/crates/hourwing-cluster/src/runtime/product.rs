@@ -1440,96 +1440,136 @@ impl ClusterRuntime {
         product: &ProductRuntime,
         window_ms: i64,
         scope_filter: Option<&BTreeSet<ScopeId>>,
-    ) -> (Vec<cardinality::governance::NodeGovernanceSnapshot>, bool) {
+    ) -> (
+        Vec<cardinality::governance::NodeGovernanceSnapshot>,
+        cardinality::governance::GovernanceCollectionReport,
+    ) {
+        use cardinality::governance::{
+            classify_peer_governance_error, filter_snapshot_scopes, GovernanceCollectionReport,
+            NodeGovernanceSnapshot, PeerGovernanceFailureKind, PeerGovernanceOutcome,
+        };
         let peer_ids: Vec<u64> = product.rpc.addresses().into_keys().collect();
         let timeout = Duration::from_millis(2500);
+        let deadline = Instant::now() + timeout;
         let req = cardinality::governance::CardinalityStatusRpcRequest {
             window_ms,
             scopes: scope_filter.map(|set| set.iter().map(|s| s.0).collect()),
         };
-        let mut snapshots = Vec::with_capacity(peer_ids.len());
-        let mut partial = false;
+        let mut outcomes = Vec::with_capacity(peer_ids.len());
         let mut remote_ids = Vec::new();
         for peer_id in peer_ids {
             if self.node_role.has_storage() && peer_id == product.rpc.id {
-                let mut card = product.cardinality.write();
-                snapshots.push(card.governance_snapshot(window_ms, scope_filter));
+                let mut snap = {
+                    let mut card = product.cardinality.write();
+                    card.governance_snapshot(window_ms, scope_filter)
+                };
+                if let Some(filter) = scope_filter {
+                    filter_snapshot_scopes(&mut snap, filter);
+                }
+                if snap.enabled {
+                    outcomes.push(PeerGovernanceOutcome::Complete(snap));
+                } else {
+                    outcomes.push(PeerGovernanceOutcome::Disabled(snap));
+                }
             } else {
                 remote_ids.push(peer_id);
             }
         }
         if !remote_ids.is_empty() {
-            let fetched: Vec<Option<cardinality::governance::NodeGovernanceSnapshot>> =
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(remote_ids.len());
-                    for peer_id in remote_ids {
-                        let rpc = product.rpc.clone();
-                        let req_clone = req.clone();
-                        let filter_clone = scope_filter.cloned();
-                        handles.push(scope.spawn(move || {
-                            match rpc.call_with_timeout::<
-                                _,
-                                cardinality::governance::NodeGovernanceSnapshot,
-                            >(
-                                peer_id,
-                                peer_rpc::CARDINALITY_STATUS,
-                                &req_clone,
-                                timeout,
-                            ) {
-                                Ok(snap) => Some(snap),
-                                Err(_) => {
-                                    // Mixed-version fallback: read active_series_by_scope from STATUS.
-                                    let status = rpc
-                                        .call_with_timeout::<_, serde_json::Value>(
-                                            peer_id,
-                                            peer_rpc::STATUS,
-                                            &(),
-                                            Duration::from_millis(1500),
-                                        )
-                                        .ok()?;
-                                    let mut active_by_scope_total = BTreeMap::new();
-                                    if let Some(map) = status
-                                        .get("storage")
-                                        .and_then(|s| s.get("active_series_by_scope"))
-                                        .and_then(serde_json::Value::as_object)
-                                    {
-                                        for (sid_str, val) in map {
-                                            if let (Ok(sid), Some(cnt)) =
-                                                (sid_str.parse::<u32>(), val.as_u64())
+            let fetched: Vec<PeerGovernanceOutcome> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(remote_ids.len());
+                for peer_id in remote_ids {
+                    let rpc = product.rpc.clone();
+                    let req_clone = req.clone();
+                    let filter_clone = scope_filter.cloned();
+                    handles.push(scope.spawn(move || {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return PeerGovernanceOutcome::Failed {
+                                cause: PeerGovernanceFailureKind::Timeout,
+                            };
+                        }
+                        match rpc.call_with_timeout::<_, NodeGovernanceSnapshot>(
+                            peer_id,
+                            peer_rpc::CARDINALITY_STATUS,
+                            &req_clone,
+                            remaining,
+                        ) {
+                            Ok(mut snap) => {
+                                if let Some(filter) = filter_clone.as_ref() {
+                                    filter_snapshot_scopes(&mut snap, filter);
+                                }
+                                if snap.enabled {
+                                    PeerGovernanceOutcome::Complete(snap)
+                                } else {
+                                    PeerGovernanceOutcome::Disabled(snap)
+                                }
+                            }
+                            Err(err) => {
+                                let cause = classify_peer_governance_error(&err);
+                                // Only `unknown peer RPC method` automatically falls back to legacy STATUS.
+                                // Timeouts, oversized responses, busy peers, or disconnects keep their true cause.
+                                if cause != PeerGovernanceFailureKind::Unsupported {
+                                    return PeerGovernanceOutcome::Failed { cause };
+                                }
+                                let fallback_budget = deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .min(Duration::from_millis(1500));
+                                if fallback_budget.is_zero() {
+                                    return PeerGovernanceOutcome::Failed { cause };
+                                }
+                                let Ok(status) = rpc.call_with_timeout::<_, serde_json::Value>(
+                                    peer_id,
+                                    peer_rpc::STATUS,
+                                    &(),
+                                    fallback_budget,
+                                ) else {
+                                    return PeerGovernanceOutcome::Failed { cause };
+                                };
+                                let mut active_by_scope_total = BTreeMap::new();
+                                if let Some(map) = status
+                                    .get("storage")
+                                    .and_then(|s| s.get("active_series_by_scope"))
+                                    .and_then(serde_json::Value::as_object)
+                                {
+                                    for (sid_str, val) in map {
+                                        if let (Ok(sid), Some(cnt)) =
+                                            (sid_str.parse::<u32>(), val.as_u64())
+                                        {
+                                            if filter_clone
+                                                .as_ref()
+                                                .is_none_or(|f| f.contains(&ScopeId(sid)))
                                             {
-                                                if filter_clone
-                                                    .as_ref()
-                                                    .is_none_or(|f| f.contains(&ScopeId(sid)))
-                                                {
-                                                    active_by_scope_total.insert(sid, cnt);
-                                                }
+                                                active_by_scope_total.insert(sid, cnt);
                                             }
                                         }
                                     }
-                                    Some(cardinality::governance::NodeGovernanceSnapshot {
+                                }
+                                PeerGovernanceOutcome::FallbackActiveOnly {
+                                    snapshot: NodeGovernanceSnapshot {
                                         enabled: false,
                                         active_by_scope_total,
                                         ..Default::default()
-                                    })
+                                    },
+                                    cause,
                                 }
                             }
-                        }));
-                    }
-                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
-                });
-            for snap in fetched {
-                match snap {
-                    Some(s) => {
-                        if !s.enabled {
-                            partial = true;
                         }
-                        snapshots.push(s);
-                    }
-                    None => partial = true,
+                    }));
                 }
-            }
+                handles
+                    .into_iter()
+                    .map(|h| match h.join() {
+                        Ok(outcome) => outcome,
+                        Err(_) => PeerGovernanceOutcome::Failed {
+                            cause: PeerGovernanceFailureKind::JoinError,
+                        },
+                    })
+                    .collect()
+            });
+            outcomes.extend(fetched);
         }
-        (snapshots, partial)
+        GovernanceCollectionReport::from_outcomes(outcomes)
     }
 
     pub(super) fn collect_product_peer_statuses(

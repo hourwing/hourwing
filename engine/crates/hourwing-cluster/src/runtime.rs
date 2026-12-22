@@ -5466,8 +5466,8 @@ impl ClusterRuntime {
         params: &[(String, String)],
     ) -> Result<Vec<u8>, ClusterHttpError> {
         use product::cardinality::governance::{
-            aggregate_cluster_governance, DEFAULT_GOVERNANCE_WINDOW_SECS, MAX_GOVERNANCE_LIMIT,
-            MAX_GOVERNANCE_WINDOW_SECS, MIN_GOVERNANCE_WINDOW_SECS,
+            aggregate_cluster_governance_with_report, DEFAULT_GOVERNANCE_WINDOW_SECS,
+            MAX_GOVERNANCE_LIMIT, MAX_GOVERNANCE_WINDOW_SECS, MIN_GOVERNANCE_WINDOW_SECS,
         };
         let anon_viewer = ViewerPrivilege::Tenant {
             authorized_scopes: &[],
@@ -5483,6 +5483,7 @@ impl ClusterRuntime {
             let snapshot = self.refresh_snapshot()?;
             (None, snapshot)
         };
+        let is_scoped = scope_filter.is_some();
 
         let limit = match first_param(params, "limit") {
             None => 10usize,
@@ -5535,23 +5536,25 @@ impl ClusterRuntime {
         }
 
         let value = if let Some(product) = &self.product {
-            let (snapshots, partial) =
+            let (snapshots, report) =
                 self.collect_cardinality_governance(product, window_ms, scope_filter.as_ref());
             let (quota_cfg, defaults) = {
                 let card = product.cardinality.read();
                 (card.config().clone(), card.defaults())
             };
-            aggregate_cluster_governance(
+            aggregate_cluster_governance_with_report(
                 &snapshots,
                 &scope_names,
                 &quota_cfg,
                 defaults,
                 limit,
                 window_secs,
-                partial,
+                report.partial,
+                is_scoped,
+                Some(&report),
             )
         } else {
-            aggregate_cluster_governance(
+            aggregate_cluster_governance_with_report(
                 &[],
                 &scope_names,
                 &product::cardinality::CardinalityConfig::default(),
@@ -5559,6 +5562,8 @@ impl ClusterRuntime {
                 limit,
                 window_secs,
                 false,
+                is_scoped,
+                None,
             )
         };
         serde_json::to_vec(&value)

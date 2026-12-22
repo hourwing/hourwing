@@ -913,6 +913,166 @@ fn distribute_proportional(total: u64, weights: &[(String, u64)]) -> Vec<(String
     allocs.into_iter().map(|(k, q, _)| (k, q)).collect()
 }
 
+/// Categorized peer failure class during cluster-wide governance collection (S5).
+/// Safe to expose as category -> count without leaking node IDs or peer addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PeerGovernanceFailureKind {
+    Unsupported,
+    Timeout,
+    OversizedResponse,
+    OversizedRequest,
+    Busy,
+    Disconnected,
+    DecodeError,
+    Rejected,
+    Disabled,
+    JoinError,
+    Unknown,
+}
+
+/// Classifies a peer RPC `io::Error` by `io::ErrorKind` first, then by controlled remote error strings.
+pub(crate) fn classify_peer_governance_error(err: &std::io::Error) -> PeerGovernanceFailureKind {
+    let msg = err.to_string();
+    match err.kind() {
+        std::io::ErrorKind::TimedOut => return PeerGovernanceFailureKind::Timeout,
+        std::io::ErrorKind::FileTooLarge => {
+            return if msg.contains("peer request exceeds frame limit") {
+                PeerGovernanceFailureKind::OversizedRequest
+            } else {
+                PeerGovernanceFailureKind::OversizedResponse
+            };
+        }
+        std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionRefused
+        | std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::UnexpectedEof => return PeerGovernanceFailureKind::Disconnected,
+        std::io::ErrorKind::InvalidData => {
+            return if msg.contains("oversized peer frame") {
+                PeerGovernanceFailureKind::OversizedResponse
+            } else {
+                PeerGovernanceFailureKind::DecodeError
+            };
+        }
+        std::io::ErrorKind::PermissionDenied => return PeerGovernanceFailureKind::Rejected,
+        _ => {}
+    }
+    if msg.contains("unknown peer RPC method") {
+        PeerGovernanceFailureKind::Unsupported
+    } else if msg.contains("peer response exceeds frame limit") {
+        PeerGovernanceFailureKind::OversizedResponse
+    } else if msg.contains("peer request exceeds frame limit") {
+        PeerGovernanceFailureKind::OversizedRequest
+    } else if msg.contains("peer busy") || msg.contains("lane is full") {
+        PeerGovernanceFailureKind::Busy
+    } else if msg.contains("timed out") || msg.contains("deadline") {
+        PeerGovernanceFailureKind::Timeout
+    } else if msg.contains("denied") || msg.contains("rejected") || msg.contains("forbidden") {
+        PeerGovernanceFailureKind::Rejected
+    } else {
+        PeerGovernanceFailureKind::Unknown
+    }
+}
+
+/// Structured outcome for one storage node (local or remote) during governance collection.
+#[derive(Clone, Debug)]
+pub(crate) enum PeerGovernanceOutcome {
+    Complete(NodeGovernanceSnapshot),
+    Disabled(NodeGovernanceSnapshot),
+    FallbackActiveOnly {
+        snapshot: NodeGovernanceSnapshot,
+        cause: PeerGovernanceFailureKind,
+    },
+    Failed {
+        cause: PeerGovernanceFailureKind,
+    },
+}
+
+/// Aggregated, tenant-safe collection status across all queried storage nodes (no node IDs).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GovernanceCollectionReport {
+    pub total_nodes: usize,
+    pub complete_nodes: usize,
+    pub active_only_nodes: usize,
+    pub disabled_nodes: usize,
+    pub failed_nodes: usize,
+    pub partial: bool,
+    pub failure_counts: BTreeMap<PeerGovernanceFailureKind, usize>,
+}
+
+impl GovernanceCollectionReport {
+    pub(crate) fn from_outcomes(
+        outcomes: Vec<PeerGovernanceOutcome>,
+    ) -> (Vec<NodeGovernanceSnapshot>, Self) {
+        let mut snapshots = Vec::with_capacity(outcomes.len());
+        let mut report = Self {
+            total_nodes: outcomes.len(),
+            ..Self::default()
+        };
+        for outcome in outcomes {
+            match outcome {
+                PeerGovernanceOutcome::Complete(snap) => {
+                    report.complete_nodes += 1;
+                    snapshots.push(snap);
+                }
+                PeerGovernanceOutcome::Disabled(snap) => {
+                    report.disabled_nodes += 1;
+                    snapshots.push(snap);
+                }
+                PeerGovernanceOutcome::FallbackActiveOnly { snapshot, cause } => {
+                    report.active_only_nodes += 1;
+                    report.partial = true;
+                    *report.failure_counts.entry(cause).or_default() += 1;
+                    snapshots.push(snapshot);
+                }
+                PeerGovernanceOutcome::Failed { cause } => {
+                    report.failed_nodes += 1;
+                    report.partial = true;
+                    *report.failure_counts.entry(cause).or_default() += 1;
+                }
+            }
+        }
+        // Symmetric local + remote disabled semantics: only mark globally disabled if EVERY node
+        // explicitly reported disabled; mixed enabled/disabled is partial with `disabled` reason.
+        if report.disabled_nodes > 0 && report.disabled_nodes < report.total_nodes {
+            report.partial = true;
+            *report
+                .failure_counts
+                .entry(PeerGovernanceFailureKind::Disabled)
+                .or_default() += report.disabled_nodes;
+        }
+        (snapshots, report)
+    }
+
+    /// Returns `false` ONLY when every queried node explicitly confirmed `enabled == false`.
+    pub(crate) fn is_enabled(&self) -> bool {
+        if self.total_nodes == 0 {
+            return false;
+        }
+        !(self.disabled_nodes == self.total_nodes
+            && self.complete_nodes == 0
+            && self.active_only_nodes == 0
+            && self.failed_nodes == 0)
+    }
+}
+
+/// Defensively filters a node governance snapshot to the caller's authorized `scope_filter`
+/// (enforcing gateway-side filtering in addition to source-side filtering).
+pub(crate) fn filter_snapshot_scopes(
+    snap: &mut NodeGovernanceSnapshot,
+    scope_filter: &BTreeSet<ScopeId>,
+) {
+    snap.active_by_scope_total
+        .retain(|sid, _| scope_filter.contains(&ScopeId(*sid)));
+    snap.overflow_active_by_scope
+        .retain(|sid, _| scope_filter.contains(&ScopeId(*sid)));
+    snap.active_schemas
+        .retain(|entry| scope_filter.contains(&ScopeId(entry.scope_id)));
+    snap.churn_scopes
+        .retain(|entry| scope_filter.contains(&ScopeId(entry.scope_id)));
+}
+
 /// Aggregates primary governance snapshots across all storage nodes into the public
 /// `/api/v1/status/cardinality` JSON response.
 #[allow(clippy::too_many_arguments)]
@@ -925,8 +1085,37 @@ pub(crate) fn aggregate_cluster_governance(
     window_secs: u64,
     partial: bool,
 ) -> serde_json::Value {
+    aggregate_cluster_governance_with_report(
+        snapshots,
+        scope_names,
+        quota_config,
+        default_limits,
+        limit,
+        window_secs,
+        partial,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn aggregate_cluster_governance_with_report(
+    snapshots: &[NodeGovernanceSnapshot],
+    scope_names: &BTreeMap<u32, String>,
+    quota_config: &CardinalityConfig,
+    default_limits: QuotaLimits,
+    limit: usize,
+    window_secs: u64,
+    partial_flag: bool,
+    is_scoped: bool,
+    collection: Option<&GovernanceCollectionReport>,
+) -> serde_json::Value {
     let window_f = window_secs.max(1) as f64;
-    let enabled = snapshots.iter().any(|s| s.enabled);
+    let enabled = match collection {
+        Some(rep) => rep.is_enabled(),
+        None => snapshots.iter().any(|s| s.enabled),
+    };
+    let partial = partial_flag || collection.is_some_and(|r| r.partial);
     let generated_at_ms = snapshots.iter().map(|s| s.wall_ms).max().unwrap_or(0);
     let tracked_schemas: usize = snapshots.iter().map(|s| s.tracked_schemas).sum();
     let sketch_bytes: usize = snapshots.iter().map(|s| s.sketch_bytes).sum();
@@ -1313,31 +1502,56 @@ pub(crate) fn aggregate_cluster_governance(
         .map(|(_, _, _, _, v)| v)
         .collect();
 
+    let mut totals = serde_json::Map::new();
+    totals.insert("active_series".to_owned(), json!(total_active));
+    totals.insert("new_series_in_window".to_owned(), json!(total_new));
+    totals.insert(
+        "new_series_per_sec".to_owned(),
+        json!(round3(total_new as f64 / window_f)),
+    );
+    totals.insert("attributed_new_series".to_owned(), json!(total_attributed));
+    totals.insert(
+        "overflow_active_series".to_owned(),
+        json!(overflow_active_total),
+    );
+    // Tenant-scoped views hide node-global schema table counts and sketch memory footprints.
+    if !is_scoped {
+        totals.insert("tracked_schemas".to_owned(), json!(tracked_schemas));
+        totals.insert("sketch_bytes".to_owned(), json!(sketch_bytes));
+    }
+
+    let mut data = serde_json::Map::new();
+    data.insert("enabled".to_owned(), json!(enabled));
+    data.insert("window_seconds".to_owned(), json!(window_secs));
+    data.insert("generated_at_ms".to_owned(), json!(generated_at_ms));
+    data.insert("partial".to_owned(), json!(partial));
+    if let Some(rep) = collection {
+        if !rep.failure_counts.is_empty() {
+            data.insert("failure_reasons".to_owned(), json!(rep.failure_counts));
+        }
+        if rep.active_only_nodes > 0 {
+            data.insert(
+                "active_only_fallback_nodes".to_owned(),
+                json!(rep.active_only_nodes),
+            );
+        }
+    }
+    data.insert("totals".to_owned(), serde_json::Value::Object(totals));
+    data.insert("top_tenants".to_owned(), json!(top_tenants));
+    data.insert("top_products".to_owned(), json!(top_products));
+    data.insert("top_metrics".to_owned(), json!(top_metrics));
+    data.insert("top_labels".to_owned(), json!(top_labels));
+    data.insert(
+        "churn_attribution".to_owned(),
+        json!({
+            "by_label": attr_by_label_json,
+            "by_product_label": attr_by_product_label_json,
+        }),
+    );
+
     json!({
         "status": "success",
-        "data": {
-            "enabled": enabled,
-            "window_seconds": window_secs,
-            "generated_at_ms": generated_at_ms,
-            "partial": partial,
-            "totals": {
-                "active_series": total_active,
-                "new_series_in_window": total_new,
-                "new_series_per_sec": round3(total_new as f64 / window_f),
-                "attributed_new_series": total_attributed,
-                "tracked_schemas": tracked_schemas,
-                "overflow_active_series": overflow_active_total,
-                "sketch_bytes": sketch_bytes,
-            },
-            "top_tenants": top_tenants,
-            "top_products": top_products,
-            "top_metrics": top_metrics,
-            "top_labels": top_labels,
-            "churn_attribution": {
-                "by_label": attr_by_label_json,
-                "by_product_label": attr_by_product_label_json,
-            }
-        }
+        "data": serde_json::Value::Object(data),
     })
 }
 
@@ -1515,5 +1729,132 @@ mod tests {
         assert!(msg.contains("pod(10 vals, 100.0% churn)"), "{msg}");
         assert!(!msg.contains("999"), "must redact raw ScopeId: {msg}");
         assert!(!msg.contains("env("), "static label must not appear: {msg}");
+    }
+
+    #[test]
+    fn s5_classifies_peer_errors_handles_disabled_symmetrically_and_hides_scoped_globals() {
+        use std::io;
+        assert_eq!(
+            classify_peer_governance_error(&io::Error::other("unknown peer RPC method")),
+            PeerGovernanceFailureKind::Unsupported
+        );
+        assert_eq!(
+            classify_peer_governance_error(&io::Error::new(
+                io::ErrorKind::TimedOut,
+                "peer RPC timed out"
+            )),
+            PeerGovernanceFailureKind::Timeout
+        );
+        assert_eq!(
+            classify_peer_governance_error(&io::Error::other("peer response exceeds frame limit")),
+            PeerGovernanceFailureKind::OversizedResponse
+        );
+        assert_eq!(
+            classify_peer_governance_error(&io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "peer request exceeds frame limit"
+            )),
+            PeerGovernanceFailureKind::OversizedRequest
+        );
+        assert_eq!(
+            classify_peer_governance_error(&io::Error::other("peer busy: lane is full")),
+            PeerGovernanceFailureKind::Busy
+        );
+        assert_eq!(
+            classify_peer_governance_error(&io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "peer connection lost"
+            )),
+            PeerGovernanceFailureKind::Disconnected
+        );
+        assert_eq!(
+            classify_peer_governance_error(&io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad json"
+            )),
+            PeerGovernanceFailureKind::DecodeError
+        );
+        assert_eq!(
+            classify_peer_governance_error(&io::Error::other("something unexpected")),
+            PeerGovernanceFailureKind::Unknown
+        );
+
+        // All disabled -> enabled=false, partial=false.
+        let (_, all_disabled) = GovernanceCollectionReport::from_outcomes(vec![
+            PeerGovernanceOutcome::Disabled(NodeGovernanceSnapshot {
+                enabled: false,
+                ..Default::default()
+            }),
+            PeerGovernanceOutcome::Disabled(NodeGovernanceSnapshot {
+                enabled: false,
+                ..Default::default()
+            }),
+        ]);
+        assert!(!all_disabled.is_enabled());
+        assert!(!all_disabled.partial);
+        assert!(all_disabled.failure_counts.is_empty());
+
+        // Mixed complete + disabled + timeout + join panic -> enabled=true, partial=true, all counted.
+        let (snaps, mixed) = GovernanceCollectionReport::from_outcomes(vec![
+            PeerGovernanceOutcome::Complete(NodeGovernanceSnapshot {
+                enabled: true,
+                tracked_schemas: 42,
+                sketch_bytes: 8192,
+                active_by_scope_total: BTreeMap::from([(2, 10), (3, 99)]),
+                ..Default::default()
+            }),
+            PeerGovernanceOutcome::Disabled(NodeGovernanceSnapshot {
+                enabled: false,
+                ..Default::default()
+            }),
+            PeerGovernanceOutcome::Failed {
+                cause: PeerGovernanceFailureKind::Timeout,
+            },
+            PeerGovernanceOutcome::Failed {
+                cause: PeerGovernanceFailureKind::JoinError,
+            },
+        ]);
+        assert!(mixed.is_enabled());
+        assert!(mixed.partial);
+        assert_eq!(
+            mixed.failure_counts.get(&PeerGovernanceFailureKind::Disabled),
+            Some(&1)
+        );
+        assert_eq!(
+            mixed.failure_counts.get(&PeerGovernanceFailureKind::Timeout),
+            Some(&1)
+        );
+        assert_eq!(
+            mixed
+                .failure_counts
+                .get(&PeerGovernanceFailureKind::JoinError),
+            Some(&1)
+        );
+
+        // Double-filter scopes on snapshot + scoped aggregation hides global tracked_schemas & sketch_bytes.
+        let mut filtered_snaps = snaps;
+        let filter = BTreeSet::from([ScopeId(2)]);
+        for s in &mut filtered_snaps {
+            filter_snapshot_scopes(s, &filter);
+        }
+        let names = BTreeMap::from([(2, "beta:search".to_owned()), (3, "acme:pay".to_owned())]);
+        let scoped = aggregate_cluster_governance_with_report(
+            &filtered_snaps,
+            &names,
+            &CardinalityConfig::default(),
+            QuotaLimits::default(),
+            10,
+            900,
+            false,
+            true,
+            Some(&mixed),
+        );
+        assert_eq!(scoped["data"]["partial"], true);
+        assert_eq!(scoped["data"]["totals"]["active_series"], 10);
+        assert!(scoped["data"]["totals"].get("tracked_schemas").is_none());
+        assert!(scoped["data"]["totals"].get("sketch_bytes").is_none());
+        assert_eq!(scoped["data"]["failure_reasons"]["timeout"], 1);
+        assert_eq!(scoped["data"]["failure_reasons"]["join_error"], 1);
+        assert!(!scoped.to_string().contains("acme:pay"));
     }
 }
