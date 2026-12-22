@@ -1220,4 +1220,75 @@ mod tests {
         assert!(!state.catalog.storage_nodes.contains_key(&4));
         assert!(state.catalog.removed_nodes.contains(&4));
     }
+
+    #[test]
+    fn m2_remove_node_rejects_destroying_founding_metadata_majority() {
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let clocks = [1, 2, 3]
+            .into_iter()
+            .map(|id| (NodeId(id), clock.clone() as Arc<dyn Clock>))
+            .collect();
+        // 6 founding peers {1..=6} (strict metadata majority requires >= 4 active founding peers);
+        // voters are {1, 2, 3}, learners are {4, 5, 6}. Empty tablet set so 4..=6 are unreferenced.
+        let nodes = [
+            NodeId(1),
+            NodeId(2),
+            NodeId(3),
+            NodeId(4),
+            NodeId(5),
+            NodeId(6),
+        ];
+        let cluster = OpenRaftCluster::bootstrap_three_voter(
+            OpenRaftClusterConfig::default(),
+            clocks,
+            &nodes,
+            2,
+            &[],
+        )
+        .unwrap();
+        let leader = cluster.wait_for_leader(Duration::from_secs(3)).unwrap();
+        let raft = leader.raft.clone();
+        leader
+            .executor
+            .run_sync(async move {
+                for id in [4u64, 5u64, 6u64] {
+                    raft.add_learner(
+                        id,
+                        BasicNode {
+                            addr: format!("inmem://cp-learner-{id}"),
+                        },
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                }
+            })
+            .unwrap();
+        for id in [4u64, 5u64, 6u64] {
+            leader
+                .propose(CpRequest::SetNodeDrain {
+                    node_id: id,
+                    draining: true,
+                })
+                .unwrap();
+        }
+
+        // Removing 4 (5/6 founding remain) and 5 (4/6 founding remain) preserve strict majority.
+        leader
+            .execute_remove_node(4)
+            .expect("removing 4 leaves 5/6 founding peers");
+        leader
+            .execute_remove_node(5)
+            .expect("removing 5 leaves 4/6 founding peers");
+
+        // Removing 6 leaves 3/6 founding peers (not > 3): must be rejected even though 3 storage
+        // nodes would remain.
+        let err = leader
+            .execute_remove_node(6)
+            .expect_err("must reject removing founding peer 6 when only 3/6 founding peers would remain");
+        assert!(
+            matches!(err, ControlPlaneError::InvalidMutation(_)),
+            "expected InvalidMutation for founding metadata majority violation, got {err:?}"
+        );
+    }
 }

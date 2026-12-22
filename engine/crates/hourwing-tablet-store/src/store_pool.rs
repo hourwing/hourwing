@@ -12416,4 +12416,51 @@ mod tests {
             oracle
         );
     }
+
+    #[test]
+    fn capture_online_snapshot_rejects_mismatched_secondary_hint_and_duplicate_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("node-2");
+        let fs = Arc::new(hourwing_faultfs::RealFs::default());
+        let clock = Arc::new(SimClock::new(1_000));
+        let mut pool = PersistentTabletPool::open(
+            fs,
+            &store_dir,
+            clock,
+            TabletPoolConfig::default(),
+        )
+        .unwrap();
+        let slots = SlotRange::new(0, 63).unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            TabletId(1),
+            slots,
+            Epoch(1),
+            TabletRole::Secondary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, TabletId(1), slots, Epoch(1)),
+        ))
+        .unwrap();
+
+        // Hint ahead of durable_seq (target 5 > durable 0) MUST fail closed instead of silently skipping.
+        let dest1 = dir.path().join("snap-ahead");
+        assert!(
+            pool.capture_online_snapshot(&dest1, &[(TabletId(1), Epoch(1), TabletSeq(5))])
+                .is_err(),
+            "secondary hint exceeding local durable_seq must fail closed"
+        );
+
+        // Duplicate hint for the same tablet_id MUST fail closed.
+        let dest2 = dir.path().join("snap-dup");
+        assert!(
+            pool.capture_online_snapshot(
+                &dest2,
+                &[
+                    (TabletId(1), Epoch(1), TabletSeq(0)),
+                    (TabletId(1), Epoch(1), TabletSeq(0)),
+                ]
+            )
+            .is_err(),
+            "duplicate secondary hint for same tablet must fail closed"
+        );
+    }
 }
