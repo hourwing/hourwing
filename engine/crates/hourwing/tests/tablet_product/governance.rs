@@ -746,3 +746,105 @@ fn w8_s7_cardinality_status_route_header_isolation_relaxed_and_strict() {
         assert_eq!(st, 400);
     }
 }
+
+#[test]
+fn w8_s5_tenant_view_hides_global_internals_and_node_failure_classifies_partial() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut nodes, _, _) = start_nodes(temp.path(), json!({"cluster": "w8-s5-partial"}));
+    wait_for_ready_ingresses(&nodes);
+
+    for route in ["/r/acme:payments", "/r/beta:search"] {
+        eventually("RouteKey registration", || {
+            match push(&nodes[0], route, &[]) {
+                Ok((503, _)) | Err(_) => None,
+                Ok((status, body)) => {
+                    assert_eq!(status, 204, "{route}: {}", String::from_utf8_lossy(&body));
+                    Some(())
+                }
+            }
+        });
+    }
+
+    let now_ms = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let rows: Vec<_> = (0..5)
+        .map(|i| {
+            (
+                vec![
+                    ("__name__", "s5_requests_total".to_owned()),
+                    ("pod", format!("p-{i}")),
+                ],
+                now_ms,
+                1.0,
+            )
+        })
+        .collect();
+    assert_eq!(
+        push_labeled(&nodes[0], "/r/acme:payments", &rows)
+            .unwrap()
+            .0,
+        204
+    );
+    assert_eq!(
+        push_labeled(&nodes[1], "/r/beta:search", &rows).unwrap().0,
+        204
+    );
+
+    // Global diagnostic view includes node-global tracked_schemas and sketch_bytes.
+    let (st, global_body) = nodes[0]
+        .http("GET", "/api/v1/status/cardinality?window=15m", &[])
+        .unwrap();
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&global_body));
+    let global_json: Value = serde_json::from_slice(&global_body).unwrap();
+    assert!(global_json["data"]["totals"].get("tracked_schemas").is_some());
+    assert!(global_json["data"]["totals"].get("sketch_bytes").is_some());
+
+    // Tenant-scoped view (both URL prefix and header) MUST hide global tracked_schemas & sketch_bytes.
+    for (path, hdrs) in [
+        ("/r/beta:search/api/v1/status/cardinality?window=15m", vec![]),
+        (
+            "/api/v1/status/cardinality?window=15m",
+            vec![("X-Scope-OrgID", "beta:search")],
+        ),
+    ] {
+        let (st, scoped_body) =
+            request_with_headers(&nodes[0], "GET", path, &hdrs, &[]).unwrap();
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&scoped_body));
+        let scoped_json: Value = serde_json::from_slice(&scoped_body).unwrap();
+        let totals = &scoped_json["data"]["totals"];
+        assert!(
+            totals.get("tracked_schemas").is_none(),
+            "tenant view leaked global tracked_schemas: {totals}"
+        );
+        assert!(
+            totals.get("sketch_bytes").is_none(),
+            "tenant view leaked global sketch_bytes: {totals}"
+        );
+    }
+
+    // Kill node 2: collector must mark partial=true and emit tenant-safe failure_reasons without node IDs.
+    nodes[2].kill();
+    let (st, partial_body) = nodes[0]
+        .http("GET", "/api/v1/status/cardinality?window=15m", &[])
+        .unwrap();
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&partial_body));
+    let partial_json: Value = serde_json::from_slice(&partial_body).unwrap();
+    assert_eq!(partial_json["data"]["partial"], true);
+    let reasons = partial_json["data"]["failure_reasons"]
+        .as_object()
+        .expect("failure_reasons map must be present on partial failure");
+    let total_failed: u64 = reasons.values().filter_map(Value::as_u64).sum();
+    assert!(
+        total_failed >= 1,
+        "expected >=1 categorized peer failure: {reasons:?}"
+    );
+    assert!(
+        !reasons.contains_key("unsupported"),
+        "dead peer must not be misclassified as unsupported: {reasons:?}"
+    );
+}
