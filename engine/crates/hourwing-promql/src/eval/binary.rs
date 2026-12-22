@@ -358,3 +358,147 @@ fn fill_sample(labels: Labels, value: f64) -> InstantSample {
         drop_name: false,
     }
 }
+
+#[cfg(test)]
+mod s8_delayed_name_removal_tests {
+    use crate::{eval::Evaluator, parser::parse_query, InstantSample, MemorySource, Sample, SampleValue, Series};
+
+    fn eval_vec(source: &MemorySource, query: &str, ts_ms: i64) -> Vec<InstantSample> {
+        let parsed = parse_query(query).expect("parse query");
+        let mut evaluator = Evaluator::new(source).with_query_positions(&parsed);
+        evaluator
+            .instant(parsed.expr(), ts_ms)
+            .expect("eval instant")
+            .vector()
+            .expect("vector result")
+    }
+
+    fn series_f64(labels: &[(&str, &str)], samples: &[(i64, f64)]) -> Series {
+        Series {
+            labels: labels
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+            samples: samples
+                .iter()
+                .map(|&(ts, val)| Sample {
+                    timestamp: ts,
+                    start_timestamp: 0,
+                    value: SampleValue::Float(val),
+                })
+                .collect(),
+        }
+    }
+
+    /// Locks the pinned Prometheus 3.16 `EnableDelayedNameRemoval` comparison semantics
+    /// (REPORT.md §4 S8) across `abs`, `timestamp`, `rate`, `bool`, `on`, `group_left`,
+    /// `group_right`, `label_replace`, and duplicate-label conflict handling without
+    /// diverging from `promql/engine.go:3706-3714`.
+    #[test]
+    fn w4_s8_delayed_name_removal_vector_comparison_reference_matrix() {
+        let source = MemorySource {
+            series: vec![
+                series_f64(
+                    &[("__name__", "a"), ("job", "api"), ("instance", "i1")],
+                    &[(60_000, -10.0), (120_000, -20.0)],
+                ),
+                series_f64(
+                    &[("__name__", "b"), ("job", "api"), ("instance", "i1")],
+                    &[(60_000, 5.0), (120_000, 5.0)],
+                ),
+                series_f64(
+                    &[("__name__", "c"), ("job", "api"), ("instance", "i1")],
+                    &[(60_000, 100.0), (120_000, 700.0)],
+                ),
+                // Multi-side series for group_left / group_right tests.
+                series_f64(
+                    &[("__name__", "lhs"), ("job", "web"), ("pod", "p1")],
+                    &[(120_000, 10.0)],
+                ),
+                series_f64(
+                    &[("__name__", "lhs"), ("job", "web"), ("pod", "p2")],
+                    &[(120_000, 20.0)],
+                ),
+                series_f64(
+                    &[("__name__", "rhs"), ("job", "web")],
+                    &[(120_000, 5.0)],
+                ),
+            ],
+        };
+
+        // 1. Vector-scalar comparison preserves input `drop_name` (`binary.rs:222-224`):
+        //    `abs(a) > 0` drops `__name__` (inherited from `abs`), while `b > 0` preserves `__name__`.
+        let vs = eval_vec(&source, "abs(a) > 0", 120_000);
+        assert_eq!(vs.len(), 1);
+        assert_eq!(vs[0].labels.get("__name__"), None);
+        let vs_keep = eval_vec(&source, "b > 0", 120_000);
+        assert_eq!(vs_keep.len(), 1);
+        assert_eq!(
+            vs_keep[0].labels.get("__name__").map(String::as_str),
+            Some("b")
+        );
+
+        // 2. Vector-vector comparison under 3.16 delayed name removal (`drop_name: m.bool_`):
+        //    non-bool preserves `__name__`, while `bool` drops `__name__`.
+        for expr in ["abs(a) > b", "timestamp(a) > b", "rate(c[2m]) > b"] {
+            let res = eval_vec(&source, expr, 120_000);
+            assert_eq!(res.len(), 1, "{expr}");
+            assert!(
+                res[0].labels.get("__name__").is_some(),
+                "{expr}: Prometheus 3.16 delayed-name-removal vector comparison preserves __name__ when bool is absent"
+            );
+        }
+        for expr in [
+            "abs(a) > bool b",
+            "timestamp(a) > bool b",
+            "rate(c[2m]) > bool b",
+        ] {
+            let res = eval_vec(&source, expr, 120_000);
+            assert_eq!(res.len(), 1, "{expr}");
+            assert_eq!(
+                res[0].labels.get("__name__"),
+                None,
+                "{expr}: bool modifier must always drop __name__"
+            );
+        }
+
+        // 3. Explicit `on(job)` without group modifier retains only `job` (drops `__name__`).
+        let on_res = eval_vec(&source, "abs(a) > on(job) b", 120_000);
+        assert_eq!(on_res.len(), 1);
+        assert_eq!(on_res[0].labels.get("__name__"), None);
+        assert_eq!(on_res[0].labels.get("job").map(String::as_str), Some("api"));
+
+        // 4. `group_left` inherits left many-side labels (`lhs`); `group_right` inherits right
+        //    many-side labels (`lhs` when on right), proving left's drop flag must never overwrite right.
+        let gl = eval_vec(&source, "lhs > on(job) group_left rhs", 120_000);
+        assert_eq!(gl.len(), 2);
+        assert!(gl
+            .iter()
+            .all(|s| s.labels.get("__name__").map(String::as_str) == Some("lhs")));
+
+        let gr = eval_vec(&source, "rhs < on(job) group_right lhs", 120_000);
+        assert_eq!(gr.len(), 2);
+        assert!(gr
+            .iter()
+            .all(|s| s.labels.get("__name__").map(String::as_str) == Some("lhs")));
+        assert!(gr.iter().any(|s| s.labels.get("pod").map(String::as_str) == Some("p1")));
+        assert!(gr.iter().any(|s| s.labels.get("pod").map(String::as_str) == Some("p2")));
+
+        // 5. `label_replace` over delayed-dropped `abs(a)` preserves the replaced `__name__`.
+        let lr = eval_vec(
+            &source,
+            r#"label_replace(abs(a), "__name__", "renamed_a", "", "") > b"#,
+            120_000,
+        );
+        assert_eq!(lr.len(), 1);
+        assert_eq!(
+            lr[0].labels.get("__name__").map(String::as_str),
+            Some("renamed_a")
+        );
+
+        // 6. Many-to-one without group_left/group_right fails with duplicate-match error.
+        let parsed_dup = parse_query("lhs > on(job) rhs").expect("parse dup");
+        let mut ev_dup = Evaluator::new(&source).with_query_positions(&parsed_dup);
+        assert!(ev_dup.instant(parsed_dup.expr(), 120_000).is_err());
+    }
+}

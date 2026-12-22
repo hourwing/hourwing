@@ -921,3 +921,203 @@ fn w8_s4_rpc34_exposes_coverage_fields_and_never_leaks_label_values() {
     assert!(cov.contains_key("continuous_since_ms"));
     assert!(cov.contains_key("baseline_complete"));
 }
+
+#[test]
+fn w8_s12_cluster_wide_product_and_namespace_hard_ceiling_concurrent_barrier() {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Barrier, Mutex};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (nodes, _, _) = start_nodes(
+        temp.path(),
+        json!({
+            "cluster": "w8-s12-hard-ceiling",
+            "cardinality_quotas": {
+                "scopes": {
+                    "acme:hard-cap": {
+                        "max_active_series": 50,
+                        "new_series_burst": 40,
+                        "max_new_series_per_hour": 0
+                    }
+                },
+                "tenants": {
+                    "nslim": {
+                        "max_active_series": 50,
+                        "new_series_burst": 40,
+                        "max_new_series_per_hour": 0
+                    }
+                }
+            }
+        }),
+    );
+    wait_for_ready_ingresses(&nodes);
+
+    for route in ["/r/acme:hard-cap", "/r/nslim:prod-a", "/r/nslim:prod-b"] {
+        eventually("RouteKey registration", || {
+            match push(&nodes[0], route, &[]) {
+                Ok((503, _)) | Err(_) => None,
+                Ok((status, body)) => {
+                    assert_eq!(status, 204, "{route}: {}", String::from_utf8_lossy(&body));
+                    Some(())
+                }
+            }
+        });
+    }
+
+    let now_ms = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+
+    // 1. Concurrent 3-node barrier on product `acme:hard-cap` (L=50, B=40, R=0):
+    //    3 threads push single-series writes simultaneously across all 3 primaries.
+    let confirmed_product = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+    let rejected_product = Arc::new(Mutex::new(Vec::<String>::new()));
+    let barrier = Arc::new(Barrier::new(3));
+    std::thread::scope(|s| {
+        for (idx, node) in nodes.iter().enumerate() {
+            let confirmed = confirmed_product.clone();
+            let rejected = rejected_product.clone();
+            let b = barrier.clone();
+            s.spawn(move || {
+                b.wait();
+                for seq in 0..30usize {
+                    let pod = format!("p{idx}-s{seq:02}");
+                    let row = vec![(
+                        vec![
+                            ("__name__", "hard_cap_metric".to_owned()),
+                            ("env", "prod".to_owned()),
+                            ("pod", pod.clone()),
+                        ],
+                        now_ms,
+                        1.0,
+                    )];
+                    match push_labeled(node, "/r/acme:hard-cap", &row) {
+                        Ok((204, _)) => {
+                            confirmed.lock().unwrap().insert(pod);
+                        }
+                        Ok((429, body)) => {
+                            rejected
+                                .lock()
+                                .unwrap()
+                                .push(String::from_utf8_lossy(&body).into_owned());
+                        }
+                        Ok((st, body)) => {
+                            panic!(
+                                "unexpected status {st} on hard-cap write: {}",
+                                String::from_utf8_lossy(&body)
+                            );
+                        }
+                        Err(e) => panic!("write error: {e}"),
+                    }
+                }
+            });
+        }
+    });
+
+    let prod_ok = confirmed_product.lock().unwrap().len();
+    let prod_rej = rejected_product.lock().unwrap().len();
+    assert!(
+        prod_ok > 0 && prod_ok <= 40,
+        "cluster-wide product burst B=40 must admit >0 and <=40 across all 3 primaries: ok={prod_ok}, rej={prod_rej}"
+    );
+    assert!(
+        prod_rej > 0,
+        "expected excess writes beyond cluster burst B=40 to return 429"
+    );
+
+    // 2. Concurrent 3-node barrier on tenant namespace `nslim` (L=50, B=40, R=0)
+    //    shared by two sibling products `nslim:prod-a` and `nslim:prod-b`.
+    let confirmed_ns = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+    let leaked_sibling = Arc::new(Mutex::new(false));
+    let barrier2 = Arc::new(Barrier::new(3));
+    std::thread::scope(|s| {
+        for (idx, node) in nodes.iter().enumerate() {
+            let confirmed = confirmed_ns.clone();
+            let leaked = leaked_sibling.clone();
+            let b = barrier2.clone();
+            s.spawn(move || {
+                b.wait();
+                for seq in 0..30usize {
+                    let is_a = (idx + seq) % 2 == 0;
+                    let route = if is_a {
+                        "/r/nslim:prod-a"
+                    } else {
+                        "/r/nslim:prod-b"
+                    };
+                    let tag = format!("{}-{idx}-{seq:02}", if is_a { "a" } else { "b" });
+                    let row = vec![(
+                        vec![
+                            ("__name__", "ns_cap_metric".to_owned()),
+                            ("pod", tag.clone()),
+                        ],
+                        now_ms,
+                        1.0,
+                    )];
+                    match push_labeled(node, route, &row) {
+                        Ok((204, _)) => {
+                            confirmed.lock().unwrap().insert(tag);
+                        }
+                        Ok((429, body)) => {
+                            let msg = String::from_utf8_lossy(&body);
+                            let forbidden_sib = if is_a { "prod-b" } else { "prod-a" };
+                            if msg.contains(forbidden_sib) {
+                                *leaked.lock().unwrap() = true;
+                            }
+                        }
+                        Ok((st, body)) => {
+                            panic!(
+                                "unexpected status {st} on namespace write: {}",
+                                String::from_utf8_lossy(&body)
+                            );
+                        }
+                        Err(e) => panic!("write error: {e}"),
+                    }
+                }
+            });
+        }
+    });
+
+    let ns_ok = confirmed_ns.lock().unwrap().len();
+    assert!(
+        ns_ok > 0 && ns_ok <= 40,
+        "cluster-wide namespace burst B=40 must bind prod-a + prod-b combined across 3 primaries: ok={ns_ok}"
+    );
+    assert!(
+        !*leaked_sibling.lock().unwrap(),
+        "namespace 429 explanation must NEVER leak sibling product names"
+    );
+
+    // 3. Independent ground-truth reconciliation via `/api/v1/status/cardinality`.
+    let (st, body) = nodes[0]
+        .http("GET", "/api/v1/status/cardinality?window=15m&limit=20", &[])
+        .unwrap();
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    let data = &payload["data"];
+    assert_eq!(data["partial"], false);
+    let products = data["top_products"].as_array().unwrap();
+    let hard_cap_active = products
+        .iter()
+        .find(|p| p["product"] == "acme:hard-cap")
+        .and_then(|p| p["active_series"].as_u64())
+        .unwrap_or(0) as usize;
+    assert_eq!(
+        hard_cap_active, prod_ok,
+        "independent client truth must match cluster-wide active count for acme:hard-cap"
+    );
+    let tenants = data["top_tenants"].as_array().unwrap();
+    let nslim_active = tenants
+        .iter()
+        .find(|t| t["tenant"] == "nslim")
+        .and_then(|t| t["active_series"].as_u64())
+        .unwrap_or(0) as usize;
+    assert_eq!(
+        nslim_active, ns_ok,
+        "independent client truth must match cluster-wide active count for tenant nslim"
+    );
+    assert!(hard_cap_active <= 50 && nslim_active <= 50);
+}

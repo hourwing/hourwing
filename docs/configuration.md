@@ -590,22 +590,25 @@ When `require_route_key` is `true`, every client request must present `Authoriza
 
 ## 4. Cardinality Quotas
 
-Each storage primary enforces cardinality limits per exact RouteKey (`scopes`) and per namespace (`tenants`):
+Hourwing enforces **cluster-wide hard ceilings** per exact RouteKey (`scopes`) and per tenant namespace (`tenants`) across reachable logical `(scope_group, tablet_id)` shards (never multiplied by storage-node count):
 
-- `max_active_series` — maximum concurrent active series (an identity remains active until 2 hours after its latest sample timestamp, rounded up to the next minute). When most IDs move to a newer minute, the previous bucket shrinks in stages. Its remaining IDs keep their original expiry and quota charge.
-- `max_new_series_per_hour` — sustained token-bucket refill rate for newly created series.
-- `new_series_burst` — maximum burst of newly created series.
+- `max_active_series` — cluster-wide maximum concurrent active series (`L`). An identity remains active until 2 hours after its latest sample timestamp, rounded up to the next minute. When most IDs move to a newer minute, the previous bucket shrinks in stages; remaining IDs keep their original expiry and quota charge. In-flight renewals of already-active series pin capacity across minute-boundary expiry (`held_expiry`) so concurrent writers cannot overshoot `L`.
+- `max_new_series_per_hour` — cluster-wide sustained token-bucket refill rate (`R`) for newly created series, allocated proportionally to each shard's burst slice (`b_i == 0 => r_i == 0`).
+- `new_series_burst` — cluster-wide burst capacity (`B`) for newly created series. Tokens are pre-deducted into a frozen `held` pool on reservation inside the write lock (occupying `cap - held` capacity until durable settlement or explicit rollback on failure/deduplication; RPC timeouts after local WAL durability never refund). Restart and primary takeover start from an empty rate bucket rather than gifting a free restart burst.
 
-**Product Defaults (per scope / tenant per storage node when omitted):**
+Before cluster version `2` activation, each shard receives a deterministic conservative `u128` slice (`sum(l_i) == L`, `sum(b_i) == B`, `sum(r_i) == R`) computed from reachable shuffle-sharding / dedicated slots. Once all storage nodes and Raft members upgrade and cross the cluster version `2` activation barrier, the control-plane Raft A1 quota ledger (`CpQuotaLedger`) and storage-only internal scheduling RPC (`38`) dynamically rebalance idle and surplus shard slices via two-phase freeze/drain/commit transfers under a strictly monotonic cluster minute lower bound.
+
+**Product Defaults (cluster-wide per scope / tenant when omitted):**
 - `max_active_series`: `2,000,000`
 - `max_new_series_per_hour`: `10,000,000`
 - `new_series_burst`: `2,000,000`
 
-Exceeding a cardinality limit returns HTTP `429 Too Many Requests` with the exact tripped quota (`max_active_series` or `new_series_burst` / `max_new_series_per_hour`), product/tenant target, observed vs limit counts, and tenant-scoped top contributing metrics and changing labels. Tablets commit independently. A batch spanning several tablets can be partially written. Remote Write 2.0 reports the confirmed sample and histogram counts in its written headers, including on a quota rejection. A zero count means no items of that type were accepted. A 5xx response can leave the outcome uncertain.
+Exceeding a cardinality limit returns HTTP `429 Too Many Requests` with the exact tripped quota (`max_active_series` or `new_series_burst` / `max_new_series_per_hour`), product/tenant target, shard-vs-cluster budget breakdown (`shard_limit` vs `cluster_limit` when sharded), exact `requested / available / burst / refill_per_hour / retry_after_ms` plus machine-readable recovery reason (`refillable_no_concurrency_estimate`, `zero_refill_rate`, `exceeds_burst_capacity`, `pending_inflight_reservations`, `waiting_for_cluster_budget`), and tenant-scoped top contributing metrics and changing labels (never disclosing sibling products or raw `ScopeId`). Tablets commit independently; a batch spanning several tablets can be partially written. Remote Write 2.0 reports the confirmed sample and histogram counts in its written headers, including on a quota rejection. A zero count means no items of that type were accepted. A 5xx response can leave the outcome uncertain.
 
 **Churn Governance & Cardinality API (`/api/v1/status/cardinality`):**
-- Enabled by default (`cardinality_quotas.governance_enabled: true`; set `false` to disable schema and windowed churn sketch tracking while keeping active-series quotas intact).
-- Query `GET /api/v1/status/cardinality?window=15m&limit=10` (diagnostic auth) or `GET /r/<route_key>/api/v1/status/cardinality?window=15m&limit=10` (strictly tenant-isolated) for Top-N active series and new-series rates by tenant, product, metric, and label, plus changing-label churn attribution (`pod`, `instance`, etc., with `0%` for invariant labels).
+- Enabled by default (`cardinality_quotas.governance_enabled: true`; set `false` to disable schema and windowed churn tracking while keeping cluster-wide cardinality quotas intact).
+- Query `GET /api/v1/status/cardinality?window=15m&limit=10` (diagnostic auth) or route-scoped via `/r/<route_key>/api/v1/status/cardinality`, `X-Hourwing-Route-Key`, or `X-Scope-OrgID` (all route channels enforce tenant read authorization before scope lookup, never falling back to global status, and hide node-internal `tracked_schemas`/`sketch_bytes` and peer IDs).
+- Computes exact per-series churn attribution via per-ID minute XOR/OR bitmaps under a bounded 64 KiB dual-layer page budget and negotiated v2 paginated RPC `34`, separating `pure_churn_by_label`, `initial_distribution`, `recombination_new_series`, and `incomplete_new_series`, alongside S4 `coverage` completeness (`requested_window_seconds`, `covered_seconds`, `coverage_ratio`, `window_complete`, `baseline_complete`) and categorized `failure_reasons`.
 
 ---
 

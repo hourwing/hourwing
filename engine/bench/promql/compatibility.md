@@ -291,6 +291,35 @@ upstream reference passed its own 2,434 directives.
 [Feature classification](compatibility_features.json)
 · [Definitions and probe rules](#what-the-receipts-measure)
 
+### Delayed Name Removal on Vector Comparisons (W4 S8)
+
+The pinned upstream Prometheus `3.16.0` test harness (`promqltest.NewTestEngine`
+in `promql/promqltest/test.go:102-109`) enables `EnableDelayedNameRemoval` by
+default, whereas a standalone Prometheus server without that opt-in flag removes
+`__name__` eagerly on functions such as `abs()`, `timestamp()`, and `rate()`.
+Under Prometheus `3.16.0` (`promql/engine.go:3706-3714`), vector-to-vector
+comparison operators (`==`, `!=`, `<`, `>`, `<=`, `>=`) set the output sample's
+delayed-drop flag directly to `returnBool` (`drop_name: m.bool_` in
+`engine/crates/hourwing-promql/src/eval/binary.rs:322`), whereas vector-to-scalar
+comparisons preserve the input sample's existing `drop_name` flag and additionally
+set `drop_name = true` on `changes_metric_schema(op) || bool_` (`binary.rs:222-224`).
+
+- **Why `eval/binary.rs` is intentionally kept aligned with Prometheus `3.16.0`**:
+  Blindly OR-ing the left operand's `drop_name` flag into vector-to-vector
+  comparison results would diverge from the pinned `3.16.0` delayed-name-removal
+  reference (including `testdata/name_label_dropping.test`) and is additionally
+  incorrect for `group_right`, where output labels are inherited from the
+  swapped right-hand (`many`) operand rather than the left-hand side.
+- **Dual-reference tracking**: Any observed difference between Prometheus `3.16.0`
+  default mode (eager name removal) and `EnableDelayedNameRemoval` mode (such as
+  the original `1497`/`1941` audit comparison rows) reflects the engine-option
+  boundary rather than a silent regression. Regression unit tests in
+  `engine/crates/hourwing-promql/src/eval/binary.rs` (`s8_delayed_name_removal_tests`)
+  lock the exact behavior across `abs`, `timestamp`, `rate`, `bool`, `on`,
+  `group_left`, `group_right`, `label_replace`, and duplicate-label detection.
+  Any future behavioral flag support must pass both standalone (`2,434/2,434`)
+  and cluster (`539/539`) suites with full evidence receipts.
+
 In the dedicated RW2 sender run, the official Prometheus executable sent four
 float counter points, four exponential histograms and four custom histograms.
 All twelve carried exact millisecond start times. The sender changed each
