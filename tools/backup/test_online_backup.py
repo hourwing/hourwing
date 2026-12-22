@@ -545,6 +545,43 @@ class OnlineBackupTests(unittest.TestCase):
                     online.create_online_backup(args_ok)
             self.assertTrue(bundle_ok.is_dir(), "published bundle must not be revoked on cleanup error")
 
+    def test_b2_restore_refuses_missing_isolation_and_new_tls_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.chmod(root, 0o700)
+            fake_bin = root / "hourwing"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_bin, 0o700)
+            receipt_path, receipt_sha, receipt, snap_dirs, cfg_path = _make_v2_fixture(root, cut_id="cut-b2-guard")
+            bundle = root / "bundle-b2"
+            with mock.patch.object(online, "run_backup_inspect", side_effect=_fake_inspect_for(receipt)):
+                _, checksum, _, _ = online.assemble_v2_bundle(
+                    receipt_path=receipt_path,
+                    receipt_sha256=receipt_sha,
+                    node_dirs=snap_dirs,
+                    config_path=cfg_path,
+                    backup_path=bundle,
+                    hourwing_bin=fake_bin,
+                )
+                # B2: restore without --isolation and --new-tls-dir MUST be rejected.
+                out_dir = root / "restored-no-isolation"
+                try:
+                    rc = online.main([
+                        "restore",
+                        "--backup", str(bundle),
+                        "--sha256", checksum,
+                        "--out", str(out_dir),
+                        "--hourwing-bin", str(fake_bin),
+                    ])
+                except SystemExit as exc:
+                    rc = exc.code if isinstance(exc.code, int) else 2
+                self.assertNotEqual(
+                    rc,
+                    0,
+                    "B2: restore must reject omitting --isolation and --new-tls-dir",
+                )
+                self.assertFalse(out_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
