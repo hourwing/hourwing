@@ -239,6 +239,9 @@ impl PrimaryCardinality {
             }
         }
         if changed {
+            if self.governance.enabled {
+                self.governance.registry.recycle_zero_ref(64);
+            }
             self.generation = self.generation.wrapping_add(1);
         }
     }
@@ -355,6 +358,9 @@ impl PrimaryCardinality {
             tablet.identities.len() > 0
         });
         if evicted {
+            if self.governance.enabled {
+                self.governance.registry.recycle_zero_ref(64);
+            }
             self.generation = self.generation.wrapping_add(1);
         }
     }
@@ -599,6 +605,9 @@ impl CardinalityGroup {
         let ns = route
             .filter(|key| !key.is_reserved_system_namespace())
             .map(RouteKey::namespace);
+        if let Some(tenant_ns) = ns {
+            state.governance.registry.register_scope_tenant(scope, tenant_ns);
+        }
         let scope_key = if scope == ScopeId::DEFAULT {
             Some("default")
         } else {
@@ -774,6 +783,16 @@ impl CardinalityGroup {
         } else {
             state.wall_ms
         };
+        if let Some(tenant_ns) = snapshot
+            .resolve_route_key(scope)
+            .filter(|key| !key.is_reserved_system_namespace())
+            .map(RouteKey::namespace)
+        {
+            state
+                .governance
+                .registry
+                .register_scope_tenant(scope, tenant_ns);
+        }
         for change in changes {
             let is_fresh_new = change.new && self.new.remove(&change.id);
             new += u64::from(is_fresh_new);

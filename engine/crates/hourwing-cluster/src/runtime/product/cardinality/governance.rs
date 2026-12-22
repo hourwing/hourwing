@@ -20,15 +20,89 @@ pub(crate) const MAX_GOVERNANCE_LIMIT: usize = 100;
 const CHURN_BUCKET_MS: i64 = 60_000;
 const MAX_CHURN_BUCKETS: i64 = 60;
 const MAX_LABEL_NAMES: usize = 4096;
+const MAX_SINGLE_TENANT_LABELS: usize = MAX_LABEL_NAMES / 2;
 const MAX_SCHEMAS: usize = 8192;
+const MAX_SINGLE_TENANT_SCHEMAS: usize = MAX_SCHEMAS / 2;
 const MAX_CHURN_METRICS_PER_SCOPE_BUCKET: usize = 128;
-const MAX_CHURN_LABELS_PER_METRIC: usize = 24;
-const MAX_CHURN_LABELS_PER_SCOPE: usize = 64;
+const MAX_CONTRACT_LABELS: usize = 512;
 const MAX_STACK_LABELS: usize = 64;
 const EXACT_SKETCH_CAP: usize = 32;
 const HLL_REGISTERS: usize = 256;
-const OVERFLOW_METRIC: &str = "__other__";
 const UNKNOWN_METRIC: &str = "__unknown__";
+
+/// Inline-first bounded label buffer: zero heap allocations for <= 64 labels,
+/// spills cleanly up to the contract ceiling (`MAX_CONTRACT_LABELS = 512`) without truncating.
+enum LabelScratch<T: Copy> {
+    Inline { buf: [T; MAX_STACK_LABELS], len: usize },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy> LabelScratch<T> {
+    #[inline]
+    fn new(default_elem: T) -> Self {
+        Self::Inline {
+            buf: [default_elem; MAX_STACK_LABELS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: T) -> bool {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < MAX_STACK_LABELS {
+                    buf[*len] = item;
+                    *len += 1;
+                    true
+                } else {
+                    let mut vec = Vec::with_capacity(MAX_STACK_LABELS * 2);
+                    vec.extend_from_slice(&buf[..*len]);
+                    vec.push(item);
+                    *self = Self::Heap(vec);
+                    true
+                }
+            }
+            Self::Heap(vec) => {
+                if vec.len() >= MAX_CONTRACT_LABELS {
+                    return false;
+                }
+                vec.push(item);
+                true
+            }
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline { buf, len } => &mut buf[..*len],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+}
+
+/// Distinguishes real user metric names (even literally named `"__other__"`) from internal bucket overflow.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum MetricKey {
+    Named(Box<str>),
+    Overflow,
+}
+
+/// Isolation unit for schema and label-name table fairness (authorized tenant namespace,
+/// or isolated per-scope pool when route metadata is not yet available during recovery).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum TenantQuotaKey {
+    Namespace(Box<str>),
+    UnmappedScope(ScopeId),
+}
 
 /// Cross-node deterministic 64-bit hash (FNV-1a + splitmix64 avalanche).
 #[inline]
@@ -212,62 +286,343 @@ impl<'a> Iterator for PackedLabelsIter<'a> {
 }
 
 #[derive(Clone, Debug)]
-struct SeriesSchema {
-    scope: ScopeId,
-    metric: Box<str>,
-    /// Interned label name IDs (excluding `__name__`), sorted ascending.
-    label_ids: Box<[u16]>,
+struct LabelNameEntry {
+    name: Box<str>,
+    owner: TenantQuotaKey,
+    schema_refs: u32,
+    churn_refs: u32,
+    snapshot_refs: u32,
+    last_touched_seq: u64,
 }
 
-/// Bounded intern table mapping `(scope, __name__, sorted_label_names)` to compact `u32` IDs.
+impl LabelNameEntry {
+    #[inline]
+    fn is_zero_ref(&self) -> bool {
+        self.schema_refs == 0 && self.churn_refs == 0 && self.snapshot_refs == 0
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SeriesSchema {
+    scope: ScopeId,
+    owner: TenantQuotaKey,
+    metric: Box<str>,
+    /// Monotonic interned label name IDs (excluding `__name__`), sorted ascending.
+    label_ids: Box<[u32]>,
+    hash: u64,
+    active_series: u64,
+    pending_refs: u32,
+    last_touched_seq: u64,
+}
+
+impl SeriesSchema {
+    #[inline]
+    fn is_recyclable(&self) -> bool {
+        self.active_series == 0 && self.pending_refs == 0
+    }
+}
+
+/// Tenant-fair bounded intern table mapping `(scope, __name__, sorted_label_names)` to
+/// monotonic, non-reused `u32` IDs with zero-reference recycling and atomic row precheck.
 pub(crate) struct SchemaRegistry {
-    label_names: Vec<Box<str>>,
-    label_name_ids: FastHashMap<Box<str>, u16>,
-    /// Index 0 is reserved for unknown / overflow series.
-    schemas: Vec<SeriesSchema>,
+    scope_tenants: FastHashMap<ScopeId, Box<str>>,
+    known_tenants: BTreeSet<TenantQuotaKey>,
+    next_label_id: u32,
+    label_names: FastHashMap<u32, LabelNameEntry>,
+    label_name_ids: FastHashMap<Box<str>, u32>,
+    live_labels_by_tenant: FastHashMap<TenantQuotaKey, usize>,
+    next_schema_id: u32,
+    schemas: FastHashMap<u32, SeriesSchema>,
     schema_buckets: FastHashMap<u64, Vec<u32>>,
-    active_by_schema: FastHashMap<u32, u64>,
+    live_schemas_by_tenant: FastHashMap<TenantQuotaKey, usize>,
+    zero_ref_schemas: usize,
+    touch_seq: u64,
     overflow_active_by_scope: FastHashMap<ScopeId, u64>,
 }
 
 impl Default for SchemaRegistry {
     fn default() -> Self {
         Self {
-            label_names: Vec::new(),
+            scope_tenants: FastHashMap::new(),
+            known_tenants: BTreeSet::new(),
+            next_label_id: 1,
+            label_names: FastHashMap::new(),
             label_name_ids: FastHashMap::new(),
-            schemas: vec![SeriesSchema {
-                scope: ScopeId::DEFAULT,
-                metric: UNKNOWN_METRIC.into(),
-                label_ids: Box::new([]),
-            }],
+            live_labels_by_tenant: FastHashMap::new(),
+            next_schema_id: 1,
+            schemas: FastHashMap::new(),
             schema_buckets: FastHashMap::new(),
-            active_by_schema: FastHashMap::new(),
+            live_schemas_by_tenant: FastHashMap::new(),
+            zero_ref_schemas: 0,
+            touch_seq: 0,
             overflow_active_by_scope: FastHashMap::new(),
         }
     }
 }
 
 impl SchemaRegistry {
-    fn intern_label_name(&mut self, name: &str) -> Option<u16> {
-        if let Some(&id) = self.label_name_ids.get(name) {
-            return Some(id);
+    /// Associates a `ScopeId` with its authorized tenant namespace so all products of the same
+    /// tenant share a single fair namespace quota instead of bypassing per-tenant caps.
+    pub(crate) fn register_scope_tenant(&mut self, scope: ScopeId, tenant: &str) {
+        if self
+            .scope_tenants
+            .get(&scope)
+            .is_some_and(|existing| existing.as_ref() == tenant)
+        {
+            return;
         }
-        if self.label_names.len() >= MAX_LABEL_NAMES {
-            return None;
+        let ns: Box<str> = tenant.into();
+        self.scope_tenants.insert(scope, ns.clone());
+        self.known_tenants.insert(TenantQuotaKey::Namespace(ns));
+    }
+
+    fn tenant_key(&mut self, scope: ScopeId) -> TenantQuotaKey {
+        let key = match self.scope_tenants.get(&scope) {
+            Some(ns) => TenantQuotaKey::Namespace(ns.clone()),
+            None => TenantQuotaKey::UnmappedScope(scope),
+        };
+        if !self.known_tenants.contains(&key) {
+            self.known_tenants.insert(key.clone());
         }
-        let id = u16::try_from(self.label_names.len()).ok()?;
-        let owned: Box<str> = name.into();
-        self.label_names.push(owned.clone());
-        self.label_name_ids.insert(owned, id);
-        Some(id)
+        key
     }
 
     #[inline]
-    fn label_name(&self, id: u16) -> Option<&str> {
-        self.label_names.get(usize::from(id)).map(Box::as_ref)
+    fn next_seq(&mut self) -> u64 {
+        self.touch_seq = self.touch_seq.wrapping_add(1);
+        self.touch_seq
     }
 
-    fn schema_hash(scope: ScopeId, metric: &str, label_ids: &[u16]) -> u64 {
+    fn can_allocate_slots(
+        known_tenants: &BTreeSet<TenantQuotaKey>,
+        used_by_tenant: &FastHashMap<TenantQuotaKey, usize>,
+        total_used: usize,
+        owner: &TenantQuotaKey,
+        need: usize,
+        global_max: usize,
+        single_tenant_max: usize,
+    ) -> bool {
+        if need == 0 {
+            return true;
+        }
+        let owner_used = used_by_tenant.get(owner).copied().unwrap_or(0);
+        if owner_used.saturating_add(need) > single_tenant_max {
+            return false;
+        }
+        if total_used.saturating_add(need) > global_max {
+            return false;
+        }
+        let k = known_tenants.len().max(2);
+        let reserve = (global_max / k).max(1);
+        if owner_used.saturating_add(need) <= reserve {
+            return true;
+        }
+        let mut other_unmet_reserve = 0usize;
+        for tenant in known_tenants {
+            if tenant == owner {
+                continue;
+            }
+            let used = used_by_tenant.get(tenant).copied().unwrap_or(0);
+            other_unmet_reserve = other_unmet_reserve.saturating_add(reserve.saturating_sub(used));
+        }
+        let newcomer_reserve = if known_tenants.len() <= 1 {
+            global_max / 2
+        } else if known_tenants.len() < 16 {
+            (global_max / (known_tenants.len() + 1)).min(global_max / 16)
+        } else {
+            0
+        };
+        total_used
+            .saturating_add(need)
+            .saturating_add(other_unmet_reserve)
+            .saturating_add(newcomer_reserve)
+            <= global_max
+    }
+
+    /// Reclaims up to `max_reclaim` zero-reference schemas and label names without ever reusing
+    /// old numeric IDs, preventing stale stamps or snapshots from misbinding to a new tenant.
+    pub(crate) fn recycle_zero_ref(&mut self, max_reclaim: usize) -> usize {
+        if max_reclaim == 0 {
+            return 0;
+        }
+        let mut reclaimed = 0usize;
+        if self.zero_ref_schemas > 0 {
+            let mut candidates: Vec<(u64, u32)> = self
+                .schemas
+                .iter()
+                .filter(|(_, s)| s.is_recyclable())
+                .map(|(&sid, s)| (s.last_touched_seq, sid))
+                .collect();
+            candidates.sort_unstable_by_key(|&(seq, sid)| (seq, sid));
+            for (_, sid) in candidates.into_iter().take(max_reclaim) {
+                if let Some(removed) = self.schemas.remove(&sid) {
+                    self.zero_ref_schemas = self.zero_ref_schemas.saturating_sub(1);
+                    if let hashbrown::hash_map::Entry::Occupied(mut b) =
+                        self.schema_buckets.entry(removed.hash)
+                    {
+                        b.get_mut().retain(|&id| id != sid);
+                        if b.get().is_empty() {
+                            b.remove();
+                        }
+                    }
+                    if let hashbrown::hash_map::Entry::Occupied(mut cnt) =
+                        self.live_schemas_by_tenant.entry(removed.owner)
+                    {
+                        let next = cnt.get().saturating_sub(1);
+                        if next == 0 {
+                            cnt.remove();
+                        } else {
+                            *cnt.get_mut() = next;
+                        }
+                    }
+                    for &lid in &removed.label_ids {
+                        if let Some(entry) = self.label_names.get_mut(&lid) {
+                            entry.schema_refs = entry.schema_refs.saturating_sub(1);
+                        }
+                    }
+                    reclaimed += 1;
+                }
+            }
+        }
+
+        // Reclaim zero-reference label names (only those not referenced by any schema, churn bucket, or snapshot).
+        let mut lbl_candidates: Vec<(u64, u32)> = self
+            .label_names
+            .iter()
+            .filter(|(_, entry)| entry.is_zero_ref())
+            .map(|(&lid, entry)| (entry.last_touched_seq, lid))
+            .collect();
+        lbl_candidates.sort_unstable_by_key(|&(seq, lid)| (seq, lid));
+        for (_, lid) in lbl_candidates.into_iter().take(max_reclaim) {
+            if let Some(removed) = self.label_names.remove(&lid) {
+                self.label_name_ids.remove(removed.name.as_ref());
+                if let hashbrown::hash_map::Entry::Occupied(mut cnt) =
+                    self.live_labels_by_tenant.entry(removed.owner)
+                {
+                    let next = cnt.get().saturating_sub(1);
+                    if next == 0 {
+                        cnt.remove();
+                    } else {
+                        *cnt.get_mut() = next;
+                    }
+                }
+                reclaimed += 1;
+            }
+        }
+        reclaimed
+    }
+
+    fn ensure_label_capacity(&mut self, owner: &TenantQuotaKey, need: usize) -> bool {
+        if Self::can_allocate_slots(
+            &self.known_tenants,
+            &self.live_labels_by_tenant,
+            self.label_names.len(),
+            owner,
+            need,
+            MAX_LABEL_NAMES,
+            MAX_SINGLE_TENANT_LABELS,
+        ) {
+            return true;
+        }
+        self.recycle_zero_ref(need.max(64));
+        Self::can_allocate_slots(
+            &self.known_tenants,
+            &self.live_labels_by_tenant,
+            self.label_names.len(),
+            owner,
+            need,
+            MAX_LABEL_NAMES,
+            MAX_SINGLE_TENANT_LABELS,
+        )
+    }
+
+    fn ensure_schema_capacity(&mut self, owner: &TenantQuotaKey) -> bool {
+        if Self::can_allocate_slots(
+            &self.known_tenants,
+            &self.live_schemas_by_tenant,
+            self.schemas.len(),
+            owner,
+            1,
+            MAX_SCHEMAS,
+            MAX_SINGLE_TENANT_SCHEMAS,
+        ) {
+            return true;
+        }
+        self.recycle_zero_ref(64);
+        Self::can_allocate_slots(
+            &self.known_tenants,
+            &self.live_schemas_by_tenant,
+            self.schemas.len(),
+            owner,
+            1,
+            MAX_SCHEMAS,
+            MAX_SINGLE_TENANT_SCHEMAS,
+        )
+    }
+
+    fn intern_label_name_unchecked(&mut self, owner: &TenantQuotaKey, name: &str) -> Option<u32> {
+        let seq = self.next_seq();
+        if let Some(&id) = self.label_name_ids.get(name) {
+            if let Some(entry) = self.label_names.get_mut(&id) {
+                entry.last_touched_seq = seq;
+            }
+            return Some(id);
+        }
+        let id = self.next_label_id;
+        let next = id.checked_add(1)?;
+        self.next_label_id = next;
+        let owned: Box<str> = name.into();
+        self.label_name_ids.insert(owned.clone(), id);
+        self.label_names.insert(
+            id,
+            LabelNameEntry {
+                name: owned,
+                owner: owner.clone(),
+                schema_refs: 0,
+                churn_refs: 0,
+                snapshot_refs: 0,
+                last_touched_seq: seq,
+            },
+        );
+        *self.live_labels_by_tenant.entry(owner.clone()).or_default() += 1;
+        Some(id)
+    }
+
+    fn intern_label_name_for_scope(&mut self, scope: ScopeId, name: &str) -> Option<u32> {
+        if let Some(&id) = self.label_name_ids.get(name) {
+            let seq = self.next_seq();
+            if let Some(entry) = self.label_names.get_mut(&id) {
+                entry.last_touched_seq = seq;
+            }
+            return Some(id);
+        }
+        let owner = self.tenant_key(scope);
+        if !self.ensure_label_capacity(&owner, 1) {
+            return None;
+        }
+        self.intern_label_name_unchecked(&owner, name)
+    }
+
+    #[inline]
+    fn inc_churn_ref(&mut self, lid: u32) {
+        if let Some(entry) = self.label_names.get_mut(&lid) {
+            entry.churn_refs = entry.churn_refs.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn dec_churn_ref(&mut self, lid: u32) {
+        if let Some(entry) = self.label_names.get_mut(&lid) {
+            entry.churn_refs = entry.churn_refs.saturating_sub(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn label_name(&self, id: u32) -> Option<&str> {
+        self.label_names.get(&id).map(|e| e.name.as_ref())
+    }
+
+    fn schema_hash(scope: ScopeId, metric: &str, label_ids: &[u32]) -> u64 {
         let mut h = deterministic_hash64(metric.as_bytes())
             ^ (u64::from(scope.0).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         for &id in label_ids {
@@ -276,71 +631,143 @@ impl SchemaRegistry {
         h
     }
 
-    fn intern_schema(&mut self, scope: ScopeId, metric: &str, label_ids: &[u16]) -> u32 {
-        let hash = Self::schema_hash(scope, metric, label_ids);
-        if let Some(candidates) = self.schema_buckets.get(&hash) {
-            for &sid in candidates {
-                if let Some(s) = self.schemas.get(sid as usize) {
-                    if s.scope == scope
+    fn lookup_existing_schema(
+        &mut self,
+        scope: ScopeId,
+        metric: &str,
+        label_ids: &[u32],
+        hash: u64,
+    ) -> Option<u32> {
+        let found = self.schema_buckets.get(&hash).and_then(|candidates| {
+            candidates.iter().copied().find(|&sid| {
+                self.schemas.get(&sid).is_some_and(|s| {
+                    s.scope == scope
                         && s.metric.as_ref() == metric
                         && s.label_ids.as_ref() == label_ids
-                    {
-                        return sid;
-                    }
-                }
+                })
+            })
+        })?;
+        let seq = self.next_seq();
+        if let Some(s) = self.schemas.get_mut(&found) {
+            s.last_touched_seq = seq;
+        }
+        Some(found)
+    }
+
+    /// Atomic whole-row intern: prechecks all missing label names and schema quota BEFORE
+    /// mutating either table. On overflow, returns `0` with zero partial labels or orphan interns.
+    fn intern_row<'a, I>(&mut self, scope: ScopeId, pairs: I) -> u32
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        let mut metric = UNKNOWN_METRIC;
+        let mut names: LabelScratch<&'a str> = LabelScratch::new("");
+        for (name, value) in pairs {
+            if name == "__name__" {
+                metric = value;
+            } else if !names.push(name) {
+                return 0;
             }
         }
-        if self.schemas.len() > MAX_SCHEMAS {
+        names.as_mut_slice().sort_unstable();
+        let sorted_names = names.as_slice();
+
+        // Count distinct brand-new label names required by this row without mutating state.
+        let mut needed_new_labels = 0usize;
+        let mut existing_ids: LabelScratch<u32> = LabelScratch::new(0);
+        let mut prev: Option<&str> = None;
+        for &name in sorted_names {
+            if prev == Some(name) {
+                continue;
+            }
+            prev = Some(name);
+            if let Some(&id) = self.label_name_ids.get(name) {
+                let _ = existing_ids.push(id);
+            } else {
+                needed_new_labels += 1;
+            }
+        }
+
+        // Fast path: all label names already exist -> check if schema already exists first.
+        if needed_new_labels == 0 {
+            let ids_slice = existing_ids.as_mut_slice();
+            ids_slice.sort_unstable();
+            let hash = Self::schema_hash(scope, metric, ids_slice);
+            if let Some(sid) = self.lookup_existing_schema(scope, metric, ids_slice, hash) {
+                return sid;
+            }
+        }
+
+        let owner = self.tenant_key(scope);
+        // Atomic precheck: BOTH new label names AND the new schema slot must fit, or we abort with 0.
+        if needed_new_labels > 0 && !self.ensure_label_capacity(&owner, needed_new_labels) {
             return 0;
         }
-        let Ok(sid) = u32::try_from(self.schemas.len()) else {
+        if !self.ensure_schema_capacity(&owner) {
+            return 0;
+        }
+        // Re-verify after potential recycling in case schema capacity check recycled label names too.
+        if needed_new_labels > 0 && !self.ensure_label_capacity(&owner, needed_new_labels) {
+            return 0;
+        }
+
+        let Some(sid) = self.next_schema_id.checked_add(1).map(|next| {
+            let cur = self.next_schema_id;
+            self.next_schema_id = next;
+            cur
+        }) else {
             return 0;
         };
-        self.schemas.push(SeriesSchema {
-            scope,
-            metric: metric.into(),
-            label_ids: label_ids.into(),
-        });
+
+        let mut final_ids: LabelScratch<u32> = LabelScratch::new(0);
+        let mut prev_name: Option<&str> = None;
+        for &name in sorted_names {
+            if prev_name == Some(name) {
+                continue;
+            }
+            prev_name = Some(name);
+            let Some(lid) = self.intern_label_name_unchecked(&owner, name) else {
+                return 0;
+            };
+            let _ = final_ids.push(lid);
+        }
+        final_ids.as_mut_slice().sort_unstable();
+        let ids_slice = final_ids.as_slice();
+        for &lid in ids_slice {
+            if let Some(entry) = self.label_names.get_mut(&lid) {
+                entry.schema_refs = entry.schema_refs.saturating_add(1);
+            }
+        }
+        let hash = Self::schema_hash(scope, metric, ids_slice);
+        let seq = self.next_seq();
+        self.schemas.insert(
+            sid,
+            SeriesSchema {
+                scope,
+                owner: owner.clone(),
+                metric: metric.into(),
+                label_ids: ids_slice.into(),
+                hash,
+                active_series: 0,
+                pending_refs: 0,
+                last_touched_seq: seq,
+            },
+        );
+        self.zero_ref_schemas += 1;
         self.schema_buckets.entry(hash).or_default().push(sid);
+        *self.live_schemas_by_tenant.entry(owner).or_default() += 1;
         sid
     }
 
     pub(crate) fn intern_from_packed(&mut self, scope: ScopeId, packed: &[u8]) -> u32 {
-        let mut metric = UNKNOWN_METRIC;
-        let mut stack_ids = [0u16; MAX_STACK_LABELS];
-        let mut len = 0usize;
-        for (name, value) in PackedLabelsIter::new(packed) {
-            if name == "__name__" {
-                metric = value;
-            } else if len < MAX_STACK_LABELS {
-                if let Some(id) = self.intern_label_name(name) {
-                    stack_ids[len] = id;
-                    len += 1;
-                }
-            }
-        }
-        let slice = &mut stack_ids[..len];
-        slice.sort_unstable();
-        self.intern_schema(scope, metric, slice)
+        self.intern_row(scope, PackedLabelsIter::new(packed))
     }
 
     pub(crate) fn intern_from_labels(&mut self, scope: ScopeId, labels: &[CanonicalLabel]) -> u32 {
-        let mut metric = UNKNOWN_METRIC;
-        let mut stack_ids = [0u16; MAX_STACK_LABELS];
-        let mut len = 0usize;
-        for lbl in labels {
-            if lbl.name == "__name__" {
-                metric = lbl.value.as_str();
-            } else if len < MAX_STACK_LABELS {
-                if let Some(id) = self.intern_label_name(&lbl.name) {
-                    stack_ids[len] = id;
-                    len += 1;
-                }
-            }
-        }
-        let slice = &mut stack_ids[..len];
-        slice.sort_unstable();
-        self.intern_schema(scope, metric, slice)
+        self.intern_row(
+            scope,
+            labels.iter().map(|l| (l.name.as_str(), l.value.as_str())),
+        )
     }
 
     #[inline]
@@ -350,8 +777,19 @@ impl SchemaRegistry {
         }
         if schema_id == 0 {
             *self.overflow_active_by_scope.entry(scope).or_default() += delta;
+            return;
+        }
+        let seq = self.next_seq();
+        if let Some(schema) = self.schemas.get_mut(&schema_id) {
+            let was_recyclable = schema.is_recyclable();
+            schema.active_series = schema.active_series.saturating_add(delta);
+            schema.last_touched_seq = seq;
+            if was_recyclable && !schema.is_recyclable() {
+                self.zero_ref_schemas = self.zero_ref_schemas.saturating_sub(1);
+            }
         } else {
-            *self.active_by_schema.entry(schema_id).or_default() += delta;
+            // Stale/recycled schema ID falls back safely to overflow without ever misbinding.
+            *self.overflow_active_by_scope.entry(scope).or_default() += delta;
         }
     }
 
@@ -371,28 +809,33 @@ impl SchemaRegistry {
                     *e.get_mut() = next;
                 }
             }
-        } else if let hashbrown::hash_map::Entry::Occupied(mut e) =
-            self.active_by_schema.entry(schema_id)
-        {
-            let next = e.get().saturating_sub(delta);
-            if next == 0 {
-                e.remove();
-            } else {
-                *e.get_mut() = next;
+            return;
+        }
+        let became_recyclable = if let Some(schema) = self.schemas.get_mut(&schema_id) {
+            let was_recyclable = schema.is_recyclable();
+            schema.active_series = schema.active_series.saturating_sub(delta);
+            !was_recyclable && schema.is_recyclable()
+        } else {
+            false
+        };
+        if became_recyclable {
+            self.zero_ref_schemas += 1;
+            if self.zero_ref_schemas >= 64 {
+                self.recycle_zero_ref(64);
             }
         }
     }
 
     #[inline]
     pub(crate) fn tracked_schemas(&self) -> usize {
-        self.schemas.len().saturating_sub(1)
+        self.schemas.len()
     }
 }
 
 #[derive(Default)]
 struct MetricChurnBucket {
     new_series: u64,
-    label_values: FastHashMap<u16, ValueSketch>,
+    label_values: FastHashMap<u32, ValueSketch>,
 }
 
 #[derive(Default)]
@@ -404,8 +847,9 @@ struct LabelChurnBucket {
 #[derive(Default)]
 struct ScopeChurnBucket {
     new_series: u64,
-    by_metric: FastHashMap<Box<str>, MetricChurnBucket>,
-    by_label: FastHashMap<u16, LabelChurnBucket>,
+    overflow_new_series: u64,
+    by_metric: FastHashMap<MetricKey, MetricChurnBucket>,
+    by_label: FastHashMap<u32, LabelChurnBucket>,
 }
 
 #[derive(Default)]
@@ -419,14 +863,30 @@ pub(crate) struct ChurnWindowTracker {
 }
 
 impl ChurnWindowTracker {
-    fn prune(&mut self, now_minute: i64) {
+    fn prune(&mut self, now_minute: i64, registry: &mut SchemaRegistry) {
         let min_keep = now_minute.saturating_sub(MAX_CHURN_BUCKETS);
+        let mut dropped_any = false;
         while let Some((&m, _)) = self.buckets.first_key_value() {
             if m < min_keep {
-                self.buckets.pop_first();
+                if let Some((_, bucket)) = self.buckets.pop_first() {
+                    for sb in bucket.by_scope.values() {
+                        for &lid in sb.by_label.keys() {
+                            registry.dec_churn_ref(lid);
+                        }
+                        for mb in sb.by_metric.values() {
+                            for &lid in mb.label_values.keys() {
+                                registry.dec_churn_ref(lid);
+                            }
+                        }
+                    }
+                    dropped_any = true;
+                }
             } else {
                 break;
             }
+        }
+        if dropped_any {
+            registry.recycle_zero_ref(64);
         }
     }
 
@@ -438,17 +898,15 @@ impl ChurnWindowTracker {
         packed: &[u8],
     ) {
         let minute = wall_ms.div_euclid(CHURN_BUCKET_MS);
-        self.prune(minute);
+        self.prune(minute, registry);
         let mut metric = UNKNOWN_METRIC;
-        let mut label_pairs = [(0u16, 0u64); MAX_STACK_LABELS];
-        let mut label_count = 0usize;
+        let mut label_pairs: LabelScratch<(u32, u64)> = LabelScratch::new((0, 0));
         for (name, value) in PackedLabelsIter::new(packed) {
             if name == "__name__" {
                 metric = value;
-            } else if label_count < MAX_STACK_LABELS {
-                if let Some(lid) = registry.intern_label_name(name) {
-                    label_pairs[label_count] = (lid, deterministic_hash64(value.as_bytes()));
-                    label_count += 1;
+            } else if let Some(lid) = registry.intern_label_name_for_scope(scope, name) {
+                if !label_pairs.push((lid, deterministic_hash64(value.as_bytes()))) {
+                    break;
                 }
             }
         }
@@ -456,38 +914,47 @@ impl ChurnWindowTracker {
         let scope_bucket = bucket.by_scope.entry(scope).or_default();
         scope_bucket.new_series += 1;
 
-        let metric_entry = if let Some(existing) = scope_bucket.by_metric.get_mut(metric) {
-            existing
-        } else if scope_bucket.by_metric.len() < MAX_CHURN_METRICS_PER_SCOPE_BUCKET {
-            scope_bucket.by_metric.entry(metric.into()).or_default()
+        let named_key = MetricKey::Named(metric.into());
+        let is_existing_named = scope_bucket.by_metric.contains_key(&named_key);
+        let named_count = scope_bucket
+            .by_metric
+            .keys()
+            .filter(|k| matches!(k, MetricKey::Named(_)))
+            .count();
+        let metric_key = if is_existing_named || named_count < MAX_CHURN_METRICS_PER_SCOPE_BUCKET {
+            named_key
         } else {
-            scope_bucket
-                .by_metric
-                .entry(OVERFLOW_METRIC.into())
-                .or_default()
+            scope_bucket.overflow_new_series += 1;
+            MetricKey::Overflow
         };
+        let metric_entry = scope_bucket.by_metric.entry(metric_key.clone()).or_default();
         metric_entry.new_series += 1;
-        for &(lid, vhash) in &label_pairs[..label_count] {
-            if let Some(sketch) = metric_entry.label_values.get_mut(&lid) {
-                sketch.insert_hash(vhash);
-            } else if metric_entry.label_values.len() < MAX_CHURN_LABELS_PER_METRIC {
-                let mut sketch = ValueSketch::default();
-                sketch.insert_hash(vhash);
-                metric_entry.label_values.insert(lid, sketch);
+        // Overflow metrics are never attributed together as one fake metric.
+        if matches!(metric_key, MetricKey::Named(_)) {
+            for &(lid, vhash) in label_pairs.as_slice() {
+                if let Some(sketch) = metric_entry.label_values.get_mut(&lid) {
+                    sketch.insert_hash(vhash);
+                } else {
+                    let mut sketch = ValueSketch::default();
+                    sketch.insert_hash(vhash);
+                    metric_entry.label_values.insert(lid, sketch);
+                    registry.inc_churn_ref(lid);
+                }
             }
         }
 
-        for &(lid, vhash) in &label_pairs[..label_count] {
+        for &(lid, vhash) in label_pairs.as_slice() {
             if let Some(lbl) = scope_bucket.by_label.get_mut(&lid) {
                 lbl.new_series += 1;
                 lbl.values.insert_hash(vhash);
-            } else if scope_bucket.by_label.len() < MAX_CHURN_LABELS_PER_SCOPE {
+            } else {
                 let mut lbl = LabelChurnBucket {
                     new_series: 1,
                     values: ValueSketch::default(),
                 };
                 lbl.values.insert_hash(vhash);
                 scope_bucket.by_label.insert(lid, lbl);
+                registry.inc_churn_ref(lid);
             }
         }
     }
@@ -497,8 +964,11 @@ impl ChurnWindowTracker {
         for bucket in self.buckets.values() {
             for sb in bucket.by_scope.values() {
                 total += sb.by_metric.allocation_size() + sb.by_label.allocation_size();
-                for (name, mb) in &sb.by_metric {
-                    total += name.len() + mb.label_values.allocation_size();
+                for (key, mb) in &sb.by_metric {
+                    if let MetricKey::Named(name) = key {
+                        total += name.len();
+                    }
+                    total += mb.label_values.allocation_size();
                     for sk in mb.label_values.values() {
                         total += sk.approx_bytes();
                     }
@@ -537,7 +1007,7 @@ impl GovernanceState {
         scope_filter: Option<&BTreeSet<ScopeId>>,
     ) -> NodeGovernanceSnapshot {
         let now_minute = wall_ms.div_euclid(CHURN_BUCKET_MS);
-        self.churn.prune(now_minute);
+        self.churn.prune(now_minute, &mut self.registry);
         let allowed = |s: ScopeId| scope_filter.is_none_or(|set| set.contains(&s));
 
         let active_by_scope_total: BTreeMap<u32, u64> = active_by_scope
@@ -554,26 +1024,21 @@ impl GovernanceState {
             .collect();
 
         let mut active_schemas = Vec::new();
-        for (&sid, &count) in &self.registry.active_by_schema {
-            if count == 0 {
+        for schema in self.registry.schemas.values() {
+            if schema.active_series == 0 || !allowed(schema.scope) {
                 continue;
             }
-            if let Some(schema) = self.registry.schemas.get(sid as usize) {
-                if !allowed(schema.scope) {
-                    continue;
-                }
-                let labels: Vec<String> = schema
-                    .label_ids
-                    .iter()
-                    .filter_map(|&lid| self.registry.label_name(lid).map(str::to_owned))
-                    .collect();
-                active_schemas.push(ActiveSchemaSnapshot {
-                    scope_id: schema.scope.0,
-                    metric: schema.metric.to_string(),
-                    labels,
-                    active_series: count,
-                });
-            }
+            let labels: Vec<String> = schema
+                .label_ids
+                .iter()
+                .filter_map(|&lid| self.registry.label_name(lid).map(str::to_owned))
+                .collect();
+            active_schemas.push(ActiveSchemaSnapshot {
+                scope_id: schema.scope.0,
+                metric: schema.metric.to_string(),
+                labels,
+                active_series: schema.active_series,
+            });
         }
 
         // Merge churn buckets across `[now_minute - window_buckets + 1, now_minute]`.
@@ -584,6 +1049,7 @@ impl GovernanceState {
 
         struct MergedScope {
             new_series: u64,
+            overflow_new_series: u64,
             metrics: BTreeMap<String, (u64, BTreeMap<String, ValueSketch>)>,
             labels: BTreeMap<String, (u64, ValueSketch)>,
         }
@@ -596,11 +1062,16 @@ impl GovernanceState {
                 }
                 let entry = merged.entry(scope.0).or_insert_with(|| MergedScope {
                     new_series: 0,
+                    overflow_new_series: 0,
                     metrics: BTreeMap::new(),
                     labels: BTreeMap::new(),
                 });
                 entry.new_series += sb.new_series;
-                for (metric, mb) in &sb.by_metric {
+                entry.overflow_new_series += sb.overflow_new_series;
+                for (metric_key, mb) in &sb.by_metric {
+                    let MetricKey::Named(metric) = metric_key else {
+                        continue;
+                    };
                     let (m_new, m_lbls) = entry
                         .metrics
                         .entry(metric.to_string())
@@ -630,6 +1101,7 @@ impl GovernanceState {
             .map(|(scope_id, ms)| ScopeChurnSnapshot {
                 scope_id,
                 new_series: ms.new_series,
+                overflow_new_series: ms.overflow_new_series,
                 metrics: ms
                     .metrics
                     .into_iter()
@@ -704,14 +1176,10 @@ impl GovernanceState {
         let mut label_sketches: BTreeMap<String, (u64, ValueSketch)> = BTreeMap::new();
 
         if dimension == QuotaDimension::ActiveSeries {
-            for (&sid, &count) in &self.registry.active_by_schema {
-                if count == 0 {
-                    continue;
-                }
-                if let Some(schema) = self.registry.schemas.get(sid as usize) {
-                    if schema.scope == scope {
-                        *metric_counts.entry(schema.metric.to_string()).or_default() += count;
-                    }
+            for schema in self.registry.schemas.values() {
+                if schema.active_series > 0 && schema.scope == scope {
+                    *metric_counts.entry(schema.metric.to_string()).or_default() +=
+                        schema.active_series;
                 }
             }
         }
@@ -722,8 +1190,10 @@ impl GovernanceState {
         for (_, bucket) in self.churn.buckets.range(min_minute..=now_minute) {
             if let Some(sb) = bucket.by_scope.get(&scope) {
                 if dimension == QuotaDimension::NewSeriesRate {
-                    for (m, mb) in &sb.by_metric {
-                        *metric_counts.entry(m.to_string()).or_default() += mb.new_series;
+                    for (m_key, mb) in &sb.by_metric {
+                        if let MetricKey::Named(m) = m_key {
+                            *metric_counts.entry(m.to_string()).or_default() += mb.new_series;
+                        }
                     }
                 }
                 for (&lid, lb) in &sb.by_label {
@@ -845,6 +1315,8 @@ pub(crate) struct LabelChurnSnapshot {
 pub(crate) struct ScopeChurnSnapshot {
     pub scope_id: u32,
     pub new_series: u64,
+    #[serde(default)]
+    pub overflow_new_series: u64,
     pub metrics: Vec<MetricChurnSnapshot>,
     pub labels: Vec<LabelChurnSnapshot>,
 }
