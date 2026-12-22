@@ -538,6 +538,61 @@ fn choose_rebalance_transfer(
     )
 }
 
+/// Unified set of live nodes eligible to receive new replica placements (interim spares,
+/// returning donors, and unstarted planned copies/handoffs) in this planning pass.
+/// Excludes draining nodes, high/critical/unknown disk nodes, and slow-disk nodes.
+pub(crate) fn eligible_new_targets(
+    catalog: &CpReplicatedCatalog,
+    slow_disk: &slow_disk::SlowDiskMonitor,
+    disk_watermarks: &disk_watermarks::DiskWatermarkMonitor,
+    up: &BTreeSet<u64>,
+    now: MonoInstant,
+) -> BTreeSet<u64> {
+    let slow = slow_disk.evaluate(up);
+    let disk = disk_watermarks.snapshot(up, now);
+    let avoid_disk = disk.avoid_targets();
+    up.iter()
+        .copied()
+        .filter(|id| {
+            !catalog.draining_nodes.contains(id)
+                && !slow.avoid.contains(id)
+                && !slow.evacuate.contains(id)
+                && !avoid_disk.contains(id)
+        })
+        .collect()
+}
+
+/// Validates that a prospective expansion destination `target` is safe for new placements
+/// (not draining, not slow-disk suspect, and has a fresh non-high/non-critical disk report).
+pub(crate) fn target_safe_for_new_placement(
+    target: u64,
+    catalog: &CpReplicatedCatalog,
+    slow_disk: &slow_disk::SlowDiskMonitor,
+    disk_watermarks: &disk_watermarks::DiskWatermarkMonitor,
+    now: MonoInstant,
+) -> Result<(), String> {
+    if catalog.draining_nodes.contains(&target) {
+        return Err(format!(
+            "refusing placement onto node {target}: node is marked draining"
+        ));
+    }
+    let target_set = BTreeSet::from([target]);
+    let disk = disk_watermarks.snapshot(&target_set, now);
+    if !disk.avoid_targets().is_empty() {
+        return Err(format!(
+            "refusing placement onto node {target}: disk watermark unsafe (critical={:?}, high_or_critical={:?}, unknown={:?})",
+            disk.critical, disk.high_or_critical, disk.unknown
+        ));
+    }
+    let slow = slow_disk.evaluate(&target_set);
+    if slow.avoid.contains(&target) || slow.evacuate.contains(&target) {
+        return Err(format!(
+            "refusing placement onto node {target}: node is marked slow-disk suspect"
+        ));
+    }
+    Ok(())
+}
+
 fn format_blocked_reason(
     action: &str,
     eligible: &BTreeSet<u64>,

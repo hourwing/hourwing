@@ -58,7 +58,8 @@ impl StorageExpansion {
             primaries: BTreeSet::new(),
             secondaries: BTreeSet::new(),
         };
-        let share = catalog.tablets.len() / node as usize;
+        let count = catalog.storage_nodes.len() + 1;
+        let share = catalog.tablets.len() / count;
         let weight = |id: u64| loads.get(&id).copied().unwrap_or(0);
         let mut owned = BTreeMap::<u64, Vec<&CpTabletRecord>>::new();
         let mut backups = BTreeMap::<u64, usize>::new();
@@ -70,7 +71,7 @@ impl StorageExpansion {
                 *backups.entry(secondary).or_default() += 1;
             }
         }
-        let mean = active.values().sum::<u64>() / node;
+        let mean = active.values().sum::<u64>() / count as u64;
         let mut donations = BTreeMap::<u64, usize>::new();
         for _ in 0..share {
             let Some((&source, _)) = owned.iter().max_by_key(|(id, tablets)| {
@@ -281,6 +282,13 @@ impl socket::SocketControlPlane {
             return Ok(());
         }
         let catalog = self.voter.store.catalog_snapshot();
+        super::rebalance::target_safe_for_new_placement(
+            target,
+            &catalog,
+            &self.voter.slow_disk,
+            &self.voter.disk_watermarks,
+            self.voter.clock.now(),
+        )?;
         let plan = StorageExpansion::placement(&catalog, target, loads);
         self.voter
             .propose(CpRequest::BeginExpansion {
@@ -346,5 +354,41 @@ mod tests {
             matches!(reply, CpResponse::CatalogVersion(_)),
             "start_expansion must accept placement after node-ID hole: {reply:?}"
         );
+    }
+
+    #[test]
+    fn target_safety_check_blocks_high_critical_unknown_and_slow_expansion_targets() {
+        let catalog = CpReplicatedCatalog::default();
+        let slow = slow_disk::SlowDiskMonitor::default();
+        let disk = disk_watermarks::DiskWatermarkMonitor::default();
+        let t0 = MonoInstant(10_000_000_000);
+        let report_pct = |pct: f64| {
+            let total = 100_000_000_000u64;
+            let avail = ((total as f64) * ((100.0 - pct) / 100.0)).round() as u64;
+            disk_watermarks::DiskUsageReport {
+                total_bytes: total,
+                available_bytes: avail,
+            }
+        };
+
+        // Missing disk report -> rejected.
+        assert!(rebalance::target_safe_for_new_placement(5, &catalog, &slow, &disk, t0).is_err());
+        // High disk watermark -> rejected.
+        disk.record(NodeId(5), t0, report_pct(88.0));
+        assert!(rebalance::target_safe_for_new_placement(5, &catalog, &slow, &disk, t0).is_err());
+        // Critical disk watermark -> rejected.
+        disk.record(NodeId(5), MonoInstant(t0.0 + 1_000_000_000), report_pct(96.0));
+        assert!(rebalance::target_safe_for_new_placement(
+            5,
+            &catalog,
+            &slow,
+            &disk,
+            MonoInstant(t0.0 + 1_000_000_000),
+        )
+        .is_err());
+        // Healthy disk report -> accepted.
+        let t_ok = MonoInstant(t0.0 + 2_000_000_000);
+        disk.record(NodeId(5), t_ok, report_pct(40.0));
+        assert!(rebalance::target_safe_for_new_placement(5, &catalog, &slow, &disk, t_ok).is_ok());
     }
 }

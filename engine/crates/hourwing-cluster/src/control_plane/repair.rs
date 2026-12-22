@@ -616,13 +616,44 @@ impl CpReplicatedCatalog {
         revoked && !pending
     }
 
-    /// Plans at most one reconfiguration per tablet. `up` excludes departing nodes. Returns the
-    /// changes and, for tablets that need one but cannot have it yet, the reason.
+    /// Plans at most one reconfiguration per tablet. `up` excludes departing nodes.
+    /// Defaults `eligible_new_targets` to non-draining nodes in `up`; live leader planning uses
+    /// [`Self::plan_reconfigurations_with_targets`] with disk-watermark and slow-disk exclusions.
     fn plan_reconfigurations(
         &self,
         up: &BTreeSet<u64>,
         missing: &BTreeSet<u64>,
         departing: &BTreeSet<u64>,
+        vol: &LeaderVolatileMemory,
+        now: MonoInstant,
+        timing: LeaseTimingConfig,
+    ) -> (Vec<CpFailover>, Vec<(u64, String)>) {
+        let eligible_new_targets: BTreeSet<u64> = up
+            .iter()
+            .copied()
+            .filter(|id| !self.draining_nodes.contains(id))
+            .collect();
+        self.plan_reconfigurations_with_targets(
+            up,
+            missing,
+            departing,
+            &eligible_new_targets,
+            vol,
+            now,
+            timing,
+        )
+    }
+
+    /// Plans at most one reconfiguration per tablet. `up` excludes departing nodes, while
+    /// `eligible_new_targets` further excludes draining, high/critical/unknown-disk, and slow-disk
+    /// nodes from receiving new spares, returning donors, or unstarted planned copies/handoffs.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_reconfigurations_with_targets(
+        &self,
+        up: &BTreeSet<u64>,
+        missing: &BTreeSet<u64>,
+        departing: &BTreeSet<u64>,
+        eligible_new_targets: &BTreeSet<u64>,
         vol: &LeaderVolatileMemory,
         now: MonoInstant,
         timing: LeaseTimingConfig,
@@ -638,7 +669,8 @@ impl CpReplicatedCatalog {
             .expansion
             .as_ref()
             .filter(|_| self.stable_pairs() && self.storage_nodes.keys().all(|id| up.contains(id)));
-        let batch_wait = expansion.is_some() && !self.handoffs_ready(vol, now);
+        let batch_wait = expansion.is_some_and(|plan| eligible_new_targets.contains(&plan.node))
+            && !self.handoffs_ready(vol, now);
         let mut copies_left = 32;
         for t in self.tablets.values() {
             if t.epoch != t.allocated_epoch || t.active_migration.is_some() {
@@ -656,12 +688,18 @@ impl CpReplicatedCatalog {
                 .committed_seq
                 .max(wm(t.primary))
                 .max(t.secondary.map_or(0, wm));
-            // Live nodes outside the pair, non-draining nodes first, then nodes without a copy.
+            // Eligible live nodes outside the pair (excluding draining, high/critical/unknown
+            // disk, and slow-disk nodes), preferring nodes without a retained copy.
             let mut spares: Vec<u64> = self
                 .storage_nodes
                 .keys()
                 .copied()
-                .filter(|&n| n != t.primary && Some(n) != t.secondary && up.contains(&n))
+                .filter(|&n| {
+                    n != t.primary
+                        && Some(n) != t.secondary
+                        && up.contains(&n)
+                        && eligible_new_targets.contains(&n)
+                })
                 .collect();
             spares.sort_by_key(|n| {
                 (
@@ -717,32 +755,52 @@ impl CpReplicatedCatalog {
                                 .0
                                 .saturating_add(timing.planned_switch_lease_wait_ns())
                     });
-                let promote = match secondary {
-                    // Only a secondary that installed the epoch can take over.
-                    Some(sec) if !installed(sec) => {
-                        if missing.contains(&t.primary) && lease_over {
-                            stuck.push((
-                                t.tablet_id,
-                                format!(
-                                    "primary {} is missing and secondary {sec} has not installed epoch {}",
-                                    t.primary, t.epoch
-                                ),
-                            ));
+                // If a planned expansion/rebalance handoff's target deteriorated after the plan
+                // was committed, abort the unsafe promotion and re-epoch the original primary
+                // instead of promoting onto an excluded node or stalling on a revoked lease.
+                // Fault recovery when the primary is missing or departing still promotes the
+                // existing caught-up replica.
+                let planned_handoff_target_degraded = !missing.contains(&t.primary)
+                    && !departing.contains(&t.primary)
+                    && revoked
+                    && self
+                        .expansion
+                        .as_ref()
+                        .is_some_and(|plan| plan.needs_handoff(t))
+                    && secondary.is_some_and(|sec| !eligible_new_targets.contains(&sec));
+                let promote = if planned_handoff_target_degraded {
+                    false
+                } else {
+                    match secondary {
+                        // Only a secondary that installed the epoch can take over.
+                        Some(sec) if !installed(sec) => {
+                            if missing.contains(&t.primary) && lease_over {
+                                stuck.push((
+                                    t.tablet_id,
+                                    format!(
+                                        "primary {} is missing and secondary {sec} has not installed epoch {}",
+                                        t.primary, t.epoch
+                                    ),
+                                ));
+                            }
+                            false
                         }
-                        false
-                    }
-                    // TLA+ `PromoteSecondaryWith`: only once the last lease has run out.
-                    Some(_) if missing.contains(&t.primary) => lease_over,
-                    // TLA+ `PlannedPrimaryDepart`: a full secondary, after the revocation.
-                    Some(_) => revoked && t.secondary_caught_up,
-                    None => {
-                        if missing.contains(&t.primary) {
-                            stuck.push((
-                                t.tablet_id,
-                                format!("primary {} and its secondary are both away", t.primary),
-                            ));
+                        // TLA+ `PromoteSecondaryWith`: only once the last lease has run out.
+                        Some(_) if missing.contains(&t.primary) => lease_over,
+                        // TLA+ `PlannedPrimaryDepart`: a full secondary, after the revocation.
+                        Some(_) => revoked && t.secondary_caught_up,
+                        None => {
+                            if missing.contains(&t.primary) {
+                                stuck.push((
+                                    t.tablet_id,
+                                    format!(
+                                        "primary {} and its secondary are both away",
+                                        t.primary
+                                    ),
+                                ));
+                            }
+                            false
                         }
-                        false
                     }
                 };
                 if let (true, Some(sec)) = (promote, secondary) {
@@ -773,14 +831,16 @@ impl CpReplicatedCatalog {
                     changes.push(change(sec, new_secondary, leaving, source));
                 } else if revoked
                     && up.contains(&t.primary)
-                    && !(self
-                        .expansion
-                        .as_ref()
-                        .is_some_and(|plan| plan.needs_handoff(t))
-                        && secondary.is_some_and(|id| !installed(id)))
+                    && (planned_handoff_target_degraded
+                        || !(self
+                            .expansion
+                            .as_ref()
+                            .is_some_and(|plan| plan.needs_handoff(t))
+                            && secondary.is_some_and(|id| !installed(id))))
                 {
-                    // The node that revoked came back before its tablets moved: same primary,
-                    // new epoch, and a replacement for the secondary if that one is away.
+                    // The node that revoked came back before its tablets moved (or a planned
+                    // handoff target deteriorated after revocation): same primary, new epoch,
+                    // and a replacement for the secondary if that one is away.
                     let keep = t.secondary.filter(|&n| !absent(n));
                     let (new_secondary, leaving) = match keep {
                         Some(sec) => (Some(sec), None),
@@ -804,7 +864,8 @@ impl CpReplicatedCatalog {
                     Some(_) => {}
                     None if spares.is_empty() => stuck.push((
                         t.tablet_id,
-                        "no live node outside the pair can hold an interim replica".into(),
+                        "no eligible healthy node outside the pair can hold an interim replica"
+                            .into(),
                     )),
                     // The incomplete primary first copies from its donors.
                     None => {}
@@ -823,6 +884,7 @@ impl CpReplicatedCatalog {
                         && !d.is_migration_source
                         && !self.draining_nodes.contains(&d.node_id)
                         && up.contains(&d.node_id)
+                        && eligible_new_targets.contains(&d.node_id)
                         && d.node_id != t.primary
                         && Some(d.node_id) != t.secondary
                 });
@@ -831,6 +893,7 @@ impl CpReplicatedCatalog {
                 }
             } else if let Some(plan) = expansion.filter(|plan| {
                 copies_left > 0
+                    && eligible_new_targets.contains(&plan.node)
                     && plan.needs_copy(t)
                     && installed(t.primary)
                     && t.secondary.is_some_and(installed)
@@ -882,8 +945,23 @@ impl socket::SocketControlPlane {
             // keeps renewing until it revokes; a revoked lease never renews.
             vol.refresh_draining(catalog, &missing);
             // Epoch changes wait out the silence window; leases keep renewing meanwhile.
+            let eligible_new_targets = super::rebalance::eligible_new_targets(
+                catalog,
+                &v.slow_disk,
+                &v.disk_watermarks,
+                &up,
+                now,
+            );
             let (changes, stuck) = if silence == 0 {
-                catalog.plan_reconfigurations(&up, &missing, &departing, &vol, now, timing)
+                catalog.plan_reconfigurations_with_targets(
+                    &up,
+                    &missing,
+                    &departing,
+                    &eligible_new_targets,
+                    &vol,
+                    now,
+                    timing,
+                )
             } else {
                 (Vec::new(), Vec::new())
             };
@@ -1023,14 +1101,28 @@ impl socket::SocketControlPlane {
     }
 
     /// The configuration this node must install, read under the store lock without cloning
-    /// the tenant catalog.
+    /// the tenant catalog. Suppresses planned handoff triggers while local telemetry knows the
+    /// expansion/rebalance target is draining, high/critical disk, or slow-disk suspect.
     pub(crate) fn assignments(&self, node: NodeId) -> Vec<TabletAssignment> {
-        self.voter
-            .store
-            .inner
-            .read()
-            .catalog
-            .assignments_for(node.0)
+        let now = self.voter.clock.now();
+        let state = self.voter.store.inner.read();
+        let mut assignments = state.catalog.assignments_for(node.0);
+        if let Some(plan) = &state.catalog.expansion {
+            let target_set = BTreeSet::from([plan.node]);
+            let disk = self.voter.disk_watermarks.snapshot(&target_set, now);
+            let slow = self.voter.slow_disk.evaluate(&target_set);
+            let suppress_handoff = state.catalog.draining_nodes.contains(&plan.node)
+                || !disk.high_or_critical.is_empty()
+                || !disk.critical.is_empty()
+                || slow.avoid.contains(&plan.node)
+                || slow.evacuate.contains(&plan.node);
+            if suppress_handoff {
+                for a in &mut assignments {
+                    a.handoff = false;
+                }
+            }
+        }
+        assignments
     }
 
     /// Stop renewing the listed leases before asking the planner to move them.
@@ -1063,26 +1155,39 @@ impl socket::SocketControlPlane {
         let movable = {
             let vol = self.voter.volatile.lock();
             let state = self.voter.store.inner.read();
-            if !departure.leaving
-                && !departure.revoked.is_empty()
-                && state.catalog.expansion.is_some()
-            {
-                // The planner rechecks quorum, epoch, installation and coverage.
-                if state.catalog.handoffs_ready(&vol, now) {
-                    self.handoff_ready.notify_one();
-                } else {
-                    self.handoff_pending.notify_one();
-                }
-            }
-            // During election silence this answer only asks the sender to
-            // keep waiting. Give live peers time to announce the new term.
             let detect = self.voter.lease_timing.t_detect_ns;
             let up = if silence > 0 {
                 vol.live_nodes(&state.catalog, now, detect)
             } else {
                 vol.up_nodes(&state.catalog, now, detect)
             };
-            state.catalog.can_move_off(from.0, &up)
+            let eligible = super::rebalance::eligible_new_targets(
+                &state.catalog,
+                &self.voter.slow_disk,
+                &self.voter.disk_watermarks,
+                &up,
+                now,
+            );
+            let mut plan_target_degraded = false;
+            if !departure.leaving && !departure.revoked.is_empty() {
+                if let Some(plan) = &state.catalog.expansion {
+                    if !eligible.contains(&plan.node) {
+                        plan_target_degraded = true;
+                        // Wake the planner at once so it re-epochs the revoked primary instead
+                        // of waiting on a handoff batch onto a degraded destination.
+                        self.handoff_ready.notify_one();
+                    } else if state.catalog.handoffs_ready(&vol, now) {
+                        self.handoff_ready.notify_one();
+                    } else {
+                        self.handoff_pending.notify_one();
+                    }
+                }
+            }
+            if plan_target_degraded {
+                false
+            } else {
+                state.catalog.can_move_off(from.0, &up)
+            }
         };
         Ok(DepartureReply {
             ready: majority && silence == 0,
@@ -2301,5 +2406,124 @@ mod tests {
         assert_eq!(t2.new_primary, 1);
         assert_eq!(t2.new_secondary, Some(4));
         assert_eq!(t2.new_epoch, 2);
+    }
+
+    #[test]
+    fn repair_planner_excludes_high_critical_targets_from_spares_returns_and_copies_while_keeping_failover()
+    {
+        // 4-node cluster: tablet 1 on (1, 2), tablet 2 on (2, 3), tablet 3 on (1, 3), tablet 4 on (3, 1).
+        let mut catalog = CpReplicatedCatalog::default();
+        for (tid, pri, sec) in [(1, 1, 2), (2, 2, 3), (3, 1, 3), (4, 3, 1)] {
+            catalog
+                .insert_tablet_spec(&SerTabletSpec {
+                    scope_group: 0,
+                    tablet_id: tid,
+                    slot_start: ((tid - 1) * 1024) as u16,
+                    slot_end_inclusive: (tid * 1024 - 1) as u16,
+                    epoch: 1,
+                    primary: pri,
+                    secondary: Some(sec),
+                })
+                .unwrap();
+        }
+        for id in 1..=4 {
+            catalog.storage_nodes.insert(id, true);
+        }
+        let now = MonoInstant(10_000_000_000);
+        let timing = LeaseTimingConfig::default();
+        let mut vol = LeaderVolatileMemory::new();
+        for t in catalog.tablets.values() {
+            vol.installed
+                .insert((TabletId(t.tablet_id), NodeId(t.primary)), Epoch(t.epoch));
+            if let Some(sec) = t.secondary {
+                vol.installed
+                    .insert((TabletId(t.tablet_id), NodeId(sec)), Epoch(t.epoch));
+            }
+        }
+
+        // 1) Secondary 2 is missing for tablet 1 (primary=1, sec=2), and spare node 4 is high-disk
+        //    (excluded from eligible_new_targets); spare node 3 is healthy -> picks 3, never 4.
+        let up_no2: BTreeSet<u64> = [1, 3, 4].into_iter().collect();
+        let missing2 = BTreeSet::from([2u64]);
+        let eligible_no4: BTreeSet<u64> = [1, 3].into_iter().collect();
+        let (changes, stuck) = catalog.plan_reconfigurations_with_targets(
+            &up_no2,
+            &missing2,
+            &BTreeSet::new(),
+            &eligible_no4,
+            &vol,
+            now,
+            timing,
+        );
+        assert!(stuck.is_empty(), "{stuck:?}");
+        let t1_failover = changes
+            .iter()
+            .find(|c| c.tablet_id == 1)
+            .expect("tablet 1 replaces missing secondary 2");
+        assert_eq!(t1_failover.new_primary, 1);
+        assert_eq!(
+            t1_failover.new_secondary,
+            Some(3),
+            "must choose healthy spare 3, never high-disk node 4"
+        );
+        // Existing complete secondary 3 still promotes when primary 2 fails (fault recovery preserved)
+        // even if 3 is later excluded from *new* placements.
+        let eligible_only1: BTreeSet<u64> = [1].into_iter().collect();
+        let (changes_t2, _) = catalog.plan_reconfigurations_with_targets(
+            &up_no2,
+            &missing2,
+            &BTreeSet::new(),
+            &eligible_only1,
+            &vol,
+            now,
+            timing,
+        );
+        let t2_failover = changes_t2
+            .iter()
+            .find(|c| c.tablet_id == 2)
+            .expect("missing primary 2 must still promote existing full secondary 3");
+        assert_eq!(t2_failover.new_primary, 3);
+        assert_eq!(t2_failover.new_secondary, Some(1));
+
+        // 2) Apply tablet 1 failover to interim secondary 3 (node 2 becomes retained donor), then
+        //    bring node 2 back with high disk (excluded from eligible_new_targets): donor 2 must
+        //    NOT be reinstated over healthy interim secondary 3.
+        let mut returning_catalog = catalog.clone();
+        assert!(matches!(
+            returning_catalog.apply_request(CpRequest::ReconfigureTablets(vec![t1_failover.clone()])),
+            CpResponse::Reconfigured { .. }
+        ));
+        vol.installed.insert((TabletId(1), NodeId(1)), Epoch(2));
+        vol.installed.insert((TabletId(1), NodeId(3)), Epoch(2));
+        let up_all: BTreeSet<u64> = [1, 2, 3, 4].into_iter().collect();
+        let eligible_no2: BTreeSet<u64> = [1, 3, 4].into_iter().collect();
+        let (ret_changes, _) = returning_catalog.plan_reconfigurations_with_targets(
+            &up_all,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &eligible_no2,
+            &vol,
+            now,
+            timing,
+        );
+        assert!(
+            !ret_changes.iter().any(|c| c.tablet_id == 1),
+            "high-disk returning donor 2 must not replace healthy interim replica 3: {ret_changes:?}"
+        );
+        // Once node 2 is healthy again (in eligible_new_targets), donor 2 returns normally.
+        let (ret_changes_ok, _) = returning_catalog.plan_reconfigurations_with_targets(
+            &up_all,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &up_all,
+            &vol,
+            now,
+            timing,
+        );
+        let t1_return = ret_changes_ok
+            .iter()
+            .find(|c| c.tablet_id == 1)
+            .expect("healthy returning donor 2 should be reinstated");
+        assert_eq!(t1_return.new_secondary, Some(2));
     }
 }
