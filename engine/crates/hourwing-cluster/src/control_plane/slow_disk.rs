@@ -374,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_evacuated_node_waits_out_cooldown_before_readmission() {
+    fn idle_evacuated_node_requires_healthy_probes_instead_of_idle_cooldown() {
         let mon = SlowDiskMonitor::default();
         let mut totals = [
             (1, SyncHealthReport::default()),
@@ -390,14 +390,118 @@ mod tests {
             mon.suspect_nodes(&nodes3(), MonoInstant(5_000_000_000)),
             BTreeSet::from([1])
         );
-        // Node 1 is evacuated and goes idle for 15s: still suspect.
+        // Node 1 is evacuated and stops reporting sync deltas; advancing well past the
+        // legacy 20s / 120s idle cooldown must NOT clear suspicion (neither via zero-delta
+        // presence reports nor via suspect_nodes reads).
+        for s in [20_u64, 26, 150, 600] {
+            let at = MonoInstant(s * 1_000_000_000);
+            mon.record(NodeId(1), at, totals[0].1);
+            assert_eq!(
+                mon.suspect_nodes(&nodes3(), at),
+                BTreeSet::from([1]),
+                "idle node 1 must stay suspect at t={s}s without healthy probe evidence"
+            );
+        }
+        // Periodic slow probes (4 syncs @ 85ms every 4s) must keep node 1 suspect.
+        for step in 1..=3_u64 {
+            let s = 600 + step * 4;
+            feed_step(&mon, s, &mut totals, [(0, 4, 85), (0, 10, 4), (0, 10, 4)]);
+            assert_eq!(
+                mon.suspect_nodes(&nodes3(), MonoInstant(s * 1_000_000_000)),
+                BTreeSet::from([1]),
+                "still-slow probe window at t={s}s must not clear suspicion"
+            );
+        }
+        // Only sustained healthy probe windows (6 consecutive windows < 25ms) clear suspicion.
+        for step in 1..=5_u64 {
+            let s = 612 + step * 4;
+            feed_step(&mon, s, &mut totals, [(0, 4, 4), (0, 10, 4), (0, 10, 4)]);
+            assert_eq!(
+                mon.suspect_nodes(&nodes3(), MonoInstant(s * 1_000_000_000)),
+                BTreeSet::from([1]),
+                "must hold suspicion through healthy probe window {step}/6"
+            );
+        }
+        let clear_s = 612 + 6 * 4;
+        feed_step(
+            &mon,
+            clear_s,
+            &mut totals,
+            [(0, 4, 4), (0, 10, 4), (0, 10, 4)],
+        );
+        assert!(mon
+            .suspect_nodes(&nodes3(), MonoInstant(clear_s * 1_000_000_000))
+            .is_empty());
+    }
+
+    #[test]
+    fn flapping_disk_accumulates_backoff_and_decays_over_time() {
+        let mon = SlowDiskMonitor::default();
+        let mut totals = [
+            (1, SyncHealthReport::default()),
+            (2, SyncHealthReport::default()),
+            (3, SyncHealthReport::default()),
+        ];
+        feed_step(&mon, 1, &mut totals, [(0, 10, 4), (0, 10, 4), (0, 10, 4)]);
+        feed_step(&mon, 2, &mut totals, [(0, 10, 4), (0, 10, 4), (0, 10, 4)]);
+
+        // Flap 1: 3 slow windows -> suspect, then 6 healthy windows -> clears.
+        for s in 3..=5 {
+            feed_step(&mon, s, &mut totals, [(2, 10, 85), (0, 10, 4), (0, 10, 4)]);
+        }
         assert_eq!(
-            mon.suspect_nodes(&nodes3(), MonoInstant(20_000_000_000)),
+            mon.suspect_nodes(&nodes3(), MonoInstant(5_000_000_000)),
             BTreeSet::from([1])
         );
-        // After 20s cooldown, node 1 is cleared for gradual re-admission.
+        for s in 6..=11 {
+            feed_step(&mon, s, &mut totals, [(0, 10, 4), (0, 10, 4), (0, 10, 4)]);
+        }
         assert!(mon
-            .suspect_nodes(&nodes3(), MonoInstant(26_000_000_000))
+            .suspect_nodes(&nodes3(), MonoInstant(11_000_000_000))
+            .is_empty());
+
+        // Flap 2 immediately after recovery: backoff must accumulate (20s minimum hold),
+        // so 6 healthy windows in 6 seconds must NOT clear suspicion yet.
+        for s in 12..=14 {
+            feed_step(&mon, s, &mut totals, [(2, 10, 85), (0, 10, 4), (0, 10, 4)]);
+        }
+        assert_eq!(
+            mon.suspect_nodes(&nodes3(), MonoInstant(14_000_000_000)),
+            BTreeSet::from([1])
+        );
+        for s in 15..=33 {
+            feed_step(&mon, s, &mut totals, [(0, 10, 4), (0, 10, 4), (0, 10, 4)]);
+            assert_eq!(
+                mon.suspect_nodes(&nodes3(), MonoInstant(s * 1_000_000_000)),
+                BTreeSet::from([1]),
+                "flapping node 1 must hold suspicion through 20s backoff at t={s}s"
+            );
+        }
+        feed_step(&mon, 34, &mut totals, [(0, 10, 4), (0, 10, 4), (0, 10, 4)]);
+        assert!(mon
+            .suspect_nodes(&nodes3(), MonoInstant(34_000_000_000))
+            .is_empty());
+
+        // After sustained healthy time (2 * 300s = 600s decay for flap_count=2), backoff resets
+        // so a new isolated slow episode clears again after 6 healthy windows.
+        feed_step(&mon, 635, &mut totals, [(0, 10, 4), (0, 10, 4), (0, 10, 4)]);
+        for s in 636..=638 {
+            feed_step(&mon, s, &mut totals, [(2, 10, 85), (0, 10, 4), (0, 10, 4)]);
+        }
+        assert_eq!(
+            mon.suspect_nodes(&nodes3(), MonoInstant(638_000_000_000)),
+            BTreeSet::from([1])
+        );
+        for s in 639..=643 {
+            feed_step(&mon, s, &mut totals, [(0, 10, 4), (0, 10, 4), (0, 10, 4)]);
+            assert_eq!(
+                mon.suspect_nodes(&nodes3(), MonoInstant(s * 1_000_000_000)),
+                BTreeSet::from([1])
+            );
+        }
+        feed_step(&mon, 644, &mut totals, [(0, 10, 4), (0, 10, 4), (0, 10, 4)]);
+        assert!(mon
+            .suspect_nodes(&nodes3(), MonoInstant(644_000_000_000))
             .is_empty());
     }
 }

@@ -1463,4 +1463,63 @@ mod tests {
             (t.primary == 2 && t.secondary == Some(3)) || (t.primary == 3 && t.secondary == Some(2))
         }));
     }
+
+    #[test]
+    fn two_suspect_nodes_never_rebalance_tablets_back_onto_evacuated_slow_node() {
+        let mut state = initial(3, 32);
+        // Primary distribution 0/22/10, secondary distribution 0/10/22 (post-evacuation of node 1).
+        for (idx, tablet) in state.tablets.values_mut().enumerate() {
+            if idx < 22 {
+                tablet.primary = 2;
+                tablet.secondary = Some(3);
+            } else {
+                tablet.primary = 3;
+                tablet.secondary = Some(2);
+            }
+        }
+
+        let mon = slow_disk::SlowDiskMonitor::default();
+        let mut r1 = slow_disk::SyncHealthReport::default();
+        let mut r2 = slow_disk::SyncHealthReport::default();
+        let mut r3 = slow_disk::SyncHealthReport::default();
+        let record_node =
+            |id: u64, rep: &mut slow_disk::SyncHealthReport, sec: u64, avg_ms: u64| {
+                rep.sync_count += 10;
+                rep.sync_sum_us += 10 * avg_ms * 1_000;
+                mon.record(NodeId(id), MonoInstant(sec * 1_000_000_000), *rep);
+            };
+
+        for s in 1..=2 {
+            record_node(1, &mut r1, s, 4);
+            record_node(2, &mut r2, s, 4);
+            record_node(3, &mut r3, s, 4);
+        }
+        // Node 1 becomes slow for 3 windows -> flagged suspect.
+        for s in 3..=5 {
+            record_node(1, &mut r1, s, 85);
+            record_node(2, &mut r2, s, 4);
+            record_node(3, &mut r3, s, 4);
+        }
+        let live: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+        assert_eq!(
+            mon.suspect_nodes(&live, MonoInstant(5_000_000_000)),
+            BTreeSet::from([1])
+        );
+        // Node 1 is evacuated/idle; after its window stales (>8s), node 2 becomes slow
+        // relative to healthy peer node 3 -> {1, 2} are both suspect.
+        for s in 14..=16 {
+            record_node(3, &mut r3, s, 4);
+            record_node(2, &mut r2, s, 85);
+        }
+        let slow = mon.suspect_nodes(&live, MonoInstant(16_000_000_000));
+        let chosen = Transfer::choose_with_slow(&state, &slow);
+        assert!(
+            chosen.as_ref().is_none_or(|(t, _)| t.to != 1),
+            "planner must never migrate tablets back onto suspect node 1: {chosen:?}"
+        );
+        assert!(
+            chosen.is_none(),
+            "planner must not rebalance while {{1, 2}} are both suspect: {chosen:?}"
+        );
+    }
 }
