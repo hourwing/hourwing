@@ -373,6 +373,13 @@ impl DiskTabletState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TrimScanCounts {
+    pub(super) tablets_visited: u64,
+    pub(super) shared_directory_skipped: u64,
+    pub(super) shared_allocator_skipped: u64,
+}
+
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     pub(super) fn repair_allowance(&self) -> RecoveryLimit {
         RecoveryLimit::new(&self.config).after(self.identity_unpaged_bytes())
@@ -394,7 +401,17 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         after: &mut Option<TabletId>,
         limit: usize,
     ) -> Vec<hourwing_faultfs::PageFile> {
+        self.trim_identity_pages_observed(after, limit).0
+    }
+
+    /// Same as [`Self::trim_identity_pages`] with lock-free scan counts for observability.
+    pub(super) fn trim_identity_pages_observed(
+        &mut self,
+        after: &mut Option<TabletId>,
+        limit: usize,
+    ) -> (Vec<hourwing_faultfs::PageFile>, TrimScanCounts) {
         let mut candidates = Vec::new();
+        let mut counts = TrimScanCounts::default();
         let start = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
         let ids: Vec<_> = self
             .tablets
@@ -412,15 +429,22 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             let Some(state) = self.tablets.get_mut(&id) else {
                 continue;
             };
+            counts.tablets_visited += 1;
             candidates.extend(state.directory.label_page_to_trim());
             if let Some(directory) = Arc::get_mut(&mut state.directory) {
                 candidates.extend(directory.unpin_identity_pages());
+            } else {
+                counts.shared_directory_skipped += 1;
             }
-            if let Some(primary) = state.allocator.as_mut().and_then(Arc::get_mut) {
-                candidates.extend(primary.unpin_identity_pages());
+            if let Some(primary) = state.allocator.as_mut() {
+                if let Some(unique) = Arc::get_mut(primary) {
+                    candidates.extend(unique.unpin_identity_pages());
+                } else {
+                    counts.shared_allocator_skipped += 1;
+                }
             }
         }
-        candidates
+        (candidates, counts)
     }
 
     /// Filter bitmaps in the current generation, and the subset shared by

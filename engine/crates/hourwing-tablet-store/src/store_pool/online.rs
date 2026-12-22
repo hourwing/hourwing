@@ -348,6 +348,51 @@ pub struct OnlineMaintenanceStep {
     pub max_pool_lock_time: Duration,
 }
 
+/// Process-wide counters for `OnlineMaintenance::trim_clean_pages*`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageTrimStats {
+    pub calls: u64,
+    pub stopped_exclusive_waiting: u64,
+    pub lock_busy: u64,
+    pub skipped_maintenance: u64,
+    pub tablets_visited: u64,
+    pub shared_directory_skipped: u64,
+    pub shared_allocator_skipped: u64,
+    pub candidates_collected: u64,
+    pub unpin_attempted: u64,
+    pub unpin_succeeded: u64,
+    pub early_exit_below_target: u64,
+}
+
+static TRIM_CALLS: AtomicU64 = AtomicU64::new(0);
+static TRIM_STOPPED_EXCLUSIVE: AtomicU64 = AtomicU64::new(0);
+static TRIM_LOCK_BUSY: AtomicU64 = AtomicU64::new(0);
+static TRIM_SKIPPED_MAINT: AtomicU64 = AtomicU64::new(0);
+static TRIM_TABLETS_VISITED: AtomicU64 = AtomicU64::new(0);
+static TRIM_SHARED_DIR_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static TRIM_SHARED_ALLOC_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static TRIM_CANDIDATES: AtomicU64 = AtomicU64::new(0);
+static TRIM_UNPIN_ATTEMPTED: AtomicU64 = AtomicU64::new(0);
+static TRIM_UNPIN_SUCCEEDED: AtomicU64 = AtomicU64::new(0);
+static TRIM_EARLY_EXIT: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of process-wide page-trim scheduling and unpin counters.
+pub fn page_trim_stats() -> PageTrimStats {
+    PageTrimStats {
+        calls: TRIM_CALLS.load(Ordering::Relaxed),
+        stopped_exclusive_waiting: TRIM_STOPPED_EXCLUSIVE.load(Ordering::Relaxed),
+        lock_busy: TRIM_LOCK_BUSY.load(Ordering::Relaxed),
+        skipped_maintenance: TRIM_SKIPPED_MAINT.load(Ordering::Relaxed),
+        tablets_visited: TRIM_TABLETS_VISITED.load(Ordering::Relaxed),
+        shared_directory_skipped: TRIM_SHARED_DIR_SKIPPED.load(Ordering::Relaxed),
+        shared_allocator_skipped: TRIM_SHARED_ALLOC_SKIPPED.load(Ordering::Relaxed),
+        candidates_collected: TRIM_CANDIDATES.load(Ordering::Relaxed),
+        unpin_attempted: TRIM_UNPIN_ATTEMPTED.load(Ordering::Relaxed),
+        unpin_succeeded: TRIM_UNPIN_SUCCEEDED.load(Ordering::Relaxed),
+        early_exit_below_target: TRIM_EARLY_EXIT.load(Ordering::Relaxed),
+    }
+}
+
 /// Round-robin state for one maintenance worker per node.
 #[derive(Default)]
 pub struct OnlineMaintenance {
@@ -730,6 +775,11 @@ impl OnlineMaintenance {
         self.trim_clean_pages_while(shared_pool, || true);
     }
 
+    /// Snapshot of process-wide page-trim scheduling and unpin counters.
+    pub fn page_trim_stats() -> PageTrimStats {
+        page_trim_stats()
+    }
+
     /// Check for higher-priority work outside the lock before each small batch.
     pub fn trim_clean_pages_while<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(
         &mut self,
@@ -738,12 +788,19 @@ impl OnlineMaintenance {
     ) {
         use hourwing_faultfs::PageFile;
 
+        TRIM_CALLS.fetch_add(1, Ordering::Relaxed);
         let mut remaining = MAX_TRIM_BATCHES * TRIM_TABLETS_PER_LOCK;
-        while remaining > 0 && allowed() {
+        while remaining > 0 {
+            if !allowed() {
+                TRIM_STOPPED_EXCLUSIVE.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             let Some(mut pool) = shared_pool.try_lock_exclusive() else {
+                TRIM_LOCK_BUSY.fetch_add(1, Ordering::Relaxed);
                 return;
             };
             if pool.online_maintenance || pool.is_poisoned() {
+                TRIM_SKIPPED_MAINT.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             let Some(bytes) = pool.config.label_cache_bytes else {
@@ -758,14 +815,23 @@ impl OnlineMaintenance {
                 return;
             }
             let take = remaining.min(TRIM_TABLETS_PER_LOCK);
-            let candidates = pool.trim_identity_pages(&mut self.trim_cursor, take);
+            let (candidates, counts) = pool.trim_identity_pages_observed(&mut self.trim_cursor, take);
             drop(pool);
+            TRIM_TABLETS_VISITED.fetch_add(counts.tablets_visited, Ordering::Relaxed);
+            TRIM_SHARED_DIR_SKIPPED.fetch_add(counts.shared_directory_skipped, Ordering::Relaxed);
+            TRIM_SHARED_ALLOC_SKIPPED
+                .fetch_add(counts.shared_allocator_skipped, Ordering::Relaxed);
+            TRIM_CANDIDATES.fetch_add(candidates.len() as u64, Ordering::Relaxed);
             remaining -= take;
             for mut image in candidates {
                 if PageFile::touched_bytes() <= target - target / 4 {
+                    TRIM_EARLY_EXIT.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                image.unpin();
+                TRIM_UNPIN_ATTEMPTED.fetch_add(1, Ordering::Relaxed);
+                if image.unpin() {
+                    TRIM_UNPIN_SUCCEEDED.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }

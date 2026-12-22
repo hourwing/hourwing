@@ -13,7 +13,7 @@
 use super::*;
 use crate::parts::SlotLocalBounds;
 use crate::series::FingerprintFilter;
-use hourwing_faultfs::{PageFile, PageWriter};
+use hourwing_faultfs::{PageFile, PageKind, PageWriter};
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::io;
@@ -32,6 +32,127 @@ const _: () = assert!(GENERATION_ROWS <= u16::MAX as usize + 1);
 static LABEL_PAGE_PROBES: AtomicU64 = AtomicU64::new(0);
 static LABEL_PAGE_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static LABEL_PAGE_FAULTS: AtomicU64 = AtomicU64::new(0);
+
+static BUILD_ACTIVE: AtomicU64 = AtomicU64::new(0);
+static BUILD_PEAK: AtomicU64 = AtomicU64::new(0);
+static BUILD_STARTED: AtomicU64 = AtomicU64::new(0);
+static BUILD_PUBLISHED: AtomicU64 = AtomicU64::new(0);
+static BUILD_STALE: AtomicU64 = AtomicU64::new(0);
+static BUILD_FAILED: AtomicU64 = AtomicU64::new(0);
+static BUILD_SOURCE_ROWS: AtomicU64 = AtomicU64::new(0);
+static BUILD_MERGED_OLD_ROWS: AtomicU64 = AtomicU64::new(0);
+static BUILD_TOTAL_INPUT_ROWS: AtomicU64 = AtomicU64::new(0);
+static BUILD_MAX_SINGLE_INPUT_ROWS: AtomicU64 = AtomicU64::new(0);
+static BUILD_SCRATCH_CHARGE_BYTES: AtomicU64 = AtomicU64::new(0);
+static BUILD_PEAK_SCRATCH_CHARGE_BYTES: AtomicU64 = AtomicU64::new(0);
+static BUILD_IMAGE_CHARGE_BYTES: AtomicU64 = AtomicU64::new(0);
+static BUILD_OUTPUT_PAGE_BYTES: AtomicU64 = AtomicU64::new(0);
+static BUILD_MERGED_RUNS: AtomicU64 = AtomicU64::new(0);
+static BUILD_WAIT_AGE_MS_SUM: AtomicU64 = AtomicU64::new(0);
+static BUILD_WAIT_AGE_MS_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide counters for label-index page builds and multi-generation merges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LabelPageBuildStats {
+    pub active_builders: u64,
+    pub peak_builders: u64,
+    pub builds_started: u64,
+    pub builds_published: u64,
+    pub builds_stale: u64,
+    pub builds_failed: u64,
+    pub source_rows_total: u64,
+    pub merged_old_rows_total: u64,
+    pub total_input_rows_total: u64,
+    pub max_single_input_rows: u64,
+    pub scratch_charge_bytes_total: u64,
+    pub peak_scratch_charge_bytes: u64,
+    pub image_charge_bytes_total: u64,
+    pub output_page_bytes_total: u64,
+    pub merged_runs_total: u64,
+    pub wait_age_ms_sum: u64,
+    pub wait_age_ms_max: u64,
+}
+
+pub fn label_page_build_stats() -> LabelPageBuildStats {
+    LabelPageBuildStats {
+        active_builders: BUILD_ACTIVE.load(Ordering::Relaxed),
+        peak_builders: BUILD_PEAK.load(Ordering::Relaxed),
+        builds_started: BUILD_STARTED.load(Ordering::Relaxed),
+        builds_published: BUILD_PUBLISHED.load(Ordering::Relaxed),
+        builds_stale: BUILD_STALE.load(Ordering::Relaxed),
+        builds_failed: BUILD_FAILED.load(Ordering::Relaxed),
+        source_rows_total: BUILD_SOURCE_ROWS.load(Ordering::Relaxed),
+        merged_old_rows_total: BUILD_MERGED_OLD_ROWS.load(Ordering::Relaxed),
+        total_input_rows_total: BUILD_TOTAL_INPUT_ROWS.load(Ordering::Relaxed),
+        max_single_input_rows: BUILD_MAX_SINGLE_INPUT_ROWS.load(Ordering::Relaxed),
+        scratch_charge_bytes_total: BUILD_SCRATCH_CHARGE_BYTES.load(Ordering::Relaxed),
+        peak_scratch_charge_bytes: BUILD_PEAK_SCRATCH_CHARGE_BYTES.load(Ordering::Relaxed),
+        image_charge_bytes_total: BUILD_IMAGE_CHARGE_BYTES.load(Ordering::Relaxed),
+        output_page_bytes_total: BUILD_OUTPUT_PAGE_BYTES.load(Ordering::Relaxed),
+        merged_runs_total: BUILD_MERGED_RUNS.load(Ordering::Relaxed),
+        wait_age_ms_sum: BUILD_WAIT_AGE_MS_SUM.load(Ordering::Relaxed),
+        wait_age_ms_max: BUILD_WAIT_AGE_MS_MAX.load(Ordering::Relaxed),
+    }
+}
+
+struct BuildStatsGuard {
+    settled: bool,
+}
+
+impl BuildStatsGuard {
+    fn enter(sealed_at: Option<std::time::Instant>) -> Self {
+        let active = BUILD_ACTIVE.fetch_add(1, Ordering::Relaxed) + 1;
+        BUILD_PEAK.fetch_max(active, Ordering::Relaxed);
+        BUILD_STARTED.fetch_add(1, Ordering::Relaxed);
+        if let Some(at) = sealed_at {
+            let wait_ms = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            BUILD_WAIT_AGE_MS_SUM.fetch_add(wait_ms, Ordering::Relaxed);
+            BUILD_WAIT_AGE_MS_MAX.fetch_max(wait_ms, Ordering::Relaxed);
+        }
+        Self { settled: false }
+    }
+
+    fn record_plan(
+        &self,
+        source_rows: usize,
+        merged_old_rows: usize,
+        merged_runs: usize,
+        scratch_bytes: usize,
+    ) {
+        let src = source_rows as u64;
+        let old = merged_old_rows as u64;
+        let total = src.saturating_add(old);
+        let scratch = scratch_bytes as u64;
+        BUILD_SOURCE_ROWS.fetch_add(src, Ordering::Relaxed);
+        BUILD_MERGED_OLD_ROWS.fetch_add(old, Ordering::Relaxed);
+        BUILD_TOTAL_INPUT_ROWS.fetch_add(total, Ordering::Relaxed);
+        BUILD_MAX_SINGLE_INPUT_ROWS.fetch_max(total, Ordering::Relaxed);
+        BUILD_MERGED_RUNS.fetch_add(merged_runs as u64, Ordering::Relaxed);
+        BUILD_SCRATCH_CHARGE_BYTES.fetch_add(scratch, Ordering::Relaxed);
+        BUILD_PEAK_SCRATCH_CHARGE_BYTES.fetch_max(scratch, Ordering::Relaxed);
+    }
+
+    fn mark_published(&mut self, image_charge_bytes: u64, output_page_bytes: u64) {
+        self.settled = true;
+        BUILD_PUBLISHED.fetch_add(1, Ordering::Relaxed);
+        BUILD_IMAGE_CHARGE_BYTES.fetch_add(image_charge_bytes, Ordering::Relaxed);
+        BUILD_OUTPUT_PAGE_BYTES.fetch_add(output_page_bytes, Ordering::Relaxed);
+    }
+
+    fn mark_stale(&mut self) {
+        self.settled = true;
+        BUILD_STALE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for BuildStatsGuard {
+    fn drop(&mut self) {
+        BUILD_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        if !self.settled {
+            BUILD_FAILED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Process-wide counters for paged label-index lookups.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -298,6 +419,7 @@ impl LabelPagePlan {
     /// index locks. Failure leaves the source searchable. Concurrent builders
     /// can only replace the exact sealed Arc they captured.
     pub fn publish(self, mut writer: PageWriter) -> io::Result<bool> {
+        let mut build_guard = BuildStatsGuard::enter(self.source.sealed_at);
         if writer.position() != 0 {
             return Err(io::Error::other(
                 "label pages require an empty scratch file",
@@ -312,9 +434,8 @@ impl LabelPagePlan {
         let kept = &old_images[..kept_count];
         let merged = &old_images[kept_count..];
 
-        let total_series = merged
-            .iter()
-            .fold(source.series.len(), |acc, img| acc + img.series_count);
+        let merged_old_rows = merged.iter().fold(0usize, |acc, img| acc + img.series_count);
+        let total_series = source.series.len() + merged_old_rows;
         let ordinal_width: u8 = if total_series <= u16::MAX as usize + 1 {
             2
         } else {
@@ -392,14 +513,18 @@ impl LabelPagePlan {
         // Sort space for one source column, filter build copy, writer chunk, and
         // bounded per-input streaming buffers for any merged images.
         let merge_scratch = merged.len() * (2 * READ_WINDOW + 1024);
-        let scratch = reserve(
-            cache,
-            largest_source * size_of::<(u64, u32)>()
-                + filter_bytes
-                + (64 << 10)
-                + CHUNK
-                + merge_scratch,
-        )?;
+        let scratch_bytes = largest_source * size_of::<(u64, u32)>()
+            + filter_bytes
+            + (64 << 10)
+            + CHUNK
+            + merge_scratch;
+        let scratch = reserve(cache, scratch_bytes)?;
+        build_guard.record_plan(
+            source.series.len(),
+            merged_old_rows,
+            merged.len(),
+            scratch_bytes,
+        );
 
         let expected =
             total_series * ID + max_postings as usize * KEY + total_entries as usize * ord_w;
@@ -698,17 +823,20 @@ impl LabelPagePlan {
         });
         let bytes = writer.position();
         drop(buffer);
-        let file = writer.seal()?;
+        let file = writer.seal_with_kind(PageKind::Label)?;
         drop(scratch);
 
+        let image_charge_bytes = image_charge.bytes as u64;
         let img_stats = LabelIndexStats {
             series: total_series as u64,
             postings: physical_postings,
             entries: total_entries,
-            heap_bytes: image_charge.bytes as u64,
+            heap_bytes: image_charge_bytes,
+            meta_heap_bytes: image_charge_bytes,
             paged_series: total_series as u64,
             page_bytes: bytes as u64,
             paged_images: 1,
+            ..LabelIndexStats::default()
         };
         let image = Arc::new(Image {
             file,
@@ -732,6 +860,7 @@ impl LabelPagePlan {
             stats += img.stats;
         }
         stats.heap_bytes += list_charge.bytes as u64;
+        stats.meta_heap_bytes += list_charge.bytes as u64;
 
         let next = Arc::new(Pages {
             images,
@@ -740,6 +869,7 @@ impl LabelPagePlan {
             _charge: list_charge,
         });
         let Ok(mut state) = self.index.state.write() else {
+            build_guard.mark_stale();
             return Ok(false);
         };
         if !state
@@ -747,11 +877,13 @@ impl LabelPagePlan {
             .first()
             .is_some_and(|first| Arc::ptr_eq(first, source))
         {
+            build_guard.mark_stale();
             return Ok(false);
         }
         state.pages = Some(next);
         state.sealed.remove(0);
         state.next_compaction = state.next_compaction.saturating_sub(1);
+        build_guard.mark_published(image_charge_bytes, bytes as u64);
         Ok(true)
     }
 }

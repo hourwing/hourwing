@@ -53,8 +53,8 @@ pub use ids::{
     MAX_SLOT_ID, SLOTS_PER_GROUP, SLOTS_PER_MACRO_SEGMENT,
 };
 pub use label_index::{
-    label_page_query_stats, LabelIndexStats, LabelPageQueryStats, LabelTerm, ValuePredicate,
-    ValueSelector, MAX_LABEL_RUNS,
+    label_page_build_stats, label_page_query_stats, LabelIndexStats, LabelPageBuildStats,
+    LabelPageQueryStats, LabelTerm, ValuePredicate, ValueSelector, MAX_LABEL_RUNS,
 };
 pub use lease::{
     Clock, ControlPlaneEpochGate, LeaseTimingConfig, MonotonicReadLease, ReadExecutionTicket,

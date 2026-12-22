@@ -516,7 +516,7 @@ impl RetryLedgerPageBatch {
         if metas.is_empty() {
             return Ok(Vec::new());
         }
-        let file = writer.seal()?;
+        let file = writer.seal_with_kind(hourwing_faultfs::PageKind::Retry)?;
         let mut ready = Vec::with_capacity(metas.len());
         for meta in metas {
             let old_base = &meta.plan.base_snapshot;

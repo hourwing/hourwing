@@ -1058,7 +1058,7 @@ impl SeriesTimeBatch {
             writer.append(entry.payload())?;
         }
         debug_assert_eq!(writer.position(), record + self.bytes);
-        let file = Arc::new(writer.seal()?);
+        let file = Arc::new(writer.seal_with_kind(hourwing_faultfs::PageKind::Bounds)?);
 
         let mut moved = (0, 0);
         body = start;

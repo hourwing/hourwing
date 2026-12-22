@@ -12,16 +12,236 @@ use std::os::unix::{
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 static MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 static TOUCHED_BYTES: AtomicU64 = AtomicU64::new(0);
 static RELEASED_BYTES: AtomicU64 = AtomicU64::new(0);
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn monotonic_ns() -> u64 {
+    let origin = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    u64::try_from(origin.elapsed().as_nanos())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// Owner category for rebuildable scratch mappings. Every mapping belongs to
+/// exactly one category so per-kind totals reconcile with global counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum PageKind {
+    Directory = 0,
+    Allocator = 1,
+    Label = 2,
+    Bounds = 3,
+    Retry = 4,
+    Other = 5,
+}
+
+impl PageKind {
+    pub const COUNT: usize = 6;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Directory,
+        Self::Allocator,
+        Self::Label,
+        Self::Bounds,
+        Self::Retry,
+        Self::Other,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Directory => "directory",
+            Self::Allocator => "allocator",
+            Self::Label => "label",
+            Self::Bounds => "bounds",
+            Self::Retry => "retry",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Snapshot of process-wide scratch mapping counters for one [`PageKind`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageKindMetrics {
+    pub live_mappings: u64,
+    pub peak_mappings: u64,
+    pub mapped_bytes: u64,
+    pub peak_mapped_bytes: u64,
+    pub touched_bytes: u64,
+    pub peak_touched_bytes: u64,
+    pub released_bytes: u64,
+    pub captured_fds: u64,
+    pub peak_captured_fds: u64,
+    pub uncaptured_total: u64,
+    pub copy_at_ok_total: u64,
+    pub copy_at_short_read_total: u64,
+    pub copy_at_no_fd_fallback_total: u64,
+    pub pin_from_as_ref_total: u64,
+    pub pin_from_copy_fallback_total: u64,
+    pub pin_retouch_total: u64,
+    pub pin_since_retire_ms_sum: u64,
+    pub pin_since_retire_ms_min: u64,
+    pub pin_since_retire_ms_max: u64,
+    pub retire_not_last_reader_total: u64,
+    pub retire_remap_ok_total: u64,
+    pub retire_remap_err_total: u64,
+    pub retire_hint_ok_total: u64,
+    pub retire_hint_err_total: u64,
+    pub drop_total: u64,
+    pub drop_while_touched_total: u64,
+    pub drop_touched_bytes_total: u64,
+}
+
+/// Process-wide scratch mapping metrics broken down by [`PageKind`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageFileMetricsSnapshot {
+    pub live_fds: u64,
+    pub fd_limit: u64,
+    pub mapped_bytes: u64,
+    pub touched_bytes: u64,
+    pub released_bytes: u64,
+    pub by_kind: [PageKindMetrics; PageKind::COUNT],
+}
+
+impl PageFileMetricsSnapshot {
+    #[inline]
+    pub fn kind(&self, kind: PageKind) -> PageKindMetrics {
+        self.by_kind[kind.index()]
+    }
+}
+
+struct PageKindCounters {
+    live_mappings: AtomicU64,
+    peak_mappings: AtomicU64,
+    mapped_bytes: AtomicU64,
+    peak_mapped_bytes: AtomicU64,
+    touched_bytes: AtomicU64,
+    peak_touched_bytes: AtomicU64,
+    released_bytes: AtomicU64,
+    captured_fds: AtomicU64,
+    peak_captured_fds: AtomicU64,
+    uncaptured_total: AtomicU64,
+    copy_at_ok_total: AtomicU64,
+    copy_at_short_read_total: AtomicU64,
+    copy_at_no_fd_fallback_total: AtomicU64,
+    pin_from_as_ref_total: AtomicU64,
+    pin_from_copy_fallback_total: AtomicU64,
+    pin_retouch_total: AtomicU64,
+    pin_since_retire_ms_sum: AtomicU64,
+    pin_since_retire_ms_min: AtomicU64,
+    pin_since_retire_ms_max: AtomicU64,
+    retire_not_last_reader_total: AtomicU64,
+    retire_remap_ok_total: AtomicU64,
+    retire_remap_err_total: AtomicU64,
+    retire_hint_ok_total: AtomicU64,
+    retire_hint_err_total: AtomicU64,
+    drop_total: AtomicU64,
+    drop_while_touched_total: AtomicU64,
+    drop_touched_bytes_total: AtomicU64,
+}
+
+impl PageKindCounters {
+    const fn new() -> Self {
+        Self {
+            live_mappings: AtomicU64::new(0),
+            peak_mappings: AtomicU64::new(0),
+            mapped_bytes: AtomicU64::new(0),
+            peak_mapped_bytes: AtomicU64::new(0),
+            touched_bytes: AtomicU64::new(0),
+            peak_touched_bytes: AtomicU64::new(0),
+            released_bytes: AtomicU64::new(0),
+            captured_fds: AtomicU64::new(0),
+            peak_captured_fds: AtomicU64::new(0),
+            uncaptured_total: AtomicU64::new(0),
+            copy_at_ok_total: AtomicU64::new(0),
+            copy_at_short_read_total: AtomicU64::new(0),
+            copy_at_no_fd_fallback_total: AtomicU64::new(0),
+            pin_from_as_ref_total: AtomicU64::new(0),
+            pin_from_copy_fallback_total: AtomicU64::new(0),
+            pin_retouch_total: AtomicU64::new(0),
+            pin_since_retire_ms_sum: AtomicU64::new(0),
+            pin_since_retire_ms_min: AtomicU64::new(u64::MAX),
+            pin_since_retire_ms_max: AtomicU64::new(0),
+            retire_not_last_reader_total: AtomicU64::new(0),
+            retire_remap_ok_total: AtomicU64::new(0),
+            retire_remap_err_total: AtomicU64::new(0),
+            retire_hint_ok_total: AtomicU64::new(0),
+            retire_hint_err_total: AtomicU64::new(0),
+            drop_total: AtomicU64::new(0),
+            drop_while_touched_total: AtomicU64::new(0),
+            drop_touched_bytes_total: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> PageKindMetrics {
+        let retouch = self.pin_retouch_total.load(Ordering::Relaxed);
+        let raw_min = self.pin_since_retire_ms_min.load(Ordering::Relaxed);
+        PageKindMetrics {
+            live_mappings: self.live_mappings.load(Ordering::Relaxed),
+            peak_mappings: self.peak_mappings.load(Ordering::Relaxed),
+            mapped_bytes: self.mapped_bytes.load(Ordering::Relaxed),
+            peak_mapped_bytes: self.peak_mapped_bytes.load(Ordering::Relaxed),
+            touched_bytes: self.touched_bytes.load(Ordering::Relaxed),
+            peak_touched_bytes: self.peak_touched_bytes.load(Ordering::Relaxed),
+            released_bytes: self.released_bytes.load(Ordering::Relaxed),
+            captured_fds: self.captured_fds.load(Ordering::Relaxed),
+            peak_captured_fds: self.peak_captured_fds.load(Ordering::Relaxed),
+            uncaptured_total: self.uncaptured_total.load(Ordering::Relaxed),
+            copy_at_ok_total: self.copy_at_ok_total.load(Ordering::Relaxed),
+            copy_at_short_read_total: self.copy_at_short_read_total.load(Ordering::Relaxed),
+            copy_at_no_fd_fallback_total: self.copy_at_no_fd_fallback_total.load(Ordering::Relaxed),
+            pin_from_as_ref_total: self.pin_from_as_ref_total.load(Ordering::Relaxed),
+            pin_from_copy_fallback_total: self.pin_from_copy_fallback_total.load(Ordering::Relaxed),
+            pin_retouch_total: retouch,
+            pin_since_retire_ms_sum: self.pin_since_retire_ms_sum.load(Ordering::Relaxed),
+            pin_since_retire_ms_min: if retouch == 0 || raw_min == u64::MAX {
+                0
+            } else {
+                raw_min
+            },
+            pin_since_retire_ms_max: self.pin_since_retire_ms_max.load(Ordering::Relaxed),
+            retire_not_last_reader_total: self.retire_not_last_reader_total.load(Ordering::Relaxed),
+            retire_remap_ok_total: self.retire_remap_ok_total.load(Ordering::Relaxed),
+            retire_remap_err_total: self.retire_remap_err_total.load(Ordering::Relaxed),
+            retire_hint_ok_total: self.retire_hint_ok_total.load(Ordering::Relaxed),
+            retire_hint_err_total: self.retire_hint_err_total.load(Ordering::Relaxed),
+            drop_total: self.drop_total.load(Ordering::Relaxed),
+            drop_while_touched_total: self.drop_while_touched_total.load(Ordering::Relaxed),
+            drop_touched_bytes_total: self.drop_touched_bytes_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
+static KIND_COUNTERS: [PageKindCounters; PageKind::COUNT] = [
+    PageKindCounters::new(),
+    PageKindCounters::new(),
+    PageKindCounters::new(),
+    PageKindCounters::new(),
+    PageKindCounters::new(),
+    PageKindCounters::new(),
+];
+
+#[derive(Clone, Copy)]
+enum PinSource {
+    AsRef,
+    CopyFallback,
+}
 
 #[derive(Debug)]
 struct Mapping {
+    kind: PageKind,
     backing: Option<ReopenFile>,
     len: usize,
     touched: AtomicBool,
+    last_retired_ns: AtomicU64,
     state: Mutex<PageState>,
 }
 
@@ -42,13 +262,25 @@ enum PageUse {
 
 impl Drop for Mapping {
     fn drop(&mut self) {
-        MAPPED_BYTES.fetch_sub(self.len as u64, Ordering::Relaxed);
+        let len = self.len as u64;
+        let counters = &KIND_COUNTERS[self.kind.index()];
+        MAPPED_BYTES.fetch_sub(len, Ordering::Relaxed);
+        counters.mapped_bytes.fetch_sub(len, Ordering::Relaxed);
+        counters.live_mappings.fetch_sub(1, Ordering::Relaxed);
+        counters.drop_total.fetch_add(1, Ordering::Relaxed);
         if self
             .state
             .get_mut()
             .is_ok_and(|state| state.usage != PageUse::Cold)
         {
-            TOUCHED_BYTES.fetch_sub(self.len as u64, Ordering::Relaxed);
+            TOUCHED_BYTES.fetch_sub(len, Ordering::Relaxed);
+            counters.touched_bytes.fetch_sub(len, Ordering::Relaxed);
+            counters
+                .drop_while_touched_total
+                .fetch_add(1, Ordering::Relaxed);
+            counters
+                .drop_touched_bytes_total
+                .fetch_add(len, Ordering::Relaxed);
         }
     }
 }
@@ -108,6 +340,46 @@ impl PageFile {
         RELEASED_BYTES.load(Ordering::Relaxed)
     }
 
+    /// Process-wide mapping and descriptor metrics split by [`PageKind`].
+    pub fn metrics_snapshot() -> PageFileMetricsSnapshot {
+        let mut by_kind = [PageKindMetrics::default(); PageKind::COUNT];
+        for kind in PageKind::ALL {
+            by_kind[kind.index()] = KIND_COUNTERS[kind.index()].snapshot();
+        }
+        PageFileMetricsSnapshot {
+            live_fds: DESCRIPTORS.load(Ordering::Relaxed),
+            fd_limit: effective_descriptor_limit(),
+            mapped_bytes: MAPPED_BYTES.load(Ordering::Relaxed),
+            touched_bytes: TOUCHED_BYTES.load(Ordering::Relaxed),
+            released_bytes: RELEASED_BYTES.load(Ordering::Relaxed),
+            by_kind,
+        }
+    }
+
+    /// Owner category assigned when this mapping was sealed.
+    #[inline]
+    pub fn kind(&self) -> PageKind {
+        self.mapping.kind
+    }
+
+    /// Logical byte length of this sealed scratch image.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.mapping.len
+    }
+
+    /// Returns true if this image has zero logical bytes.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.mapping.len == 0
+    }
+
+    /// Returns true if this mapping retains a private backing descriptor.
+    #[inline]
+    pub fn has_backing_fd(&self) -> bool {
+        self.mapping.backing.is_some()
+    }
+
     /// Drop this handle's read pin. Only the last reader can retire pages.
     /// An unpinned handle can subsequently read the same immutable image.
     /// On Darwin without a spare descriptor, a reclamation hint alone
@@ -130,20 +402,61 @@ impl PageFile {
             .checked_add(out.len())
             .expect("scratch range overflow");
         assert!(end <= self.mapping.len);
+        let counters = &KIND_COUNTERS[self.mapping.kind.index()];
         if let Some(file) = &self.mapping.backing {
             if file.0.read_exact_at(out, offset as u64).is_ok() {
+                counters.copy_at_ok_total.fetch_add(1, Ordering::Relaxed);
                 return;
             }
+            counters
+                .copy_at_short_read_total
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            counters
+                .copy_at_no_fd_fallback_total
+                .fetch_add(1, Ordering::Relaxed);
         }
         // A fallback must not leave a long-lived view on a directory
         // snapshot. Pin only until the copy completes, like a short reader.
-        out.copy_from_slice(&self.pin()[offset..end]);
+        out.copy_from_slice(&self.pin(PinSource::CopyFallback)[offset..end]);
     }
 
-    fn pin(&self) -> Arc<Mmap> {
+    fn pin(&self, source: PinSource) -> Arc<Mmap> {
+        let counters = &KIND_COUNTERS[self.mapping.kind.index()];
+        match source {
+            PinSource::AsRef => {
+                counters
+                    .pin_from_as_ref_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            PinSource::CopyFallback => {
+                counters
+                    .pin_from_copy_fallback_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let mut state = self.mapping.state.lock().expect("scratch mapping poisoned");
         if state.usage == PageUse::Cold {
-            TOUCHED_BYTES.fetch_add(self.mapping.len as u64, Ordering::Relaxed);
+            let len = self.mapping.len as u64;
+            TOUCHED_BYTES.fetch_add(len, Ordering::Relaxed);
+            let prev = counters.touched_bytes.fetch_add(len, Ordering::Relaxed);
+            counters
+                .peak_touched_bytes
+                .fetch_max(prev + len, Ordering::Relaxed);
+            let last_retired = self.mapping.last_retired_ns.load(Ordering::Relaxed);
+            if last_retired > 0 {
+                let elapsed_ms = monotonic_ns().saturating_sub(last_retired) / 1_000_000;
+                counters.pin_retouch_total.fetch_add(1, Ordering::Relaxed);
+                counters
+                    .pin_since_retire_ms_sum
+                    .fetch_add(elapsed_ms, Ordering::Relaxed);
+                counters
+                    .pin_since_retire_ms_min
+                    .fetch_min(elapsed_ms, Ordering::Relaxed);
+                counters
+                    .pin_since_retire_ms_max
+                    .fetch_max(elapsed_ms, Ordering::Relaxed);
+            }
         }
         state.usage = PageUse::Touched;
         self.mapping.touched.store(true, Ordering::Release);
@@ -152,27 +465,37 @@ impl PageFile {
 
     fn retire(&mut self, release: impl FnOnce(&Mapping, &mut Mmap) -> PageUse) -> bool {
         self.forget_view();
+        let counters = &KIND_COUNTERS[self.mapping.kind.index()];
         let mut state = self.mapping.state.lock().expect("scratch mapping poisoned");
         if state.usage != PageUse::Touched {
             return false;
         }
         let Some(pages) = Arc::get_mut(&mut state.pages) else {
+            counters
+                .retire_not_last_reader_total
+                .fetch_add(1, Ordering::Relaxed);
             return false;
         };
         state.usage = release(&self.mapping, pages);
         if state.usage != PageUse::Cold {
             return false;
         }
+        let len = self.mapping.len as u64;
+        self.mapping
+            .last_retired_ns
+            .store(monotonic_ns(), Ordering::Relaxed);
         self.mapping.touched.store(false, Ordering::Release);
-        TOUCHED_BYTES.fetch_sub(self.mapping.len as u64, Ordering::Relaxed);
-        RELEASED_BYTES.fetch_add(self.mapping.len as u64, Ordering::Relaxed);
+        TOUCHED_BYTES.fetch_sub(len, Ordering::Relaxed);
+        RELEASED_BYTES.fetch_add(len, Ordering::Relaxed);
+        counters.touched_bytes.fetch_sub(len, Ordering::Relaxed);
+        counters.released_bytes.fetch_add(len, Ordering::Relaxed);
         true
     }
 }
 
 impl AsRef<[u8]> for PageFile {
     fn as_ref(&self) -> &[u8] {
-        self.view.get_or_init(|| self.pin())
+        self.view.get_or_init(|| self.pin(PinSource::AsRef))
     }
 }
 
@@ -180,49 +503,104 @@ impl AsRef<[u8]> for PageFile {
 // also needs these to retire a view because MADV_DONTNEED only lowers
 // reclamation priority. Never reopen by name or change protection.
 #[derive(Debug)]
-struct ReopenFile(File);
+struct ReopenFile(File, PageKind);
 
 static DESCRIPTORS: AtomicU64 = AtomicU64::new(0);
+static DESCRIPTOR_LIMIT_OVERRIDE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn os_descriptor_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes into one initialized rlimit value.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            return 0;
+        }
+        (limit.rlim_cur / 4).min(1024)
+    })
+}
+
+fn effective_descriptor_limit() -> u64 {
+    let override_limit = DESCRIPTOR_LIMIT_OVERRIDE.load(Ordering::Relaxed);
+    if override_limit != u64::MAX {
+        override_limit
+    } else {
+        os_descriptor_limit()
+    }
+}
+
+/// Scoped fault-injection guard for testing descriptor pressure without
+/// modifying host `RLIMIT_NOFILE`.
+pub struct DescriptorLimitGuard {
+    prev: u64,
+}
+
+impl DescriptorLimitGuard {
+    pub fn new(limit: u64) -> Self {
+        let clamped = limit.min(u64::MAX - 1);
+        let prev = DESCRIPTOR_LIMIT_OVERRIDE.swap(clamped, Ordering::AcqRel);
+        Self { prev }
+    }
+}
+
+impl Drop for DescriptorLimitGuard {
+    fn drop(&mut self) {
+        DESCRIPTOR_LIMIT_OVERRIDE.store(self.prev, Ordering::Release);
+    }
+}
 
 impl ReopenFile {
-    fn capture(file: File) -> Option<Self> {
-        static LIMIT: OnceLock<u64> = OnceLock::new();
-        let limit = *LIMIT.get_or_init(|| {
-            let mut limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: getrlimit writes into one initialized rlimit value.
-            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-                return 0;
-            }
-            (limit.rlim_cur / 4).min(1024)
-        });
-        DESCRIPTORS
+    fn capture(file: File, kind: PageKind) -> Option<Self> {
+        let limit = effective_descriptor_limit();
+        let counters = &KIND_COUNTERS[kind.index()];
+        if DESCRIPTORS
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < limit).then_some(n + 1)
             })
-            .ok()?;
+            .is_err()
+        {
+            counters.uncaptured_total.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let prev = counters.captured_fds.fetch_add(1, Ordering::Relaxed);
+        counters
+            .peak_captured_fds
+            .fetch_max(prev + 1, Ordering::Relaxed);
         // Transfer the flushed writer's descriptor. Duplicating it could
         // fail precisely when the process reaches its open-file limit.
-        Some(Self(file))
+        Some(Self(file, kind))
     }
 }
 
 impl Drop for ReopenFile {
     fn drop(&mut self) {
         DESCRIPTORS.fetch_sub(1, Ordering::Relaxed);
+        KIND_COUNTERS[self.1.index()]
+            .captured_fds
+            .fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 impl Mapping {
     #[cfg(target_os = "macos")]
     fn retire(&self, pages: &mut Mmap) -> PageUse {
+        let counters = &KIND_COUNTERS[self.kind.index()];
         let Some(file) = &self.backing else {
             // No descriptor can be recovered for this unnamed file. Ask
             // Darwin once per pin cycle, even if the kernel rejects the hint.
             // Neither outcome proves eviction. Keep the full charge.
-            let _ = Self::advise_dont_need(pages);
+            if Self::advise_dont_need(pages) {
+                counters
+                    .retire_hint_ok_total
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                counters
+                    .retire_hint_err_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             return PageUse::HintAttempted;
         };
         // SAFETY: same sealed, unnamed file. Its only remaining descriptor
@@ -231,17 +609,32 @@ impl Mapping {
         match replacement {
             Ok(new_view) => {
                 *pages = new_view;
+                counters
+                    .retire_remap_ok_total
+                    .fetch_add(1, Ordering::Relaxed);
                 PageUse::Cold
             }
-            Err(_) => PageUse::Touched,
+            Err(_) => {
+                counters
+                    .retire_remap_err_total
+                    .fetch_add(1, Ordering::Relaxed);
+                PageUse::Touched
+            }
         }
     }
 
     #[cfg(not(target_os = "macos"))]
     fn retire(&self, pages: &mut Mmap) -> PageUse {
+        let counters = &KIND_COUNTERS[self.kind.index()];
         if Self::advise_dont_need(pages) {
+            counters
+                .retire_hint_ok_total
+                .fetch_add(1, Ordering::Relaxed);
             PageUse::Cold
         } else {
+            counters
+                .retire_hint_err_total
+                .fetch_add(1, Ordering::Relaxed);
             PageUse::Touched
         }
     }
@@ -348,23 +741,34 @@ impl PageWriter {
 
     /// Verify writeback on the original descriptor before exposing any bytes.
     pub fn seal(self) -> io::Result<PageFile> {
-        self.seal_with(File::sync_data)
+        self.seal_with_kind(PageKind::Other)
+    }
+
+    /// Verify writeback and classify the sealed mapping under `kind`.
+    pub fn seal_with_kind(self, kind: PageKind) -> io::Result<PageFile> {
+        self.finish(File::sync_data, cfg!(target_os = "macos"), kind)
     }
 
     /// Request positional access for cold scans and sparse index probes.
     /// Failure to reserve a descriptor retains ordinary mapped access.
     pub fn seal_for_reads(self) -> io::Result<PageFile> {
-        self.finish(File::sync_data, true)
+        self.seal_for_reads_with_kind(PageKind::Other)
+    }
+
+    /// Request positional access and classify the sealed mapping under `kind`.
+    pub fn seal_for_reads_with_kind(self, kind: PageKind) -> io::Result<PageFile> {
+        self.finish(File::sync_data, true, kind)
     }
 
     fn seal_with(self, writeback: impl FnOnce(&File) -> io::Result<()>) -> io::Result<PageFile> {
-        self.finish(writeback, cfg!(target_os = "macos"))
+        self.finish(writeback, cfg!(target_os = "macos"), PageKind::Other)
     }
 
     fn finish(
         mut self,
         writeback: impl FnOnce(&File) -> io::Result<()>,
         retain_file: bool,
+        kind: PageKind,
     ) -> io::Result<PageFile> {
         let _session = self.session.mutation()?;
         let writer = self.file.as_mut().ok_or_else(|| errno(libc::EIO))?;
@@ -392,17 +796,29 @@ impl PageWriter {
                 .len(self.length)
                 .map_copy_read_only(&file)?
         };
-        MAPPED_BYTES.fetch_add(pages.len() as u64, Ordering::Relaxed);
+        let len = pages.len() as u64;
+        let counters = &KIND_COUNTERS[kind.index()];
+        MAPPED_BYTES.fetch_add(len, Ordering::Relaxed);
+        let prev_mapped = counters.mapped_bytes.fetch_add(len, Ordering::Relaxed);
+        counters
+            .peak_mapped_bytes
+            .fetch_max(prev_mapped + len, Ordering::Relaxed);
+        let prev_live = counters.live_mappings.fetch_add(1, Ordering::Relaxed);
+        counters
+            .peak_mappings
+            .fetch_max(prev_live + 1, Ordering::Relaxed);
         Ok(PageFile {
             view: OnceLock::new(),
             mapping: Arc::new(Mapping {
+                kind,
                 backing: if retain_file {
-                    ReopenFile::capture(file)
+                    ReopenFile::capture(file, kind)
                 } else {
                     None
                 },
                 len: pages.len(),
                 touched: AtomicBool::new(false),
+                last_retired_ns: AtomicU64::new(0),
                 state: Mutex::new(PageState {
                     pages: Arc::new(pages),
                     usage: PageUse::Cold,

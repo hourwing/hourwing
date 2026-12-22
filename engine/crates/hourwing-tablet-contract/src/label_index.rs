@@ -31,7 +31,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, TryLockError};
 
 mod pages;
-pub use pages::{label_page_query_stats, LabelPagePlan, LabelPageQueryStats, MAX_LABEL_RUNS};
+pub use pages::{
+    label_page_build_stats, label_page_query_stats, LabelPageBuildStats, LabelPagePlan,
+    LabelPageQueryStats, MAX_LABEL_RUNS,
+};
 
 /// Queued inserts beyond this count wait for the readers instead of growing the queue.
 const MAX_QUEUED: usize = 1 << 16;
@@ -83,8 +86,20 @@ pub struct LabelIndexStats {
     pub postings: u64,
     /// `(series, label)` entries.
     pub entries: u64,
-    /// Estimated heap footprint.
+    /// Estimated heap footprint (`active_heap_bytes + sealed_heap_bytes + meta_heap_bytes`).
     pub heap_bytes: u64,
+    /// Heap bytes owned by the mutable active generation.
+    pub active_heap_bytes: u64,
+    /// Heap bytes owned by immutable sealed generations waiting to be paged.
+    pub sealed_heap_bytes: u64,
+    /// Heap bytes owned by paged image metadata/filters/columns and sealed header vec.
+    pub meta_heap_bytes: u64,
+    /// Number of sealed in-memory generations queued for paging.
+    pub sealed_generations: u64,
+    /// Age in milliseconds of the oldest queued sealed generation.
+    pub max_sealed_wait_ms: u64,
+    /// Count of indexes permanently demoted to full scan.
+    pub demoted: u64,
     /// Subset of series served from immutable scratch pages.
     pub paged_series: u64,
     /// Logical file lengths, independent of OS page residency.
@@ -99,6 +114,12 @@ impl std::ops::AddAssign for LabelIndexStats {
         self.postings += other.postings;
         self.entries += other.entries;
         self.heap_bytes += other.heap_bytes;
+        self.active_heap_bytes += other.active_heap_bytes;
+        self.sealed_heap_bytes += other.sealed_heap_bytes;
+        self.meta_heap_bytes += other.meta_heap_bytes;
+        self.sealed_generations += other.sealed_generations;
+        self.max_sealed_wait_ms = self.max_sealed_wait_ms.max(other.max_sealed_wait_ms);
+        self.demoted += other.demoted;
         self.paged_series += other.paged_series;
         self.page_bytes += other.page_bytes;
         self.paged_images += other.paged_images;
@@ -355,6 +376,7 @@ impl Generations {
             }
         }
         let hasher = self.active.hasher;
+        self.active.sealed_at = Some(std::time::Instant::now());
         self.sealed.push(Arc::new(std::mem::take(&mut self.active)));
         self.active.charge = next;
         self.active.hasher = hasher;
@@ -401,13 +423,27 @@ impl Generations {
 
     fn stats(&self) -> LabelIndexStats {
         let mut stats = self.active.stats();
-        stats.heap_bytes += (self.sealed.capacity() * size_of::<Arc<IndexState>>()) as u64;
+        stats.active_heap_bytes = stats.heap_bytes;
+        let vec_header_bytes = (self.sealed.capacity() * size_of::<Arc<IndexState>>()) as u64;
+        stats.heap_bytes += vec_header_bytes;
+        stats.meta_heap_bytes += vec_header_bytes;
         if let Some(pages) = &self.pages {
             stats += pages.stats();
         }
+        let mut sealed_heap = 0u64;
+        let mut max_wait_ms = 0u64;
         for generation in &self.sealed {
-            stats += generation.stats();
+            let g_stats = generation.stats();
+            sealed_heap += g_stats.heap_bytes;
+            if let Some(at) = generation.sealed_at {
+                let wait_ms = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                max_wait_ms = max_wait_ms.max(wait_ms);
+            }
+            stats += g_stats;
         }
+        stats.sealed_heap_bytes = sealed_heap;
+        stats.sealed_generations = self.sealed.len() as u64;
+        stats.max_sealed_wait_ms = max_wait_ms;
         stats
     }
 }
@@ -427,6 +463,8 @@ struct IndexState {
     hasher: foldhash::fast::RandomState,
     postings: u64,
     entries: u64,
+    /// Monotonic timestamp set when this generation seals for paging.
+    sealed_at: Option<std::time::Instant>,
     /// An ordinal, offset or allocation exceeded its limit. Lookups no longer restrict.
     overflowed: bool,
 }
@@ -1750,6 +1788,7 @@ impl LabelIndex {
         if let Ok(queued) = self.queued.lock() {
             stats.series += queued.len() as u64;
         }
+        stats.demoted = u64::from(self.demoted.load(Ordering::Relaxed));
         stats
     }
 }

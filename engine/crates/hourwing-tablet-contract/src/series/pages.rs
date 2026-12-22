@@ -7,7 +7,7 @@ pub use overlay::{PreparedAllocatorFold, PreparedDirectoryFold};
 mod runs;
 mod window;
 use super::*;
-use hourwing_faultfs::{PageFile, PageWriter};
+use hourwing_faultfs::{PageFile, PageKind, PageWriter};
 use runs::{Cut, Run};
 use std::{
     io,
@@ -1006,6 +1006,7 @@ fn visit_ordered<T>(
 #[allow(clippy::too_many_arguments)]
 fn build_image<T>(
     mut file: PageWriter,
+    kind: PageKind,
     cut: Cut<'_>,
     slabs: &LabelSlabs,
     slots: &DenseSlotTable,
@@ -1085,7 +1086,7 @@ fn build_image<T>(
     offsets.advance(buckets, (end - start) as u64);
     write_words(&mut file, &offsets.words)?;
     let length = file.position();
-    let pages = file.seal_for_reads()?;
+    let pages = file.seal_for_reads_with_kind(kind)?;
     // Retained runs share immutable mappings. Clone the handles, not
     // their read pins, so old snapshots can release their views independently.
     let slice = |range| Slab::File(pages.clone(), range);
@@ -1172,6 +1173,7 @@ impl DirectoryBase {
         );
         let image = build_image(
             file,
+            PageKind::Directory,
             cut,
             &arena.slabs,
             &self.store.slots,
@@ -1220,6 +1222,7 @@ impl FlatAllocatorStore {
         .filter(|row| !shadowed || !self.hot_shadows(row));
         let image = build_image(
             file,
+            PageKind::Allocator,
             cut,
             &self.arena.slabs,
             &self.by_id,
