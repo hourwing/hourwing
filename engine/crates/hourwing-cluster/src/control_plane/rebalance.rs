@@ -1289,6 +1289,101 @@ mod tests {
         }
     }
 
+    fn disk_report_pct(pct: f64) -> disk_watermarks::DiskUsageReport {
+        let total = 100_000_000_000u64;
+        let avail = ((total as f64) * ((100.0 - pct) / 100.0)).round() as u64;
+        disk_watermarks::DiskUsageReport {
+            total_bytes: total,
+            available_bytes: avail,
+        }
+    }
+
+    #[test]
+    fn d1_drain_never_falls_back_to_critical_high_or_slow_targets() {
+        let mut state = initial(3, 16);
+        assert!(matches!(
+            state.apply_request(CpRequest::SetNodeDrain {
+                node_id: 1,
+                draining: true,
+            }),
+            CpResponse::CatalogVersion(_)
+        ));
+        let empty = BTreeSet::new();
+        let node2 = BTreeSet::from([2u64]);
+
+        // Node 2 at critical watermark leaves only node 3 healthy (< 2 targets for RF=2).
+        let chosen = Transfer::choose_with_constraints(&state, &empty, &empty, &node2, &node2);
+        assert!(
+            chosen.is_none(),
+            "drain must not fall back onto critical-disk node 2: {chosen:?}"
+        );
+
+        // Node 2 at high watermark leaves only node 3 healthy (< 2 targets for RF=2).
+        let chosen = Transfer::choose_with_constraints(&state, &empty, &empty, &node2, &empty);
+        assert!(
+            chosen.is_none(),
+            "drain must not fall back onto high-disk node 2: {chosen:?}"
+        );
+
+        // Node 2 in slow-disk avoid set leaves only node 3 healthy (< 2 targets for RF=2).
+        let chosen = Transfer::choose_with_constraints(&state, &empty, &node2, &empty, &empty);
+        assert!(
+            chosen.is_none(),
+            "drain must not fall back onto avoided slow-disk node 2: {chosen:?}"
+        );
+    }
+
+    #[test]
+    fn d1_double_critical_and_unknown_disk_reports_block_unsafe_evacuation() {
+        let mut state = initial(3, 16);
+        assert!(matches!(
+            state.apply_request(CpRequest::SetNodeDrain {
+                node_id: 1,
+                draining: true,
+            }),
+            CpResponse::CatalogVersion(_)
+        ));
+        let slow = slow_disk::SlowDiskMonitor::default();
+        let live: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+        let t0 = MonoInstant(10_000_000_000);
+
+        // Both nodes 1 and 2 are critical (so critical_nodes() alone would return empty),
+        // leaving only node 3 healthy: evacuation must refuse to place onto critical node 2.
+        let both_crit = disk_watermarks::DiskWatermarkMonitor::default();
+        both_crit.record(NodeId(1), t0, disk_report_pct(96.0));
+        both_crit.record(NodeId(2), t0, disk_report_pct(96.0));
+        both_crit.record(NodeId(3), t0, disk_report_pct(40.0));
+        let chosen = choose_rebalance_transfer(&slow, &both_crit, &state, &live, t0);
+        assert!(
+            chosen.is_none(),
+            "double-critical cluster must not evacuate draining node 1 onto critical node 2: {chosen:?}"
+        );
+
+        // Node 2 has no disk report (unknown watermark): must not treat unknown as safe target.
+        let missing_report = disk_watermarks::DiskWatermarkMonitor::default();
+        missing_report.record(NodeId(1), t0, disk_report_pct(40.0));
+        missing_report.record(NodeId(3), t0, disk_report_pct(40.0));
+        let chosen = choose_rebalance_transfer(&slow, &missing_report, &state, &live, t0);
+        assert!(
+            chosen.is_none(),
+            "missing disk report on node 2 must defer evacuation instead of assuming safe: {chosen:?}"
+        );
+
+        // Node 2 report became stale (> 15s old): must not treat stale report as safe target.
+        let stale_report = disk_watermarks::DiskWatermarkMonitor::default();
+        stale_report.record(NodeId(1), t0, disk_report_pct(40.0));
+        stale_report.record(NodeId(2), t0, disk_report_pct(40.0));
+        stale_report.record(NodeId(3), t0, disk_report_pct(40.0));
+        let t_stale = MonoInstant(t0.0 + 20_000_000_000);
+        stale_report.record(NodeId(1), t_stale, disk_report_pct(40.0));
+        stale_report.record(NodeId(3), t_stale, disk_report_pct(40.0));
+        let chosen = choose_rebalance_transfer(&slow, &stale_report, &state, &live, t_stale);
+        assert!(
+            chosen.is_none(),
+            "stale disk report on node 2 must defer evacuation instead of assuming safe: {chosen:?}"
+        );
+    }
+
     #[test]
     fn high_watermark_refuses_new_placements_without_evacuating_existing() {
         let mut state = initial(4, 16);
