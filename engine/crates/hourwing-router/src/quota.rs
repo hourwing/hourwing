@@ -5,7 +5,7 @@
 use crate::error::{QuotaDimension, Result, RouterError};
 use hashbrown::HashMap;
 use hourwing_tablet_contract::{MonoMillis, ScopeId};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 const ONE_SECOND_MS: u64 = 1_000;
 const ONE_HOUR_MS: u64 = 3_600_000;
@@ -498,6 +498,105 @@ pub enum RateRecoveryReason {
     ExceedsBurstCapacity,
     /// `pending_new + requested > burst` while `requested <= burst`: wait for in-flight reservations.
     PendingInFlight,
+    /// Local shard budget is exhausted or zero while cluster-wide budget still has headroom / awaits rebalance.
+    WaitingForClusterBudget,
+}
+
+/// Conservative cluster-wide quota slice allocated to one logical `(scope_group, tablet_id)` shard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShardBudgetSlice {
+    pub max_active_series: u64,
+    pub new_series_burst: u64,
+    pub max_new_series_per_hour: u64,
+}
+
+/// Splits `total` conservatively across `weighted_shards` using exact `u128` arithmetic and
+/// largest-remainder tie-breaking by ascending key order.
+///
+/// Guarantees:
+/// - `sum(out.values()) == total` whenever at least one shard has `weight > 0`
+/// - Zero per-shard round-up (`ceil` is never used)
+/// - Any shard with `weight == 0` receives `0`
+pub fn distribute_u128_conservative<K: Ord + Copy>(
+    total: u64,
+    weighted_shards: &[(K, u64)],
+) -> BTreeMap<K, u64> {
+    let mut result: BTreeMap<K, u64> = weighted_shards.iter().map(|&(k, _)| (k, 0)).collect();
+    if total == 0 {
+        return result;
+    }
+    // Aggregate duplicate keys deterministically and drop zero-weight shards.
+    let mut agg: BTreeMap<K, u128> = BTreeMap::new();
+    for &(k, w) in weighted_shards {
+        if w > 0 {
+            *agg.entry(k).or_default() += u128::from(w);
+        }
+    }
+    let w_sum: u128 = agg.values().copied().sum();
+    if w_sum == 0 {
+        return result;
+    }
+    let total_u128 = u128::from(total);
+    let mut allocated: u64 = 0;
+    let mut remainders: Vec<(u128, K)> = Vec::with_capacity(agg.len());
+    for (k, w) in agg {
+        let num = total_u128.saturating_mul(w);
+        let base = u64::try_from(num / w_sum).unwrap_or(u64::MAX);
+        let rem = num % w_sum;
+        result.insert(k, base);
+        allocated = allocated.saturating_add(base);
+        remainders.push((rem, k));
+    }
+    let mut leftover = total.saturating_sub(allocated);
+    // Largest fractional remainder first; tie-break deterministically by ascending key.
+    remainders.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, k) in remainders {
+        if leftover == 0 {
+            break;
+        }
+        if let Some(slot) = result.get_mut(&k) {
+            *slot = slot.saturating_add(1);
+            leftover -= 1;
+        }
+    }
+    result
+}
+
+/// Allocates cluster-wide `(L, B, R)` conservatively across reachable logical shards:
+/// 1. `L` (`max_active_series`) is split by reachable slot weights;
+/// 2. `B` (`new_series_burst`) is split by reachable slot weights;
+/// 3. `R` (`max_new_series_per_hour`) is split strictly proportional to `b_i / B`, guaranteeing
+///    that any shard with `b_i == 0` receives `r_i == 0` and `sum(r_i) == R` whenever `B > 0`.
+pub fn allocate_cluster_shard_budgets<K: Ord + Copy>(
+    limits: QuotaLimits,
+    weighted_shards: &[(K, u64)],
+) -> BTreeMap<K, ShardBudgetSlice> {
+    let active_map = distribute_u128_conservative(limits.max_active_series, weighted_shards);
+    let burst_map = distribute_u128_conservative(limits.new_series_burst, weighted_shards);
+    let rate_weights: Vec<(K, u64)> = burst_map.iter().map(|(&k, &b)| (k, b)).collect();
+    let rate_map = if limits.new_series_burst == 0 {
+        burst_map.keys().map(|&k| (k, 0)).collect()
+    } else {
+        distribute_u128_conservative(limits.max_new_series_per_hour, &rate_weights)
+    };
+    let mut out = BTreeMap::new();
+    for (&k, &max_active_series) in &active_map {
+        let new_series_burst = burst_map.get(&k).copied().unwrap_or(0);
+        let max_new_series_per_hour = if new_series_burst == 0 {
+            0
+        } else {
+            rate_map.get(&k).copied().unwrap_or(0)
+        };
+        out.insert(
+            k,
+            ShardBudgetSlice {
+                max_active_series,
+                new_series_burst,
+                max_new_series_per_hour,
+            },
+        );
+    }
+    out
 }
 
 /// Read-only snapshot of a `new_series_rate` token bucket at a specific monotonic timestamp.
@@ -587,6 +686,59 @@ impl CardinalityRatePreview {
             (None, RateRecoveryReason::PendingInFlight)
         } else if self.refill_per_hour == 0 {
             (None, RateRecoveryReason::ZeroRefillRate)
+        } else {
+            let needed_units = u128::from(requested_new).saturating_mul(w);
+            let deficit_units = needed_units.saturating_sub(free_units);
+            let rate = u128::from(self.refill_per_hour);
+            let wait_ms = if deficit_units == 0 {
+                0
+            } else {
+                let ceil = deficit_units
+                    .saturating_add(rate.saturating_sub(1))
+                    / rate;
+                u64::try_from(ceil).unwrap_or(u64::MAX)
+            };
+            (Some(wait_ms), RateRecoveryReason::Refillable)
+        };
+
+        CardinalityRateEstimate {
+            requested: requested_new,
+            available,
+            burst: self.burst,
+            refill_per_hour: self.refill_per_hour,
+            retry_after_ms,
+            reason,
+        }
+    }
+
+    /// Shard-aware variant of [`Self::estimate_with_held`]: distinguishes a local shard budget
+    /// deficit (`WaitingForClusterBudget`) from exceeding the cluster-wide burst capacity.
+    pub fn estimate_with_held_for_shard(
+        self,
+        requested_new: u64,
+        held_new: u64,
+        cluster_burst: u64,
+        cluster_refill_per_hour: u64,
+    ) -> CardinalityRateEstimate {
+        if self.burst >= cluster_burst && self.refill_per_hour >= cluster_refill_per_hour {
+            return self.estimate_with_held(requested_new, held_new);
+        }
+        let w = u128::from(self.window_ms.max(1));
+        let free_units = self.refilled_units;
+        let available = u64::try_from(free_units / w).unwrap_or(u64::MAX);
+
+        let (retry_after_ms, reason) = if requested_new > cluster_burst {
+            (None, RateRecoveryReason::ExceedsBurstCapacity)
+        } else if requested_new > self.burst {
+            (None, RateRecoveryReason::WaitingForClusterBudget)
+        } else if held_new.saturating_add(requested_new) > self.burst {
+            (None, RateRecoveryReason::PendingInFlight)
+        } else if self.refill_per_hour == 0 {
+            if cluster_refill_per_hour > 0 || self.burst < cluster_burst {
+                (None, RateRecoveryReason::WaitingForClusterBudget)
+            } else {
+                (None, RateRecoveryReason::ZeroRefillRate)
+            }
         } else {
             let needed_units = u128::from(requested_new).saturating_mul(w);
             let deficit_units = needed_units.saturating_sub(free_units);
@@ -1398,5 +1550,85 @@ mod tests {
             .cardinality_rate_preview(scope, None, MonoMillis(1_000))
             .expect("preview");
         assert_eq!(preview.refilled_units, 10 * u128::from(ONE_HOUR_MS));
+    }
+
+    #[test]
+    fn allocate_cluster_shard_budgets_conserves_l_b_r_and_binds_r_to_nonzero_b() {
+        // 1. L=50, B=40, R=10 across 3 equal shards -> [17,17,16], [14,13,13], [4,3,3].
+        let limits = QuotaLimits {
+            max_active_series: 50,
+            new_series_burst: 40,
+            max_new_series_per_hour: 10,
+            ..QuotaLimits::default()
+        };
+        let shards = [(1u64, 128u64), (2, 128), (3, 128)];
+        let alloc = allocate_cluster_shard_budgets(limits, &shards);
+        assert_eq!(alloc[&1].max_active_series, 17);
+        assert_eq!(alloc[&2].max_active_series, 17);
+        assert_eq!(alloc[&3].max_active_series, 16);
+        assert_eq!(alloc[&1].new_series_burst, 14);
+        assert_eq!(alloc[&2].new_series_burst, 13);
+        assert_eq!(alloc[&3].new_series_burst, 13);
+        assert_eq!(alloc[&1].max_new_series_per_hour, 4);
+        assert_eq!(alloc[&2].max_new_series_per_hour, 3);
+        assert_eq!(alloc[&3].max_new_series_per_hour, 3);
+        assert_eq!(alloc.values().map(|s| s.max_active_series).sum::<u64>(), 50);
+        assert_eq!(alloc.values().map(|s| s.new_series_burst).sum::<u64>(), 40);
+        assert_eq!(
+            alloc.values().map(|s| s.max_new_series_per_hour).sum::<u64>(),
+            10
+        );
+
+        // 2. Tiny budget: L=2, B=1, R=3600 across 4 shards -> b_i==0 shards MUST get r_i==0!
+        let tiny = QuotaLimits {
+            max_active_series: 2,
+            new_series_burst: 1,
+            max_new_series_per_hour: 3_600,
+            ..QuotaLimits::default()
+        };
+        let four = [(1u64, 128u64), (2, 128), (3, 128), (4, 128)];
+        let tiny_alloc = allocate_cluster_shard_budgets(tiny, &four);
+        assert_eq!(
+            tiny_alloc.values().map(|s| s.max_active_series).sum::<u64>(),
+            2
+        );
+        assert_eq!(
+            tiny_alloc.values().map(|s| s.new_series_burst).sum::<u64>(),
+            1
+        );
+        assert_eq!(
+            tiny_alloc
+                .values()
+                .map(|s| s.max_new_series_per_hour)
+                .sum::<u64>(),
+            3_600
+        );
+        for slice in tiny_alloc.values() {
+            if slice.new_series_burst == 0 {
+                assert_eq!(slice.max_new_series_per_hour, 0);
+            }
+        }
+
+        // 3. B=0, R=3600 -> all shards get b_i=0, r_i=0 (matching Q:41-56).
+        let zero_b = QuotaLimits {
+            max_active_series: 10,
+            new_series_burst: 0,
+            max_new_series_per_hour: 3_600,
+            ..QuotaLimits::default()
+        };
+        let zb = allocate_cluster_shard_budgets(zero_b, &four);
+        for slice in zb.values() {
+            assert_eq!(slice.new_series_burst, 0);
+            assert_eq!(slice.max_new_series_per_hour, 0);
+        }
+
+        // 4. WaitingForClusterBudget when shard burst=0 but cluster burst=10.
+        let shard_bucket = HeldTokenBucket::new(0, ONE_HOUR_MS, 0);
+        let est = shard_bucket
+            .preview(MonoMillis(1_000))
+            .estimate_with_held_for_shard(1, 0, 10, 3_600);
+        assert_eq!(est.available, 0);
+        assert_eq!(est.retry_after_ms, None);
+        assert_eq!(est.reason, RateRecoveryReason::WaitingForClusterBudget);
     }
 }

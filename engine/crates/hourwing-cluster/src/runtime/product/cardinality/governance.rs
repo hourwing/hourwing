@@ -1673,6 +1673,17 @@ pub(crate) struct GovernanceState {
     pub quota_rejections: u64,
 }
 
+/// Shard-vs-cluster budget context for tenant-safe 429 explanations (W8 Step 9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShardQuotaExplanation {
+    pub shard_limit: u64,
+    pub cluster_limit: u64,
+    pub shard_burst: u64,
+    pub cluster_burst: u64,
+    pub shard_refill_per_hour: u64,
+    pub cluster_refill_per_hour: u64,
+}
+
 impl GovernanceState {
     pub(crate) fn new(enabled: bool) -> Self {
         Self {
@@ -1849,6 +1860,38 @@ impl GovernanceState {
         batch_packed_labels: &[&[u8]],
         wall_ms: i64,
     ) -> String {
+        self.explain_quota_exceeded_with_shard(
+            scope,
+            route_key,
+            tenant_namespace,
+            dimension,
+            limit,
+            observed,
+            limits,
+            rate_estimate,
+            None,
+            batch_packed_labels,
+            wall_ms,
+        )
+    }
+
+    /// Shard-aware variant of [`Self::explain_quota_exceeded`] that explicitly distinguishes
+    /// local shard budgets from cluster-wide configured limits while preserving tenant isolation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn explain_quota_exceeded_with_shard(
+        &mut self,
+        scope: ScopeId,
+        route_key: &str,
+        tenant_namespace: Option<&str>,
+        dimension: QuotaDimension,
+        limit: u64,
+        observed: u64,
+        limits: QuotaLimits,
+        rate_estimate: Option<hourwing_router::CardinalityRateEstimate>,
+        shard_ctx: Option<ShardQuotaExplanation>,
+        batch_packed_labels: &[&[u8]],
+        wall_ms: i64,
+    ) -> String {
         self.quota_rejections = self.quota_rejections.saturating_add(1);
         let quota_desc = match dimension {
             QuotaDimension::ActiveSeries => {
@@ -1951,10 +1994,30 @@ impl GovernanceState {
                 hourwing_router::RateRecoveryReason::PendingInFlight => {
                     "pending_inflight_reservations"
                 }
+                hourwing_router::RateRecoveryReason::WaitingForClusterBudget => {
+                    "waiting_for_cluster_budget"
+                }
+            };
+            let shard_suffix = match shard_ctx {
+                Some(ctx)
+                    if ctx.shard_burst < ctx.cluster_burst
+                        || ctx.shard_refill_per_hour < ctx.cluster_refill_per_hour =>
+                {
+                    format!(
+                        " [shard_budget; cluster_burst={}, cluster_refill_per_hour={}]",
+                        ctx.cluster_burst, ctx.cluster_refill_per_hour
+                    )
+                }
+                _ => String::new(),
             };
             format!(
-                "quota exceeded for {quota_desc} on {target_desc}: requested={} available={} burst={} refill_per_hour={} retry_after_ms={} ({reason_str})",
+                "quota exceeded for {quota_desc} on {target_desc}: requested={} available={} burst={} refill_per_hour={} retry_after_ms={} ({reason_str}){shard_suffix}",
                 est.requested, est.available, est.burst, est.refill_per_hour, retry_str
+            )
+        } else if let Some(ctx) = shard_ctx.filter(|ctx| ctx.shard_limit < ctx.cluster_limit) {
+            format!(
+                "quota exceeded for {quota_desc} on {target_desc}: observed {observed} > shard_limit {} (cluster_limit={})",
+                ctx.shard_limit, ctx.cluster_limit
             )
         } else {
             format!(
