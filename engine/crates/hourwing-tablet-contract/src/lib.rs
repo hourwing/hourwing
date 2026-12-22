@@ -54,7 +54,8 @@ pub use ids::{
 };
 pub use label_index::{
     label_page_build_stats, label_page_query_stats, LabelIndexStats, LabelPageBuildStats,
-    LabelPageQueryStats, LabelTerm, ValuePredicate, ValueSelector, MAX_LABEL_RUNS,
+    LabelPageQueryStats, LabelPlanCost, LabelTerm, PreparedLabelPage, ValuePredicate,
+    ValueSelector, MAX_LABEL_RUNS,
 };
 pub use lease::{
     Clock, ControlPlaneEpochGate, LeaseTimingConfig, MonotonicReadLease, ReadExecutionTicket,

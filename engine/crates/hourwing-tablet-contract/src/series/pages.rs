@@ -7,7 +7,7 @@ pub use overlay::{PreparedAllocatorFold, PreparedDirectoryFold};
 mod runs;
 mod window;
 use super::*;
-use hourwing_faultfs::{PageFile, PageKind, PageWriter};
+use hourwing_faultfs::{PageFile, PageKind, PageWriter, SharedPageBatch};
 use runs::{Cut, Run};
 use std::{
     io,
@@ -112,6 +112,48 @@ impl SlabRun {
         };
         &payload[start..local(pos)]
     }
+
+    fn slab_bounds_cold(&self, id: usize) -> Option<Range<usize>> {
+        let ends_bytes = self.ids.len().checked_mul(size_of::<u64>())?;
+        let pos = id.checked_sub(self.ids.start)?.checked_mul(size_of::<u64>())?;
+        let mut buf = [0u8; 16];
+        let (start_off, end_off) = if pos == 0 {
+            self.bytes.copy_at(0, &mut buf[..8]);
+            let end = usize::try_from(word(&buf, 0))
+                .ok()
+                .and_then(|end| end.checked_sub(self.base))?;
+            (0, end)
+        } else {
+            self.bytes.copy_at(pos - size_of::<u64>(), &mut buf);
+            let start = usize::try_from(word(&buf, 0))
+                .ok()
+                .and_then(|end| end.checked_sub(self.base))?;
+            let end = usize::try_from(word(&buf, 8))
+                .ok()
+                .and_then(|end| end.checked_sub(self.base))?;
+            (start, end)
+        };
+        let lo = ends_bytes.checked_add(start_off)?;
+        let hi = ends_bytes.checked_add(end_off)?;
+        (lo <= hi && hi <= self.bytes.len()).then_some(lo..hi)
+    }
+
+    fn compare_range_cold(&self, range: Range<usize>, expected: &[u8]) -> bool {
+        if range.len() != expected.len() || range.end > self.bytes.len() {
+            return false;
+        }
+        let mut buf = [0u8; 512];
+        let mut off = 0usize;
+        while off < expected.len() {
+            let take = (expected.len() - off).min(buf.len());
+            self.bytes.copy_at(range.start + off, &mut buf[..take]);
+            if buf[..take] != expected[off..off + take] {
+                return false;
+            }
+            off += take;
+        }
+        true
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -147,6 +189,119 @@ impl LabelSlabs {
 
     pub(super) fn len(&self) -> usize {
         self.frozen_len() + self.tail.len()
+    }
+
+    #[inline]
+    pub(super) fn is_slab_hot(&self, id: usize) -> bool {
+        let frozen = self.frozen_len();
+        if id >= frozen {
+            return true;
+        }
+        let pos = self.runs.partition_point(|run| run.ids.end <= id);
+        self.runs
+            .get(pos)
+            .is_none_or(|run| run.bytes.is_hot_mapped())
+    }
+
+    /// Compare a packed label key against a cold paged slab via bounded
+    /// positional `copy_at` reads without pinning the backing mapping.
+    pub(super) fn matches_packed_cold(
+        &self,
+        slab_idx: usize,
+        offset: u32,
+        len: u32,
+        shared_bit: u32,
+        header_len: usize,
+        packed: &[u8],
+    ) -> bool {
+        if len as usize != packed.len() {
+            return false;
+        }
+        let frozen = self.frozen_len();
+        if slab_idx >= frozen {
+            return false;
+        }
+        let pos = self.runs.partition_point(|run| run.ids.end <= slab_idx);
+        let Some(run) = self.runs.get(pos) else {
+            return false;
+        };
+        let Some(slab_range) = run.slab_bounds_cold(slab_idx) else {
+            return false;
+        };
+        let start = (offset & !shared_bit) as usize;
+        if offset & shared_bit == 0 {
+            let Some(lo) = slab_range.start.checked_add(start) else {
+                return false;
+            };
+            let Some(hi) = lo.checked_add(packed.len()) else {
+                return false;
+            };
+            if hi > slab_range.end {
+                return false;
+            }
+            return run.compare_range_cold(lo..hi, packed);
+        }
+        if header_len != 8 {
+            return false;
+        }
+        let Some(hdr_lo) = slab_range.start.checked_add(start) else {
+            return false;
+        };
+        let Some(hdr_hi) = hdr_lo.checked_add(8) else {
+            return false;
+        };
+        if hdr_hi > slab_range.end {
+            return false;
+        }
+        let mut header = [0u8; 8];
+        run.bytes.copy_at(hdr_lo, &mut header);
+        let field = |i: usize| u16::from_le_bytes([header[i], header[i + 1]]) as usize;
+        let Some(base) = start.checked_sub(field(0)) else {
+            return false;
+        };
+        let Some(end) = base.checked_add(field(2)) else {
+            return false;
+        };
+        let prefix = field(4);
+        let suffix = field(6);
+        let Some(middle_len) = packed.len().checked_sub(prefix).and_then(|v| v.checked_sub(suffix))
+        else {
+            return false;
+        };
+        let Some(middle) = start.checked_add(header_len) else {
+            return false;
+        };
+        let (Some(p_lo), Some(p_hi)) = (
+            slab_range.start.checked_add(base),
+            slab_range
+                .start
+                .checked_add(base)
+                .and_then(|v| v.checked_add(prefix)),
+        ) else {
+            return false;
+        };
+        let (Some(m_lo), Some(m_hi)) = (
+            slab_range.start.checked_add(middle),
+            slab_range
+                .start
+                .checked_add(middle)
+                .and_then(|v| v.checked_add(middle_len)),
+        ) else {
+            return false;
+        };
+        let (Some(s_lo), Some(s_hi)) = (
+            end.checked_sub(suffix)
+                .and_then(|v| slab_range.start.checked_add(v)),
+            slab_range.start.checked_add(end),
+        ) else {
+            return false;
+        };
+        if p_hi > slab_range.end || m_hi > slab_range.end || s_hi > slab_range.end {
+            return false;
+        }
+        run.compare_range_cold(p_lo..p_hi, &packed[..prefix])
+            && run.compare_range_cold(m_lo..m_hi, &packed[prefix..prefix + middle_len])
+            && run.compare_range_cold(s_lo..s_hi, &packed[packed.len() - suffix..])
     }
 
     #[inline]
@@ -289,7 +444,7 @@ impl Column {
         let start = sections[..pos].last().map_or(0, |section| section.end);
         let offset = (index - start) * SLOT;
         let data = &sections[pos].bytes;
-        if point {
+        if point || !data.is_hot_mapped() {
             let mut record = [0; SLOT];
             data.copy_at(offset, &mut record);
             CompactSeriesSlot::read_from(&record)
@@ -1001,12 +1156,104 @@ fn visit_ordered<T>(
     Ok(())
 }
 
-/// Serialize in one pass. The temporary sort covers only the writable table.
-/// Old buckets are already sorted, so they can be merged as a stream.
+struct StagedImageParts {
+    slab_range: Range<usize>,
+    columns: Vec<Range<usize>>,
+    sparse_bounds: Option<(SeriesId, SeriesId)>,
+    sparse_fences: Vec<SparseFence>,
+    sparse_range: Range<usize>,
+    bucket_data_range: Range<usize>,
+    bucket_offsets_range: Range<usize>,
+    absent_filter: FingerprintFilter,
+    shift: u32,
+    sealed_slab_bytes: usize,
+    kept_len: usize,
+    cut_slabs: usize,
+    cut_slab_bytes: usize,
+}
+
+impl StagedImageParts {
+    fn into_image(
+        self,
+        pages: PageFile,
+        slabs: &LabelSlabs,
+        slots: &DenseSlotTable,
+        kept_runs: &[Run],
+    ) -> Image {
+        let slice = |range| Slab::File(pages.clone(), range);
+        let mut sparse = Vec::with_capacity(self.kept_len + 1);
+        sparse.extend_from_slice(&slots.overflow.runs[..self.kept_len]);
+        sparse.push(self.sparse_bounds.map(|(first, last)| SparseRun {
+            ids: first..=last,
+            fences: self.sparse_fences.into(),
+            bytes: slice(self.sparse_range),
+        }));
+        let by_slot = slots
+            .by_slot
+            .iter()
+            .zip(self.columns)
+            .map(|(column, range)| {
+                let mut sections = Vec::with_capacity(self.kept_len + 1);
+                sections.extend_from_slice(&column.sections[..self.kept_len]);
+                sections.push(Section {
+                    end: column.len(),
+                    bytes: slice(range),
+                });
+                Column {
+                    sections,
+                    ..Column::default()
+                }
+            })
+            .collect();
+        let mut arena = LabelSlabs::default();
+        arena.runs.reserve_exact(self.kept_len + 1);
+        arena.runs.extend_from_slice(&slabs.runs[..self.kept_len]);
+        arena.runs.push(SlabRun {
+            ids: self.cut_slabs..slabs.len(),
+            base: self.cut_slab_bytes,
+            bytes: slice(self.slab_range),
+        });
+        let mut runs = Vec::with_capacity(self.kept_len + 1);
+        runs.extend_from_slice(&kept_runs[..self.kept_len]);
+        runs.push(Run {
+            absent_filter: self.absent_filter,
+            data: slice(self.bucket_data_range),
+            offsets: slice(self.bucket_offsets_range),
+            shift: self.shift,
+            sealed: slots.len,
+            sealed_slabs: slabs.len(),
+            sealed_slab_bytes: self.sealed_slab_bytes,
+        });
+        Image {
+            slabs: arena,
+            slots: DenseSlotTable {
+                slot_start: slots.slot_start,
+                by_slot,
+                quick: slots.quick.clone(),
+                overflow: SparseRows {
+                    runs: sparse,
+                    ..SparseRows::default()
+                },
+                dense_holes: slots.dense_holes,
+                gap_copies: slots.gap_copies,
+                len: slots.len,
+            },
+            buckets: BucketPages {
+                runs,
+                shadowed: false,
+                trim_next: 0,
+            },
+        }
+    }
+}
+
+/// Serialize one logical image into `file` starting at `base_offset`, returning
+/// subrange-local offsets so callers can seal either standalone or inside a
+/// shared immutable anonymous backing.
 #[allow(clippy::too_many_arguments)]
-fn build_image<T>(
-    mut file: PageWriter,
-    kind: PageKind,
+fn stage_image_into<T>(
+    file: &mut PageWriter,
+    base_offset: usize,
     cut: Cut<'_>,
     slabs: &LabelSlabs,
     slots: &DenseSlotTable,
@@ -1014,23 +1261,18 @@ fn build_image<T>(
     cold: impl Iterator<Item = T>,
     key: impl Fn(&T) -> u64,
     write_record: impl Fn(&T, &mut PageWriter) -> io::Result<()>,
-) -> io::Result<Image> {
-    let mut arena = LabelSlabs::default();
-    arena
-        .runs
-        .try_reserve_exact(cut.kept.len() + 1)
-        .map_err(io::Error::other)?;
-    let slab_start = file.position();
+) -> io::Result<StagedImageParts> {
+    let slab_start = file.position() - base_offset;
     let mut copy_buffer = Vec::new();
-    let sealed_slab_bytes = slabs.append_suffix(&mut file, cut, &mut copy_buffer)?;
-    let slab_end = file.position();
+    let sealed_slab_bytes = slabs.append_suffix(file, cut, &mut copy_buffer)?;
+    let slab_end = file.position() - base_offset;
     let mut columns = scratch(slots.by_slot.len())?;
     for column in &slots.by_slot {
-        let start = file.position();
-        column.append_suffix(&mut file, cut.kept.len(), &mut copy_buffer)?;
-        columns.push(start..file.position());
+        let start = file.position() - base_offset;
+        column.append_suffix(file, cut.kept.len(), &mut copy_buffer)?;
+        columns.push(start..(file.position() - base_offset));
     }
-    let sparse_start = file.position();
+    let sparse_start = file.position() - base_offset;
     let mut bounds = None;
     let mut fences = Vec::<SparseFence>::new();
     for (i, (id, slot)) in slots.overflow.suffix(cut.kept.len()).enumerate() {
@@ -1044,9 +1286,10 @@ fn build_image<T>(
             _ => fences.push(fence),
         }
         file.append(&id.0.to_le_bytes())?;
-        slot.store_in(&mut file)?;
+        slot.store_in(file)?;
     }
-    let start = file.position();
+    let start_abs = file.position();
+    let start = start_abs - base_offset;
     let rows = cut.rows(slots.len);
     let buckets = buckets_for(rows);
     let shift = 64 - buckets.trailing_zeros();
@@ -1066,8 +1309,8 @@ fn build_image<T>(
             let fingerprint = key(&row);
             add_fingerprint(fingerprint);
             let bucket = (fingerprint >> shift) as usize;
-            offsets.record(bucket, (file.position() - start) as u64, fingerprint);
-            write_record(&row, &mut file)
+            offsets.record(bucket, (file.position() - start_abs) as u64, fingerprint);
+            write_record(&row, &mut *file)
         };
         visit_ordered(hot, SORT_LIMIT / std::mem::size_of::<T>(), &key, |row| {
             while cold
@@ -1082,75 +1325,56 @@ fn build_image<T>(
         })?;
         cold.try_for_each(emit)?;
     }
-    let end = file.position();
-    offsets.advance(buckets, (end - start) as u64);
-    write_words(&mut file, &offsets.words)?;
-    let length = file.position();
-    let pages = file.seal_for_reads_with_kind(kind)?;
-    // Retained runs share immutable mappings. Clone the handles, not
-    // their read pins, so old snapshots can release their views independently.
-    let slice = |range| Slab::File(pages.clone(), range);
-    let mut sparse = Vec::with_capacity(cut.kept.len() + 1);
-    sparse.extend_from_slice(&slots.overflow.runs[..cut.kept.len()]);
-    sparse.push(bounds.map(|(first, last)| SparseRun {
-        ids: first..=last,
-        fences: fences.into(),
-        bytes: slice(sparse_start..start),
-    }));
-    let by_slot = slots
-        .by_slot
-        .iter()
-        .zip(columns)
-        .map(|(column, range)| {
-            let mut sections = Vec::with_capacity(cut.kept.len() + 1);
-            sections.extend_from_slice(&column.sections[..cut.kept.len()]);
-            sections.push(Section {
-                end: column.len(),
-                bytes: slice(range),
-            });
-            Column {
-                sections,
-                ..Column::default()
-            }
-        })
-        .collect();
-    arena.runs.extend_from_slice(&slabs.runs[..cut.kept.len()]);
-    arena.runs.push(SlabRun {
-        ids: cut.slabs()..slabs.len(),
-        base: cut.slab_bytes(),
-        bytes: slice(slab_start..slab_end),
-    });
-    let mut runs = Vec::with_capacity(cut.kept.len() + 1);
-    runs.extend_from_slice(cut.kept);
-    runs.push(Run {
+    let end_abs = file.position();
+    let end = end_abs - base_offset;
+    offsets.advance(buckets, (end_abs - start_abs) as u64);
+    write_words(file, &offsets.words)?;
+    let length = file.position() - base_offset;
+    Ok(StagedImageParts {
+        slab_range: slab_start..slab_end,
+        columns,
+        sparse_bounds: bounds,
+        sparse_fences: fences,
+        sparse_range: sparse_start..start,
+        bucket_data_range: start..end,
+        bucket_offsets_range: end..length,
         absent_filter,
-        data: slice(start..end),
-        offsets: slice(end..length),
         shift,
-        sealed: slots.len,
-        sealed_slabs: slabs.len(),
         sealed_slab_bytes,
-    });
-    Ok(Image {
-        slabs: arena,
-        slots: DenseSlotTable {
-            slot_start: slots.slot_start,
-            by_slot,
-            quick: slots.quick.clone(),
-            overflow: SparseRows {
-                runs: sparse,
-                ..SparseRows::default()
-            },
-            dense_holes: slots.dense_holes,
-            gap_copies: slots.gap_copies,
-            len: slots.len,
-        },
-        buckets: BucketPages {
-            runs,
-            shadowed: false,
-            trim_next: 0,
-        },
+        kept_len: cut.kept.len(),
+        cut_slabs: cut.slabs(),
+        cut_slab_bytes: cut.slab_bytes(),
     })
+}
+
+/// Serialize in one pass. The temporary sort covers only the writable table.
+/// Old buckets are already sorted, so they can be merged as a stream.
+#[allow(clippy::too_many_arguments)]
+fn build_image<T>(
+    mut file: PageWriter,
+    kind: PageKind,
+    cut: Cut<'_>,
+    slabs: &LabelSlabs,
+    slots: &DenseSlotTable,
+    hot: impl ExactSizeIterator<Item = T> + Clone,
+    cold: impl Iterator<Item = T>,
+    key: impl Fn(&T) -> u64,
+    write_record: impl Fn(&T, &mut PageWriter) -> io::Result<()>,
+) -> io::Result<Image> {
+    let kept_runs = cut.kept;
+    let staged = stage_image_into(
+        &mut file,
+        0,
+        cut,
+        slabs,
+        slots,
+        hot,
+        cold,
+        key,
+        write_record,
+    )?;
+    let pages = file.seal_for_reads_with_kind(kind)?;
+    Ok(staged.into_image(pages, slabs, slots, kept_runs))
 }
 
 struct DirectoryBase {
@@ -1159,6 +1383,67 @@ struct DirectoryBase {
 }
 
 impl DirectoryBase {
+    fn stage(
+        &self,
+        file: &mut PageWriter,
+        base_offset: usize,
+        filter_budget: usize,
+    ) -> io::Result<StagedImageParts> {
+        let arena = &self.store.arena;
+        let hot = self.aliases.table.iter().map(|(fp, id)| (*fp, id.0));
+        let cut = Cut::plan(&self.store.slots, &self.aliases.cold, filter_budget);
+        let cold = runs::ordered(
+            cut.merged.iter().map(|run| {
+                run.data
+                    .stream()
+                    .rows(|_| ALIAS, |row| (word(row, 0), word(row, 8)))
+            }),
+            |row| row.0,
+        );
+        stage_image_into(
+            file,
+            base_offset,
+            cut,
+            &arena.slabs,
+            &self.store.slots,
+            hot,
+            cold,
+            |row| row.0,
+            |row, out| write_words(out, &[row.0, row.1]),
+        )
+    }
+
+    fn finish_staged(&self, staged: StagedImageParts, pages: PageFile) -> Self {
+        let arena = &self.store.arena;
+        let kept_runs = self
+            .aliases
+            .cold
+            .as_ref()
+            .map_or(&[][..], |index| index.runs.as_slice());
+        let image = staged.into_image(pages, &arena.slabs, &self.store.slots, kept_runs);
+        let compact = CompactLabelArena {
+            name_str: arena.name_str.clone(),
+            name_offsets: arena.name_offsets.clone(),
+            name_map: arena.name_map.clone(),
+            value_str: arena.value_str.clone(),
+            value_offsets: arena.value_offsets.clone(),
+            value_map: arena.value_map.clone(),
+            recent_values: arena.recent_values.clone(),
+            slabs: image.slabs,
+            scratch: Vec::new(),
+        };
+        Self {
+            store: Arc::new(CompactSeriesStore {
+                arena: compact,
+                slots: image.slots,
+            }),
+            aliases: Arc::new(FlatAliasIndex {
+                table: hashbrown::HashTable::new(),
+                cold: Some(image.buckets),
+            }),
+        }
+    }
+
     fn page(&self, file: PageWriter, filter_budget: usize) -> io::Result<Self> {
         let arena = &self.store.arena;
         let hot = self.aliases.table.iter().map(|(fp, id)| (*fp, id.0));
@@ -1207,6 +1492,54 @@ impl DirectoryBase {
 }
 
 impl FlatAllocatorStore {
+    fn stage(
+        &self,
+        file: &mut PageWriter,
+        base_offset: usize,
+        filter_budget: usize,
+    ) -> io::Result<StagedImageParts> {
+        let hot = self.identity_table.iter().copied();
+        let cut = Cut::plan(&self.by_id, &self.cold, filter_budget);
+        let shadowed = self.cold.as_ref().is_some_and(|index| index.shadowed);
+        let cold = runs::ordered(
+            cut.merged.iter().map(|run| {
+                run.data
+                    .stream()
+                    .rows(frozen_width, FlatIdentityEntry::read_from)
+            }),
+            |row| row.fingerprint,
+        )
+        .filter(|row| !shadowed || !self.hot_shadows(row));
+        stage_image_into(
+            file,
+            base_offset,
+            cut,
+            &self.arena.slabs,
+            &self.by_id,
+            hot,
+            cold,
+            |row| row.fingerprint,
+            FlatIdentityEntry::store_in,
+        )
+    }
+
+    fn finish_staged(&self, staged: StagedImageParts, pages: PageFile) -> Self {
+        let kept_runs = self
+            .cold
+            .as_ref()
+            .map_or(&[][..], |index| index.runs.as_slice());
+        let image = staged.into_image(pages, &self.arena.slabs, &self.by_id, kept_runs);
+        Self {
+            arena: PackedArena {
+                slabs: image.slabs,
+                anchor: 0..0,
+            },
+            by_id: image.slots,
+            identity_table: hashbrown::HashTable::new(),
+            cold: Some(image.buckets),
+        }
+    }
+
     fn page(&self, file: PageWriter, filter_budget: usize) -> io::Result<Self> {
         let hot = self.identity_table.iter().copied();
         let cut = Cut::plan(&self.by_id, &self.cold, filter_budget);
@@ -1566,6 +1899,14 @@ impl IdentityPagePlan {
         self
     }
 
+    /// Owner category for shared anonymous backing coalescing.
+    pub fn page_kind(&self) -> PageKind {
+        match &self.0 {
+            Base::Directory(_) => PageKind::Directory,
+            Base::Allocator(_) => PageKind::Allocator,
+        }
+    }
+
     /// Upper bound including stale bucket rows superseded in the hot index.
     pub fn image_bytes(&self) -> usize {
         match &self.0 {
@@ -1595,6 +1936,45 @@ impl IdentityPagePlan {
             original: self.0,
             paged,
         })
+    }
+
+    /// Coalesce multiple same-kind identity seals into one shared, page-aligned,
+    /// read-only anonymous backing file (one FD for the entire batch).
+    pub fn prepare_batch(
+        plans: Vec<Self>,
+        writer: PageWriter,
+        kind: PageKind,
+    ) -> io::Result<Vec<PreparedIdentityPages>> {
+        if plans.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut batch: SharedPageBatch = writer.into_shared_batch(kind)?;
+        let ps = batch.page_size();
+        let expected_total = plans.iter().fold(0usize, |acc, plan| {
+            let aligned = acc.saturating_add(ps - 1) / ps * ps;
+            aligned.saturating_add(plan.image_bytes())
+        });
+        batch.preflight_batch(expected_total)?;
+        let mut staged = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let start = batch.begin_subrange()?;
+            let parts = match &plan.0 {
+                Base::Directory(base) => base.stage(batch.writer_mut(), start, plan.1)?,
+                Base::Allocator(base) => base.stage(batch.writer_mut(), start, plan.1)?,
+            };
+            batch.finish_subrange(start)?;
+            staged.push((plan.0, parts));
+        }
+        let files = batch.seal()?;
+        let mut out = Vec::with_capacity(staged.len());
+        for ((original, parts), pages) in staged.into_iter().zip(files) {
+            let paged = match &original {
+                Base::Directory(base) => Base::Directory(base.finish_staged(parts, pages)),
+                Base::Allocator(base) => Base::Allocator(Arc::new(base.finish_staged(parts, pages))),
+            };
+            out.push(PreparedIdentityPages { original, paged });
+        }
+        Ok(out)
     }
 }
 impl Base {

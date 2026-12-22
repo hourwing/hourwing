@@ -238,7 +238,8 @@ enum PinSource {
 #[derive(Debug)]
 struct Mapping {
     kind: PageKind,
-    backing: Option<ReopenFile>,
+    backing: Option<Arc<ReopenFile>>,
+    file_offset: u64,
     len: usize,
     touched: AtomicBool,
     last_retired_ns: AtomicU64,
@@ -380,6 +381,64 @@ impl PageFile {
         self.mapping.backing.is_some()
     }
 
+    /// Process-local identifier of the immutable anonymous backing file, if FD-backed.
+    #[inline]
+    pub fn backing_id(&self) -> Option<u64> {
+        self.mapping.backing.as_ref().map(|b| b.2)
+    }
+
+    /// Current number of live logical subranges sharing this mapping's backing FD.
+    #[inline]
+    pub fn backing_live_subranges(&self) -> usize {
+        self.mapping.backing.as_ref().map_or(0, Arc::strong_count)
+    }
+
+    /// Total number of logical subranges originally sealed into this mapping's backing FD.
+    #[inline]
+    pub fn backing_total_subranges(&self) -> usize {
+        self.mapping.backing.as_ref().map_or(0, |b| b.3)
+    }
+
+    /// Budgeted off-lock repacking of live logical images (e.g. from low-survival
+    /// shared backings or previously uncaptured images) into one fresh shared
+    /// immutable anonymous backing. Streams via bounded 64 KiB `copy_at` chunks
+    /// so FD-backed sources never pin their mappings.
+    pub fn repack_into_shared_batch(
+        images: &[&PageFile],
+        writer: PageWriter,
+        kind: PageKind,
+    ) -> io::Result<Vec<PageFile>> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut batch = writer.into_shared_batch(kind)?;
+        let ps = batch.page_size;
+        let expected_total = images.iter().try_fold(0usize, |acc, img| {
+            let aligned = acc
+                .checked_add(ps - 1)
+                .map(|v| v / ps * ps)
+                .ok_or_else(|| errno(libc::EFBIG))?;
+            aligned
+                .checked_add(img.len())
+                .ok_or_else(|| errno(libc::EFBIG))
+        })?;
+        batch.preflight_batch(expected_total)?;
+        let mut chunk = vec![0u8; 64 << 10];
+        for img in images {
+            let start = batch.begin_subrange()?;
+            let mut off = 0usize;
+            let total = img.len();
+            while off < total {
+                let take = (total - off).min(chunk.len());
+                img.copy_at(off, &mut chunk[..take]);
+                batch.writer_mut().append(&chunk[..take])?;
+                off += take;
+            }
+            batch.finish_subrange(start)?;
+        }
+        batch.seal()
+    }
+
     /// Drop this handle's read pin. Only the last reader can retire pages.
     /// An unpinned handle can subsequently read the same immutable image.
     /// On Darwin without a spare descriptor, a reclamation hint alone
@@ -404,7 +463,12 @@ impl PageFile {
         assert!(end <= self.mapping.len);
         let counters = &KIND_COUNTERS[self.mapping.kind.index()];
         if let Some(file) = &self.mapping.backing {
-            if file.0.read_exact_at(out, offset as u64).is_ok() {
+            let abs_offset = self
+                .mapping
+                .file_offset
+                .checked_add(offset as u64)
+                .expect("backing offset overflow");
+            if file.0.read_exact_at(out, abs_offset).is_ok() {
                 counters.copy_at_ok_total.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -503,10 +567,24 @@ impl AsRef<[u8]> for PageFile {
 // also needs these to retire a view because MADV_DONTNEED only lowers
 // reclamation priority. Never reopen by name or change protection.
 #[derive(Debug)]
-struct ReopenFile(File, PageKind);
+struct ReopenFile(File, PageKind, u64, usize);
 
 static DESCRIPTORS: AtomicU64 = AtomicU64::new(0);
 static DESCRIPTOR_LIMIT_OVERRIDE: AtomicU64 = AtomicU64::new(u64::MAX);
+static NEXT_BACKING_ID: AtomicU64 = AtomicU64::new(1);
+
+fn host_page_size() -> usize {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: sysconf(_SC_PAGESIZE) is a thread-safe POSIX query.
+        let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if raw > 0 {
+            usize::try_from(raw).unwrap_or(4096).max(4096)
+        } else {
+            4096
+        }
+    })
+}
 
 fn os_descriptor_limit() -> u64 {
     static LIMIT: OnceLock<u64> = OnceLock::new();
@@ -553,7 +631,7 @@ impl Drop for DescriptorLimitGuard {
 }
 
 impl ReopenFile {
-    fn capture(file: File, kind: PageKind) -> Option<Self> {
+    fn capture(file: File, kind: PageKind, total_subranges: usize) -> Option<Self> {
         let limit = effective_descriptor_limit();
         let counters = &KIND_COUNTERS[kind.index()];
         if DESCRIPTORS
@@ -569,9 +647,10 @@ impl ReopenFile {
         counters
             .peak_captured_fds
             .fetch_max(prev + 1, Ordering::Relaxed);
+        let id = NEXT_BACKING_ID.fetch_add(1, Ordering::Relaxed);
         // Transfer the flushed writer's descriptor. Duplicating it could
         // fail precisely when the process reaches its open-file limit.
-        Some(Self(file, kind))
+        Some(Self(file, kind, id, total_subranges.max(1)))
     }
 }
 
@@ -603,9 +682,14 @@ impl Mapping {
             }
             return PageUse::HintAttempted;
         };
-        // SAFETY: same sealed, unnamed file. Its only remaining descriptor
-        // is private here. No writes, truncation or writable views exist.
-        let replacement = unsafe { MmapOptions::new().len(self.len).map_copy_read_only(&file.0) };
+        // SAFETY: same sealed, unnamed file and page-aligned subrange. Its only
+        // remaining descriptor is private here. No writes, truncation or writable views exist.
+        let replacement = unsafe {
+            MmapOptions::new()
+                .offset(self.file_offset)
+                .len(self.len)
+                .map_copy_read_only(&file.0)
+        };
         match replacement {
             Ok(new_view) => {
                 *pages = new_view;
@@ -764,6 +848,22 @@ impl PageWriter {
         self.finish(writeback, cfg!(target_os = "macos"), PageKind::Other)
     }
 
+    /// Convert an empty writer into a shared read-only immutable anonymous
+    /// backing batch that packs multiple page-aligned logical images under one FD.
+    pub fn into_shared_batch(self, kind: PageKind) -> io::Result<SharedPageBatch> {
+        if self.length != 0 {
+            return Err(io::Error::other(
+                "shared page batch requires an empty scratch writer",
+            ));
+        }
+        Ok(SharedPageBatch {
+            writer: self,
+            kind,
+            entries: Vec::new(),
+            page_size: host_page_size(),
+        })
+    }
+
     fn finish(
         mut self,
         writeback: impl FnOnce(&File) -> io::Result<()>,
@@ -812,10 +912,11 @@ impl PageWriter {
             mapping: Arc::new(Mapping {
                 kind,
                 backing: if retain_file {
-                    ReopenFile::capture(file, kind)
+                    ReopenFile::capture(file, kind, 1).map(Arc::new)
                 } else {
                     None
                 },
+                file_offset: 0,
                 len: pages.len(),
                 touched: AtomicBool::new(false),
                 last_retired_ns: AtomicU64::new(0),
@@ -839,6 +940,176 @@ impl PageWriter {
 impl Drop for PageWriter {
     fn drop(&mut self) {
         self.discard();
+    }
+}
+
+/// Coalesces multiple same-owner/same-lifetime logical images into one sealed,
+/// read-only, unnamed anonymous backing file. Each logical subrange starts on a
+/// host page boundary, maps independently, checks bounds strictly, and accounts
+/// its own `touched`/`mapped` charge without combining sibling images into one pin.
+pub struct SharedPageBatch {
+    writer: PageWriter,
+    kind: PageKind,
+    entries: Vec<(u64, usize)>,
+    page_size: usize,
+}
+
+impl SharedPageBatch {
+    /// Preflight disk headroom for the entire batch before serializing any image.
+    pub fn preflight_batch(&self, expected_total_bytes: usize) -> io::Result<()> {
+        self.writer.preflight(expected_total_bytes)
+    }
+
+    /// Number of completed logical subranges currently staged in this batch.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns true if no subranges have been finalized yet.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Host page alignment used between logical subranges.
+    #[inline]
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    /// Pad the backing stream up to the next host page boundary and return the
+    /// starting byte offset for the next logical image.
+    pub fn begin_subrange(&mut self) -> io::Result<usize> {
+        let pos = self.writer.position();
+        let rem = pos % self.page_size;
+        if rem != 0 {
+            let mut pad = self.page_size - rem;
+            const ZEROS: [u8; 4096] = [0u8; 4096];
+            while pad > 0 {
+                let take = pad.min(ZEROS.len());
+                self.writer.append(&ZEROS[..take])?;
+                pad -= take;
+            }
+        }
+        Ok(self.writer.position())
+    }
+
+    /// Mutable access to the underlying sequential writer for streaming one subrange.
+    #[inline]
+    pub fn writer_mut(&mut self) -> &mut PageWriter {
+        &mut self.writer
+    }
+
+    /// Record the finished logical subrange that started at `start_offset`.
+    pub fn finish_subrange(&mut self, start_offset: usize) -> io::Result<usize> {
+        if start_offset % self.page_size != 0 {
+            return Err(io::Error::other("unaligned shared page subrange start"));
+        }
+        let end = self.writer.position();
+        let len = end
+            .checked_sub(start_offset)
+            .ok_or_else(|| io::Error::other("shared page subrange length underflow"))?;
+        if len == 0 {
+            return Err(io::Error::other("empty shared page subrange"));
+        }
+        self.entries.push((start_offset as u64, len));
+        Ok(len)
+    }
+
+    /// Convenience helper to write one complete byte slice as an aligned subrange.
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let start = self.begin_subrange()?;
+        self.writer.append(bytes)?;
+        self.finish_subrange(start)
+    }
+
+    /// Sync once, verify `nlink == 0` and exact total length, map each logical
+    /// subrange independently, and capture at most one shared backing FD.
+    pub fn seal(self) -> io::Result<Vec<PageFile>> {
+        self.seal_with(File::sync_data)
+    }
+
+    fn seal_with(
+        mut self,
+        writeback: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<Vec<PageFile>> {
+        if self.entries.is_empty() {
+            return Err(io::Error::other("empty shared page batch"));
+        }
+        let _session = self.writer.session.mutation()?;
+        let buf_writer = self.writer.file.as_mut().ok_or_else(|| errno(libc::EIO))?;
+        let total_len = self.writer.length;
+        if total_len == 0 {
+            return Err(io::Error::other("empty shared page batch"));
+        }
+        buf_writer.flush()?;
+        let (file, _) = self
+            .writer
+            .file
+            .take()
+            .ok_or_else(|| errno(libc::EIO))?
+            .into_parts();
+        writeback(&file)?;
+        let metadata = file.metadata()?;
+        if metadata.nlink() != 0 || metadata.len() != total_len as u64 {
+            return Err(io::Error::other("incomplete shared page batch"));
+        }
+
+        // Map all subranges before committing any counters so an error mid-map
+        // leaves zero leaked mappings or accounting drift.
+        let mut mmaps = Vec::with_capacity(self.entries.len());
+        for &(offset, len) in &self.entries {
+            let end = offset
+                .checked_add(len as u64)
+                .ok_or_else(|| errno(libc::EFBIG))?;
+            if end > total_len as u64 || offset % (self.page_size as u64) != 0 {
+                return Err(io::Error::other("invalid shared page subrange"));
+            }
+            // SAFETY: this process owns the sealed, unnamed file exclusively,
+            // offset is host page-aligned, and offset + len <= file length.
+            let pages = unsafe {
+                MmapOptions::new()
+                    .offset(offset)
+                    .len(len)
+                    .map_copy_read_only(&file)?
+            };
+            mmaps.push((offset, pages));
+        }
+
+        let subrange_count = mmaps.len();
+        let backing = ReopenFile::capture(file, self.kind, subrange_count).map(Arc::new);
+        let counters = &KIND_COUNTERS[self.kind.index()];
+        let mut out = Vec::with_capacity(subrange_count);
+        for (file_offset, pages) in mmaps {
+            let len = pages.len();
+            let len_u64 = len as u64;
+            MAPPED_BYTES.fetch_add(len_u64, Ordering::Relaxed);
+            let prev_mapped = counters.mapped_bytes.fetch_add(len_u64, Ordering::Relaxed);
+            counters
+                .peak_mapped_bytes
+                .fetch_max(prev_mapped + len_u64, Ordering::Relaxed);
+            let prev_live = counters.live_mappings.fetch_add(1, Ordering::Relaxed);
+            counters
+                .peak_mappings
+                .fetch_max(prev_live + 1, Ordering::Relaxed);
+            out.push(PageFile {
+                view: OnceLock::new(),
+                mapping: Arc::new(Mapping {
+                    kind: self.kind,
+                    backing: backing.clone(),
+                    file_offset,
+                    len,
+                    touched: AtomicBool::new(false),
+                    last_retired_ns: AtomicU64::new(0),
+                    state: Mutex::new(PageState {
+                        pages: Arc::new(pages),
+                        usage: PageUse::Cold,
+                    }),
+                }),
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -873,7 +1144,7 @@ mod tests {
             .unwrap();
         let mut short = tempfile::tempfile().unwrap();
         short.write_all(b"bad").unwrap();
-        backing.0 = short;
+        Arc::get_mut(backing).unwrap().0 = short;
         image.copy_at(0, &mut dst);
         assert_eq!(&dst, b"prefix");
         assert_eq!(image.try_is_touched(), Some(true));
@@ -1102,9 +1373,8 @@ mod tests {
         payload
     }
 
-    /// §5.1 batch helper: on Commit 2 (pre-§4A) seals each logical image into
-    /// its own anonymous file; on Commit 3 (§4A) coalesces into <=2 shared
-    /// page-aligned immutable anonymous backings.
+    /// §5.1 batch helper (§4A): coalesces logical images into at most 2 shared
+    /// page-aligned immutable anonymous backings so 24 images need <= 2 FDs.
     fn seal_s51_batch(
         fs: &RealFs,
         root: &Path,
@@ -1112,14 +1382,22 @@ mod tests {
         bytes_per_image: usize,
         kind: PageKind,
     ) -> io::Result<Vec<PageFile>> {
+        let split = count.div_ceil(2);
         let mut images = Vec::with_capacity(count);
-        for i in 0..count {
-            let mut w = fs
+        for chunk_start in (0..count).step_by(split.max(1)) {
+            let chunk_end = (chunk_start + split).min(count);
+            let w = fs
                 .page_writer(root)?
                 .ok_or_else(|| io::Error::other("real fs must provide page writer"))?;
-            let payload = make_s51_image_payload(i, bytes_per_image);
-            w.append(&payload)?;
-            images.push(w.seal_for_reads_with_kind(kind)?);
+            let mut batch = w.into_shared_batch(kind)?;
+            let ps = batch.page_size();
+            let stride = bytes_per_image.div_ceil(ps) * ps;
+            batch.preflight_batch(stride * (chunk_end - chunk_start))?;
+            for i in chunk_start..chunk_end {
+                let payload = make_s51_image_payload(i, bytes_per_image);
+                batch.push_bytes(&payload)?;
+            }
+            images.extend(batch.seal()?);
         }
         Ok(images)
     }
@@ -1299,7 +1577,7 @@ mod tests {
                 .unwrap();
             let mut short = tempfile::tempfile().unwrap();
             short.write_all(b"bad").unwrap();
-            backing.0 = short;
+            Arc::get_mut(backing).unwrap().0 = short;
         }
         let mut full = [0u8; 16];
         fd_img.copy_at(0, &mut full);
@@ -1379,5 +1657,117 @@ mod tests {
         );
         drop(images);
         assert_eq!(PageFile::touched_bytes(), before.touched_bytes);
+    }
+
+    /// §5.1 Green edge cases: mid-batch sync failure, wrong file length, forced
+    /// 0-FD conservative accounting on shared batches, and budgeted repacking
+    /// while an old reader still reads across the swap.
+    #[test]
+    fn s51_shared_backing_sync_error_wrong_length_zero_fd_and_repack() {
+        let _guard = MAPPING_TEST.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let fs = RealFs::default();
+        let before = PageFile::metrics_snapshot();
+
+        // 1. Mid-batch sync failure must leak zero mappings/bytes.
+        {
+            let mut batch = writer(&fs, root.path())
+                .into_shared_batch(PageKind::Label)
+                .unwrap();
+            batch.push_bytes(&make_s51_image_payload(1, 8192)).unwrap();
+            batch.push_bytes(&make_s51_image_payload(2, 8192)).unwrap();
+            let err = batch.seal_with(|_| Err(errno(libc::EIO))).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EIO));
+            let after_err = PageFile::metrics_snapshot();
+            assert_eq!(after_err.mapped_bytes, before.mapped_bytes);
+            assert_eq!(after_err.touched_bytes, before.touched_bytes);
+        }
+
+        // 2. Wrong file length (truncated before sync) must fail closed cleanly.
+        {
+            let mut batch = writer(&fs, root.path())
+                .into_shared_batch(PageKind::Bounds)
+                .unwrap();
+            batch.push_bytes(&make_s51_image_payload(3, 8192)).unwrap();
+            let err = batch.seal_with(|file| file.set_len(128)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Other);
+            assert_eq!(PageFile::mapped_bytes(), before.mapped_bytes);
+        }
+
+        // 3. Forced 0-FD limit on SharedPageBatch must STILL retain conservative accounting.
+        {
+            let _cap0 = DescriptorLimitGuard::new(0);
+            let mut batch = writer(&fs, root.path())
+                .into_shared_batch(PageKind::Label)
+                .unwrap();
+            batch.push_bytes(&make_s51_image_payload(4, 16384)).unwrap();
+            batch.push_bytes(&make_s51_image_payload(5, 16384)).unwrap();
+            let mut imgs = batch.seal().unwrap();
+            assert!(!imgs[0].has_backing_fd());
+            assert!(!imgs[1].has_backing_fd());
+            let mut probe = [0u8; 16];
+            imgs[0].copy_at(0, &mut probe);
+            assert_eq!(&probe[8..16], &4u64.to_le_bytes());
+            // Touching subrange 0 must charge ONLY subrange 0 (16 KiB), not subrange 1!
+            assert_eq!(PageFile::touched_bytes() - before.touched_bytes, 16384);
+            #[cfg(target_os = "macos")]
+            {
+                assert!(!imgs[0].unpin());
+                assert_eq!(PageFile::touched_bytes() - before.touched_bytes, 16384);
+            }
+            drop(imgs);
+            assert_eq!(PageFile::touched_bytes(), before.touched_bytes);
+        }
+
+        // 4. Low-survival shared backing repacking with an old reader reading across swap.
+        {
+            let mut batch = writer(&fs, root.path())
+                .into_shared_batch(PageKind::Label)
+                .unwrap();
+            for i in 0..4 {
+                batch
+                    .push_bytes(&make_s51_image_payload(10 + i, 32768))
+                    .unwrap();
+            }
+            let mut imgs = batch.seal().unwrap();
+            let old_backing_id = imgs[0].backing_id().unwrap();
+            assert_eq!(imgs[0].backing_total_subranges(), 4);
+            assert_eq!(imgs[0].backing_live_subranges(), 4);
+
+            // Drop 3 of 4 subranges -> 25% survival on old backing.
+            let survivor = imgs.remove(2);
+            drop(imgs);
+            assert_eq!(survivor.backing_live_subranges(), 1);
+            assert_eq!(survivor.backing_total_subranges(), 4);
+
+            // Keep an old reader clone alive across repacking.
+            let old_reader = survivor.clone();
+            assert_eq!(&old_reader.as_ref()[8..16], &12u64.to_le_bytes());
+
+            let repacked = PageFile::repack_into_shared_batch(
+                &[&survivor],
+                writer(&fs, root.path()),
+                PageKind::Label,
+            )
+            .unwrap();
+            assert_eq!(repacked.len(), 1);
+            let new_img = &repacked[0];
+            assert_ne!(new_img.backing_id().unwrap(), old_backing_id);
+            assert_eq!(new_img.backing_live_subranges(), 1);
+            assert_eq!(new_img.backing_total_subranges(), 1);
+
+            let mut buf = [0u8; 16];
+            new_img.copy_at(0, &mut buf);
+            assert_eq!(&buf[8..16], &12u64.to_le_bytes());
+            assert_eq!(new_img.try_is_touched(), Some(false));
+
+            // Old reader continues reading valid bytes from original backing until drop.
+            assert_eq!(&old_reader.as_ref()[8..16], &12u64.to_le_bytes());
+            drop(old_reader);
+            drop(survivor);
+            drop(repacked);
+            assert_eq!(PageFile::mapped_bytes(), before.mapped_bytes);
+            assert_eq!(PageFile::touched_bytes(), before.touched_bytes);
+        }
     }
 }

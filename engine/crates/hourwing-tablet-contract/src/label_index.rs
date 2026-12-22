@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, RwLock, TryLockError};
 mod pages;
 pub use pages::{
     label_page_build_stats, label_page_query_stats, LabelPageBuildStats, LabelPagePlan,
-    LabelPageQueryStats, MAX_LABEL_RUNS,
+    LabelPageQueryStats, LabelPlanCost, PreparedLabelPage, MAX_LABEL_RUNS,
 };
 #[cfg(test)]
 mod w1b_s52_tests;
@@ -337,6 +337,11 @@ struct Generations {
     /// A sealed dictionary may have been built before shared pressure rose.
     next_compaction: usize,
     rollover_rows: Option<usize>,
+    /// Deterministic per-tablet phase (0..8) used once on generation 2 so
+    /// equal-rate replicas do not hit the 6->1 merge boundary synchronously.
+    stagger_phase: Option<u8>,
+    /// Count of generations sealed since this index was created.
+    generations_sealed: u64,
 }
 
 impl Generations {
@@ -345,6 +350,21 @@ impl Generations {
             .iter()
             .map(Arc::as_ref)
             .chain(std::iter::once(&self.active))
+    }
+
+    #[inline]
+    fn effective_rollover_rows(&self) -> usize {
+        let base = self.rollover_rows.unwrap_or(GENERATION_ROWS);
+        // Keep generation 0 at full width (8,192+) so 1x small corpora never
+        // fragment prematurely; stagger generation 1 once by stable tablet hash,
+        // then resume full width on generation 2+.
+        if self.generations_sealed == 1 && base >= 8192 {
+            if let Some(phase) = self.stagger_phase {
+                let weight = 8 + usize::from(phase % 8);
+                return (base * weight / 16).max(base / 2);
+            }
+        }
+        base
     }
 
     fn seal(&mut self) -> Option<()> {
@@ -380,6 +400,7 @@ impl Generations {
         let hasher = self.active.hasher;
         self.active.sealed_at = Some(std::time::Instant::now());
         self.sealed.push(Arc::new(std::mem::take(&mut self.active)));
+        self.generations_sealed = self.generations_sealed.saturating_add(1);
         self.active.charge = next;
         self.active.hasher = hasher;
         Some(())
@@ -391,7 +412,7 @@ impl Generations {
         series: SeriesId,
         labels: &[CanonicalLabel],
     ) -> bool {
-        let rows = self.rollover_rows.unwrap_or(GENERATION_ROWS);
+        let rows = self.effective_rollover_rows();
         if self.active.series.len() >= rows && self.seal().is_none() {
             self.active.demote();
         }
@@ -1514,6 +1535,20 @@ impl LabelIndex {
                 // sealed one. Actual allocations still use the shared cache.
                 let rows = (share / (2 * 128)).clamp(8192, GENERATION_ROWS);
                 state.rollover_rows = Some(1usize << rows.ilog2());
+            }
+        }
+    }
+
+    /// Same as [`Self::tune_generation`] plus a stable per-tablet phase that
+    /// staggers generation 2 across `[base/2, base*15/16]` while leaving
+    /// generation 1 full-sized and resuming full-sized generations from gen 3+.
+    pub(crate) fn tune_generation_for_tablet(&self, share: usize, tablet_id: u64) {
+        if self.cache.is_some() {
+            if let Ok(mut state) = self.state.try_write() {
+                let rows = (share / (2 * 128)).clamp(8192, GENERATION_ROWS);
+                state.rollover_rows = Some(1usize << rows.ilog2());
+                let phase = (tablet_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) as u8;
+                state.stagger_phase = Some(phase);
             }
         }
     }

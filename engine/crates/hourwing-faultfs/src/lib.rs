@@ -9,6 +9,7 @@ pub mod latency;
 mod pages;
 pub use pages::{
     DescriptorLimitGuard, PageFile, PageFileMetricsSnapshot, PageKind, PageKindMetrics, PageWriter,
+    SharedPageBatch,
 };
 pub mod protocol;
 mod real;

@@ -18,6 +18,7 @@ use std::ops::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod activity;
+mod label_sched;
 #[cfg(test)]
 mod w1b_repro_tests;
 
@@ -894,13 +895,16 @@ impl OnlineMaintenance {
             root,
             part_pins,
             mut config,
+            residency,
             classifier,
             mut next_part_id,
-            work,
+            visited_ids,
+            mut work,
             pages,
-            mut label_pages,
+            label_pages,
             retry_pages,
             mut scan,
+            deferred_work_snapshot,
         ) = {
             let Some(mut pool) = shared_pool.try_lock_exclusive() else {
                 stats.busy = true;
@@ -914,42 +918,22 @@ impl OnlineMaintenance {
             }
             let (probes, visits) = self.visits(&pool.tablets);
             stats.tablet_probes = probes;
-            let work: Vec<_> = visits
-                .map(|(id, state)| Work {
-                    id,
-                    cut: state.fence.checkpoint_cut_seq,
-                    durable: state.fence.durable_seq,
-                    watermark: ReadWatermark::new(
-                        state.fence.installed_epoch,
-                        state.fence.committed_seq,
-                    ),
-                    // Rejoin can replace staging wholesale and clear the flag.
-                    replay_frames: state
-                        .replay_frames
-                        .clone()
-                        .filter(|_| state.staging_has_mismatched_seq),
-                    staging: state.staging_samples.clone(),
-                    staging_exemplars: Arc::clone(&state.staging_exemplars),
-                    l0: state.l0_parts.clone(),
-                    l1: state.l1_parts.clone(),
-                })
-                .collect();
-            stats.tablets_examined = work.len();
+            let visited_ids: Vec<TabletId> = visits.map(|(id, _)| id).collect();
+            stats.tablets_examined = visited_ids.len();
             // Reuse the bounded round-robin visit even when no checkpoint is due.
             // Leave unpublished WAL stages and uncommitted RF tails alone.
             let now = pool.clock.now_millis();
-            for tablet in &work {
-                if tablet.durable != tablet.watermark.committed_seq
-                    || pool.pending_tablets.contains_key(&tablet.id)
-                {
+            for &id in &visited_ids {
+                if pool.pending_tablets.contains_key(&id) {
                     continue;
                 }
-                if let Some(ledger) = pool
-                    .tablets
-                    .get_mut(&tablet.id)
-                    .and_then(|state| Arc::get_mut(&mut state.retry_ledger))
-                {
-                    ledger.trim_expired_if_unique(now, RETRY_TRIM_PER_TABLET);
+                if let Some(state) = pool.tablets.get_mut(&id) {
+                    if state.fence.durable_seq != state.fence.committed_seq {
+                        continue;
+                    }
+                    if let Some(ledger) = Arc::get_mut(&mut state.retry_ledger) {
+                        ledger.trim_expired_if_unique(now, RETRY_TRIM_PER_TABLET);
+                    }
                 }
             }
             let fs = pool.fs.clone();
@@ -990,19 +974,20 @@ impl OnlineMaintenance {
                 let label_share = residency
                     .label_cache_bytes
                     .map(|bytes| bytes / pool.tablets.len().max(1));
-                let next = work
+                let next = visited_ids
                     .iter()
-                    .filter(|t| t.id > after)
-                    .chain(work.iter().filter(|t| t.id <= after));
-                for tablet in next {
-                    let directory = &pool.tablets[&tablet.id].directory;
+                    .copied()
+                    .filter(|&id| id > after)
+                    .chain(visited_ids.iter().copied().filter(|&id| id <= after));
+                for id in next {
+                    let directory = &pool.tablets[&id].directory;
                     if self.resident_index_limit.is_some() {
                         if let Some(share) = label_share {
-                            directory.tune_label_generation(share);
+                            directory.tune_label_generation_for_tablet(share, id);
                         }
                     }
                     if let Some(plan) = directory.label_page_plan() {
-                        label_pages.push_back((tablet.id, plan));
+                        label_pages.push_back((id, plan));
                     }
                 }
             }
@@ -1044,7 +1029,41 @@ impl OnlineMaintenance {
             }
             // Only the paged catalog can grow beyond V1's inline part limits.
             split_windows = pool.catalog_v2_enabled;
-            let scan = self.bounds.snapshot(&residency, &pool.tablets);
+            // Separate staging/catalog snapshot lifetimes from paging I/O: if
+            // any identity/label/retry paging will run this step, defer cloning
+            // staging & catalog Arcs until paging finishes so foreground writes
+            // avoid CoW duplication during off-lock page builds.
+            let deferred_work_snapshot =
+                !pages.is_empty() || !label_pages.is_empty() || !retry_pages.is_empty();
+            let (work, scan) = if deferred_work_snapshot {
+                (Vec::new(), None)
+            } else {
+                let work = visited_ids
+                    .iter()
+                    .filter_map(|&id| {
+                        let state = pool.tablets.get(&id)?;
+                        Some(Work {
+                            id,
+                            cut: state.fence.checkpoint_cut_seq,
+                            durable: state.fence.durable_seq,
+                            watermark: ReadWatermark::new(
+                                state.fence.installed_epoch,
+                                state.fence.committed_seq,
+                            ),
+                            replay_frames: state
+                                .replay_frames
+                                .clone()
+                                .filter(|_| state.staging_has_mismatched_seq),
+                            staging: state.staging_samples.clone(),
+                            staging_exemplars: Arc::clone(&state.staging_exemplars),
+                            l0: state.l0_parts.clone(),
+                            l1: state.l1_parts.clone(),
+                        })
+                    })
+                    .collect();
+                let scan = self.bounds.snapshot(&residency, &pool.tablets);
+                (work, scan)
+            };
             pool.online_maintenance = true;
             drop(pool);
             stats.max_pool_lock_time = locked_at.elapsed();
@@ -1059,13 +1078,16 @@ impl OnlineMaintenance {
                 root,
                 part_pins,
                 config,
+                residency,
                 classifier,
                 next_part_id,
+                visited_ids,
                 work,
                 pages,
                 label_pages,
                 retry_pages,
                 scan,
+                deferred_work_snapshot,
             )
         };
         if !pages.is_empty() {
@@ -1083,33 +1105,15 @@ impl OnlineMaintenance {
             stats.max_pool_lock_time = stats.max_pool_lock_time.max(locked_at.elapsed());
         }
         drop(ready);
-        let mut rows_left = LABEL_ROWS_PER_STEP;
-        for _ in 0..LABEL_FILES_PER_STEP {
-            let Some((id, plan)) = label_pages.pop_front() else {
-                break;
-            };
-            // Leave a larger source first in line for the next visit.
-            if plan.series_count() > rows_left {
-                break;
-            }
-            rows_left -= plan.series_count();
-            self.label_after = Some(id);
-            before_sync();
-            // Failed label paging leaves the complete in-memory index.
-            // Keep its retry backoff independent of identity admission.
-            match fs.page_writer(&root).and_then(|writer| match writer {
-                Some(file) => plan.publish_and_next(file),
-                None => Ok(None),
-            }) {
-                Ok(Some(next)) => label_pages.push_back((id, next)),
-                Ok(None) => {}
-                Err(_) => {
-                    self.label_failure = Some(Instant::now());
-                    break;
-                }
-            }
-        }
-        drop(label_pages);
+        label_sched::run_label_paging_step(
+            fs.as_ref(),
+            &root,
+            label_pages,
+            label_sched::transient_byte_budget(residency.label_cache_bytes),
+            &mut self.label_after,
+            &mut self.label_failure,
+            before_sync,
+        );
         if !retry_pages.is_empty() {
             before_sync();
             match fs.page_writer(&root).and_then(|writer| match writer {
@@ -1139,6 +1143,40 @@ impl OnlineMaintenance {
                     self.retry_failure = Some(Instant::now());
                 }
             }
+        }
+        if deferred_work_snapshot {
+            let pool = shared_pool.lock_exclusive();
+            let locked_at = Instant::now();
+            next_part_id = pool.next_part_id;
+            work = visited_ids
+                .iter()
+                .filter_map(|&id| {
+                    let state = pool.tablets.get(&id)?;
+                    let fence = &state.fence;
+                    if !matches!(fence.role, TabletRole::Primary | TabletRole::Secondary)
+                        || fence.fenced_epoch != fence.installed_epoch
+                    {
+                        return None;
+                    }
+                    Some(Work {
+                        id,
+                        cut: fence.checkpoint_cut_seq,
+                        durable: fence.durable_seq,
+                        watermark: ReadWatermark::new(fence.installed_epoch, fence.committed_seq),
+                        replay_frames: state
+                            .replay_frames
+                            .clone()
+                            .filter(|_| state.staging_has_mismatched_seq),
+                        staging: state.staging_samples.clone(),
+                        staging_exemplars: Arc::clone(&state.staging_exemplars),
+                        l0: state.l0_parts.clone(),
+                        l1: state.l1_parts.clone(),
+                    })
+                })
+                .collect();
+            scan = self.bounds.snapshot(&residency, &pool.tablets);
+            drop(pool);
+            stats.max_pool_lock_time = stats.max_pool_lock_time.max(locked_at.elapsed());
         }
         config.planner_config.max_l0_batch =
             config.planner_config.max_l0_batch.min(L0_INPUTS_PER_TABLET);

@@ -3293,10 +3293,63 @@ impl ClusterRuntime {
             alloc: Arc<hourwing_tablet_contract::series::PrimarySeriesAllocator>,
             directory: Arc<hourwing_tablet_contract::series::ReplicaSeriesDirectory>,
         }
-        fn resolve_and_flatten_one(
-            mut input: PrimaryWriteInput,
+        // Bounded per-process byte-budgeted scratch buffer pool for hot-write
+        // ID pre-resolution vectors. Reuses small buffers across 10k-sample
+        // waves and drops oversized buffers rather than retaining peak slabs.
+        struct HotIdsPool {
+            idle: Vec<Vec<Option<hourwing_tablet_contract::SeriesId>>>,
+            idle_bytes: usize,
+        }
+        const HOT_IDS_POOL_MAX_BYTES: usize = 4 << 20;
+        const HOT_IDS_SINGLE_MAX_BYTES: usize = 1 << 20;
+        static HOT_IDS_POOL: std::sync::OnceLock<parking_lot::Mutex<HotIdsPool>> =
+            std::sync::OnceLock::new();
+        fn borrow_ids_buf(min_cap: usize) -> Vec<Option<hourwing_tablet_contract::SeriesId>> {
+            let pool = HOT_IDS_POOL.get_or_init(|| {
+                parking_lot::Mutex::new(HotIdsPool {
+                    idle: Vec::new(),
+                    idle_bytes: 0,
+                })
+            });
+            let mut guard = pool.lock();
+            if let Some(mut buf) = guard.idle.pop() {
+                let bytes = buf.capacity()
+                    * std::mem::size_of::<Option<hourwing_tablet_contract::SeriesId>>();
+                guard.idle_bytes = guard.idle_bytes.saturating_sub(bytes);
+                drop(guard);
+                buf.clear();
+                if buf.capacity() < min_cap {
+                    buf.reserve(min_cap - buf.capacity());
+                }
+                buf
+            } else {
+                drop(guard);
+                Vec::with_capacity(min_cap)
+            }
+        }
+        fn return_ids_buf(mut buf: Vec<Option<hourwing_tablet_contract::SeriesId>>) {
+            let bytes = buf.capacity()
+                * std::mem::size_of::<Option<hourwing_tablet_contract::SeriesId>>();
+            if bytes == 0 || bytes > HOT_IDS_SINGLE_MAX_BYTES {
+                return;
+            }
+            buf.clear();
+            let pool = HOT_IDS_POOL.get_or_init(|| {
+                parking_lot::Mutex::new(HotIdsPool {
+                    idle: Vec::new(),
+                    idle_bytes: 0,
+                })
+            });
+            let mut guard = pool.lock();
+            if guard.idle_bytes.saturating_add(bytes) <= HOT_IDS_POOL_MAX_BYTES {
+                guard.idle_bytes += bytes;
+                guard.idle.push(buf);
+            }
+        }
+        fn resolve_ids_only(
+            input: &PrimaryWriteInput,
             snap: Option<ResolveSnap>,
-        ) -> (PrimaryWriteInput, PreResolvedSub) {
+        ) -> PreResolvedSub {
             let mut pre = PreResolvedSub {
                 epoch: Epoch::ZERO,
                 dir_gen: 0,
@@ -3306,10 +3359,10 @@ impl ClusterRuntime {
                 prebuilt: None,
             };
             let Some(snap) = snap else {
-                return (input, pre);
+                return pre;
             };
             let sub = &input.sub;
-            let mut ids = Vec::with_capacity(sub.series.len());
+            let mut ids = borrow_ids_buf(sub.series.len());
             let mut all_resolved = true;
             let mut failed = false;
             for series in &sub.series {
@@ -3353,7 +3406,9 @@ impl ClusterRuntime {
             };
             let epoch = snap.epoch;
             drop(snap);
-            if !failed {
+            if failed {
+                return_ids_buf(ids);
+            } else {
                 pre = PreResolvedSub {
                     epoch,
                     dir_gen,
@@ -3363,6 +3418,12 @@ impl ClusterRuntime {
                     prebuilt: None,
                 };
             }
+            pre
+        }
+        fn flatten_preresolved_one(
+            mut input: PrimaryWriteInput,
+            mut pre: PreResolvedSub,
+        ) -> (PrimaryWriteInput, PreResolvedSub) {
             if pre.all_resolved && pre.epoch.is_nonzero() && input.sub.exemplars.is_empty() {
                 let expected_samples = input.sample_count;
                 let compact_eligible = pre.dir_gen != 0
@@ -3428,6 +3489,10 @@ impl ClusterRuntime {
                         });
                     }
                 }
+                // Return the transient `ids` vector to the bounded pool as soon
+                // as all samples are flattened, avoiding double-retaining IDs
+                // alongside `prebuilt` sample arrays.
+                return_ids_buf(std::mem::take(&mut pre.ids));
                 pre.prebuilt = Some(match compact_rows {
                     Some((Some(timestamp_ms), strictly_sorted, _, mut rows)) => {
                         let unique_sorted = if strictly_sorted {
@@ -3524,10 +3589,18 @@ impl ClusterRuntime {
                 }
             }
             let total_subs = planned_subs.len();
+            // Phase 1: resolve all IDs and drop every allocator/directory Arc
+            // immediately before allocating or sorting any flattened sample arrays.
+            let mut phase1_resolved = Vec::with_capacity(total_subs);
+            for (input, snap) in planned_subs.iter().zip(snaps) {
+                phase1_resolved.push(resolve_ids_only(input, snap));
+            }
+            // Phase 2: flatten samples tablet-by-tablet without holding any
+            // identity snapshot Arcs, returning transient `ids` buffers to the pool.
             let mut resolved_meta = Vec::with_capacity(total_subs);
             let mut rebuilt_subs = Vec::with_capacity(total_subs);
-            for (input, snap) in planned_subs.into_iter().zip(snaps) {
-                let (input, pre) = resolve_and_flatten_one(input, snap);
+            for (input, pre) in planned_subs.into_iter().zip(phase1_resolved) {
+                let (input, pre) = flatten_preresolved_one(input, pre);
                 rebuilt_subs.push(input);
                 resolved_meta.push(pre);
             }

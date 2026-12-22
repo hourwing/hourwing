@@ -715,9 +715,72 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 }
 
 pub(super) fn prepare<F: Fs>(fs: &F, root: &Path, plans: Plans) -> (Ready, u64) {
+    use hourwing_faultfs::PageKind;
+
     let mut ready = Vec::new();
-    let mut errors = 0;
+    let mut errors = 0u64;
+    let mut dir_seals: Vec<(TabletId, IdentityPagePlan)> = Vec::new();
+    let mut alloc_seals: Vec<(TabletId, IdentityPagePlan)> = Vec::new();
+    let mut folds: Vec<(TabletId, Plan)> = Vec::new();
+
     for (id, plan) in plans {
+        match plan {
+            Plan::Seal(seal_plan) => match seal_plan.page_kind() {
+                PageKind::Directory => dir_seals.push((id, seal_plan)),
+                PageKind::Allocator => alloc_seals.push((id, seal_plan)),
+                _ => folds.push((id, Plan::Seal(seal_plan))),
+            },
+            other => folds.push((id, other)),
+        }
+    }
+
+    // Coalesce >= 2 same-kind identity seals in one maintenance pass into a
+    // single shared immutable anonymous backing (1 FD instead of N FDs).
+    // Preserve directory-before-allocator order so filter reuse still hits.
+    for (kind, batch_plans) in [
+        (PageKind::Directory, dir_seals),
+        (PageKind::Allocator, alloc_seals),
+    ] {
+        if batch_plans.is_empty() {
+            continue;
+        }
+        if batch_plans.len() >= 2 {
+            let ids: Vec<TabletId> = batch_plans.iter().map(|(id, _)| *id).collect();
+            let raw_plans: Vec<IdentityPagePlan> =
+                batch_plans.into_iter().map(|(_, p)| p).collect();
+            match fs.page_writer(root) {
+                Ok(Some(writer)) => match IdentityPagePlan::prepare_batch(raw_plans, writer, kind) {
+                    Ok(prepared) => {
+                        for (id, pages) in ids.into_iter().zip(prepared) {
+                            ready.push((id, Prepared::Seal(pages)));
+                        }
+                        continue;
+                    }
+                    Err(_) => {
+                        errors = errors.saturating_add(ids.len() as u64);
+                        continue;
+                    }
+                },
+                Ok(None) => return (ready, errors),
+                Err(_) => {
+                    errors = errors.saturating_add(ids.len() as u64);
+                    continue;
+                }
+            }
+        }
+        for (id, plan) in batch_plans {
+            match fs
+                .page_writer(root)
+                .and_then(|writer| writer.map(|file| plan.prepare(file)).transpose())
+            {
+                Ok(Some(pages)) => ready.push((id, Prepared::Seal(pages))),
+                Ok(None) => return (ready, errors),
+                Err(_) => errors = errors.saturating_add(1),
+            }
+        }
+    }
+
+    for (id, plan) in folds {
         let result = match plan {
             Plan::Seal(plan) => fs
                 .page_writer(root)
@@ -741,22 +804,34 @@ pub(super) fn prepare<F: Fs>(fs: &F, root: &Path, plans: Plans) -> (Ready, u64) 
             .map(|fold| Some(Prepared::FoldAllocator(fold))),
         };
         match result {
-            Ok(Some(mut pages)) => {
-                // Plans visit a tablet's directory before its allocator.
-                // Compare bitmaps here, outside the storage lock.
-                if let (Some((previous, Prepared::Seal(directory))), Prepared::Seal(allocator)) =
-                    (ready.last(), &mut pages)
-                {
-                    if *previous == id {
-                        allocator.reuse_directory_filter(directory);
-                    }
-                }
-                ready.push((id, pages));
-            }
+            Ok(Some(pages)) => ready.push((id, pages)),
             Ok(None) => break,
-            Err(_) => errors += 1,
+            Err(_) => errors = errors.saturating_add(1),
         }
     }
+
+    // Reuse identical directory Bloom bitmaps on matching allocator seals
+    // outside the storage lock, even when directory and allocator batches ran
+    // in separate shared anonymous backings.
+    let dir_indices: Vec<(TabletId, usize)> = ready
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (id, item))| matches!(item, Prepared::Seal(_)).then_some((*id, idx)))
+        .collect();
+    for i in 0..ready.len() {
+        let tid = ready[i].0;
+        let Some(&(_, dir_idx)) = dir_indices.iter().find(|&&(id, idx)| id == tid && idx < i)
+        else {
+            continue;
+        };
+        let (left, right) = ready.split_at_mut(i);
+        if let (Prepared::Seal(directory), Prepared::Seal(allocator)) =
+            (&left[dir_idx].1, &mut right[0].1)
+        {
+            allocator.reuse_directory_filter(directory);
+        }
+    }
+
     (ready, errors)
 }
 
