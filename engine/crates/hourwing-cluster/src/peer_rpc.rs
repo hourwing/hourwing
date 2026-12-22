@@ -3022,6 +3022,24 @@ mod tests {
         server_task.abort();
     }
 
+    #[test]
+    fn w8_s11_rpc38_is_registered_storage_only_control_method() {
+        assert!(
+            is_known_method(38),
+            "RPC 38 (QUOTA_SCHEDULE) must be registered as a known peer RPC method"
+        );
+        assert!(
+            is_control_method(38),
+            "RPC 38 must route on the control lane"
+        );
+        assert!(
+            !is_gateway_method(38),
+            "RPC 38 must be strictly storage-node-only (forbidden for gateways)"
+        );
+        assert_eq!(body_limit(38), 64 << 10);
+        assert_eq!(reply_limit(38), MAX_RATE_RPC_BODY);
+    }
+
     /// The version offer and one request on stream 1, as a client sends them.
     fn raw_request(method: u8, body: &[u8]) -> Vec<u8> {
         let mut bytes = PREFACE.to_vec();
