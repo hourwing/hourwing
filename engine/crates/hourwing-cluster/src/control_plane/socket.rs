@@ -2489,4 +2489,93 @@ mod tests {
         );
         assert_eq!(state.catalog, store.catalog_snapshot());
     }
+
+    #[tokio::test]
+    async fn m2_remove_node_resumes_tombstoned_learner_and_exposes_membership_status_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr: std::net::SocketAddr = ([127, 0, 0, 1], 1).into();
+        let rpc = PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1u64, addr)])));
+        let clock = Arc::new(SimClock::new(10 * SECOND));
+        let local_disk = crate::control_plane::disk_watermarks::LocalDiskState::new(
+            dir.path().to_path_buf(),
+            Default::default(),
+        );
+        let control = SocketControlPlane::open(
+            rpc,
+            clock,
+            dir.path().join("raft-state.json"),
+            false,
+            BTreeMap::new(),
+            crate::control_plane::repair::DEFAULT_DEAD_NODE_DELAY_NS,
+            local_disk,
+        )
+        .unwrap();
+        control.initialize_genesis_voter().await.unwrap();
+        for _ in 0..100 {
+            if control.voter.is_raft_leader() && control.voter.settled_applied_log_id().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(control.voter.is_raft_leader());
+
+        let specs = crate::runtime::build_uniform_shared_specs(3, 4).unwrap();
+        control
+            .voter
+            .propose(CpRequest::BootstrapCluster {
+                storage_nodes: vec![1, 2, 3, 4],
+                shared_shuffle_k: DEFAULT_SHARED_SHUFFLE_K,
+                initial_tablets: specs.iter().map(SerTabletSpec::from).collect(),
+            })
+            .unwrap();
+        // Enroll node 4 as a Raft learner, drain it, then commit ONLY the catalog tombstone
+        // (simulating leader loss / disconnect between step 1 and step 2 of M2).
+        control
+            .voter
+            .raft
+            .add_learner(
+                4,
+                BasicNode {
+                    addr: "127.0.0.1:4".into(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        control
+            .voter
+            .propose(CpRequest::SetNodeDrain {
+                node_id: 4,
+                draining: true,
+            })
+            .unwrap();
+        control
+            .voter
+            .propose(CpRequest::RemoveStorageNode { node_id: 4 })
+            .unwrap();
+
+        let status = control.status();
+        assert_eq!(status["applied_voter_configs"], serde_json::json!([[1]]));
+        assert!(status["membership_log_id"].is_object());
+        assert_eq!(status["pending_removals"], serde_json::json!([4]));
+        assert_eq!(status["pending_handoff"], serde_json::json!(false));
+
+        // Retrying RemoveNode on a tombstoned learner must resume Raft learner cleanup instead of
+        // failing with "unknown storage node 4".
+        let first = control
+            .leader_node_admin(NodeAdminRequest::RemoveNode { node_id: 4 })
+            .expect("M2 retry must resume learner cleanup for tombstoned node 4");
+        assert_eq!(first["removed"], serde_json::json!(true));
+        assert_eq!(first["learners"], serde_json::json!([]));
+        let ver_after_first = first["catalog_version"].as_u64().unwrap();
+
+        // A second retry must be idempotent with zero new catalog version bumps.
+        let second = control
+            .leader_node_admin(NodeAdminRequest::RemoveNode { node_id: 4 })
+            .expect("repeat RemoveNode on already-removed tombstone must be idempotent");
+        assert_eq!(second["removed"], serde_json::json!(true));
+        assert_eq!(second["catalog_version"].as_u64(), Some(ver_after_first));
+        assert_eq!(control.status()["pending_removals"], serde_json::json!([]));
+        control.voter.raft.shutdown().await.unwrap();
+    }
 }
