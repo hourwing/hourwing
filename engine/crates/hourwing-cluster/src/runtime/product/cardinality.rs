@@ -3,14 +3,82 @@
 use super::*;
 use hashbrown::hash_map::Entry as FastEntry;
 use hashbrown::{HashMap as FastHashMap, HashSet as FastHashSet};
-use hourwing_router::CardinalityCost;
+use hourwing_router::{CardinalityCost, HeldTokenBucket};
 use hourwing_tablet_contract::MonoMillis;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ACTIVE_WINDOW_MS: i64 = 2 * 60 * 60 * 1000;
 const EXPIRY_BUCKET_MS: i64 = 60 * 1000;
+const ONE_HOUR_MS: u64 = 3_600_000;
 pub(in crate::runtime) const MAX_INMEM_RECOVERY_DIR_SERIES: usize = 200_000;
 type Identity = (TabletId, SeriesId);
+
+/// Dimension key in the local per-shard cardinality ledger (product scope or tenant namespace).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum BudgetKey {
+    Scope(ScopeId),
+    Namespace(Box<str>),
+}
+
+/// Stable logical shard identity `(scope_group, tablet_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct ShardTarget {
+    pub scope_group: ScopeGroupId,
+    pub tablet_id: TabletId,
+}
+
+/// Per-`(budget_key, scope_group, tablet_id)` local accounting ledger entry (W8 Step 8/9).
+#[derive(Clone, Debug)]
+pub(crate) struct ShardLedgerEntry {
+    pub issued_active: u64,
+    pub issued_burst: u64,
+    pub issued_rate_per_hour: u64,
+    pub active: u64,
+    pub pending_active: u64,
+    pub held_expiry: u64,
+    pub pending_new: u64,
+    pub bucket: HeldTokenBucket,
+    pub generation: u64,
+    pub owner_epoch: u64,
+}
+
+impl ShardLedgerEntry {
+    pub(crate) fn new(
+        issued_active: u64,
+        issued_burst: u64,
+        issued_rate_per_hour: u64,
+        empty_at: Option<MonoMillis>,
+        generation: u64,
+        owner_epoch: u64,
+    ) -> Self {
+        let bucket = match empty_at {
+            Some(boot) => {
+                HeldTokenBucket::new_empty_at(issued_rate_per_hour, ONE_HOUR_MS, issued_burst, boot)
+            }
+            None => HeldTokenBucket::new(issued_rate_per_hour, ONE_HOUR_MS, issued_burst),
+        };
+        Self {
+            issued_active,
+            issued_burst,
+            issued_rate_per_hour,
+            active: 0,
+            pending_active: 0,
+            held_expiry: 0,
+            pending_new: 0,
+            bucket,
+            generation,
+            owner_epoch,
+        }
+    }
+
+    /// Total occupied active capacity (`active + pending_active + held_expiry`).
+    #[inline]
+    pub(crate) fn occupied_active(&self) -> u64 {
+        self.active
+            .saturating_add(self.pending_active)
+            .saturating_add(self.held_expiry)
+    }
+}
 
 mod blocks;
 pub(crate) mod governance;
@@ -165,12 +233,21 @@ impl CardinalityLimits {
 /// for the remaining tablets. Series IDs are unique within this shard.
 #[derive(Default)]
 struct ActiveTablet {
+    scope_group: ScopeGroupId,
+    tablet_generation: u64,
     identities: ActiveBlocks,
     expiry: BTreeMap<i64, DueBlocks>,
     expiry_buffers: usize,
     scopes: FastHashMap<ScopeId, u64>,
     schemas: FastHashMap<(ScopeId, u32), u64>,
     pending_schema_backfill: PendingSchemaBlocks,
+    /// Reference count of in-flight write groups renewing an already-active `SeriesId` on this tablet.
+    /// Prevents concurrent `expire()` from freeing capacity before the renewal settles (W8 Step 8 Race 1).
+    pinned_renewals: FastHashMap<SeriesId, u32>,
+    /// Capacity slots held across expiry while a pinned renewal WAL flush is in flight.
+    /// Kept strictly separate from B1 `MinuteDeltaLog` expiration truth.
+    held_expiry: FastHashMap<SeriesId, ScopeId>,
+    held_expiry_by_scope: FastHashMap<ScopeId, u64>,
     /// Earliest timestamp from which this tablet has continuous minute-delta coverage (S4).
     continuous_since_ms: Option<i64>,
 }
@@ -205,12 +282,23 @@ pub(crate) struct PrimaryCardinality {
     enforcer: QuotaEnforcer,
     empty_at: Option<MonoMillis>,
     tablets: FastHashMap<TabletId, ActiveTablet>,
+    /// Monotonically incremented per tablet on `forget_tablets` so stale in-flight group cleanups
+    /// from a prior primary generation never mutate a newly installed tablet's counters.
+    tablet_generations: FastHashMap<TabletId, u64>,
     next_expiry: i64,
     total: u64,
     active_by_scope: FastHashMap<ScopeId, u64>,
+    /// Capacity slots held across expiry by in-flight pinned renewals, aggregated per scope.
+    held_expiry_by_scope: FastHashMap<ScopeId, u64>,
+    /// Cached `ScopeId -> tenant namespace` mapping so expiry/handoff update namespace ledgers in O(1).
+    scope_to_namespace: FastHashMap<ScopeId, Box<str>>,
+    /// Exact per-`(budget_key, scope_group, tablet_id)` local accounting ledger.
+    shard_ledger: FastHashMap<(BudgetKey, ShardTarget), ShardLedgerEntry>,
     /// In-flight reservations across concurrent disjoint-tablet primary write groups so
     /// per-scope and per-tenant quotas remain strictly enforced while WAL flushes run in parallel.
     in_flight_by_scope: FastHashMap<ScopeId, Projected>,
+    /// Monotonic high-water mark observed inside the write lock for held-token settlement/refund.
+    last_mono_now: MonoMillis,
     governance: governance::GovernanceState,
     wall_ms: i64,
     started_at_ms: i64,
@@ -240,16 +328,75 @@ impl PrimaryCardinality {
             enforcer: QuotaEnforcer::new(defaults),
             empty_at,
             tablets: FastHashMap::new(),
+            tablet_generations: FastHashMap::new(),
             next_expiry: i64::MAX,
             total: 0,
             active_by_scope: FastHashMap::new(),
+            held_expiry_by_scope: FastHashMap::new(),
+            scope_to_namespace: FastHashMap::new(),
+            shard_ledger: FastHashMap::new(),
             in_flight_by_scope: FastHashMap::new(),
+            last_mono_now: empty_at.unwrap_or(MonoMillis(0)),
             governance: governance::GovernanceState::new(governance_enabled),
             wall_ms: 0,
             started_at_ms: now_ms,
             generation: 0,
             backfill_cursor_tablet: None,
             snapshot_cache: Mutex::new(governance::GovernanceSnapshotCache::default()),
+        }
+    }
+
+    #[inline]
+    fn note_mono_now(&mut self, now: MonoMillis) -> MonoMillis {
+        if now > self.last_mono_now {
+            self.last_mono_now = now;
+        }
+        self.last_mono_now
+    }
+
+    #[inline]
+    pub(crate) fn held_expiry_for_scope(&self, scope: ScopeId) -> u64 {
+        self.held_expiry_by_scope.get(&scope).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shard_ledger_entry(
+        &self,
+        key: &BudgetKey,
+        target: ShardTarget,
+    ) -> Option<&ShardLedgerEntry> {
+        self.shard_ledger.get(&(key.clone(), target))
+    }
+
+    fn adjust_shard_active(
+        shard_ledger: &mut FastHashMap<(BudgetKey, ShardTarget), ShardLedgerEntry>,
+        scope_to_namespace: &FastHashMap<ScopeId, Box<str>>,
+        target: ShardTarget,
+        scope: ScopeId,
+        delta_active: i64,
+        delta_held_expiry: i64,
+    ) {
+        let apply = |entry: &mut ShardLedgerEntry| {
+            if delta_active >= 0 {
+                entry.active = entry.active.saturating_add(delta_active as u64);
+            } else {
+                entry.active = entry.active.saturating_sub(delta_active.unsigned_abs());
+            }
+            if delta_held_expiry >= 0 {
+                entry.held_expiry = entry.held_expiry.saturating_add(delta_held_expiry as u64);
+            } else {
+                entry.held_expiry = entry
+                    .held_expiry
+                    .saturating_sub(delta_held_expiry.unsigned_abs());
+            }
+        };
+        if let Some(entry) = shard_ledger.get_mut(&(BudgetKey::Scope(scope), target)) {
+            apply(entry);
+        }
+        if let Some(ns) = scope_to_namespace.get(&scope) {
+            if let Some(entry) = shard_ledger.get_mut(&(BudgetKey::Namespace(ns.clone()), target)) {
+                apply(entry);
+            }
         }
     }
 
@@ -490,11 +637,17 @@ impl PrimaryCardinality {
     pub(super) fn forget_tablets(&mut self, tablets: &FastHashSet<TabletId>) {
         let mut changed = false;
         for id in tablets {
+            let next_gen = self.tablet_generations.entry(*id).or_default();
+            *next_gen = next_gen.wrapping_add(1);
+            self.shard_ledger.retain(|(_, target), _| target.tablet_id != *id);
             if let Some(tablet) = self.tablets.remove(id) {
                 changed = true;
                 self.total -= tablet.identities.len() as u64;
                 for (scope, count) in tablet.scopes {
                     subtract(&mut self.active_by_scope, scope, count);
+                }
+                for (scope, count) in tablet.held_expiry_by_scope {
+                    subtract(&mut self.held_expiry_by_scope, scope, count);
                 }
                 if self.governance.enabled {
                     for ((scope, schema_id), count) in tablet.schemas {
@@ -597,10 +750,22 @@ impl PrimaryCardinality {
         }
         let mut evicted = false;
         self.next_expiry = i64::MAX;
+        let active_by_scope = &mut self.active_by_scope;
+        let held_expiry_by_scope = &mut self.held_expiry_by_scope;
+        let scope_to_namespace = &self.scope_to_namespace;
+        let shard_ledger = &mut self.shard_ledger;
+        let governance = &mut self.governance;
+        let total = &mut self.total;
+        let wall_ms = self.wall_ms;
+        let next_expiry = &mut self.next_expiry;
         self.tablets.retain(|&tablet_id, tablet| {
+            let target = ShardTarget {
+                scope_group: tablet.scope_group,
+                tablet_id,
+            };
             while let Some((&expiry, _)) = tablet.expiry.first_key_value() {
-                if expiry > self.wall_ms {
-                    self.next_expiry = self.next_expiry.min(expiry);
+                if expiry > wall_ms {
+                    *next_expiry = (*next_expiry).min(expiry);
                     break;
                 }
                 let (_, due) = tablet.expiry.pop_first().expect("front bucket");
@@ -615,11 +780,39 @@ impl PrimaryCardinality {
                             evicted = true;
                             tablet.pending_schema_backfill.clear_mask(key, mask);
                             subtract(&mut tablet.scopes, scope, count);
-                            subtract(&mut self.active_by_scope, scope, count);
-                            if self.governance.enabled {
+                            subtract(active_by_scope, scope, count);
+                            let mut held_promoted: u64 = 0;
+                            if !tablet.pinned_renewals.is_empty() {
+                                let mut m = mask;
+                                while m != 0 {
+                                    let tz = m.trailing_zeros();
+                                    m &= !(1u64 << tz);
+                                    let sid = SeriesId((key << 6) | u64::from(tz));
+                                    if tablet.pinned_renewals.contains_key(&sid)
+                                        && tablet.held_expiry.insert(sid, scope).is_none()
+                                    {
+                                        held_promoted += 1;
+                                    }
+                                }
+                                if held_promoted > 0 {
+                                    *tablet.held_expiry_by_scope.entry(scope).or_default() +=
+                                        held_promoted;
+                                    *held_expiry_by_scope.entry(scope).or_default() +=
+                                        held_promoted;
+                                }
+                            }
+                            Self::adjust_shard_active(
+                                shard_ledger,
+                                scope_to_namespace,
+                                target,
+                                scope,
+                                -(count as i64),
+                                held_promoted as i64,
+                            );
+                            if governance.enabled {
                                 subtract_schema(&mut tablet.schemas, (scope, schema_id), count);
-                                self.governance.registry.sub_active(scope, schema_id, count);
-                                self.governance.minute_log.record_delta(
+                                governance.registry.sub_active(scope, schema_id, count);
+                                governance.minute_log.record_delta(
                                     tablet_id,
                                     scope,
                                     expire_bucket,
@@ -627,12 +820,14 @@ impl PrimaryCardinality {
                                     mask,
                                 );
                             }
-                            self.total -= count;
+                            *total -= count;
                         });
                 }
             }
             tablet.identities.shrink();
             tablet.identities.len() > 0
+                || !tablet.pinned_renewals.is_empty()
+                || !tablet.held_expiry.is_empty()
         });
         if evicted {
             if self.governance.enabled {
@@ -659,6 +854,23 @@ impl PrimaryCardinality {
         self.mark_active_internal(id, scope, expiry, schema_id, true);
     }
 
+    fn mark_active_with_schema_in_group(
+        &mut self,
+        id: Identity,
+        scope_group: ScopeGroupId,
+        scope: ScopeId,
+        expiry: i64,
+        schema_id: Option<u32>,
+    ) {
+        if let Some(shard) = self.tablets.get_mut(&id.0) {
+            shard.scope_group = scope_group;
+        }
+        self.mark_active_internal(id, scope, expiry, schema_id, true);
+        if let Some(shard) = self.tablets.get_mut(&id.0) {
+            shard.scope_group = scope_group;
+        }
+    }
+
     fn mark_active_internal(
         &mut self,
         (tablet, id): Identity,
@@ -669,16 +881,47 @@ impl PrimaryCardinality {
     ) {
         let wall_ms = self.wall_ms;
         let started_at_ms = self.started_at_ms;
+        let tablet_generation = self.tablet_generations.get(&tablet).copied().unwrap_or(0);
         let shard = self.tablets.entry(tablet).or_insert_with(|| ActiveTablet {
+            tablet_generation,
             continuous_since_ms: Some(started_at_ms.min(wall_ms)),
             ..ActiveTablet::default()
         });
+        let target = ShardTarget {
+            scope_group: shard.scope_group,
+            tablet_id: tablet,
+        };
         let (key, update) = shard.identities.mark(id, scope, expiry, schema_id);
         match update {
             Update::Unchanged => return,
             Update::Added { schema_id: stored_sid } => {
+                let mut released_held: i64 = 0;
+                if let Some(held_scope) = shard.held_expiry.remove(&id) {
+                    subtract(&mut shard.held_expiry_by_scope, held_scope, 1);
+                    subtract(&mut self.held_expiry_by_scope, held_scope, 1);
+                    if held_scope == scope {
+                        released_held = -1;
+                    } else {
+                        Self::adjust_shard_active(
+                            &mut self.shard_ledger,
+                            &self.scope_to_namespace,
+                            target,
+                            held_scope,
+                            0,
+                            -1,
+                        );
+                    }
+                }
                 *shard.scopes.entry(scope).or_default() += 1;
                 *self.active_by_scope.entry(scope).or_default() += 1;
+                Self::adjust_shard_active(
+                    &mut self.shard_ledger,
+                    &self.scope_to_namespace,
+                    target,
+                    scope,
+                    1,
+                    released_held,
+                );
                 if self.governance.enabled {
                     *shard.schemas.entry((scope, stored_sid)).or_default() += 1;
                     self.governance.registry.add_active(scope, stored_sid, 1);
@@ -895,6 +1138,25 @@ struct Projected {
     new: u64,
 }
 
+#[derive(Clone, Debug)]
+struct GroupScopeReservation {
+    target: ShardTarget,
+    tablet_generation: u64,
+    scope: ScopeId,
+    namespace: Option<Box<str>>,
+    reserved_active: u64,
+    reserved_new: u64,
+    settled_active: u64,
+    settled_new: u64,
+}
+
+#[derive(Clone, Debug)]
+struct GroupRenewalPin {
+    target: ShardTarget,
+    tablet_generation: u64,
+    series_id: SeriesId,
+}
+
 /// Preview the whole node WAL group against a single view of the local buckets.
 /// Settlement charges only fresh, locally durable receipts. The primary still owes
 /// replication for a durable tail, so an RPC failure never refunds that tail's charge.
@@ -902,13 +1164,20 @@ struct Projected {
 pub(in crate::runtime) struct CardinalityGroup {
     new: FastHashSet<Identity>,
     active: FastHashSet<Identity>,
+    pinned_set: FastHashSet<Identity>,
+    pinned_renewals: Vec<GroupRenewalPin>,
+    reservations: Vec<GroupScopeReservation>,
     by_scope: FastHashMap<ScopeId, Projected>,
 }
 
 impl CardinalityGroup {
     #[inline]
     pub(in crate::runtime) fn is_empty(&self) -> bool {
-        self.by_scope.is_empty() && self.new.is_empty() && self.active.is_empty()
+        self.by_scope.is_empty()
+            && self.new.is_empty()
+            && self.active.is_empty()
+            && self.pinned_renewals.is_empty()
+            && self.reservations.is_empty()
     }
 
     #[cfg(test)]
@@ -920,30 +1189,63 @@ impl CardinalityGroup {
         changes: &[SeriesChange],
         now: MonoMillis,
     ) -> Result<(), ClusterHttpError> {
-        self.reserve_with_labels(state, snapshot, scope, changes, &[], now)
+        let tablet = changes.first().map_or(TabletId(1), |c| c.id.0);
+        self.reserve_with_labels(
+            state,
+            snapshot,
+            scope,
+            ScopeGroupId::SHARED,
+            tablet,
+            changes,
+            &[],
+            now,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn reserve_with_labels(
         &mut self,
         state: &mut PrimaryCardinality,
         snapshot: &RoutingTableSnapshot,
         scope: ScopeId,
+        scope_group: ScopeGroupId,
+        tablet: TabletId,
         changes: &[SeriesChange],
         label_arena: &[u8],
         now: MonoMillis,
     ) -> Result<(), ClusterHttpError> {
-        let mut delta = Projected::default();
+        let now = state.note_mono_now(now);
+        // Deduplicate repeated SeriesIds within the same sub-batch, merging `new` and max expiry.
+        let mut dedup: FastHashMap<Identity, (bool, Option<i64>)> =
+            FastHashMap::with_capacity(changes.len());
         for change in changes {
-            delta.new += u64::from(change.new && !self.new.contains(&change.id));
-            delta.active += u64::from(
-                change.active_until.is_some()
-                    && state.active_entry(change.id).is_none()
-                    && !self.active.contains(&change.id),
-            );
+            let entry = dedup.entry(change.id).or_insert((false, None));
+            entry.0 |= change.new;
+            if let Some(exp) = change.active_until {
+                entry.1 = Some(entry.1.map_or(exp, |cur| cur.max(exp)));
+            }
         }
-        if delta.new == 0 && delta.active == 0 {
+
+        let mut delta = Projected::default();
+        let mut to_pin: Vec<Identity> = Vec::new();
+        for (&id, &(is_new, max_expiry)) in &dedup {
+            if is_new && !self.new.contains(&id) {
+                delta.new += 1;
+            }
+            if max_expiry.is_some() {
+                if state.active_entry(id).is_none() {
+                    if !self.active.contains(&id) {
+                        delta.active += 1;
+                    }
+                } else if !self.active.contains(&id) && !self.pinned_set.contains(&id) {
+                    to_pin.push(id);
+                }
+            }
+        }
+        if delta.new == 0 && delta.active == 0 && to_pin.is_empty() {
             return Ok(());
         }
+
         let route = snapshot.resolve_route_key(scope);
         if route.is_none() && !scope.is_reserved() {
             return Err(ClusterHttpError::unavailable(
@@ -954,7 +1256,17 @@ impl CardinalityGroup {
             .filter(|key| !key.is_reserved_system_namespace())
             .map(RouteKey::namespace);
         if let Some(tenant_ns) = ns {
-            state.governance.registry.register_scope_tenant(scope, tenant_ns);
+            state
+                .governance
+                .registry
+                .register_scope_tenant(scope, tenant_ns);
+            if !state
+                .scope_to_namespace
+                .get(&scope)
+                .is_some_and(|cur| cur.as_ref() == tenant_ns)
+            {
+                state.scope_to_namespace.insert(scope, tenant_ns.into());
+            }
         }
         let scope_key = if scope == ScopeId::DEFAULT {
             Some("default")
@@ -978,125 +1290,281 @@ impl CardinalityGroup {
                     .apply(state.defaults),
             )
         });
-        state
-            .enforcer
-            .init_cardinality(scope, scope_limits, tenant_limits, state.empty_at);
-
-        let cost_for = |scopes: &[ScopeId]| {
-            let mut active = delta.active;
-            let mut new_series = delta.new;
-            for scope in scopes {
-                // `state.in_flight_by_scope` already includes `self.by_scope` as well as any
-                // concurrent primary write workers currently flushing WAL outside the lock.
-                let pending = state
-                    .in_flight_by_scope
-                    .get(scope)
-                    .copied()
-                    .unwrap_or_default();
-                active += pending.active + state.active_by_scope.get(scope).copied().unwrap_or(0);
-                new_series += pending.new;
-            }
-            CardinalityCost {
-                projected_active: (delta.active != 0).then_some(active),
-                new_series,
-            }
+        let target = ShardTarget {
+            scope_group,
+            tablet_id: tablet,
         };
-        state
-            .enforcer
-            .check_cardinality(
-                scope,
-                cost_for(&[scope]),
-                ns.map(|ns| (ns, cost_for(snapshot.scopes_in_namespace(ns)))),
-                now,
-            )
-            .map_err(|error| {
-                if let hourwing_router::RouterError::QuotaExceeded {
-                    tenant_namespace,
-                    dimension,
-                    limit,
-                    observed,
-                    ..
-                } = &error
-                {
-                    let tripped_limits = if tenant_namespace.is_some() {
-                        tenant_limits.map_or(scope_limits, |(_, lim)| lim)
-                    } else {
-                        scope_limits
-                    };
-                    let batch_labels: Vec<&[u8]> = changes
-                        .iter()
-                        .filter_map(|c| {
-                            let (start, len) = c.label_span?;
-                            label_arena.get(start as usize..start as usize + len as usize)
-                        })
-                        .collect();
-                    let rate_estimate = if *dimension == QuotaDimension::NewSeriesRate {
-                        let pending_new: u64 = match tenant_namespace.as_deref() {
-                            Some(ns) => snapshot
-                                .scopes_in_namespace(ns)
-                                .iter()
-                                .map(|s| state.in_flight_by_scope.get(s).map_or(0, |p| p.new))
-                                .sum(),
-                            None => state
-                                .in_flight_by_scope
-                                .get(&scope)
-                                .map_or(0, |p| p.new),
-                        };
-                        state
-                            .enforcer
-                            .cardinality_rate_preview(scope, tenant_namespace.as_deref(), now)
-                            .map(|preview| preview.estimate(delta.new, pending_new))
-                    } else {
-                        None
-                    };
-                    let wall_ms = state.current_wall_ms();
-                    let explained = state.governance.explain_quota_exceeded(
-                        scope,
-                        scope_key.unwrap_or("default"),
-                        tenant_namespace.as_deref(),
-                        *dimension,
-                        *limit,
-                        *observed,
-                        tripped_limits,
-                        rate_estimate,
-                        &batch_labels,
-                        wall_ms,
-                    );
-                    ClusterHttpError::new(429, "quota_exceeded", explained, true)
-                } else {
-                    ClusterHttpError::from_client_error(error.to_client_response(
-                        ViewerPrivilege::Tenant {
-                            authorized_scopes: &[scope],
-                        },
-                    ))
+        let tablet_generation = state.tablet_generations.get(&tablet).copied().unwrap_or(0);
+
+        if delta.new > 0 || delta.active > 0 {
+            state
+                .enforcer
+                .init_cardinality(scope, scope_limits, tenant_limits, state.empty_at);
+
+            let cost_for = |scopes: &[ScopeId]| {
+                let mut active = delta.active;
+                for &s in scopes {
+                    // `state.in_flight_by_scope` includes `self.by_scope` and concurrent workers;
+                    // `state.held_expiry_by_scope` covers expired-while-pinned renewals.
+                    let pending = state
+                        .in_flight_by_scope
+                        .get(&s)
+                        .copied()
+                        .unwrap_or_default();
+                    active = active
+                        .saturating_add(pending.active)
+                        .saturating_add(state.active_by_scope.get(&s).copied().unwrap_or(0))
+                        .saturating_add(state.held_expiry_by_scope.get(&s).copied().unwrap_or(0));
                 }
-            })?;
-        let total = self.by_scope.entry(scope).or_default();
-        total.new += delta.new;
-        total.active += delta.active;
-        let in_flight = state.in_flight_by_scope.entry(scope).or_default();
-        in_flight.new += delta.new;
-        in_flight.active += delta.active;
-        for change in changes {
-            if change.new {
-                self.new.insert(change.id);
+                CardinalityCost {
+                    projected_active: (delta.active != 0).then_some(active),
+                    // Under held-token pre-deduction, in-flight new-series tokens are already frozen
+                    // inside the token bucket, so we check only this sub-batch's incremental `delta.new`.
+                    new_series: delta.new,
+                }
+            };
+            let scope_cost = cost_for(&[scope]);
+            let tenant_cost = ns.map(|ns| (ns, cost_for(snapshot.scopes_in_namespace(ns))));
+
+            state
+                .enforcer
+                .reserve_cardinality_held(scope, scope_cost, tenant_cost, now)
+                .map_err(|error| {
+                    if let hourwing_router::RouterError::QuotaExceeded {
+                        tenant_namespace,
+                        dimension,
+                        limit,
+                        observed,
+                        ..
+                    } = &error
+                    {
+                        let tripped_limits = if tenant_namespace.is_some() {
+                            tenant_limits.map_or(scope_limits, |(_, lim)| lim)
+                        } else {
+                            scope_limits
+                        };
+                        let batch_labels: Vec<&[u8]> = changes
+                            .iter()
+                            .filter_map(|c| {
+                                let (start, len) = c.label_span?;
+                                label_arena.get(start as usize..start as usize + len as usize)
+                            })
+                            .collect();
+                        let rate_estimate = if *dimension == QuotaDimension::NewSeriesRate {
+                            let held_new = state
+                                .enforcer
+                                .held_new_series(scope, tenant_namespace.as_deref());
+                            state
+                                .enforcer
+                                .cardinality_rate_preview(scope, tenant_namespace.as_deref(), now)
+                                // `refilled_units` already deducted frozen held tokens; NEVER double-subtract!
+                                .map(|preview| preview.estimate_with_held(delta.new, held_new))
+                        } else {
+                            None
+                        };
+                        let wall_ms = state.current_wall_ms();
+                        let explained = state.governance.explain_quota_exceeded(
+                            scope,
+                            scope_key.unwrap_or("default"),
+                            tenant_namespace.as_deref(),
+                            *dimension,
+                            *limit,
+                            *observed,
+                            tripped_limits,
+                            rate_estimate,
+                            &batch_labels,
+                            wall_ms,
+                        );
+                        ClusterHttpError::new(429, "quota_exceeded", explained, true)
+                    } else {
+                        ClusterHttpError::from_client_error(error.to_client_response(
+                            ViewerPrivilege::Tenant {
+                                authorized_scopes: &[scope],
+                            },
+                        ))
+                    }
+                })?;
+
+            // Both dimensions passed; commit group, node, and per-shard ledger reservations.
+            let total = self.by_scope.entry(scope).or_default();
+            total.new += delta.new;
+            total.active += delta.active;
+            let in_flight = state.in_flight_by_scope.entry(scope).or_default();
+            in_flight.new += delta.new;
+            in_flight.active += delta.active;
+
+            let ensure_shard_entry = |ledger: &mut FastHashMap<(BudgetKey, ShardTarget), ShardLedgerEntry>,
+                                      key: BudgetKey,
+                                      limits: QuotaLimits,
+                                      empty_at: Option<MonoMillis>,
+                                      t_gen: u64| {
+                let entry = ledger.entry((key, target)).or_insert_with(|| {
+                    ShardLedgerEntry::new(
+                        limits.max_active_series,
+                        limits.new_series_burst,
+                        limits.max_new_series_per_hour,
+                        empty_at,
+                        t_gen,
+                        0,
+                    )
+                });
+                entry.pending_active = entry.pending_active.saturating_add(delta.active);
+                entry.pending_new = entry.pending_new.saturating_add(delta.new);
+            };
+            ensure_shard_entry(
+                &mut state.shard_ledger,
+                BudgetKey::Scope(scope),
+                scope_limits,
+                state.empty_at,
+                tablet_generation,
+            );
+            if let Some((tenant_ns, t_limits)) = tenant_limits {
+                ensure_shard_entry(
+                    &mut state.shard_ledger,
+                    BudgetKey::Namespace(tenant_ns.into()),
+                    t_limits,
+                    state.empty_at,
+                    tablet_generation,
+                );
             }
-            if change.active_until.is_some() && state.active_entry(change.id).is_none() {
-                self.active.insert(change.id);
+
+            self.reservations.push(GroupScopeReservation {
+                target,
+                tablet_generation,
+                scope,
+                namespace: ns.map(Box::from),
+                reserved_active: delta.active,
+                reserved_new: delta.new,
+                settled_active: 0,
+                settled_new: 0,
+            });
+            for (&id, &(is_new, max_expiry)) in &dedup {
+                if is_new {
+                    self.new.insert(id);
+                }
+                if max_expiry.is_some() && state.active_entry(id).is_none() {
+                    self.active.insert(id);
+                }
+            }
+        }
+
+        // Commit renewal pins AFTER quota admission succeeds so rejected writes never leak pins.
+        for (pin_tablet, sid) in to_pin {
+            if let Some(shard) = state.tablets.get_mut(&pin_tablet) {
+                shard.scope_group = scope_group;
+                let pin_gen = shard.tablet_generation;
+                *shard.pinned_renewals.entry(sid).or_default() += 1;
+                self.pinned_set.insert((pin_tablet, sid));
+                self.pinned_renewals.push(GroupRenewalPin {
+                    target: ShardTarget {
+                        scope_group,
+                        tablet_id: pin_tablet,
+                    },
+                    tablet_generation: pin_gen,
+                    series_id: sid,
+                });
             }
         }
         Ok(())
     }
 
     pub(in crate::runtime) fn release_reservations(&mut self, state: &mut PrimaryCardinality) {
-        for (scope, reserved) in self.by_scope.drain() {
-            if let FastEntry::Occupied(mut entry) = state.in_flight_by_scope.entry(scope) {
-                let cur = entry.get_mut();
-                cur.new = cur.new.saturating_sub(reserved.new);
-                cur.active = cur.active.saturating_sub(reserved.active);
-                if cur.new == 0 && cur.active == 0 {
-                    entry.remove();
+        let now = state.last_mono_now;
+        self.release_reservations_at(state, now);
+    }
+
+    pub(in crate::runtime) fn release_reservations_at(
+        &mut self,
+        state: &mut PrimaryCardinality,
+        now: MonoMillis,
+    ) {
+        let effective_now = state.note_mono_now(now);
+        for res in self.reservations.drain(..) {
+            let unsettled_new = res.reserved_new.saturating_sub(res.settled_new);
+            let unsettled_active = res.reserved_active.saturating_sub(res.settled_active);
+            if unsettled_new > 0 {
+                state.enforcer.settle_cardinality_held(
+                    res.scope,
+                    res.namespace.as_deref(),
+                    0,
+                    unsettled_new,
+                    effective_now,
+                );
+            }
+            if unsettled_new > 0 || unsettled_active > 0 {
+                if let FastEntry::Occupied(mut entry) = state.in_flight_by_scope.entry(res.scope) {
+                    let cur = entry.get_mut();
+                    cur.new = cur.new.saturating_sub(unsettled_new);
+                    cur.active = cur.active.saturating_sub(unsettled_active);
+                    if cur.new == 0 && cur.active == 0 {
+                        entry.remove();
+                    }
                 }
+                let current_gen = state
+                    .tablet_generations
+                    .get(&res.target.tablet_id)
+                    .copied()
+                    .unwrap_or(0);
+                if current_gen == res.tablet_generation {
+                    if let Some(entry) = state
+                        .shard_ledger
+                        .get_mut(&(BudgetKey::Scope(res.scope), res.target))
+                    {
+                        entry.pending_active =
+                            entry.pending_active.saturating_sub(unsettled_active);
+                        entry.pending_new = entry.pending_new.saturating_sub(unsettled_new);
+                    }
+                    if let Some(ns) = &res.namespace {
+                        if let Some(entry) = state
+                            .shard_ledger
+                            .get_mut(&(BudgetKey::Namespace(ns.clone()), res.target))
+                        {
+                            entry.pending_active =
+                                entry.pending_active.saturating_sub(unsettled_active);
+                            entry.pending_new = entry.pending_new.saturating_sub(unsettled_new);
+                        }
+                    }
+                }
+            }
+        }
+        self.by_scope.clear();
+        self.new.clear();
+        self.active.clear();
+        self.pinned_set.clear();
+
+        for pin in self.pinned_renewals.drain(..) {
+            let mut drop_empty_tablet = false;
+            if let Some(shard) = state.tablets.get_mut(&pin.target.tablet_id) {
+                if shard.tablet_generation == pin.tablet_generation {
+                    let mut remove_pin = false;
+                    if let Some(cnt) = shard.pinned_renewals.get_mut(&pin.series_id) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            remove_pin = true;
+                        }
+                    }
+                    if remove_pin {
+                        shard.pinned_renewals.remove(&pin.series_id);
+                        if let Some(held_scope) = shard.held_expiry.remove(&pin.series_id) {
+                            subtract(&mut shard.held_expiry_by_scope, held_scope, 1);
+                            subtract(&mut state.held_expiry_by_scope, held_scope, 1);
+                            PrimaryCardinality::adjust_shard_active(
+                                &mut state.shard_ledger,
+                                &state.scope_to_namespace,
+                                pin.target,
+                                held_scope,
+                                0,
+                                -1,
+                            );
+                        }
+                    }
+                    drop_empty_tablet = shard.identities.len() == 0
+                        && shard.pinned_renewals.is_empty()
+                        && shard.held_expiry.is_empty();
+                }
+            }
+            if drop_empty_tablet {
+                state.tablets.remove(&pin.target.tablet_id);
             }
         }
     }
@@ -1110,19 +1578,56 @@ impl CardinalityGroup {
         changes: Vec<SeriesChange>,
         now: MonoMillis,
     ) {
-        self.settle_with_labels(state, snapshot, scope, changes, &[], now);
+        let tablet = changes.first().map_or(TabletId(1), |c| c.id.0);
+        self.settle_with_labels(
+            state,
+            snapshot,
+            scope,
+            ScopeGroupId::SHARED,
+            tablet,
+            changes,
+            &[],
+            now,
+        );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn settle_with_labels(
         &mut self,
         state: &mut PrimaryCardinality,
         snapshot: &RoutingTableSnapshot,
         scope: ScopeId,
+        scope_group: ScopeGroupId,
+        tablet: TabletId,
         changes: Vec<SeriesChange>,
         label_arena: &[u8],
         now: MonoMillis,
     ) {
-        let mut new = 0;
+        let now = state.note_mono_now(now);
+        // Merge duplicate IDs within the sub-batch to their maximum expiry and preserve label spans.
+        let mut merged_index: FastHashMap<Identity, usize> =
+            FastHashMap::with_capacity(changes.len());
+        let mut merged: Vec<(Identity, bool, Option<i64>, Option<(u32, u32)>)> =
+            Vec::with_capacity(changes.len());
+        for change in changes {
+            if let Some(&idx) = merged_index.get(&change.id) {
+                let entry = &mut merged[idx];
+                entry.1 |= change.new;
+                if let Some(exp) = change.active_until {
+                    entry.2 = Some(entry.2.map_or(exp, |cur| cur.max(exp)));
+                }
+                if entry.3.is_none() {
+                    entry.3 = change.label_span;
+                }
+            } else {
+                let idx = merged.len();
+                merged_index.insert(change.id, idx);
+                merged.push((change.id, change.new, change.active_until, change.label_span));
+            }
+        }
+
+        let mut new_settled: u64 = 0;
+        let mut active_settled: u64 = 0;
         let gov_enabled = state.governance.enabled;
         let wall_ms = if gov_enabled {
             let w = state.current_wall_ms();
@@ -1131,40 +1636,46 @@ impl CardinalityGroup {
         } else {
             state.wall_ms
         };
-        if let Some(tenant_ns) = snapshot
+        let tenant = snapshot
             .resolve_route_key(scope)
             .filter(|key| !key.is_reserved_system_namespace())
-            .map(RouteKey::namespace)
-        {
+            .map(RouteKey::namespace);
+        if let Some(tenant_ns) = tenant {
             state
                 .governance
                 .registry
                 .register_scope_tenant(scope, tenant_ns);
+            if !state
+                .scope_to_namespace
+                .get(&scope)
+                .is_some_and(|cur| cur.as_ref() == tenant_ns)
+            {
+                state.scope_to_namespace.insert(scope, tenant_ns.into());
+            }
         }
         let cur_bucket = wall_ms.div_euclid(EXPIRY_BUCKET_MS);
         if gov_enabled {
             state.governance.minute_log.prune(cur_bucket);
         }
-        for change in changes {
-            let is_fresh_new = change.new && self.new.remove(&change.id);
-            new += u64::from(is_fresh_new);
-            let packed = change.label_span.and_then(|(start, len)| {
+        for (id, is_new, active_until, label_span) in merged {
+            let is_fresh_new = is_new && self.new.remove(&id);
+            new_settled += u64::from(is_fresh_new);
+            let was_reserved_active = active_until.is_some() && self.active.remove(&id);
+            active_settled += u64::from(was_reserved_active);
+            let packed = label_span.and_then(|(start, len)| {
                 label_arena.get(start as usize..start as usize + len as usize)
             });
-            let schema_id = if gov_enabled && change.active_until.is_some() {
+            let schema_id = if gov_enabled && active_until.is_some() {
                 packed.map(|bytes| state.governance.registry.intern_from_packed(scope, bytes))
             } else {
                 None
             };
             if is_fresh_new && gov_enabled {
-                let (blk, bit) = blocks::split(change.id.1);
-                state.governance.minute_log.record_created(
-                    change.id.0,
-                    scope,
-                    cur_bucket,
-                    blk,
-                    bit,
-                );
+                let (blk, bit) = blocks::split(id.1);
+                state
+                    .governance
+                    .minute_log
+                    .record_created(id.0, scope, cur_bucket, blk, bit);
                 if let Some(bytes) = packed {
                     state.governance.churn.record_new_series_packed(
                         &mut state.governance.registry,
@@ -1174,16 +1685,79 @@ impl CardinalityGroup {
                     );
                 }
             }
-            if let Some(expiry) = change.active_until {
-                state.mark_active_with_schema(change.id, scope, expiry, schema_id);
+            if let Some(expiry) = active_until {
+                if expiry > state.wall_ms {
+                    state.mark_active_with_schema_in_group(
+                        id,
+                        scope_group,
+                        scope,
+                        expiry,
+                        schema_id,
+                    );
+                }
             }
         }
-        if new != 0 {
-            let tenant = snapshot
-                .resolve_route_key(scope)
-                .filter(|key| !key.is_reserved_system_namespace())
-                .map(RouteKey::namespace);
-            state.enforcer.record_new_series(scope, tenant, new, now);
+
+        let target = ShardTarget {
+            scope_group,
+            tablet_id: tablet,
+        };
+        let mut rem_new = new_settled;
+        let mut rem_active = active_settled;
+        let current_gen = state.tablet_generations.get(&tablet).copied().unwrap_or(0);
+        for res in &mut self.reservations {
+            if res.scope == scope && res.target == target {
+                let take_new = rem_new.min(res.reserved_new.saturating_sub(res.settled_new));
+                let take_active =
+                    rem_active.min(res.reserved_active.saturating_sub(res.settled_active));
+                res.settled_new += take_new;
+                res.settled_active += take_active;
+                rem_new -= take_new;
+                rem_active -= take_active;
+                if current_gen == res.tablet_generation && (take_new > 0 || take_active > 0) {
+                    if let Some(entry) = state
+                        .shard_ledger
+                        .get_mut(&(BudgetKey::Scope(scope), target))
+                    {
+                        entry.pending_active = entry.pending_active.saturating_sub(take_active);
+                        entry.pending_new = entry.pending_new.saturating_sub(take_new);
+                    }
+                    if let Some(ns) = &res.namespace {
+                        if let Some(entry) = state
+                            .shard_ledger
+                            .get_mut(&(BudgetKey::Namespace(ns.clone()), target))
+                        {
+                            entry.pending_active = entry.pending_active.saturating_sub(take_active);
+                            entry.pending_new = entry.pending_new.saturating_sub(take_new);
+                        }
+                    }
+                }
+            }
+        }
+        let settled_reserved_new = new_settled.saturating_sub(rem_new);
+        let settled_reserved_active = active_settled.saturating_sub(rem_active);
+        if settled_reserved_new > 0 || settled_reserved_active > 0 {
+            if let FastEntry::Occupied(mut entry) = self.by_scope.entry(scope) {
+                let cur = entry.get_mut();
+                cur.new = cur.new.saturating_sub(settled_reserved_new);
+                cur.active = cur.active.saturating_sub(settled_reserved_active);
+                if cur.new == 0 && cur.active == 0 {
+                    entry.remove();
+                }
+            }
+            if let FastEntry::Occupied(mut entry) = state.in_flight_by_scope.entry(scope) {
+                let cur = entry.get_mut();
+                cur.new = cur.new.saturating_sub(settled_reserved_new);
+                cur.active = cur.active.saturating_sub(settled_reserved_active);
+                if cur.new == 0 && cur.active == 0 {
+                    entry.remove();
+                }
+            }
+        }
+        if settled_reserved_new > 0 {
+            state
+                .enforcer
+                .settle_cardinality_held(scope, tenant, settled_reserved_new, 0, now);
         }
     }
 }
@@ -2169,5 +2743,94 @@ mod tests {
             .cardinality_rate_preview(scope, None, MonoMillis(11_000))
             .expect("preview");
         assert_eq!(p_after_fail.refilled_units, 10 * w);
+    }
+
+    #[test]
+    fn w8_s8_failed_renewal_releases_held_expiry_keeps_b1_truth_and_guards_stale_generation() {
+        let limits = QuotaLimits {
+            max_active_series: 1,
+            new_series_burst: 10,
+            max_new_series_per_hour: 0,
+            ..QuotaLimits::default()
+        };
+        let mut state = PrimaryCardinality::new(limits, Default::default(), None);
+        let snapshot = write_test_snapshot();
+        let scope = ScopeId::DEFAULT;
+        let now = MonoMillis(1_000);
+        let base_min = state.current_wall_ms().div_euclid(EXPIRY_BUCKET_MS) + 2000;
+        let min_ms = |offset: i64| (base_min + offset) * EXPIRY_BUCKET_MS;
+        state.started_at_ms = min_ms(-1);
+        state.wall_ms = min_ms(0);
+
+        let id_a = SeriesId(1);
+        let id_b = SeriesId(2);
+        let exp1 = min_ms(2);
+        let exp2 = min_ms(4);
+        state.mark_active((TabletId(1), id_a), scope, exp1);
+
+        // Pin renewal of A across expiry, then fail WAL (release without settle).
+        let c_renew = vec![SeriesChange {
+            id: (TabletId(1), id_a),
+            new: false,
+            active_until: Some(exp2),
+            label_span: None,
+        }];
+        let mut g1 = CardinalityGroup::default();
+        g1.reserve_with_labels(
+            &mut state,
+            &snapshot,
+            scope,
+            ScopeGroupId::SHARED,
+            TabletId(1),
+            &c_renew,
+            &[],
+            now,
+        )
+        .unwrap();
+
+        state.wall_ms = exp1;
+        state.expire();
+        assert_eq!(state.active_series_total(), 0);
+        assert_eq!(state.held_expiry_for_scope(scope), 1);
+
+        // B1 MinuteDeltaLog must NOT count a held_expiry slot as a newly created series.
+        let (sets, _) = state.reconstruct_window_identities(min_ms(1), min_ms(3), None);
+        assert!(
+            sets.created_ids.is_empty(),
+            "held_expiry pin must never fabricate B1 created series: {:?}",
+            sets.created_ids
+        );
+
+        // Releasing the failed renewal frees held_expiry so G2 can immediately claim the slot.
+        g1.release_reservations_at(&mut state, MonoMillis(1_500));
+        assert_eq!(state.held_expiry_for_scope(scope), 0);
+        assert!(state.tablets.is_empty());
+
+        let c_b = vec![SeriesChange {
+            id: (TabletId(1), id_b),
+            new: true,
+            active_until: Some(exp2),
+            label_span: None,
+        }];
+        let mut g2 = CardinalityGroup::default();
+        g2.reserve_with_labels(
+            &mut state,
+            &snapshot,
+            scope,
+            ScopeGroupId::SHARED,
+            TabletId(1),
+            &c_b,
+            &[],
+            MonoMillis(2_000),
+        )
+        .expect("releasing failed renewal must unblock B");
+        // Forget tablet 1 (handoff) while g2 is in flight, then re-install a fresh series on tablet 1.
+        state.forget_tablets(&FastHashSet::from([TabletId(1)]));
+        state.mark_active((TabletId(1), SeriesId(99)), scope, exp2);
+        // Stale g2 cleanup from the old tablet generation must not corrupt the new generation's ledger.
+        g2.release_reservations_at(&mut state, MonoMillis(2_500));
+        assert_eq!(state.active_series_total(), 1);
+        assert_eq!(state.held_expiry_for_scope(scope), 0);
+        assert!(state.in_flight_by_scope.is_empty());
     }
 }

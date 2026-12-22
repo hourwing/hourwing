@@ -11,69 +11,173 @@ const ONE_SECOND_MS: u64 = 1_000;
 const ONE_HOUR_MS: u64 = 3_600_000;
 
 /// Exact integer-scaled token bucket driven by injected [`MonoMillis`] (zero float drift, zero `Instant::now`).
+///
+/// Supports pre-deducted frozen (`held`) reservations that continue to occupy bucket capacity (`cap - held`)
+/// until settled (converted to spent) or explicitly released/refunded on failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ScaledTokenBucket {
+pub struct HeldTokenBucket {
     rate_per_window: u64,
     window_ms: u64,
     burst_capacity: u64,
     /// Available sub-units where `1 token == window_ms` sub-units.
     available_units: u128,
+    /// In-flight frozen sub-units occupying bucket capacity until settled or explicitly refunded.
+    held_units: u128,
     last_refill: Option<MonoMillis>,
 }
 
-impl ScaledTokenBucket {
-    fn new(rate_per_window: u64, window_ms: u64, burst_capacity: u64) -> Self {
+impl HeldTokenBucket {
+    pub fn new(rate_per_window: u64, window_ms: u64, burst_capacity: u64) -> Self {
         let effective_burst = burst_capacity.max(rate_per_window.min(1));
-        let cap_units = u128::from(effective_burst) * u128::from(window_ms.max(1));
+        let w = window_ms.max(1);
+        let cap_units = u128::from(effective_burst).saturating_mul(u128::from(w));
         Self {
             rate_per_window,
-            window_ms: window_ms.max(1),
+            window_ms: w,
             burst_capacity,
             available_units: if burst_capacity == 0 && rate_per_window == 0 {
                 0
             } else {
                 cap_units
             },
+            held_units: 0,
             last_refill: None,
         }
     }
 
-    fn preview_refilled_units(&self, now: MonoMillis) -> u128 {
-        let cap_units = u128::from(self.burst_capacity) * u128::from(self.window_ms);
+    /// Creates an empty bucket that begins refilling at `boot` (used on restart/takeover so
+    /// restarting never grants a free burst).
+    pub fn new_empty_at(
+        rate_per_window: u64,
+        window_ms: u64,
+        burst_capacity: u64,
+        boot: MonoMillis,
+    ) -> Self {
+        let mut bucket = Self::new(rate_per_window, window_ms, burst_capacity);
+        bucket.available_units = 0;
+        bucket.last_refill = Some(boot);
+        bucket
+    }
+
+    #[inline]
+    pub const fn rate_per_window(&self) -> u64 {
+        self.rate_per_window
+    }
+
+    #[inline]
+    pub const fn window_ms(&self) -> u64 {
+        self.window_ms
+    }
+
+    #[inline]
+    pub const fn burst_capacity(&self) -> u64 {
+        self.burst_capacity
+    }
+
+    #[inline]
+    pub fn held_tokens(&self) -> u64 {
+        let w = u128::from(self.window_ms.max(1));
+        u64::try_from(self.held_units / w).unwrap_or(u64::MAX)
+    }
+
+    #[inline]
+    pub fn preview_refilled_units(&self, now: MonoMillis) -> u128 {
+        let cap_units = u128::from(self.burst_capacity).saturating_mul(u128::from(self.window_ms));
+        let free_cap = cap_units.saturating_sub(self.held_units);
         let Some(prev) = self.last_refill else {
-            return cap_units;
+            return free_cap;
         };
         let elapsed_ms = u128::from(now.saturating_sub(prev));
         let added = elapsed_ms.saturating_mul(u128::from(self.rate_per_window));
-        self.available_units.saturating_add(added).min(cap_units)
+        self.available_units.saturating_add(added).min(free_cap)
     }
 
-    fn can_consume(&self, tokens: u64, now: MonoMillis) -> bool {
+    #[inline]
+    pub fn preview(&self, now: MonoMillis) -> CardinalityRatePreview {
+        CardinalityRatePreview {
+            refilled_units: self.preview_refilled_units(now),
+            window_ms: self.window_ms,
+            burst: self.burst_capacity,
+            refill_per_hour: self.rate_per_window,
+        }
+    }
+
+    #[inline]
+    pub fn can_consume(&self, tokens: u64, now: MonoMillis) -> bool {
         if tokens == 0 {
             return true;
         }
-        let needed = u128::from(tokens) * u128::from(self.window_ms);
+        let needed = u128::from(tokens).saturating_mul(u128::from(self.window_ms));
         self.preview_refilled_units(now) >= needed
     }
 
-    fn commit_consume(&mut self, tokens: u64, now: MonoMillis) {
+    /// Pre-deducts `tokens` into the frozen `held` pool at monotonic timestamp `now`.
+    /// Returns `false` without mutating state if free tokens are insufficient.
+    pub fn reserve_held(&mut self, tokens: u64, now: MonoMillis) -> bool {
+        if tokens == 0 {
+            return true;
+        }
         let refilled = self.preview_refilled_units(now);
-        let needed = u128::from(tokens) * u128::from(self.window_ms);
+        let needed = u128::from(tokens).saturating_mul(u128::from(self.window_ms));
+        if refilled < needed {
+            return false;
+        }
+        self.available_units = refilled.saturating_sub(needed);
+        self.held_units = self.held_units.saturating_add(needed);
+        if self.last_refill.is_none_or(|prev| now > prev) {
+            self.last_refill = Some(now);
+        }
+        true
+    }
+
+    /// Settles previously reserved held tokens: first refills up to `now` under the OLD `held_units`
+    /// ceiling (`cap - held`), then releases `spent + refund` from `held_units`, returning ONLY
+    /// `refund` to `available_units` clamped to the new `cap - held`.
+    pub fn settle_held(&mut self, spent: u64, refund: u64, now: MonoMillis) {
+        if spent == 0 && refund == 0 {
+            return;
+        }
+        let refilled = self.preview_refilled_units(now);
+        let w = u128::from(self.window_ms);
+        let spent_u = u128::from(spent).saturating_mul(w);
+        let refund_u = u128::from(refund).saturating_mul(w);
+        let release_u = spent_u.saturating_add(refund_u).min(self.held_units);
+        let actual_spent = spent_u.min(release_u);
+        let actual_refund = release_u.saturating_sub(actual_spent);
+        self.held_units = self.held_units.saturating_sub(release_u);
+        let cap_units = u128::from(self.burst_capacity).saturating_mul(w);
+        let free_cap = cap_units.saturating_sub(self.held_units);
+        self.available_units = refilled.saturating_add(actual_refund).min(free_cap);
+        if self.last_refill.is_none_or(|prev| now > prev) {
+            self.last_refill = Some(now);
+        }
+    }
+
+    pub fn commit_consume(&mut self, tokens: u64, now: MonoMillis) {
+        let refilled = self.preview_refilled_units(now);
+        let needed = u128::from(tokens).saturating_mul(u128::from(self.window_ms));
         self.available_units = refilled.saturating_sub(needed);
         if self.last_refill.is_none_or(|prev| now > prev) {
             self.last_refill = Some(now);
         }
     }
 
-    fn reconfigure(&mut self, rate_per_window: u64, burst_capacity: u64, now: MonoMillis) {
+    /// Updates `(rate_per_window, burst_capacity)` at `now`, clamping free tokens to the new `cap - held`
+    /// (excess free tokens are dropped on shrink; existing held reservations remain frozen until settled).
+    pub fn reconfigure(&mut self, rate_per_window: u64, burst_capacity: u64, now: MonoMillis) {
         let refilled = self.preview_refilled_units(now);
         self.rate_per_window = rate_per_window;
         self.burst_capacity = burst_capacity;
-        let new_cap = u128::from(burst_capacity) * u128::from(self.window_ms);
-        self.available_units = refilled.min(new_cap);
-        self.last_refill = Some(now);
+        let new_cap = u128::from(burst_capacity).saturating_mul(u128::from(self.window_ms));
+        let free_cap = new_cap.saturating_sub(self.held_units);
+        self.available_units = refilled.min(free_cap);
+        if self.last_refill.is_none_or(|prev| now > prev) {
+            self.last_refill = Some(now);
+        }
     }
 }
+
+type ScaledTokenBucket = HeldTokenBucket;
 
 /// Multi-dimensional resource limits applicable to an individual `ScopeId` or a `<tenant>:*` namespace aggregate (Spec §4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,6 +570,47 @@ impl CardinalityRatePreview {
             reason,
         }
     }
+
+    /// Computes exact remaining whole tokens and optional recovery delay when `self.refilled_units`
+    /// ALREADY reflects frozen (`held`) pre-deductions.
+    ///
+    /// Never subtracts `held_new` a second time from `self.refilled_units`, while still classifying
+    /// `held_new + requested_new > self.burst` as [`RateRecoveryReason::PendingInFlight`].
+    pub fn estimate_with_held(self, requested_new: u64, held_new: u64) -> CardinalityRateEstimate {
+        let w = u128::from(self.window_ms.max(1));
+        let free_units = self.refilled_units;
+        let available = u64::try_from(free_units / w).unwrap_or(u64::MAX);
+
+        let (retry_after_ms, reason) = if requested_new > self.burst {
+            (None, RateRecoveryReason::ExceedsBurstCapacity)
+        } else if held_new.saturating_add(requested_new) > self.burst {
+            (None, RateRecoveryReason::PendingInFlight)
+        } else if self.refill_per_hour == 0 {
+            (None, RateRecoveryReason::ZeroRefillRate)
+        } else {
+            let needed_units = u128::from(requested_new).saturating_mul(w);
+            let deficit_units = needed_units.saturating_sub(free_units);
+            let rate = u128::from(self.refill_per_hour);
+            let wait_ms = if deficit_units == 0 {
+                0
+            } else {
+                let ceil = deficit_units
+                    .saturating_add(rate.saturating_sub(1))
+                    / rate;
+                u64::try_from(ceil).unwrap_or(u64::MAX)
+            };
+            (Some(wait_ms), RateRecoveryReason::Refillable)
+        };
+
+        CardinalityRateEstimate {
+            requested: requested_new,
+            available,
+            burst: self.burst,
+            refill_per_hour: self.refill_per_hour,
+            retry_after_ms,
+            reason,
+        }
+    }
 }
 
 impl QuotaEnforcer {
@@ -521,6 +666,66 @@ impl QuotaEnforcer {
             }
         }
         Ok(())
+    }
+
+    /// Transactionally previews BOTH `scope` and optional `<tenant>:*` cardinality budgets at `now`,
+    /// and if both pass, atomically pre-deducts `cost.new_series` tokens into each bucket's frozen
+    /// `held` pool. If either check fails, neither bucket is mutated.
+    pub fn reserve_cardinality_held(
+        &mut self,
+        scope: ScopeId,
+        cost: CardinalityCost,
+        tenant: Option<(&str, CardinalityCost)>,
+        now: MonoMillis,
+    ) -> Result<()> {
+        // Phase 1: Dry-run check on BOTH scope and tenant before mutating either bucket.
+        self.check_cardinality(scope, cost, tenant, now)?;
+
+        // Phase 2: Pre-deduct held tokens atomically into both buckets.
+        if cost.new_series > 0 {
+            if let Some(state) = self.scope_states.get_mut(&scope) {
+                let _ = state.new_series_bucket.reserve_held(cost.new_series, now);
+            }
+        }
+        if let Some((ns, t_cost)) = tenant {
+            if t_cost.new_series > 0 {
+                if let Some(state) = self.tenant_states.get_mut(ns) {
+                    let _ = state.new_series_bucket.reserve_held(t_cost.new_series, now);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns currently frozen (`held`) new-series tokens for either `scope` (`tenant == None`)
+    /// or `<tenant>:*` (`tenant == Some(ns)`).
+    pub fn held_new_series(&self, scope: ScopeId, tenant: Option<&str>) -> u64 {
+        let state = match tenant {
+            Some(ns) => self.tenant_states.get(ns),
+            None => self.scope_states.get(&scope),
+        };
+        state.map_or(0, |s| s.new_series_bucket.held_tokens())
+    }
+
+    /// Converts `spent` previously held new-series tokens to consumed and refunds `refund` tokens
+    /// back into the free pool (clamped to `cap - held`) on both `scope` and optional `tenant`.
+    pub fn settle_cardinality_held(
+        &mut self,
+        scope: ScopeId,
+        tenant: Option<&str>,
+        spent: u64,
+        refund: u64,
+        now: MonoMillis,
+    ) {
+        if spent == 0 && refund == 0 {
+            return;
+        }
+        if let Some(state) = self.scope_states.get_mut(&scope) {
+            state.new_series_bucket.settle_held(spent, refund, now);
+        }
+        if let Some(state) = tenant.and_then(|ns| self.tenant_states.get_mut(ns)) {
+            state.new_series_bucket.settle_held(spent, refund, now);
+        }
     }
 
     /// Returns a read-only snapshot of the `new_series_rate` token bucket for either a scope
@@ -1123,5 +1328,75 @@ mod tests {
         assert_eq!(zp.available, 5);
         assert_eq!(zp.retry_after_ms, None);
         assert_eq!(zp.reason, RateRecoveryReason::ZeroRefillRate);
+    }
+
+    #[test]
+    fn held_token_bucket_enforces_cap_minus_held_and_no_double_deduction() {
+        let mut bucket = HeldTokenBucket::new(3_600, ONE_HOUR_MS, 10);
+        let w = u128::from(ONE_HOUR_MS);
+        // Reserve 6 at t=1000 -> available=4, held=6.
+        assert!(bucket.reserve_held(6, MonoMillis(1_000)));
+        assert_eq!(bucket.held_tokens(), 6);
+        assert_eq!(bucket.preview_refilled_units(MonoMillis(1_000)), 4 * w);
+
+        // Estimate with held=6 must NOT double-subtract 6 from available=4:
+        // requested=5 -> available=4 (not 0!), held+requested=11 > 10 -> PendingInFlight.
+        let est = bucket.preview(MonoMillis(1_000)).estimate_with_held(5, 6);
+        assert_eq!(est.available, 4);
+        assert_eq!(est.retry_after_ms, None);
+        assert_eq!(est.reason, RateRecoveryReason::PendingInFlight);
+
+        // Consume remaining 4 and settle them as spent.
+        assert!(bucket.reserve_held(4, MonoMillis(1_000)));
+        bucket.settle_held(4, 0, MonoMillis(1_000));
+        assert_eq!(bucket.held_tokens(), 6);
+        assert_eq!(bucket.preview_refilled_units(MonoMillis(1_000)), 0);
+
+        // Advance 20 seconds while 6 are still held: free_cap = cap - held = 4.
+        assert_eq!(bucket.preview_refilled_units(MonoMillis(21_000)), 4 * w);
+
+        // Settle 2 spent + 4 refunded at t=21000: refills to 4 under old held=6, drops held to 0,
+        // refunds 4 -> available = 8 (clamped to cap=10).
+        bucket.settle_held(2, 4, MonoMillis(21_000));
+        assert_eq!(bucket.held_tokens(), 0);
+        assert_eq!(bucket.preview_refilled_units(MonoMillis(21_000)), 8 * w);
+
+        // Out-of-order earlier timestamp must never rewind or fabricate tokens.
+        assert_eq!(bucket.preview_refilled_units(MonoMillis(5_000)), 8 * w);
+    }
+
+    #[test]
+    fn reserve_cardinality_held_is_transactional_across_scope_and_tenant() {
+        let scope_limits = QuotaLimits {
+            max_active_series: 100,
+            new_series_burst: 10,
+            max_new_series_per_hour: 0,
+            ..QuotaLimits::default()
+        };
+        let tenant_limits = QuotaLimits {
+            max_active_series: 100,
+            new_series_burst: 3,
+            max_new_series_per_hour: 0,
+            ..QuotaLimits::default()
+        };
+        let mut enforcer = QuotaEnforcer::new(scope_limits);
+        let scope = ScopeId(10);
+        enforcer.init_cardinality(scope, scope_limits, Some(("acme", tenant_limits)), None);
+
+        // Scope allows 5 <= 10, tenant rejects 5 > 3 -> scope bucket MUST remain untouched (0 held).
+        let cost = CardinalityCost {
+            projected_active: Some(5),
+            new_series: 5,
+        };
+        let err = enforcer
+            .reserve_cardinality_held(scope, cost, Some(("acme", cost)), MonoMillis(1_000))
+            .unwrap_err();
+        assert!(matches!(err, RouterError::QuotaExceeded { .. }));
+        assert_eq!(enforcer.held_new_series(scope, None), 0);
+        assert_eq!(enforcer.held_new_series(scope, Some("acme")), 0);
+        let preview = enforcer
+            .cardinality_rate_preview(scope, None, MonoMillis(1_000))
+            .expect("preview");
+        assert_eq!(preview.refilled_units, 10 * u128::from(ONE_HOUR_MS));
     }
 }

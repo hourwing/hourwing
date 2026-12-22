@@ -3212,7 +3212,6 @@ impl ClusterRuntime {
                         product,
                         snapshot,
                         product::cardinality::CardinalityGroup::default(),
-                        self.clock.now_millis(),
                     )
                 });
 
@@ -3599,10 +3598,13 @@ impl ClusterRuntime {
             } else {
                 cardinality_group
                     .as_mut()
-                    .map(|(product, snapshot, group, now)| {
+                    .map(|(product, snapshot, group)| {
                         let mut state = product.cardinality.write();
                         state.expire();
-                        (state, *snapshot, group, *now)
+                        // Sample monotonic clock strictly inside `cardinality.write()` so
+                        // concurrent groups never pre-sample stale timestamps off-lock.
+                        let now = self.clock.now_millis();
+                        (state, *snapshot, group, now)
                     })
             };
             let mut prepare = |pool: &mut PersistentTabletPool<RealFs, SystemMonoClock>,
@@ -3965,13 +3967,15 @@ impl ClusterRuntime {
                 }
                 if let Some((state, snapshot, group, now)) = &mut cardinality_guard {
                     // With no changes reserve() has zero projected cost and returns
-                    // before touching the enforcer. Active-window extensions still count.
+                    // before touching the enforcer. Active-window extensions still pin renewals.
                     if !changes.is_empty() {
                         group
                             .reserve_with_labels(
                                 state,
                                 snapshot,
                                 sub.scope_id,
+                                sub.scope_group,
+                                sub.tablet_id,
                                 &changes,
                                 &label_arena,
                                 *now,
@@ -4073,10 +4077,11 @@ impl ClusterRuntime {
         // A same-group retry may have seen a tentative receipt in the failed
         // WAL group. No receipt can escape a poisoned pool.
         if self.product.is_some() && poisoned {
-            if let Some((product, _, mut group, _)) = cardinality_group {
+            if let Some((product, _, mut group)) = cardinality_group {
                 if !group.is_empty() {
                     let mut state = product.cardinality.write();
-                    group.release_reservations(&mut state);
+                    let release_now = self.clock.now_millis();
+                    group.release_reservations_at(&mut state, release_now);
                 }
             }
             return Err(ClusterHttpError::unavailable(
@@ -4086,7 +4091,7 @@ impl ClusterRuntime {
         if let Some(product) = &self.product {
             product.writes.record_wal_group(outcome.wal_sync_ops);
         }
-        if let Some((product, snapshot, mut group, now)) = cardinality_group {
+        if let Some((product, snapshot, mut group)) = cardinality_group {
             let needs_settle = !group.is_empty()
                 || sub_metas.iter().any(|meta| {
                     meta.as_ref()
@@ -4094,6 +4099,7 @@ impl ClusterRuntime {
                 });
             if needs_settle {
                 let mut state = product.cardinality.write();
+                let settle_now = self.clock.now_millis();
                 let accepted = sub_metas.iter_mut().filter_map(|meta| meta.as_mut().ok());
                 for ((sub, _, _, changes, settled_arena), ack) in accepted.zip(&outcome.results) {
                     // An empty settlement neither marks identities nor charges new series.
@@ -4111,13 +4117,15 @@ impl ClusterRuntime {
                             &mut state,
                             snapshot,
                             sub.scope_id,
+                            sub.scope_group,
+                            sub.tablet_id,
                             std::mem::take(changes),
                             &arena,
-                            now,
+                            settle_now,
                         );
                     }
                 }
-                group.release_reservations(&mut state);
+                group.release_reservations_at(&mut state, settle_now);
                 product
                     .maintenance_backlog
                     .update_active_series(state.active_series_total());
