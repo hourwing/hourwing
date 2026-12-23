@@ -243,7 +243,7 @@ impl ClusterHttpError {
         }
     }
 
-    fn from_client_error(resp: ClientErrorResponse) -> Self {
+    pub(crate) fn from_client_error(resp: ClientErrorResponse) -> Self {
         let code = resp.status.code();
         let error_type = match resp.status {
             HttpStatus::BadRequest => "bad_data",
@@ -1211,25 +1211,62 @@ pub struct ClusterRuntime {
     serving_observed: AtomicBool,
 }
 
-/// Stateless PromQL parameter and syntax validation run before slot admission
-/// so malformed HTTP 400 requests never displace valid queued sibling queries.
-pub(crate) fn validate_promql_params(
+/// Validated, storage-planned PromQL request parameters shared between
+/// pre-admission HTTP validation and query execution so validation and
+/// execution cannot drift.
+pub(crate) struct PreparedPromqlQuery {
+    limit: usize,
+    bounds: PromBounds,
+    lookback: i64,
+    query: parser::ParsedQuery,
+    subquery_step: i64,
+}
+
+/// Pure request, time-grid, AST, dynamic-duration, and storage-matcher
+/// validation run before slot admission so invalid HTTP 400 (and pure-request
+/// planning failure) queries never displace valid queued sibling queries.
+pub(crate) fn prepare_promql_query(
     params: &[(String, String)],
     is_range: bool,
-) -> Result<(), ClusterHttpError> {
-    let _ = parse_limit_param(params).map_err(|e| ClusterHttpError::parameter("limit", e))?;
-    let _ = parse_promql_bounds(params, is_range)?;
-    let _ = parse_duration_nanos_param(params, "lookback_delta")?;
+) -> Result<PreparedPromqlQuery, ClusterHttpError> {
+    let limit = parse_limit_param(params).map_err(|e| ClusterHttpError::parameter("limit", e))?;
+    let bounds = parse_promql_bounds(params, is_range)?;
+    let lookback = parse_duration_nanos_param(params, "lookback_delta")?
+        .filter(|&d| d > 0)
+        .map_or(PROMQL_DEFAULT_LOOKBACK_MS, |d| d / 1_000_000);
     let expression = first_param(params, "query").unwrap_or_default();
     let query = parser::parse_query(expression)
         .map_err(|e| ClusterHttpError::parameter("query", format_parse_error(&e)))?;
-    if is_range && !matches!(query.expr().type_of(), PromType::Scalar | PromType::Vector) {
+    let expr = query.expr();
+    if is_range && !matches!(expr.type_of(), PromType::Scalar | PromType::Vector) {
         return Err(ClusterHttpError::parameter(
             "query",
             "range query requires a scalar or instant vector expression",
         ));
     }
-    Ok(())
+    let (start, end, step) = match bounds {
+        PromBounds::Instant(t) => (t, t, 0),
+        PromBounds::Range(timing) => timing.grid(),
+    };
+    let subquery_step = Evaluator::new(&MemorySource::default()).subquery_step;
+    let storage_plan = plan_reads(expr, start, end, step, lookback, subquery_step)
+        .map_err(ClusterHttpError::execution)?;
+    // Validate every selector matcher and window through the same storage
+    // compiler used at read time (catching e.g. regexes exceeding REGEX_DFA_BYTES).
+    let _ = ReadSelection::promql(&storage_plan).compile(TimeRange {
+        min_ts: i64::MIN,
+        max_ts: i64::MAX,
+    })?;
+    for (prom_matchers, _) in &storage_plan.selectors {
+        let _ = compile_prom_matchers_for_storage(prom_matchers)?;
+    }
+    Ok(PreparedPromqlQuery {
+        limit,
+        bounds,
+        lookback,
+        query,
+        subquery_step,
+    })
 }
 
 impl ClusterRuntime {
@@ -4720,29 +4757,69 @@ impl ClusterRuntime {
     ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
         check_deadline_or_cancel(deadline, cancel)?;
         let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
+        let prepared = prepare_promql_query(params, is_range)?;
+        self.promql_response_with_auth(
+            auth,
+            snapshot,
+            params,
+            &prepared,
+            use_start_timestamps,
+            started,
+            deadline,
+            cancel,
+        )
+    }
 
-        let limit =
-            parse_limit_param(params).map_err(|e| ClusterHttpError::parameter("limit", e))?;
-        let bounds = parse_promql_bounds(params, is_range)?;
-        let lookback = parse_duration_nanos_param(params, "lookback_delta")?
-            .filter(|&d| d > 0)
-            .map_or(PROMQL_DEFAULT_LOOKBACK_MS, |d| d / 1_000_000);
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn promql_response_prepared(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        params: &[(String, String)],
+        prepared: &PreparedPromqlQuery,
+        use_start_timestamps: bool,
+        started: Instant,
+        deadline: Instant,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
+        check_deadline_or_cancel(deadline, cancel)?;
+        let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
+        self.promql_response_with_auth(
+            auth,
+            snapshot,
+            params,
+            prepared,
+            use_start_timestamps,
+            started,
+            deadline,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn promql_response_with_auth(
+        &self,
+        auth: AuthorizedReadContext,
+        snapshot: Arc<RoutingTableSnapshot>,
+        params: &[(String, String)],
+        prepared: &PreparedPromqlQuery,
+        use_start_timestamps: bool,
+        started: Instant,
+        deadline: Instant,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
+        let limit = prepared.limit;
+        let bounds = prepared.bounds;
+        let lookback = prepared.lookback;
         let expression = first_param(params, "query").unwrap_or_default();
-        let query = parser::parse_query(expression)
-            .map_err(|e| ClusterHttpError::parameter("query", format_parse_error(&e)))?;
+        let query = &prepared.query;
         let expr = query.expr();
-        if is_range && !matches!(expr.type_of(), PromType::Scalar | PromType::Vector) {
-            return Err(ClusterHttpError::parameter(
-                "query",
-                "range query requires a scalar or instant vector expression",
-            ));
-        }
 
         let (start, end, step) = match bounds {
             PromBounds::Instant(t) => (t, t, 0),
             PromBounds::Range(timing) => timing.grid(),
         };
-        let subquery_step = Evaluator::new(&MemorySource::default()).subquery_step;
+        let subquery_step = prepared.subquery_step;
         let storage_plan = plan_reads(expr, start, end, step, lookback, subquery_step)
             .map_err(ClusterHttpError::execution)?;
 
@@ -4783,7 +4860,7 @@ impl ClusterRuntime {
                     };
                     let _held = memory.reserve_result(&pushdown_val)?;
                     let empty = MemorySource::default();
-                    let mut evaluator = Evaluator::new(&empty).with_query_positions(&query);
+                    let mut evaluator = Evaluator::new(&empty).with_query_positions(query);
                     evaluator.max_points = PROMQL_MAX_POINTS;
                     evaluator.max_steps = PROMQL_MAX_STEPS;
                     evaluator.max_eval_steps = PROMQL_MAX_EVAL_WORK;
@@ -4902,7 +4979,7 @@ impl ClusterRuntime {
                         // the original suffix on exact grid points, preserving
                         // diagnostic positions and this request's deadline.
                         let empty = MemorySource::default();
-                        let mut evaluator = Evaluator::new(&empty).with_query_positions(&query);
+                        let mut evaluator = Evaluator::new(&empty).with_query_positions(query);
                         evaluator.max_points = PROMQL_MAX_POINTS;
                         evaluator.max_steps = PROMQL_MAX_STEPS;
                         evaluator.max_eval_steps = PROMQL_MAX_EVAL_WORK;
@@ -4956,7 +5033,7 @@ impl ClusterRuntime {
             deadline,
             cancel,
         )?;
-        let mut evaluator = Evaluator::new(&source).with_query_positions(&query);
+        let mut evaluator = Evaluator::new(&source).with_query_positions(query);
         evaluator.use_start_timestamps = use_start_timestamps;
         evaluator.lookback = lookback;
         evaluator.max_points = PROMQL_MAX_POINTS;
@@ -8298,6 +8375,7 @@ fn same_prom_matchers(left: &[PromMatcher], right: &[PromMatcher]) -> bool {
 // Parameter Parsing & Prometheus Wire JSON Encoding (`wire.rs` parity)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 enum PromBounds {
     Instant(i64),
     Range(QueryRange),
