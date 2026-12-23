@@ -107,7 +107,10 @@ impl TenantQueue {
     }
 
     fn next(&mut self) -> Option<(Waiter, bool)> {
-        self.waiting.retain(|w| !w.sender.is_closed());
+        // `State::next` already pruned closed waiters under the same lock.
+        // Do not retain again here: if a sole waiter disconnected in between,
+        // letting `Permit::drop` observe the failed send keeps the loop going
+        // so other queued tenants/products never lose a wakeup.
         // Preserve order within each class. Do not leapfrog an unmeasured
         // request. After two priority grants the oldest waiter goes next.
         if self.bypasses < MAX_BYPASSES {
@@ -127,6 +130,7 @@ struct State {
     capacity: usize,
     hints: Box<[Option<Hint>]>,
     tenants: VecDeque<TenantQueue>,
+    reading: HashMap<(u64, u64), usize>,
     active_by_tenant: HashMap<u64, usize>,
     active_by_scope: HashMap<u64, usize>,
     scope_stats: HashMap<u64, ScopeQueryStats>,
@@ -155,6 +159,7 @@ impl State {
         self.scope_stats.retain(|scope, st| {
             self.active_by_scope.contains_key(scope)
                 || self.tenants.iter().any(|q| q.scope == *scope)
+                || self.reading.keys().any(|&(_, s)| s == *scope)
                 || now.saturating_duration_since(st.last_seen) < SCOPE_ACTIVE_TTL
         });
         for st in self.scope_stats.values_mut() {
@@ -226,7 +231,67 @@ impl State {
             .filter(|q| q.scope == scope)
             .map(|q| q.waiting.len())
             .sum::<usize>();
-        active + queued
+        let reading = self
+            .reading
+            .iter()
+            .filter(|(&(_, s), _)| s == scope)
+            .map(|(_, &c)| c)
+            .sum::<usize>();
+        active + queued + reading
+    }
+
+    fn outstanding_tenant(&self, tenant: u64) -> usize {
+        let active = self.active_by_tenant.get(&tenant).copied().unwrap_or(0);
+        let queued = self
+            .tenants
+            .iter()
+            .filter(|q| q.tenant == tenant)
+            .map(|q| q.waiting.len())
+            .sum::<usize>();
+        let reading = self
+            .reading
+            .iter()
+            .filter(|(&(t, _), _)| t == tenant)
+            .map(|(_, &c)| c)
+            .sum::<usize>();
+        active + queued + reading
+    }
+
+    fn increment_reading(&mut self, tenant: u64, scope: u64) {
+        *self.reading.entry((tenant, scope)).or_insert(0) += 1;
+    }
+
+    fn decrement_reading(&mut self, tenant: u64, scope: u64) {
+        if let Some(count) = self.reading.get_mut(&(tenant, scope)) {
+            if *count <= 1 {
+                self.reading.remove(&(tenant, scope));
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    /// When a tenant is at its total outstanding cap, allow a less-loaded sibling
+    /// product (`n`) to displace the newest queued waiter of the most-loaded
+    /// sibling product (`v`) when `v >= n + 2`. Never interrupts active or
+    /// body-reading requests, and never ping-pongs (`v - 1 >= n + 1`).
+    fn evict_for(&mut self, tenant: u64, scope: u64) -> Option<Waiter> {
+        let newcomer = self.outstanding_scope(scope);
+        let victim_idx = self
+            .tenants
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| q.tenant == tenant && q.scope != scope && !q.waiting.is_empty())
+            .map(|(idx, q)| (idx, self.outstanding_scope(q.scope), q.waiting.len()))
+            .filter(|&(_, victim_total, _)| victim_total >= newcomer.saturating_add(2))
+            .max_by_key(|&(_, victim_total, waiting)| (victim_total, waiting))
+            .map(|(idx, _, _)| idx)?;
+        let evicted = self.tenants[victim_idx].waiting.pop_back()?;
+        if self.tenants[victim_idx].waiting.is_empty() {
+            self.tenants.remove(victim_idx);
+        }
+        self.tenant_rejections += 1;
+        Some(evicted)
     }
 
     fn increment_active(&mut self, tenant: u64, scope: u64) {
@@ -318,10 +383,32 @@ impl State {
     fn waiting_len(&self) -> usize {
         self.tenants.iter().map(|q| q.waiting.len()).sum()
     }
+    #[cfg(test)]
+    fn reading_len(&self) -> usize {
+        self.reading.values().sum()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TenantLimitExceeded;
+
+pub(super) struct Reservation {
+    queue: Arc<QuerySlots>,
+    tenant: u64,
+    scope: u64,
+    armed: bool,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.armed {
+            self.queue
+                .state
+                .lock()
+                .decrement_reading(self.tenant, self.scope);
+        }
+    }
+}
 
 pub(super) enum SlotTicket {
     Ready(Permit),
@@ -356,6 +443,7 @@ impl QuerySlots {
                 capacity,
                 hints: vec![None; HINTS].into_boxed_slice(),
                 tenants: VecDeque::new(),
+                reading: HashMap::new(),
                 active_by_tenant: HashMap::new(),
                 active_by_scope: HashMap::new(),
                 scope_stats: HashMap::new(),
@@ -445,21 +533,43 @@ impl QuerySlots {
         self.try_acquire_or_enqueue_scoped(tenant, tenant, key)
     }
 
-    pub(super) fn try_acquire_or_enqueue_scoped(
+    /// Reserves one slot against both the product and tenant total caps before
+    /// reading a POST request body (blocking slow POST floods from exhausting
+    /// global admission). Never evicts queued siblings because the request body
+    /// and query parameters have not yet been validated.
+    pub(super) fn reserve_reading(
         self: &Arc<Self>,
         tenant: u64,
         scope: u64,
-        key: Option<u64>,
-    ) -> Result<SlotTicket, TenantLimitExceeded> {
+    ) -> Result<Reservation, TenantLimitExceeded> {
         let now = Instant::now();
         let mut state = self.state.lock();
         // Cancelled waiters cannot consume a tenant/product's outstanding share.
         state.prune();
         state.touch_scope(scope, now);
-        if state.outstanding_scope(scope) >= state.max_outstanding_per_tenant {
+        if state.outstanding_scope(scope) >= state.max_outstanding_per_tenant
+            || state.outstanding_tenant(tenant) >= state.max_outstanding_per_tenant
+        {
             state.tenant_rejections += 1;
             return Err(TenantLimitExceeded);
         }
+        state.increment_reading(tenant, scope);
+        Ok(Reservation {
+            queue: self.clone(),
+            tenant,
+            scope,
+            armed: true,
+        })
+    }
+
+    fn enqueue_locked(
+        self: &Arc<Self>,
+        state: &mut State,
+        tenant: u64,
+        scope: u64,
+        key: Option<u64>,
+        now: Instant,
+    ) -> SlotTicket {
         let class = state.classify(key, now);
         let active_scope = state.active_by_scope.get(&scope).copied().unwrap_or(0);
         let under_cap = active_scope < state.scope_cap(scope, class, now);
@@ -474,18 +584,70 @@ impl QuerySlots {
         if under_cap && !other_runnable_waiting {
             if let Ok(token) = self.permits.clone().try_acquire_owned() {
                 state.increment_active(tenant, scope);
-                return Ok(SlotTicket::Ready(Permit {
+                return SlotTicket::Ready(Permit {
                     queue: self.clone(),
                     token: Some(token),
                     tenant,
                     scope,
                     started: now,
-                }));
+                });
             }
         }
         let (sender, rx) = oneshot::channel();
         state.enqueue(tenant, scope, Waiter { class, sender });
-        Ok(SlotTicket::Queued(rx))
+        SlotTicket::Queued(rx)
+    }
+
+    /// Converts a validated POST body-reading [`Reservation`] into an active
+    /// [`Permit`] or queued ticket under a single lock acquisition.
+    pub(super) fn enqueue_reserved(
+        self: &Arc<Self>,
+        mut reservation: Reservation,
+        key: Option<u64>,
+    ) -> SlotTicket {
+        let now = Instant::now();
+        let tenant = reservation.tenant;
+        let scope = reservation.scope;
+        let mut state = self.state.lock();
+        state.prune();
+        state.touch_scope(scope, now);
+        reservation.armed = false;
+        state.decrement_reading(tenant, scope);
+        self.enqueue_locked(&mut state, tenant, scope, key, now)
+    }
+
+    /// Acquires a slot or enqueues a validated query, enforcing both product
+    /// and tenant total caps and allowing sibling eviction only after request
+    /// parameters and PromQL syntax have been validated.
+    pub(super) fn try_acquire_or_enqueue_scoped(
+        self: &Arc<Self>,
+        tenant: u64,
+        scope: u64,
+        key: Option<u64>,
+    ) -> Result<SlotTicket, TenantLimitExceeded> {
+        let now = Instant::now();
+        let mut evicted = None;
+        let result = {
+            let mut state = self.state.lock();
+            state.prune();
+            state.touch_scope(scope, now);
+            if state.outstanding_scope(scope) >= state.max_outstanding_per_tenant {
+                state.tenant_rejections += 1;
+                Err(TenantLimitExceeded)
+            } else if state.outstanding_tenant(tenant) >= state.max_outstanding_per_tenant {
+                if let Some(waiter) = state.evict_for(tenant, scope) {
+                    evicted = Some(waiter);
+                    Ok(self.enqueue_locked(&mut state, tenant, scope, key, now))
+                } else {
+                    state.tenant_rejections += 1;
+                    Err(TenantLimitExceeded)
+                }
+            } else {
+                Ok(self.enqueue_locked(&mut state, tenant, scope, key, now))
+            }
+        };
+        drop(evicted);
+        result
     }
 
     #[cfg(test)]
@@ -829,5 +991,148 @@ mod tests {
         let s2 = s2_rx.await.unwrap();
         drop(s2);
         assert_eq!(slots.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn tenant_total_cap_evicts_newest_sibling_waiter_without_interrupting_active() {
+        let slots = QuerySlots::with_tenant_limit(1, 4);
+        let tenant = slots.tenant_id(Some("acme"));
+        let prod_a = slots.scope_id(Some("acme:a"));
+        let prod_b = slots.scope_id(Some("acme:b"));
+
+        // Product a occupies 1 active + 3 queued = 4 (tenant cap).
+        let SlotTicket::Ready(active_a) = slots
+            .try_acquire_or_enqueue_scoped(tenant, prod_a, None)
+            .unwrap()
+        else {
+            panic!("expected active slot");
+        };
+        let mut wait_a = Vec::new();
+        for _ in 0..3 {
+            let SlotTicket::Queued(rx) = slots
+                .try_acquire_or_enqueue_scoped(tenant, prod_a, None)
+                .unwrap()
+            else {
+                panic!("expected queued ticket");
+            };
+            wait_a.push(rx);
+        }
+        // 5th request for prod_a itself is rejected immediately.
+        assert_eq!(
+            slots
+                .try_acquire_or_enqueue_scoped(tenant, prod_a, None)
+                .err(),
+            Some(TenantLimitExceeded)
+        );
+
+        // Sibling prod_b arrives (n=0, prod_a v=4 >= 2): evicts prod_a's newest waiter,
+        // does not interrupt active_a, and queues prod_b within tenant cap 4.
+        let SlotTicket::Queued(mut rx_b) = slots
+            .try_acquire_or_enqueue_scoped(tenant, prod_b, None)
+            .unwrap()
+        else {
+            panic!("expected prod_b to queue via sibling eviction");
+        };
+        assert!(wait_a.pop().unwrap().await.is_err());
+        assert_eq!(slots.state.lock().outstanding_tenant(tenant), 4);
+        assert_eq!(slots.state.lock().tenant_rejections, 2);
+
+        // Dropping active_a hands the slot to prod_b first (lower active/work).
+        drop(active_a);
+        let permit_b = rx_b.try_recv().expect("prod_b should receive freed slot");
+        drop(permit_b);
+        for mut rx in wait_a {
+            let p = rx.try_recv().expect("remaining prod_a waiter runs");
+            drop(p);
+        }
+        assert_eq!(slots.available_permits(), 1);
+        let st = slots.state.lock();
+        assert_eq!(st.waiting_len(), 0);
+        assert_eq!(st.reading_len(), 0);
+        assert!(st.active_by_tenant.is_empty());
+    }
+
+    #[tokio::test]
+    async fn randomized_reserve_enqueue_eviction_and_cancel_leaks_zero_permits() {
+        let slots = QuerySlots::with_tenant_limit(2, 6);
+        let tenants = [
+            slots.tenant_id(Some("t1")),
+            slots.tenant_id(Some("t2")),
+            slots.tenant_id(Some("t3")),
+        ];
+        let scopes = [
+            (tenants[0], slots.scope_id(Some("t1:a"))),
+            (tenants[0], slots.scope_id(Some("t1:b"))),
+            (tenants[0], slots.scope_id(Some("t1:c"))),
+            (tenants[1], slots.scope_id(Some("t2:a"))),
+            (tenants[1], slots.scope_id(Some("t2:b"))),
+            (tenants[2], slots.scope_id(Some("t3:a"))),
+        ];
+        let mut tasks = tokio::task::JoinSet::new();
+        for worker in 0..24usize {
+            let slots = Arc::clone(&slots);
+            tasks.spawn(async move {
+                let mut seed = (worker as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let mut next = || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed
+                };
+                for _ in 0..60 {
+                    let (t, s) = scopes[(next() as usize) % scopes.len()];
+                    let ticket = if next() % 2 == 0 {
+                        let Ok(res) = slots.reserve_reading(t, s) else {
+                            tokio::task::yield_now().await;
+                            continue;
+                        };
+                        assert!(slots.state.lock().outstanding_tenant(t) <= 6);
+                        if next() % 7 == 0 {
+                            // Simulate disconnect during POST body read.
+                            drop(res);
+                            continue;
+                        }
+                        slots.enqueue_reserved(res, Some(next() % 8))
+                    } else {
+                        let Ok(ticket) =
+                            slots.try_acquire_or_enqueue_scoped(t, s, Some(next() % 8))
+                        else {
+                            tokio::task::yield_now().await;
+                            continue;
+                        };
+                        assert!(slots.state.lock().outstanding_tenant(t) <= 6);
+                        ticket
+                    };
+                    match ticket {
+                        SlotTicket::Ready(permit) => {
+                            tokio::task::yield_now().await;
+                            drop(permit);
+                        }
+                        SlotTicket::Queued(rx) => {
+                            if next() % 5 == 0 {
+                                // Simulate disconnect while queued.
+                                drop(rx);
+                            } else if let Ok(permit) = rx.await {
+                                tokio::task::yield_now().await;
+                                drop(permit);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(res) = tasks.join_next().await {
+                res.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(slots.available_permits(), 2);
+        let st = slots.state.lock();
+        assert_eq!(st.waiting_len(), 0);
+        assert_eq!(st.reading_len(), 0);
+        assert!(st.active_by_tenant.is_empty());
+        assert!(st.active_by_scope.is_empty());
     }
 }

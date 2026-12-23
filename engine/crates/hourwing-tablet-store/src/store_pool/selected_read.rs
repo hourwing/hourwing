@@ -26,6 +26,7 @@ pub use inspection::InspectionRead;
 type L0Catalog = Arc<BTreeMap<u64, L0PartMeta>>;
 type L1Catalog = Arc<BTreeMap<u64, SingleScopePartMeta>>;
 type CandidateIds<'a> = Box<dyn Iterator<Item = SeriesId> + 'a>;
+type StopCandidateIds<'a, E> = Box<dyn Iterator<Item = std::result::Result<SeriesId, E>> + 'a>;
 
 pub struct SelectedReadView<F: Fs> {
     scope: ScopeId,
@@ -155,6 +156,42 @@ fn candidate_ids<'a>(
     bounds
         .iter()
         .filter_map(|bound| overlaps(windows, bound.time_range).then_some(bound.series_id))
+}
+
+fn candidate_ids_with_stop<'a, E: 'a>(
+    bounds: &'a SeriesTimeIndex,
+    windows: &'a [TimeRange],
+    stop: &'a dyn Fn() -> Option<E>,
+) -> impl Iterator<Item = std::result::Result<SeriesId, E>> + 'a {
+    let mut iter = bounds.iter();
+    let mut scanned = 0usize;
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        for bound in iter.by_ref() {
+            if scanned & 255 == 0 {
+                if let Some(err) = stop() {
+                    done = true;
+                    return Some(Err(err));
+                }
+            }
+            #[cfg(test)]
+            tests::INDEX_BOUNDS_VISITS.set(tests::INDEX_BOUNDS_VISITS.get() + 1);
+            scanned += 1;
+            if overlaps(windows, bound.time_range) {
+                return Some(Ok(bound.series_id));
+            }
+        }
+        done = true;
+        if scanned > 0 {
+            if let Some(err) = stop() {
+                return Some(Err(err));
+            }
+        }
+        None
+    })
 }
 
 pub(super) fn window_ids<'a>(
@@ -325,6 +362,28 @@ impl<F: Fs> SelectedReadView<F> {
         candidates: Option<&[SeriesId]>,
         select: impl Fn(&SeriesDef, &mut Vec<TimeRange>) -> bool,
         storage_error: impl Fn(ContractError) -> E,
+        visit: impl FnMut(&SeriesDef, Vec<TimedSample>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        self.visit_series_selected_with_stop(
+            windows,
+            candidates,
+            select,
+            || None,
+            storage_error,
+            visit,
+        )
+    }
+
+    /// Same as [`Self::visit_series_selected`], checking `stop()` cooperatively
+    /// before opening each part, every 4096 staging rows, and every 256 candidates
+    /// (before matcher filtering so all-miss scans still terminate promptly).
+    pub fn visit_series_selected_with_stop<E>(
+        self,
+        windows: &[TimeRange],
+        candidates: Option<&[SeriesId]>,
+        select: impl Fn(&SeriesDef, &mut Vec<TimeRange>) -> bool,
+        stop: impl Fn() -> Option<E>,
+        storage_error: impl Fn(ContractError) -> E,
         mut visit: impl FnMut(&SeriesDef, Vec<TimedSample>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         let Self {
@@ -352,6 +411,9 @@ impl<F: Fs> SelectedReadView<F> {
             l1_files.len() + l0_files.len()
         });
         for (part_id, file) in l1_files {
+            if let Some(err) = stop() {
+                return Err(err);
+            }
             let meta = l1_parts
                 .get(&part_id)
                 .ok_or_else(missing_part)
@@ -363,6 +425,9 @@ impl<F: Fs> SelectedReadView<F> {
             }
         }
         for (part_id, file) in l0_files {
+            if let Some(err) = stop() {
+                return Err(err);
+            }
             let meta = l0_parts
                 .get(&part_id)
                 .ok_or_else(missing_part)
@@ -383,7 +448,12 @@ impl<F: Fs> SelectedReadView<F> {
         // scan stores only an index per match. Matcher checks still run once per ID.
         let mut staging: BTreeMap<SeriesId, Vec<staging::RowIndex>> = BTreeMap::new();
         let visible = staged_in(scope, watermark, windows);
-        for row in staged_rows.indexed_chunks(&visible) {
+        for (staged_idx, row) in staged_rows.indexed_chunks(&visible).enumerate() {
+            if staged_idx & 4095 == 0 {
+                if let Some(err) = stop() {
+                    return Err(err);
+                }
+            }
             #[cfg(test)]
             tests::STAGED_VISITS.set(tests::STAGED_VISITS.get() + 1);
             if !visible(row.scope, row.origin, row.timestamp_ms)
@@ -396,6 +466,7 @@ impl<F: Fs> SelectedReadView<F> {
 
         // Candidate IDs in strictly ascending order, so each L0/L1 page cursor advances
         // monotonically and decompresses each page at most once.
+        let stop_ref: &dyn Fn() -> Option<E> = &stop;
         let indexed_rows = cursors
             .iter()
             .map(|cursor| cursor.bounds.len())
@@ -403,17 +474,23 @@ impl<F: Fs> SelectedReadView<F> {
             + staging.len();
         let probes_per_id = cursors.len() + 1;
         let probe = candidates.filter(|ids| ids.len().saturating_mul(probes_per_id) < indexed_rows);
-        let candidate_order: CandidateIds<'_> = match probe {
-            Some(ids) => Box::new(ids.iter().copied()),
+        let candidate_order: StopCandidateIds<'_, E> = match probe {
+            Some(ids) => Box::new(ids.iter().copied().map(Ok)),
             None => {
                 // Each iterator pins the shared index blocks independently of the
                 // mutable page cursor, so we can decode rows before the merge ends.
-                let mut sources: Vec<CandidateIds<'_>> = Vec::with_capacity(probes_per_id);
+                let mut sources: Vec<StopCandidateIds<'_, E>> = Vec::with_capacity(probes_per_id);
                 for cursor in &cursors {
-                    sources.push(Box::new(candidate_ids(cursor.index, windows)));
+                    sources.push(Box::new(candidate_ids_with_stop(
+                        cursor.index,
+                        windows,
+                        stop_ref,
+                    )));
                 }
-                sources.push(Box::new(staging.keys().copied()));
-                Box::new(merged_candidate_ids(sources, candidates))
+                sources.push(Box::new(staging.keys().copied().map(Ok)));
+                Box::new(merged_candidate_ids_with_stop(
+                    sources, candidates, stop_ref,
+                )?)
             }
         };
 
@@ -421,7 +498,20 @@ impl<F: Fs> SelectedReadView<F> {
         let mut best_multi: Vec<Latest> = Vec::new();
         let mut scratch = ScanScratch::default();
         let mut examined = 0u64;
-        for id in candidate_order {
+        for item in candidate_order {
+            let id = match item {
+                Ok(id) => id,
+                Err(err) => {
+                    record_candidates_examined(examined);
+                    return Err(err);
+                }
+            };
+            if examined & 255 == 0 {
+                if let Some(err) = stop_ref() {
+                    record_candidates_examined(examined);
+                    return Err(err);
+                }
+            }
             examined += 1;
             if probe.is_some()
                 && !staging.contains_key(&id)
@@ -550,6 +640,63 @@ fn merged_candidate_ids<'a>(
         }
         None
     })
+}
+
+/// Same as [`merged_candidate_ids`], propagating cancellation during both
+/// initial heap seeding and k-way merge traversal (every <= 256 pops).
+fn merged_candidate_ids_with_stop<'a, E: 'a>(
+    mut sources: Vec<StopCandidateIds<'a, E>>,
+    mut allowed: Option<&'a [SeriesId]>,
+    stop: &'a dyn Fn() -> Option<E>,
+) -> std::result::Result<impl Iterator<Item = std::result::Result<SeriesId, E>> + 'a, E> {
+    let mut heap: BinaryHeap<Reverse<(SeriesId, usize)>> = BinaryHeap::with_capacity(sources.len());
+    for (number, ids) in sources.iter_mut().enumerate() {
+        if let Some(err) = stop() {
+            return Err(err);
+        }
+        if let Some(next) = ids.next() {
+            heap.push(Reverse((next?, number)));
+        }
+    }
+    let mut previous = None;
+    let mut popped = 0usize;
+    let mut done = false;
+    Ok(std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        while let Some(Reverse((id, source))) = heap.pop() {
+            if popped & 255 == 0 {
+                if let Some(err) = stop() {
+                    done = true;
+                    return Some(Err(err));
+                }
+            }
+            popped += 1;
+            if let Some(next) = sources[source].next() {
+                match next {
+                    Ok(next_id) => heap.push(Reverse((next_id, source))),
+                    Err(err) => {
+                        done = true;
+                        return Some(Err(err));
+                    }
+                }
+            }
+            if previous.replace(id) == Some(id) {
+                continue;
+            }
+            if let Some(rest) = allowed {
+                let rest = &rest[rest.partition_point(|other| *other < id)..];
+                allowed = Some(rest);
+                if *rest.first()? != id {
+                    continue;
+                }
+            }
+            return Some(Ok(id));
+        }
+        done = true;
+        None
+    }))
 }
 
 // Latest scans by time for pruning. Its tie break must still match full
@@ -1121,6 +1268,8 @@ mod tests {
 
     thread_local! {
         pub(super) static STAGED_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static INDEX_BOUNDS_VISITS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
     }
 
     #[test]
@@ -2262,6 +2411,164 @@ mod tests {
                 (id(1), vec![row(1, 200, 2.5, 4), row(1, 300, 3.9, 7)]),
                 (id(2), vec![row(2, 100, 10.0, 1), row(2, 300, 35.0, 6)]),
             ]
+        );
+    }
+
+    #[test]
+    fn selected_read_stop_aborts_all_miss_scan_within_256_candidates() {
+        let fs = CrashFs::new();
+        let scope = ScopeId(1);
+        let watermark = ReadWatermark::new(Epoch(1), TabletSeq(2000));
+        let mut directory =
+            ReplicaSeriesDirectory::new(TabletId(1), SlotRange::new(0, 127).unwrap());
+        let mut staged = Vec::new();
+        for i in 1..=1024u64 {
+            let sid = SeriesId::encode(SlotId(0), i).unwrap();
+            directory
+                .apply_series_def(
+                    SeriesDef::new(
+                        scope,
+                        sid,
+                        vec![
+                            CanonicalLabel::new("__name__", "miss_metric").unwrap(),
+                            CanonicalLabel::new("id", i.to_string()).unwrap(),
+                        ],
+                        OriginSeq::new(Epoch(1), TabletSeq(i), 0),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            staged.push((
+                scope,
+                TimedSample {
+                    series_id: sid,
+                    timestamp_ms: 100,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(i as f64),
+                    origin: OriginSeq::new(Epoch(1), TabletSeq(i), 0),
+                },
+            ));
+        }
+        let part_pages = Arc::new(PartPagesCache::new(DEFAULT_PART_PAGES_CACHE_BYTES));
+        let view = pinned_view(
+            &fs,
+            (scope, watermark),
+            Arc::new(directory),
+            StagingRows::from_iter(staged),
+            &[],
+            &[],
+            &part_pages,
+        );
+        let checked = std::cell::Cell::new(0usize);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let err = view
+            .visit_series_selected_with_stop(
+                &[TimeRange {
+                    min_ts: 0,
+                    max_ts: 200,
+                }],
+                None,
+                |_, _out| {
+                    // All-miss matcher: flips cancel after first candidate check.
+                    let n = checked.get() + 1;
+                    checked.set(n);
+                    if n == 1 {
+                        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    false
+                },
+                || {
+                    cancelled
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .then_some("cancelled")
+                },
+                |_| "storage",
+                |_, _| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(err, "cancelled");
+        assert!(
+            checked.get() <= 256,
+            "expected all-miss scan to stop within 256 candidates, checked {}",
+            checked.get()
+        );
+    }
+
+    #[test]
+    fn selected_read_stop_aborts_l1_all_miss_time_index_scan() {
+        let fs = CrashFs::new();
+        let path = Path::new("/w3-l1-time-miss.part");
+        let scope = ScopeId(1);
+        let watermark = ReadWatermark::new(Epoch(1), TabletSeq(1));
+        let mut directory =
+            ReplicaSeriesDirectory::new(TabletId(1), SlotRange::new(0, 127).unwrap());
+        let mut samples = Vec::with_capacity(8192);
+        let origin = OriginSeq::new(Epoch(1), TabletSeq(1), 0);
+        for i in 1..=8192u64 {
+            let sid = SeriesId::encode(SlotId(0), i).unwrap();
+            directory
+                .apply_series_def(
+                    SeriesDef::new(
+                        scope,
+                        sid,
+                        vec![
+                            CanonicalLabel::new("__name__", "gap").unwrap(),
+                            CanonicalLabel::new("id", i.to_string()).unwrap(),
+                        ],
+                        origin,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            samples.push(TimedSample {
+                series_id: sid,
+                timestamp_ms: if i % 2 == 0 { 200 } else { 0 },
+                start_timestamp_ms: 0,
+                value: SampleValue::Float(1.0),
+                origin,
+            });
+        }
+        let part = write_l1_part_file(
+            &fs,
+            path,
+            L1PartBuildParams {
+                part_id: 1,
+                level: 1,
+                tablet_id: TabletId(1),
+                scope_id: scope,
+                hash_shard: (0, 0),
+                zstd_level: 1,
+            },
+            samples,
+        )
+        .unwrap();
+        let cache = Arc::new(PartPagesCache::new(DEFAULT_PART_PAGES_CACHE_BYTES));
+        let view = pinned_view(
+            &fs,
+            (scope, watermark),
+            Arc::new(directory),
+            StagingRows::new(),
+            &[],
+            &[(path, &part)],
+            &cache,
+        );
+        INDEX_BOUNDS_VISITS.set(0);
+        let result = view.visit_series_selected_with_stop(
+            &[TimeRange {
+                min_ts: 100,
+                max_ts: 100,
+            }],
+            None,
+            |_, _| panic!("time gap should yield no candidates"),
+            || (INDEX_BOUNDS_VISITS.get() >= 1).then_some("cancelled"),
+            |_| "storage",
+            |_, _| panic!("no series expected"),
+        );
+        assert_eq!(result, Err("cancelled"));
+        assert!(
+            INDEX_BOUNDS_VISITS.get() <= 512,
+            "expected all-miss L1 time-index scan to stop within 512 bounds, scanned {}",
+            INDEX_BOUNDS_VISITS.get()
         );
     }
 }

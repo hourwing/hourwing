@@ -2183,10 +2183,11 @@ impl ClusterRuntime {
                               memory: &Arc<QueryMemory>,
                               target: NodeId,
                               request: &ReadRequest,
-                              inspection: Option<&Mutex<StreamReadBudget>>|
+                              inspection: Option<&Mutex<StreamReadBudget>>,
+                              cancel: Option<&AtomicBool>|
          -> Result<ReadReply, ClusterHttpError> {
             let raw = rpc
-                .call_query(target.0, peer_rpc::READ, request, memory)
+                .call_query_with_cancel(target.0, peer_rpc::READ, request, memory, cancel)
                 .map_err(|e| query_rpc_error("committed read RPC", e))?;
             if wire::is_binary_read_reply(&raw) {
                 wire::decode_read_reply(&raw, memory, inspection).map_err(|e| match e {
@@ -2236,9 +2237,23 @@ impl ClusterRuntime {
                     let scope = request.scopes.first().copied().unwrap_or(ScopeId::DEFAULT);
                     let _read_permit = product
                         .scheduler
-                        .acquire_local_read(scope, Some(Instant::now() + Duration::from_secs(10)))
-                        .map_err(|_| ClusterHttpError::timeout())?;
-                    self.receive_read_with_budget(request, inspection_budget.as_deref())?
+                        .acquire_local_read_with_cancel(
+                            scope,
+                            Some(Instant::now() + Duration::from_secs(10)),
+                            cancel.map(Arc::as_ref),
+                        )
+                        .map_err(|msg| {
+                            if msg == "query cancelled" {
+                                ClusterHttpError::cancelled()
+                            } else {
+                                ClusterHttpError::timeout()
+                            }
+                        })?;
+                    self.receive_read_with_budget_and_cancel(
+                        request,
+                        inspection_budget.as_deref(),
+                        cancel.map(Arc::as_ref),
+                    )?
                 } else {
                     call_peer_read(
                         &product.rpc,
@@ -2246,6 +2261,7 @@ impl ClusterRuntime {
                         target,
                         &request,
                         inspection_budget.as_deref(),
+                        cancel.map(Arc::as_ref),
                     )?
                 };
                 out.push((idx, planned, sent, reply));
@@ -2282,7 +2298,14 @@ impl ClusterRuntime {
                                 return Err(ClusterHttpError::cancelled());
                             }
                             let sent = Instant::now();
-                            let reply = call_peer_read(&rpc, &memory, target, &request, inspection_budget.as_deref())?;
+                            let reply = call_peer_read(
+                                &rpc,
+                                &memory,
+                                target,
+                                &request,
+                                inspection_budget.as_deref(),
+                                cancel.as_deref(),
+                            )?;
                             out.push((idx, planned, sent, reply));
                         }
                         Ok(out)
@@ -2338,15 +2361,25 @@ impl ClusterRuntime {
         })
     }
 
+    #[cfg(test)]
     fn receive_read(&self, request: ReadRequest) -> Result<ReadReply, ClusterHttpError> {
-        self.receive_read_with_budget(request, None)
+        self.receive_read_with_budget_and_cancel(request, None, None)
     }
 
-    fn receive_read_with_budget(
+    fn receive_read_with_budget_and_cancel(
         &self,
         request: ReadRequest,
         inspection_budget: Option<&Mutex<StreamReadBudget>>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<ReadReply, ClusterHttpError> {
+        let check_cancel = || -> Result<(), ClusterHttpError> {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                self.record_storage_read_cancelled_in_scan();
+                return Err(ClusterHttpError::cancelled());
+            }
+            Ok(())
+        };
+        check_cancel()?;
         let (id, node) = self.product_node()?;
         let snapshot = self.refresh_snapshot()?;
         let mut budget = StreamReadBudget::for_selection(&request.selection);
@@ -2366,6 +2399,7 @@ impl ClusterRuntime {
 
         let commit_wait_deadline = Instant::now() + IN_FLIGHT_COMMIT_WAIT;
         let (ticket, disk_views) = loop {
+            check_cancel()?;
             let commit_gen = node.commit_notify.current();
             let outcome = {
                 let pool = node.pool.read();
@@ -2450,9 +2484,13 @@ impl ClusterRuntime {
             match outcome {
                 ReadPinOutcome::Ready(pinned) => break pinned,
                 ReadPinOutcome::WaitInFlightCommit => {
-                    let _ = node
-                        .commit_notify
-                        .wait_until(commit_gen, commit_wait_deadline);
+                    check_cancel()?;
+                    let wait_cap = if cancel.is_some() {
+                        commit_wait_deadline.min(Instant::now() + Duration::from_millis(25))
+                    } else {
+                        commit_wait_deadline
+                    };
+                    let _ = node.commit_notify.wait_until(commit_gen, wait_cap);
                 }
             }
         };
@@ -2460,6 +2498,7 @@ impl ClusterRuntime {
         let mut views = Vec::new();
         let mut has_label_aliases = false;
         for disk in disk_views {
+            check_cancel()?;
             let mut held = self.query_memory.reservation();
             let mut series = Vec::new();
             let scope = match disk {
@@ -2478,7 +2517,10 @@ impl ClusterRuntime {
                 }
                 PrimaryDiskRead::FullDirectory(disk) => {
                     // Keep definition-only status/count behavior.
-                    for definition in disk.visible_series() {
+                    for (idx, definition) in disk.visible_series().into_iter().enumerate() {
+                        if idx & 255 == 0 {
+                            check_cancel()?;
+                        }
                         budget.charge_series_and_labels(&definition.canonical_labels)?;
                         let rows = disk
                             .query_series_samples(definition.series_id, request.range)
@@ -2500,10 +2542,18 @@ impl ClusterRuntime {
                     } else {
                         disk.window_label_candidates(&selection.label_terms())
                     };
-                    disk.visit_series_selected(
+                    disk.visit_series_selected_with_stop(
                         selection.windows(),
                         candidates.as_deref(),
                         |def, windows| selection.matching_windows(&def.canonical_labels, windows),
+                        || {
+                            cancel
+                                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                                .then(|| {
+                                    self.record_storage_read_cancelled_in_scan();
+                                    ClusterHttpError::cancelled()
+                                })
+                        },
                         |e| ClusterHttpError::unavailable(e.to_string()),
                         |definition, rows| {
                             budget.charge_series_and_labels(&definition.canonical_labels)?;
@@ -2529,8 +2579,10 @@ impl ClusterRuntime {
                 _retained: Some(held),
             });
         }
+        check_cancel()?;
         let lease = self.ticket_lease(request.group, ticket, self.product()?);
         self.receive_verify(&lease.ticket)?;
+        check_cancel()?;
         Ok(ReadReply {
             lease,
             views,
@@ -2622,10 +2674,22 @@ impl ClusterRuntime {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn verify_product_tickets(
         &self,
         tickets: &[PinnedReadTicket],
     ) -> Result<(), ClusterHttpError> {
+        self.verify_product_tickets_with_cancel(tickets, None)
+    }
+
+    pub(super) fn verify_product_tickets_with_cancel(
+        &self,
+        tickets: &[PinnedReadTicket],
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<(), ClusterHttpError> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(ClusterHttpError::cancelled());
+        }
         let product = self.product()?;
         let mut local: Vec<&ProductReadTicket> = Vec::new();
         let mut remote: BTreeMap<NodeId, Vec<&ProductReadTicket>> = BTreeMap::new();
@@ -2642,6 +2706,9 @@ impl ClusterRuntime {
 
         if remote.is_empty() {
             if !local.is_empty() {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Err(ClusterHttpError::cancelled());
+                }
                 let owned: Vec<ProductReadTicket> = local.into_iter().cloned().collect();
                 self.receive_verify_batch(&owned)?;
             }
@@ -2649,23 +2716,28 @@ impl ClusterRuntime {
             for (node, batch) in remote {
                 product
                     .rpc
-                    .call::<_, ()>(node.0, peer_rpc::VERIFY_BATCH, &batch)
-                    .map_err(|e| {
-                        ClusterHttpError::unavailable(format!("read lease verification RPC: {e}"))
-                    })?;
+                    .call_with_cancel::<_, ()>(
+                        node.0,
+                        peer_rpc::VERIFY_BATCH,
+                        &batch,
+                        cancel.map(Arc::as_ref),
+                    )
+                    .map_err(|e| query_rpc_error("read lease verification RPC", e))?;
             }
         } else {
             let mut tasks = Vec::with_capacity(remote.len());
             for (node, batch) in remote {
                 let rpc = product.rpc.clone();
                 let owned_batch: Vec<ProductReadTicket> = batch.into_iter().cloned().collect();
+                let task_cancel = cancel.cloned();
                 tasks.push(move || {
-                    rpc.call::<_, ()>(node.0, peer_rpc::VERIFY_BATCH, &owned_batch)
-                        .map_err(|e| {
-                            ClusterHttpError::unavailable(format!(
-                                "read lease verification RPC: {e}"
-                            ))
-                        })
+                    rpc.call_with_cancel::<_, ()>(
+                        node.0,
+                        peer_rpc::VERIFY_BATCH,
+                        &owned_batch,
+                        task_cancel.as_deref(),
+                    )
+                    .map_err(|e| query_rpc_error("read lease verification RPC", e))
                 });
             }
             let (local_res, remote_res) = product
@@ -2674,6 +2746,8 @@ impl ClusterRuntime {
                     || {
                         if local.is_empty() {
                             Ok(())
+                        } else if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                            Err(ClusterHttpError::cancelled())
                         } else {
                             let owned: Vec<ProductReadTicket> =
                                 local.into_iter().cloned().collect();
@@ -2723,7 +2797,18 @@ impl ClusterRuntime {
         method: u8,
         body: &[u8],
     ) -> Result<bytes::Bytes, String> {
+        self.product_rpc_response_with_cancel(from, method, body, None)
+    }
+
+    pub(crate) fn product_rpc_response_with_cancel(
+        &self,
+        from: u64,
+        method: u8,
+        body: &[u8],
+        cancel: Option<&peer_rpc::StreamCancel>,
+    ) -> Result<bytes::Bytes, String> {
         use crate::control_plane::socket::parse;
+        let cancel_flag = cancel.map(peer_rpc::StreamCancel::flag);
         let bytes = match method {
             peer_rpc::KNOWN_SERIES => {
                 peer_rpc::reply(self.replica_knows_series(NodeId(from), body))
@@ -2742,7 +2827,13 @@ impl ClusterRuntime {
             peer_rpc::READ => {
                 let req: ReadRequest = parse(body)?;
                 let want_binary = req.binary_reply;
-                let reply = self.receive_read(req).map_err(|e| e.message)?;
+                let reply = self
+                    .receive_read_with_budget_and_cancel(req, None, cancel_flag)
+                    .map_err(|e| e.message)?;
+                if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    self.record_storage_read_cancelled_in_scan();
+                    return Err("query cancelled".to_owned());
+                }
                 let mut held = self.query_memory.reservation();
                 let raw = if want_binary {
                     wire::encode_read_reply(&reply, &mut held)
@@ -2763,18 +2854,22 @@ impl ClusterRuntime {
             peer_rpc::EXEMPLAR_READ => return self.reply_exemplars(parse(body)?),
             peer_rpc::READ_PARTIAL_RATE => {
                 return self
-                    .reply_rate_partial(parse(body)?)
+                    .reply_rate_partial_with_cancel(parse(body)?, cancel_flag)
                     .map_err(|e| e.to_string())
             }
             peer_rpc::READ_WINDOW_NODE => {
                 return self
-                    .reply_node_window(parse(body)?)
+                    .reply_node_window_with_cancel(parse(body)?, cancel_flag)
                     .map_err(|e| e.to_string())
             }
             peer_rpc::VERIFY => {
                 peer_rpc::reply(self.receive_verify(&parse(body)?).map_err(|e| e.message))
             }
             peer_rpc::VERIFY_BATCH => {
+                if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    self.record_storage_read_cancelled_pre_dispatch();
+                    return Err("query cancelled".to_owned());
+                }
                 let tickets: Vec<ProductReadTicket> = parse(body)?;
                 peer_rpc::reply(self.receive_verify_batch(&tickets).map_err(|e| e.message))
             }

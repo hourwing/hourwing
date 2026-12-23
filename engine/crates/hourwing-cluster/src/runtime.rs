@@ -243,7 +243,7 @@ impl ClusterHttpError {
         }
     }
 
-    fn from_client_error(resp: ClientErrorResponse) -> Self {
+    pub(crate) fn from_client_error(resp: ClientErrorResponse) -> Self {
         let code = resp.status.code();
         let error_type = match resp.status {
             HttpStatus::BadRequest => "bad_data",
@@ -933,6 +933,8 @@ pub struct ClusterMetricsSnapshot {
     pub query_requests: u64,
     pub query_errors: u64,
     pub query_cancelled: u64,
+    pub storage_read_cancelled_pre_dispatch: u64,
+    pub storage_read_cancelled_in_scan: u64,
     pub pushdown_queries_executed: u64,
     pub storage_rate_queries: u64,
     pub storage_window_queries: u64,
@@ -948,6 +950,8 @@ struct ClusterAtomicMetrics {
     query_requests: AtomicU64,
     query_errors: AtomicU64,
     query_cancelled: AtomicU64,
+    storage_read_cancelled_pre_dispatch: AtomicU64,
+    storage_read_cancelled_in_scan: AtomicU64,
     pushdown_queries_executed: AtomicU64,
     storage_rate_queries: AtomicU64,
     storage_window_queries: AtomicU64,
@@ -1205,6 +1209,64 @@ pub struct ClusterRuntime {
     exemplars: exemplars::Exemplars,
     // Set once readiness has seen every tablet served by a live, leased primary.
     serving_observed: AtomicBool,
+}
+
+/// Validated, storage-planned PromQL request parameters shared between
+/// pre-admission HTTP validation and query execution so validation and
+/// execution cannot drift.
+pub(crate) struct PreparedPromqlQuery {
+    limit: usize,
+    bounds: PromBounds,
+    lookback: i64,
+    query: parser::ParsedQuery,
+    subquery_step: i64,
+}
+
+/// Pure request, time-grid, AST, dynamic-duration, and storage-matcher
+/// validation run before slot admission so invalid HTTP 400 (and pure-request
+/// planning failure) queries never displace valid queued sibling queries.
+pub(crate) fn prepare_promql_query(
+    params: &[(String, String)],
+    is_range: bool,
+) -> Result<PreparedPromqlQuery, ClusterHttpError> {
+    let limit = parse_limit_param(params).map_err(|e| ClusterHttpError::parameter("limit", e))?;
+    let bounds = parse_promql_bounds(params, is_range)?;
+    let lookback = parse_duration_nanos_param(params, "lookback_delta")?
+        .filter(|&d| d > 0)
+        .map_or(PROMQL_DEFAULT_LOOKBACK_MS, |d| d / 1_000_000);
+    let expression = first_param(params, "query").unwrap_or_default();
+    let query = parser::parse_query(expression)
+        .map_err(|e| ClusterHttpError::parameter("query", format_parse_error(&e)))?;
+    let expr = query.expr();
+    if is_range && !matches!(expr.type_of(), PromType::Scalar | PromType::Vector) {
+        return Err(ClusterHttpError::parameter(
+            "query",
+            "range query requires a scalar or instant vector expression",
+        ));
+    }
+    let (start, end, step) = match bounds {
+        PromBounds::Instant(t) => (t, t, 0),
+        PromBounds::Range(timing) => timing.grid(),
+    };
+    let subquery_step = Evaluator::new(&MemorySource::default()).subquery_step;
+    let storage_plan = plan_reads(expr, start, end, step, lookback, subquery_step)
+        .map_err(ClusterHttpError::execution)?;
+    // Validate every selector matcher and window through the same storage
+    // compiler used at read time (catching e.g. regexes exceeding REGEX_DFA_BYTES).
+    let _ = ReadSelection::promql(&storage_plan).compile(TimeRange {
+        min_ts: i64::MIN,
+        max_ts: i64::MAX,
+    })?;
+    for (prom_matchers, _) in &storage_plan.selectors {
+        let _ = compile_prom_matchers_for_storage(prom_matchers)?;
+    }
+    Ok(PreparedPromqlQuery {
+        limit,
+        bounds,
+        lookback,
+        query,
+        subquery_step,
+    })
 }
 
 impl ClusterRuntime {
@@ -1765,7 +1827,23 @@ impl ClusterRuntime {
         self.metrics.query_cancelled.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn record_storage_read_cancelled_pre_dispatch(&self) {
+        self.metrics
+            .storage_read_cancelled_pre_dispatch
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_storage_read_cancelled_in_scan(&self) {
+        self.metrics
+            .storage_read_cancelled_in_scan
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn metrics_snapshot(&self) -> ClusterMetricsSnapshot {
+        let rpc_pre_dispatch = self
+            .product
+            .as_ref()
+            .map_or(0, |p| p.rpc.read_cancelled_before_dispatch());
         ClusterMetricsSnapshot {
             write_requests: self.metrics.write_requests.load(Ordering::Relaxed),
             write_errors: self.metrics.write_errors.load(Ordering::Relaxed),
@@ -1774,6 +1852,15 @@ impl ClusterRuntime {
             query_requests: self.metrics.query_requests.load(Ordering::Relaxed),
             query_errors: self.metrics.query_errors.load(Ordering::Relaxed),
             query_cancelled: self.metrics.query_cancelled.load(Ordering::Relaxed),
+            storage_read_cancelled_pre_dispatch: self
+                .metrics
+                .storage_read_cancelled_pre_dispatch
+                .load(Ordering::Relaxed)
+                + rpc_pre_dispatch,
+            storage_read_cancelled_in_scan: self
+                .metrics
+                .storage_read_cancelled_in_scan
+                .load(Ordering::Relaxed),
             pushdown_queries_executed: self
                 .metrics
                 .pushdown_queries_executed
@@ -2575,9 +2662,13 @@ impl ClusterRuntime {
     }
 
     /// A refused write or read may come from a placement this node has not seen yet, so the
-    /// next request consults the control-plane leader.
+    /// next request consults the control-plane leader. Never invalidate routing cache on
+    /// client cancellation or memory backpressure.
     fn after_storage_failure(&self, err: ClusterHttpError) -> ClusterHttpError {
-        if err.status_code == 503 && err.error_type != "query_memory" {
+        if err.status_code == 503
+            && err.error_type != "query_memory"
+            && err.error_type != "cancelled"
+        {
             self.control_plane.invalidate_routing_cache();
         }
         err
@@ -4619,12 +4710,23 @@ impl ClusterRuntime {
         &self,
         tickets: &[PinnedReadTicket],
     ) -> Result<(), ClusterHttpError> {
+        self.verify_tickets_before_return_with_cancel(tickets, None)
+    }
+
+    fn verify_tickets_before_return_with_cancel(
+        &self,
+        tickets: &[PinnedReadTicket],
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<(), ClusterHttpError> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(ClusterHttpError::cancelled());
+        }
         if tickets.is_empty() {
             return Ok(());
         }
         if self.product.is_some() {
             return self
-                .verify_product_tickets(tickets)
+                .verify_product_tickets_with_cancel(tickets, cancel)
                 .map_err(|err| self.after_storage_failure(err));
         }
         // A control-plane revoke can occur while the engine evaluates a pinned read.
@@ -4728,29 +4830,69 @@ impl ClusterRuntime {
     ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
         check_deadline_or_cancel(deadline, cancel)?;
         let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
+        let prepared = prepare_promql_query(params, is_range)?;
+        self.promql_response_with_auth(
+            auth,
+            snapshot,
+            params,
+            &prepared,
+            use_start_timestamps,
+            started,
+            deadline,
+            cancel,
+        )
+    }
 
-        let limit =
-            parse_limit_param(params).map_err(|e| ClusterHttpError::parameter("limit", e))?;
-        let bounds = parse_promql_bounds(params, is_range)?;
-        let lookback = parse_duration_nanos_param(params, "lookback_delta")?
-            .filter(|&d| d > 0)
-            .map_or(PROMQL_DEFAULT_LOOKBACK_MS, |d| d / 1_000_000);
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn promql_response_prepared(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        params: &[(String, String)],
+        prepared: &PreparedPromqlQuery,
+        use_start_timestamps: bool,
+        started: Instant,
+        deadline: Instant,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
+        check_deadline_or_cancel(deadline, cancel)?;
+        let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
+        self.promql_response_with_auth(
+            auth,
+            snapshot,
+            params,
+            prepared,
+            use_start_timestamps,
+            started,
+            deadline,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn promql_response_with_auth(
+        &self,
+        auth: AuthorizedReadContext,
+        snapshot: Arc<RoutingTableSnapshot>,
+        params: &[(String, String)],
+        prepared: &PreparedPromqlQuery,
+        use_start_timestamps: bool,
+        started: Instant,
+        deadline: Instant,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
+        let limit = prepared.limit;
+        let bounds = prepared.bounds;
+        let lookback = prepared.lookback;
         let expression = first_param(params, "query").unwrap_or_default();
-        let query = parser::parse_query(expression)
-            .map_err(|e| ClusterHttpError::parameter("query", format_parse_error(&e)))?;
+        let query = &prepared.query;
         let expr = query.expr();
-        if is_range && !matches!(expr.type_of(), PromType::Scalar | PromType::Vector) {
-            return Err(ClusterHttpError::parameter(
-                "query",
-                "range query requires a scalar or instant vector expression",
-            ));
-        }
 
         let (start, end, step) = match bounds {
             PromBounds::Instant(t) => (t, t, 0),
             PromBounds::Range(timing) => timing.grid(),
         };
-        let subquery_step = Evaluator::new(&MemorySource::default()).subquery_step;
+        let subquery_step = prepared.subquery_step;
         let storage_plan = plan_reads(expr, start, end, step, lookback, subquery_step)
             .map_err(ClusterHttpError::execution)?;
 
@@ -4791,7 +4933,7 @@ impl ClusterRuntime {
                     };
                     let _held = memory.reserve_result(&pushdown_val)?;
                     let empty = MemorySource::default();
-                    let mut evaluator = Evaluator::new(&empty).with_query_positions(&query);
+                    let mut evaluator = Evaluator::new(&empty).with_query_positions(query);
                     evaluator.max_points = PROMQL_MAX_POINTS;
                     evaluator.max_steps = PROMQL_MAX_STEPS;
                     evaluator.max_eval_steps = PROMQL_MAX_EVAL_WORK;
@@ -4827,7 +4969,7 @@ impl ClusterRuntime {
                     annotations,
                     deadline,
                 )?;
-                self.verify_tickets_before_return(&tickets)?;
+                self.verify_tickets_before_return_with_cancel(&tickets, Some(cancel))?;
                 if let Some(plan) = sample_next {
                     plan.sample_next(&self.window_planner);
                 }
@@ -4910,7 +5052,7 @@ impl ClusterRuntime {
                         // the original suffix on exact grid points, preserving
                         // diagnostic positions and this request's deadline.
                         let empty = MemorySource::default();
-                        let mut evaluator = Evaluator::new(&empty).with_query_positions(&query);
+                        let mut evaluator = Evaluator::new(&empty).with_query_positions(query);
                         evaluator.max_points = PROMQL_MAX_POINTS;
                         evaluator.max_steps = PROMQL_MAX_STEPS;
                         evaluator.max_eval_steps = PROMQL_MAX_EVAL_WORK;
@@ -4946,7 +5088,7 @@ impl ClusterRuntime {
                         annotations,
                         deadline,
                     )?;
-                    self.verify_tickets_before_return(&pinned.tickets)?;
+                    self.verify_tickets_before_return_with_cancel(&pinned.tickets, Some(cancel))?;
                     if let Some(plan) = ordinary_window {
                         plan.verified(&self.window_planner);
                     }
@@ -4964,7 +5106,7 @@ impl ClusterRuntime {
             deadline,
             cancel,
         )?;
-        let mut evaluator = Evaluator::new(&source).with_query_positions(&query);
+        let mut evaluator = Evaluator::new(&source).with_query_positions(query);
         evaluator.use_start_timestamps = use_start_timestamps;
         evaluator.lookback = lookback;
         evaluator.max_points = PROMQL_MAX_POINTS;
@@ -4998,7 +5140,7 @@ impl ClusterRuntime {
             evaluator.annotations(expression),
             deadline,
         )?;
-        self.verify_tickets_before_return(&pinned.tickets)?;
+        self.verify_tickets_before_return_with_cancel(&pinned.tickets, Some(cancel))?;
         Ok((bytes, auth.passthrough_scope_org_id))
     }
 
@@ -8306,6 +8448,7 @@ fn same_prom_matchers(left: &[PromMatcher], right: &[PromMatcher]) -> bool {
 // Parameter Parsing & Prometheus Wire JSON Encoding (`wire.rs` parity)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 enum PromBounds {
     Instant(i64),
     Range(QueryRange),
@@ -9443,5 +9586,35 @@ mod budget_tests {
             "expected actual discovery label limit in error, got: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn cancelled_error_maps_without_invalidating_routing_cache_or_retrying() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = ClusterRuntime::open(ClusterRuntimeConfig::new(root.path())).unwrap();
+        let mapped = query_rpc_error(
+            "node window RPC",
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "peer RPC cancelled"),
+        );
+        assert_eq!(mapped.status_code, 503);
+        assert_eq!(mapped.error_type, "cancelled");
+        let after = runtime.after_storage_failure(mapped);
+        assert_eq!(after.error_type, "cancelled");
+
+        let attempts = std::cell::Cell::new(0usize);
+        let cancel = AtomicBool::new(false);
+        let err = runtime
+            .retry_during_handoff_with_cancel(
+                Some(Instant::now() + Duration::from_secs(2)),
+                Some(&cancel),
+                || {
+                    attempts.set(attempts.get() + 1);
+                    Err::<(), _>(ClusterHttpError::cancelled())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.error_type, "cancelled");
+        assert_eq!(attempts.get(), 1);
+        runtime.close().unwrap();
     }
 }
