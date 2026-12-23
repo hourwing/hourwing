@@ -56,6 +56,9 @@ fn shared_image_preserves_old_pins_and_faults_back_after_the_last_reader() {
     let baseline = PageFile::mapped_bytes();
     let touched = PageFile::touched_bytes();
     let released = PageFile::released_bytes();
+    let before_copy_at = PageFile::metrics_snapshot()
+        .kind(PageKind::Bounds)
+        .copy_at_ok_total;
     batch
         .seal(fs.page_writer(tmp.path()).unwrap().unwrap())
         .unwrap();
@@ -74,7 +77,9 @@ fn shared_image_preserves_old_pins_and_faults_back_after_the_last_reader() {
     assert_eq!(PageFile::touched_bytes(), touched);
     let pin = b.view();
     assert_eq!(pin.lookup(rows[1].series_id), Some(rows[1].time_range));
-    assert_eq!(PageFile::touched_bytes(), touched + bytes);
+    // Cold FD-backed bounds serve lookups and scans via positional copy_at
+    // without touching the mmap or triggering Darwin remap churn.
+    assert_eq!(PageFile::touched_bytes(), touched);
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let read = a.view();
@@ -99,16 +104,22 @@ fn shared_image_preserves_old_pins_and_faults_back_after_the_last_reader() {
         assert!(scan.eq(rows[1..].iter().map(|row| row.series_id.0)));
         assert_eq!(SeriesIdBitmap::union_cardinality([&ids, &writer]), 8201);
     });
-    assert_eq!(PageFile::touched_bytes(), touched + bytes);
+    assert_eq!(PageFile::touched_bytes(), touched);
     assert!(pin.iter().eq(rows[..37].iter().copied()));
     drop(pin);
     assert_eq!(PageFile::touched_bytes(), touched);
-    assert_eq!(PageFile::released_bytes(), released + bytes);
+    assert_eq!(PageFile::released_bytes(), released);
     assert!(ids.iter().eq(rows.iter().map(|row| row.series_id.0)));
-    assert_eq!(PageFile::released_bytes(), released + 2 * bytes);
+    assert_eq!(PageFile::released_bytes(), released);
     assert_eq!(PageFile::touched_bytes(), touched);
     assert_eq!(a, SeriesTimeIndex::from(rows));
     assert_eq!(PageFile::touched_bytes(), touched);
+    assert!(
+        PageFile::metrics_snapshot()
+            .kind(PageKind::Bounds)
+            .copy_at_ok_total
+            > before_copy_at
+    );
     assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
 }
 

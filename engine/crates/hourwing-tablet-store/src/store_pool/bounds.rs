@@ -2,7 +2,10 @@
 //! Share a scratch image across parts. Catalog snapshots and pinned readers see
 //! identical immutable indexes even when the image is installed mid-query.
 use super::*;
-use hourwing_tablet_contract::parts::{SeriesTimeBatch, SeriesTimeIndex};
+use hourwing_faultfs::{PageFile, PageKind};
+use hourwing_tablet_contract::parts::{
+    BoundsSealCounts, SeriesTimeBatch, SeriesTimeIndex, SeriesTimeSharedPack,
+};
 use std::time::{Duration, Instant};
 
 const TABLETS_PER_STEP: usize = 32;
@@ -11,6 +14,14 @@ const BYTES_PER_STEP: usize = 4 << 20;
 // A cold catalog must not consume the useful block budget or turn a maintenance
 // step into an unbounded walk over part headers.
 const PROBES_PER_STEP: usize = 4 * BLOCKS_PER_STEP;
+// Coalesce small bounds backings (< 4 MiB) and fragmented/uncaptured backings
+// into consolidated SharedPageBatch(PageKind::Bounds) images up to 8 MiB so
+// bounds live FDs stay an order of magnitude below the per-node descriptor cap.
+const REPACK_TARGET_BACKING_BYTES: usize = 4 << 20;
+const REPACK_BATCH_BYTES: usize = 8 << 20;
+const MIN_SMALL_BACKINGS_TO_COALESCE: usize = 4;
+const FRAGMENTATION_MIN_WASTE_BYTES: usize = 256 << 10;
+const REPACK_SWEEP_INTERVAL: u8 = 16;
 
 /// Pool-wide logical index payload. Gauges cover the current catalog only.
 /// Counters start at open and exclude temporary part readers and catalog clones.
@@ -58,10 +69,10 @@ impl SeriesTimeBoundsStats {
 
     pub(super) fn record(&mut self, transfer: Transfer) {
         match transfer {
-            Transfer::Sealed(blocks, bytes) => {
+            Transfer::Sealed(counts) => {
                 self.files_created += 1;
-                self.paged_blocks += blocks as u64;
-                self.paged_bytes += bytes as u64;
+                self.paged_blocks += counts.heap_blocks as u64;
+                self.paged_bytes += counts.heap_bytes as u64;
             }
             Transfer::Failed => self.failures += 1,
             Transfer::Unsupported => self.unsupported += 1,
@@ -96,18 +107,37 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 pub(super) enum Transfer {
     #[default]
     Empty,
-    Sealed(usize, usize),
+    Sealed(BoundsSealCounts),
     Failed,
     Unsupported,
 }
 
-fn transfer<F: Fs>(fs: &F, root: &Path, batch: SeriesTimeBatch) -> Transfer {
+fn transfer_batch<F: Fs>(fs: &F, root: &Path, batch: SeriesTimeBatch) -> Transfer {
     if batch.bytes() == 0 {
         return Transfer::Empty;
     }
     match fs.page_writer(root) {
         Ok(Some(writer)) => match batch.seal_with_counts(writer) {
-            Ok((blocks, bytes)) => Transfer::Sealed(blocks, bytes),
+            Ok((heap_blocks, heap_bytes)) => Transfer::Sealed(BoundsSealCounts {
+                heap_blocks,
+                heap_bytes,
+                repacked_indexes: 0,
+                repacked_bytes: 0,
+            }),
+            Err(_) => Transfer::Failed,
+        },
+        Ok(None) => Transfer::Unsupported,
+        Err(_) => Transfer::Failed,
+    }
+}
+
+fn transfer_pack<F: Fs>(fs: &F, root: &Path, pack: SeriesTimeSharedPack) -> Transfer {
+    if pack.is_empty() {
+        return Transfer::Empty;
+    }
+    match fs.page_writer(root) {
+        Ok(Some(writer)) => match pack.seal_with_counts(writer) {
+            Ok(counts) => Transfer::Sealed(counts),
             Err(_) => Transfer::Failed,
         },
         Ok(None) => Transfer::Unsupported,
@@ -132,8 +162,14 @@ struct Cursor {
 pub(super) struct Pager {
     next: Option<Cursor>,
     remaining: usize,
-    // Leave headroom after a spill so small new parts can accumulate.
-    spilled: bool,
+    // High-water / low-water hysteresis: once heap crosses `budget`, one drain
+    // sweep brings it down to `0.75 * budget` and then resets so new parts can
+    // accumulate up to `0.25 * budget` without burning a new FD every sweep.
+    draining: bool,
+    in_drain_sweep: bool,
+    sweeps_since_repack: u8,
+    seals_since_repack: u16,
+    last_uncaptured_seen: u64,
     failed_at: Option<Instant>,
     unsupported: bool,
 }
@@ -143,6 +179,7 @@ type L1 = Arc<BTreeMap<u64, SingleScopePartMeta>>;
 
 pub(super) struct Scan {
     catalogs: BTreeMap<TabletId, (L0, L1)>,
+    repack_catalogs: Option<BTreeMap<TabletId, (L0, L1)>>,
     next: Option<Cursor>,
 }
 
@@ -152,7 +189,19 @@ impl Scan {
         if let Some(catalog) = self.catalogs.get_mut(&id) {
             *catalog = (l0.clone(), l1.clone());
         }
+        if let Some(repack) = &mut self.repack_catalogs {
+            if let Some(catalog) = repack.get_mut(&id) {
+                *catalog = (l0.clone(), l1.clone());
+            }
+        }
     }
+}
+
+struct BackingGroup<'a> {
+    has_backing_fd: bool,
+    mappings: BTreeMap<usize, usize>,
+    live_packed_bytes: usize,
+    indexes: Vec<(bool, &'a SeriesTimeIndex)>,
 }
 
 impl Pager {
@@ -171,12 +220,39 @@ impl Pager {
         {
             return None;
         }
+        let mut repack_catalogs = None;
         if self.next.is_none() {
-            self.remaining = if std::mem::take(&mut self.spilled) {
-                budget - budget / 4
+            if std::mem::take(&mut self.draining) {
+                self.remaining = budget - budget / 4;
+                self.in_drain_sweep = true;
             } else {
-                budget
+                self.remaining = budget;
+                self.in_drain_sweep = false;
+            }
+            let snap = PageFile::metrics_snapshot();
+            let bm = snap.kind(PageKind::Bounds);
+            let fd_pressure = snap.fd_limit > 0 && snap.live_fds * 4 >= snap.fd_limit * 3;
+            let new_uncaptured = bm.uncaptured_total > self.last_uncaptured_seen;
+            let small_threshold = if fd_pressure {
+                2
+            } else {
+                MIN_SMALL_BACKINGS_TO_COALESCE as u16
             };
+            let check_repack = new_uncaptured
+                || (fd_pressure && bm.captured_fds >= 2)
+                || self.seals_since_repack >= small_threshold
+                || self.sweeps_since_repack >= REPACK_SWEEP_INTERVAL;
+            if check_repack {
+                self.sweeps_since_repack = 0;
+                repack_catalogs = Some(
+                    tablets
+                        .iter()
+                        .map(|(&id, state)| (id, (state.l0_parts.clone(), state.l1_parts.clone())))
+                        .collect(),
+                );
+            } else {
+                self.sweeps_since_repack = self.sweeps_since_repack.saturating_add(1);
+            }
         }
         let mut states = tablets.range(self.next.unwrap_or_default().tablet..);
         let catalogs = states
@@ -188,16 +264,133 @@ impl Pager {
             tablet,
             ..Cursor::default()
         });
-        Some(Scan { catalogs, next })
+        Some(Scan {
+            catalogs,
+            repack_catalogs,
+            next,
+        })
     }
 
-    fn plan(&mut self, scan: Scan) -> SeriesTimeBatch {
-        let mut batch = SeriesTimeBatch::default();
+    fn plan_repack(
+        &mut self,
+        catalogs: &BTreeMap<TabletId, (L0, L1)>,
+        pack: &mut SeriesTimeSharedPack,
+    ) {
+        let mut groups: BTreeMap<u64, BackingGroup<'_>> = BTreeMap::new();
+        for (l0, l1) in catalogs.values() {
+            let l0_iter = l0
+                .values()
+                .flat_map(|meta| meta.sections.iter())
+                .map(|sec| (false, &sec.series_time_bounds));
+            let l1_iter = l1.values().map(|meta| (true, &meta.series_time_bounds));
+            for (is_l1, index) in l0_iter.chain(l1_iter) {
+                if index.heap_bytes() != 0 {
+                    continue;
+                }
+                let packed = index.packed_bytes();
+                if packed == 0 {
+                    continue;
+                }
+                let mut seen_groups = [0u64; 8];
+                let mut seen_groups_len = 0usize;
+                let _ = index.visit_paged_backings(|b| {
+                    let g = groups.entry(b.group_key).or_insert_with(|| BackingGroup {
+                        has_backing_fd: b.has_backing_fd,
+                        mappings: BTreeMap::new(),
+                        live_packed_bytes: 0,
+                        indexes: Vec::new(),
+                    });
+                    g.has_backing_fd &= b.has_backing_fd;
+                    g.mappings.entry(b.mapping_key).or_insert(b.mapped_bytes);
+                    if !seen_groups[..seen_groups_len].contains(&b.group_key) {
+                        if seen_groups_len < seen_groups.len() {
+                            seen_groups[seen_groups_len] = b.group_key;
+                            seen_groups_len += 1;
+                        }
+                        g.live_packed_bytes = g.live_packed_bytes.saturating_add(packed);
+                        g.indexes.push((is_l1, index));
+                    }
+                });
+            }
+        }
+
+        let snap = PageFile::metrics_snapshot();
+        let bm = snap.kind(PageKind::Bounds);
+        self.last_uncaptured_seen = bm.uncaptured_total;
+        self.seals_since_repack = 0;
+        let fd_pressure = snap.fd_limit > 0 && snap.live_fds * 4 >= snap.fd_limit * 3;
+        let small_threshold = if fd_pressure {
+            2
+        } else {
+            MIN_SMALL_BACKINGS_TO_COALESCE
+        };
+
+        let mut uncaptured = Vec::new();
+        let mut fragmented = Vec::new();
+        let mut small = Vec::new();
+        for group in groups.into_values() {
+            let mapped: usize = group.mappings.values().copied().sum();
+            if group.live_packed_bytes == 0 || mapped == 0 {
+                continue;
+            }
+            if !group.has_backing_fd {
+                uncaptured.push(group);
+            } else {
+                let waste = mapped.saturating_sub(group.live_packed_bytes);
+                if group.live_packed_bytes.saturating_mul(2) < mapped
+                    && waste >= FRAGMENTATION_MIN_WASTE_BYTES
+                {
+                    fragmented.push(group);
+                } else if mapped < REPACK_TARGET_BACKING_BYTES {
+                    small.push(group);
+                }
+            }
+        }
+        uncaptured.sort_unstable_by_key(|g| g.live_packed_bytes);
+        fragmented.sort_unstable_by_key(|g| g.live_packed_bytes);
+        small.sort_unstable_by_key(|g| g.live_packed_bytes);
+
+        let has_heap = pack.heap_bytes() > 0;
+        let coalesce_small = !uncaptured.is_empty()
+            || !fragmented.is_empty()
+            || small.len() + usize::from(has_heap) >= small_threshold;
+
+        let mut remaining = REPACK_BATCH_BYTES.saturating_sub(pack.total_bytes());
+        let mut enqueue = |group: BackingGroup<'_>, must_progress: bool| {
+            if group.live_packed_bytes > remaining && !(must_progress && pack.is_empty()) {
+                return;
+            }
+            for (is_l1, index) in group.indexes {
+                pack.push_repack(is_l1, index);
+            }
+            remaining = remaining.saturating_sub(group.live_packed_bytes);
+        };
+
+        for group in uncaptured {
+            enqueue(group, true);
+        }
+        for group in fragmented {
+            enqueue(group, true);
+        }
+        if coalesce_small {
+            for group in small {
+                enqueue(group, false);
+            }
+        }
+    }
+
+    fn plan(&mut self, scan: Scan) -> SeriesTimeSharedPack {
+        let Scan {
+            catalogs,
+            repack_catalogs,
+            next,
+        } = scan;
+        let mut pack = SeriesTimeSharedPack::default();
         let mut visited = 0;
         let mut probes = 0;
         let start = self.next.unwrap_or_default();
-        self.next = scan.next;
-        for (tablet, (l0, l1)) in scan.catalogs {
+        self.next = next;
+        'tablets: for (tablet, (l0, l1)) in catalogs {
             let from = if tablet == start.tablet {
                 start
             } else {
@@ -235,7 +428,7 @@ impl Pager {
                 if index.heap_bytes() == 0 {
                     if probes >= PROBES_PER_STEP {
                         self.next = Some(here(first));
-                        return batch;
+                        break 'tablets;
                     }
                     probes += 1;
                     continue;
@@ -243,34 +436,46 @@ impl Pager {
                 for block in first..index.block_count() {
                     if probes >= PROBES_PER_STEP || visited >= BLOCKS_PER_STEP {
                         self.next = Some(here(block));
-                        return batch;
+                        break 'tablets;
                     }
                     probes += 1;
                     let bytes = index.block_heap_bytes(block);
                     if bytes == 0 {
                         continue;
                     }
-                    if batch.bytes() + bytes > BYTES_PER_STEP {
+                    if pack.heap_bytes() + bytes > BYTES_PER_STEP {
                         self.next = Some(here(block));
-                        return batch;
+                        break 'tablets;
                     }
                     visited += 1;
                     if bytes <= self.remaining {
                         self.remaining -= bytes;
                     } else {
-                        batch.push(index, block);
+                        pack.push_heap(l1, index, block);
                     }
                 }
             }
         }
-        batch
+        if let Some(repack_catalogs) = &repack_catalogs {
+            self.plan_repack(repack_catalogs, &mut pack);
+        }
+        pack
     }
 
     /// One preflight and at most one seal per maintenance turn, outside the lock.
     pub(super) fn run<F: Fs>(&mut self, fs: &F, root: &Path, scan: Scan) -> Transfer {
-        let result = transfer(fs, root, self.plan(scan));
+        let result = transfer_pack(fs, root, self.plan(scan));
         match result {
-            Transfer::Sealed(..) => self.spilled = true,
+            Transfer::Sealed(counts) => {
+                if counts.heap_blocks > 0 && !self.in_drain_sweep {
+                    self.draining = true;
+                }
+                if counts.repacked_indexes > 0 {
+                    self.seals_since_repack = 0;
+                } else if counts.heap_blocks > 0 {
+                    self.seals_since_repack = self.seals_since_repack.saturating_add(1);
+                }
+            }
             Transfer::Unsupported => self.unsupported = true,
             Transfer::Failed => {
                 self.failed_at = Some(Instant::now());
@@ -350,7 +555,7 @@ impl<'a, F: Fs> Recovery<'a, F> {
     }
 
     fn flush(&mut self) {
-        let result = transfer(self.fs, self.root, std::mem::take(&mut self.batch));
+        let result = transfer_batch(self.fs, self.root, std::mem::take(&mut self.batch));
         self.stats.record(result);
         if matches!(result, Transfer::Failed | Transfer::Unsupported) {
             // Scratch is optional. Do not retry for every remaining part on open.
@@ -410,18 +615,19 @@ mod tests {
         let catalog = small_parts(BLOCKS_PER_STEP + 1);
         let scan = || Scan {
             catalogs: BTreeMap::from([(tablet, (Arc::default(), catalog.clone()))]),
+            repack_catalogs: None,
             next: None,
         };
         let mut pager = Pager::default();
         // Two one-byte ID deltas per part, both timestamps constant.
-        assert_eq!(pager.plan(scan()).bytes(), BLOCKS_PER_STEP * 2);
+        assert_eq!(pager.plan(scan()).heap_bytes(), BLOCKS_PER_STEP * 2);
         let next = pager.next.unwrap();
         assert_eq!(
             (next.tablet, next.part),
             (tablet, BLOCKS_PER_STEP as u64 + 1)
         );
         assert!(next.l1);
-        assert_eq!(pager.plan(scan()).bytes(), 2);
+        assert_eq!(pager.plan(scan()).heap_bytes(), 2);
         assert!(pager.next.is_none());
     }
 
@@ -514,9 +720,10 @@ mod tests {
         let mut pager = Pager::default();
         let scan = Scan {
             catalogs: BTreeMap::from([(TabletId(2), (Arc::default(), parts.clone()))]),
+            repack_catalogs: None,
             next: None,
         };
-        assert_eq!(pager.plan(scan).bytes(), 2);
+        assert_eq!(pager.plan(scan).heap_bytes(), 2);
         assert!(pager.next.is_none());
         let stats = recovery.finish();
         assert_eq!(stats.files_created, 2);
@@ -543,12 +750,13 @@ mod tests {
         }
         let scan = || Scan {
             catalogs: BTreeMap::from([(TabletId(2), (Arc::default(), catalog.clone()))]),
+            repack_catalogs: None,
             next: None,
         };
         let mut pager = Pager::default();
-        assert_eq!(pager.plan(scan()).bytes(), 0);
+        assert_eq!(pager.plan(scan()).heap_bytes(), 0);
         assert_eq!(pager.next.unwrap().part, last);
-        assert_eq!(pager.plan(scan()).bytes(), 2);
+        assert_eq!(pager.plan(scan()).heap_bytes(), 2);
         assert!(pager.next.is_none());
     }
 
