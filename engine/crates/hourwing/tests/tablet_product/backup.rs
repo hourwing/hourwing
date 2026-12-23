@@ -453,14 +453,19 @@ fn v2_backup_b1_r1_metadata_b3_and_legacy_v1_rejection() {
         }
     });
 
-    // Legacy V1 cleanup endpoint must fail with HTTP 400.
-    let (legacy_clean_code, _) = post_json_backup(
+    // Legacy V1 cleanup endpoint must fail with HTTP 400 and explicit disabled message.
+    let (legacy_clean_code, legacy_clean_body) = post_json_backup(
         nodes[0].external,
         "/api/v1/cluster/backup/cleanup",
         br#"{"cut_id":"dup-cut"}"#,
     )
     .expect("legacy V1 cleanup rejected");
     assert_eq!(legacy_clean_code, 400);
+    let legacy_clean_text = String::from_utf8_lossy(&legacy_clean_body);
+    assert!(
+        legacy_clean_text.contains("legacy backup V1 endpoint"),
+        "unexpected legacy V1 cleanup rejection body: {legacy_clean_text}"
+    );
 
     // Take first V2 cut keeping per-node snapshots (for B3 collision test).
     let online_py = repo_online_py();
@@ -969,12 +974,14 @@ fn post_raw_backup(addr: SocketAddr, path: &str, body: &[u8]) -> std::io::Result
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    write!(
-        stream,
+    let header = format!(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Encoding: snappy\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\n\r\n",
         body.len()
-    )?;
-    stream.write_all(body)?;
+    );
+    let mut req = Vec::with_capacity(header.len() + body.len());
+    req.extend_from_slice(header.as_bytes());
+    req.extend_from_slice(body);
+    stream.write_all(&req)?;
     read_http_reply(&mut stream)
 }
 
@@ -982,27 +989,237 @@ fn post_json_backup(addr: SocketAddr, path: &str, body: &[u8]) -> std::io::Resul
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    write!(
-        stream,
+    let header = format!(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
-    )?;
-    stream.write_all(body)?;
+    );
+    let mut req = Vec::with_capacity(header.len() + body.len());
+    req.extend_from_slice(header.as_bytes());
+    req.extend_from_slice(body);
+    stream.write_all(&req)?;
     read_http_reply(&mut stream)
 }
 
-fn read_http_reply(stream: &mut TcpStream) -> std::io::Result<(u16, Vec<u8>)> {
+fn parse_chunked_complete(input: &[u8]) -> Result<Option<Vec<u8>>, std::io::Error> {
+    let mut rest = input;
     let mut out = Vec::new();
-    stream.read_to_end(&mut out)?;
-    let sep = out
-        .windows(4)
-        .position(|x| x == b"\r\n\r\n")
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "no HTTP header"))?;
-    let header = std::str::from_utf8(&out[..sep]).unwrap_or("");
-    let status = header
-        .split_whitespace()
-        .nth(1)
+    loop {
+        let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let size_line = std::str::from_utf8(&rest[..crlf]).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid UTF-8 in chunk size",
+            )
+        })?;
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let len = usize::from_str_radix(hex, 16).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid chunk size '{hex}'"),
+            )
+        })?;
+        rest = &rest[crlf + 2..];
+        if len == 0 {
+            if rest.len() < 2 {
+                return Ok(None);
+            }
+            if &rest[..2] == b"\r\n" {
+                return Ok(Some(out));
+            }
+            if rest.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(Some(out));
+            }
+            return Ok(None);
+        }
+        if rest.len() < len + 2 {
+            return Ok(None);
+        }
+        if &rest[len..len + 2] != b"\r\n" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "missing CRLF after chunk payload",
+            ));
+        }
+        out.extend_from_slice(&rest[..len]);
+        rest = &rest[len + 2..];
+    }
+}
+
+pub(super) fn read_http_reply(stream: &mut TcpStream) -> std::io::Result<(u16, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+
+    // Phase 1: read until complete HTTP header block (`\r\n\r\n`).
+    let sep = loop {
+        if let Some(pos) = out.windows(4).position(|x| x == b"\r\n\r\n") {
+            break pos;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "incomplete HTTP headers before EOF (headers_complete=false, bytes_received={})",
+                        out.len()
+                    ),
+                ));
+            }
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "HTTP read failed before complete headers (headers_complete=false, bytes_received={}): {e}",
+                        out.len()
+                    ),
+                ));
+            }
+        }
+    };
+
+    let header = std::str::from_utf8(&out[..sep]).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "non-UTF-8 HTTP headers (headers_complete=true, bytes_received={})",
+                out.len()
+            ),
+        )
+    })?;
+    let status: u16 = header
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
-        .unwrap_or(500);
-    Ok((status, out[sep + 4..].to_vec()))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "malformed HTTP status line (headers_complete=true, bytes_received={})",
+                    out.len()
+                ),
+            )
+        })?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in header.lines().skip(1) {
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let lower = name.trim().to_ascii_lowercase();
+        if lower == "content-length" {
+            let parsed = val.trim().parse::<usize>().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid Content-Length header (status={status}, bytes_received={})",
+                        out.len()
+                    ),
+                )
+            })?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "conflicting Content-Length headers {prev} vs {parsed} (status={status}, bytes_received={})",
+                            out.len()
+                        ),
+                    ));
+                }
+            }
+            content_length = Some(parsed);
+        } else if lower == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+            is_chunked = true;
+        }
+    }
+
+    let body_start = sep + 4;
+    if is_chunked {
+        loop {
+            if let Some(decoded) = parse_chunked_complete(&out[body_start..])? {
+                return Ok((status, decoded));
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "truncated chunked HTTP body before EOF (status={status}, headers_complete=true, chunked_complete=false, bytes_received={}, body_received={})",
+                            out.len(),
+                            out.len() - body_start
+                        ),
+                    ));
+                }
+                Ok(n) => out.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "chunked HTTP body read failed before completion (status={status}, headers_complete=true, chunked_complete=false, bytes_received={}, body_received={}): {e}",
+                            out.len(),
+                            out.len() - body_start
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(expected_len) = content_length {
+        let target_len = body_start.checked_add(expected_len).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "Content-Length overflow")
+        })?;
+        while out.len() < target_len {
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "truncated HTTP body before EOF (status={status}, headers_complete=true, bytes_received={}, body_received={}, expected_content_length={expected_len})",
+                            out.len(),
+                            out.len() - body_start
+                        ),
+                    ));
+                }
+                Ok(n) => out.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "HTTP body read failed before Content-Length complete (status={status}, headers_complete=true, bytes_received={}, body_received={}, expected_content_length={expected_len}): {e}",
+                            out.len(),
+                            out.len() - body_start
+                        ),
+                    ));
+                }
+            }
+        }
+        return Ok((status, out[body_start..target_len].to_vec()));
+    }
+
+    // No Content-Length and not chunked: must read cleanly until EOF; never swallow transport errors.
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok((status, out[body_start..].to_vec())),
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "HTTP body read failed before EOF with unknown length (status={status}, headers_complete=true, bytes_received={}, body_received={}): {e}",
+                        out.len(),
+                        out.len() - body_start
+                    ),
+                ));
+            }
+        }
+    }
 }

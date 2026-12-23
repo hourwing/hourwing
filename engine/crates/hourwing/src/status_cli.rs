@@ -58,8 +58,12 @@ where
         let (status_code, body) = match send(wait_deadline) {
             Ok(res) => res,
             Err(err) => {
-                if let Some(prev) = last_503 {
-                    return Ok(prev);
+                if let Some((prev_code, prev_body)) = last_503 {
+                    let prev_snippet = String::from_utf8_lossy(&prev_body);
+                    return Err(format!(
+                        "{err} (after prior HTTP {prev_code}: {}; latest retry outcome is unknown)",
+                        prev_snippet.trim()
+                    ));
                 }
                 return Err(err);
             }
@@ -71,8 +75,13 @@ where
             if is_retryable_transient_503(status_code, &body) {
                 return Ok((status_code, body));
             }
-            if let Some(prev) = last_503 {
-                return Ok(prev);
+            if let Some((prev_code, prev_body)) = last_503 {
+                let prev_snippet = String::from_utf8_lossy(&prev_body);
+                return Err(format!(
+                    "timed out after receiving HTTP {status_code}: {} (after prior HTTP {prev_code}: {}; latest retry outcome is unknown)",
+                    String::from_utf8_lossy(&body).trim(),
+                    prev_snippet.trim()
+                ));
             }
             return Err(format!(
                 "timed out after receiving HTTP {status_code}: {}",
@@ -1369,5 +1378,72 @@ mod tests {
         run_drain(args.into_iter(), true).expect("drain --wait should succeed on 3rd POST");
         server.join().unwrap();
         assert_eq!(post_hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn run_drain_with_wait_reports_disconnect_after_transient_503_with_prior_context_and_unknown_outcome(
+    ) {
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits_srv = Arc::clone(&post_hits);
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let hit = post_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                if hit == 1 {
+                    let body = r#"{"errorType":"unavailable","error":"first-handoff"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    // Close immediately without sending a response on retry attempt #2.
+                    drop(stream);
+                }
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let args = [
+            "--node".to_owned(),
+            "1".to_owned(),
+            "--url".to_owned(),
+            url,
+            "--wait".to_owned(),
+            "--timeout".to_owned(),
+            "3".to_owned(),
+        ];
+        let err = run_drain(args.into_iter(), true)
+            .expect_err("disconnect on 2nd POST after transient 503 must fail");
+        server.join().unwrap();
+
+        assert_eq!(
+            post_hits.load(Ordering::SeqCst),
+            2,
+            "must not issue extra retries after transport disconnect"
+        );
+        assert!(
+            err.contains("malformed HTTP response"),
+            "primary error must report latest attempt disconnect/EOF: {err}"
+        );
+        assert!(
+            err.contains("503") && err.contains("first-handoff"),
+            "error must retain prior 503 context: {err}"
+        );
+        assert!(
+            err.to_ascii_lowercase().contains("unknown"),
+            "error must explicitly state latest retry outcome may be unknown: {err}"
+        );
     }
 }

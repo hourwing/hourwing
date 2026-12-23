@@ -255,10 +255,25 @@ impl ClusterHttpApp {
         }
     }
 
+    /// Drains a small bounded request body before replying with a fixed HTTP 400 so HTTP/1.1
+    /// clients that send headers and a small body in separate TCP segments receive a clean FIN
+    /// rather than a kernel TCP RST from unread bytes. Strictly bounded in both size (4 KiB)
+    /// and time (2 s); errors are ignored and the V1-disabled rejection has zero side effects.
+    async fn drain_bounded_rejected_body<B: ClusterRequestBody>(req: Request<B>) {
+        const MAX_REJECT_DRAIN_BYTES: usize = 4096;
+        const REJECT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+        let _ = tokio::time::timeout(
+            REJECT_DRAIN_TIMEOUT,
+            Limited::new(req.into_body(), MAX_REJECT_DRAIN_BYTES).collect(),
+        )
+        .await;
+    }
+
     async fn handle_backup_cut<B: ClusterRequestBody>(
         &self,
-        _req: Request<B>,
+        req: Request<B>,
     ) -> Response<Full<Bytes>> {
+        Self::drain_bounded_rejected_body(req).await;
         api_error_json(
             StatusCode::BAD_REQUEST,
             "bad_data",
@@ -268,8 +283,9 @@ impl ClusterHttpApp {
 
     async fn handle_backup_cleanup<B: ClusterRequestBody>(
         &self,
-        _req: Request<B>,
+        req: Request<B>,
     ) -> Response<Full<Bytes>> {
+        Self::drain_bounded_rejected_body(req).await;
         api_error_json(
             StatusCode::BAD_REQUEST,
             "bad_data",
@@ -3490,6 +3506,91 @@ mod cardinality_route_tests {
             StatusCode::OK
         );
 
+        runtime.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_v1_backup_split_packet_drains_bounded_body_without_reset() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let config = ClusterRuntimeConfig::new(root.path());
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_app = Arc::clone(&app);
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let a = Arc::clone(&srv_app);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let a = Arc::clone(&a);
+                        async move { Ok::<_, Infallible>(a.handle(req).await) }
+                    });
+                    let _ = http1::Builder::new()
+                        .keep_alive(true)
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(30))
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        // 1. Split-packet V1 cleanup & cut requests (headers sent, pause 100ms, then small JSON body):
+        // Server must drain the small bounded body so client reads complete HTTP 400 + clean EOF (never ECONNRESET).
+        for path in [
+            "/api/v1/cluster/backup/cleanup",
+            "/api/v1/cluster/backup/cut",
+        ] {
+            let body = br#"{"cut_id":"dup-cut"}"#;
+            let header = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(header.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stream.write_all(body).await.unwrap();
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).await.unwrap_or_else(|e| {
+                panic!(
+                    "split-packet {path} hit transport error (bytes_received={}): {e}",
+                    reply.len()
+                )
+            });
+            let text = String::from_utf8_lossy(&reply);
+            assert!(
+                text.starts_with("HTTP/1.1 400 "),
+                "path={path} reply={text}"
+            );
+            assert!(
+                text.contains("legacy backup V1 endpoint"),
+                "path={path} reply={text}"
+            );
+        }
+
+        // 2. Oversized body (> 4 KiB) on V1 cleanup must stay bounded and still reject with HTTP 400.
+        {
+            let big = vec![b'x'; 16 * 1024];
+            let header = format!(
+                "POST /api/v1/cluster/backup/cleanup HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                big.len()
+            );
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(header.as_bytes()).await.unwrap();
+            let _ = stream.write_all(&big).await;
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let text = String::from_utf8_lossy(&buf[..n]);
+            assert!(text.starts_with("HTTP/1.1 400 "), "oversized reply={text}");
+            assert!(text.contains("legacy backup V1 endpoint"), "reply={text}");
+        }
+
+        let _ = server.await;
         runtime.close().unwrap();
     }
 }

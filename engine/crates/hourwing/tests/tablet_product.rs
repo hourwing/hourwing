@@ -2035,3 +2035,122 @@ mod drain;
 
 #[path = "tablet_product/membership.rs"]
 mod membership;
+
+#[test]
+fn v1_wire_http_reply_framing_handles_reset_after_complete_and_rejects_truncation() {
+    use std::io::Write as _;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    // 1. Complete HTTP 400 rejection response (valid Content-Length) followed immediately by TCP RST
+    // (triggered in pure safe Rust by closing server socket with unread client bytes in kernel recv buffer):
+    // Client must stop at Content-Length boundary and return the complete 400 body.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = br#"{"status":"error","errorType":"bad_data","error":"legacy backup V1 endpoint disabled"}"#;
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            s.write_all(body).unwrap();
+            s.flush().unwrap();
+            // Wait for client's trailing bytes to arrive unread, then close -> kernel emits TCP RST (errno 54).
+            std::thread::sleep(Duration::from_millis(30));
+            drop(s);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .write_all(b"POST /x HTTP/1.1\r\n\r\n{\"cut_id\":\"dup-cut\"}")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let (code, got) = backup::read_http_reply(&mut client)
+            .expect("complete Content-Length response before RST must parse cleanly");
+        srv.join().unwrap();
+        assert_eq!(code, 400);
+        assert_eq!(got.as_slice(), body.as_slice());
+    }
+
+    // 2. Truncated HTTP 400 (declares Content-Length: 100, sends only 10 bytes then EOF) MUST FAIL
+    // with received-bytes and expected Content-Length evidence.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789")
+                .unwrap();
+            drop(s);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let err =
+            backup::read_http_reply(&mut client).expect_err("truncated body before EOF must fail");
+        srv.join().unwrap();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("bytes_received=") && msg.contains("expected_content_length=100"),
+            "truncated EOF error must report received bytes and expected length: {msg}"
+        );
+    }
+
+    // 3. Truncated HTTP 400 followed by TCP RST MUST FAIL (never swallow reset on incomplete body)
+    // and report bytes_received + expected_content_length.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789")
+                .unwrap();
+            s.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            drop(s);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .write_all(b"POST /x HTTP/1.1\r\n\r\n{\"cut_id\":\"dup-cut\"}")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let err = backup::read_http_reply(&mut client)
+            .expect_err("truncated body followed by RST must fail");
+        srv.join().unwrap();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("bytes_received=") && msg.contains("expected_content_length=100"),
+            "truncated RST error must report received bytes and expected length: {msg}"
+        );
+    }
+
+    // 4. Empty EOF / no response MUST FAIL with bytes_received=0 evidence.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            drop(s);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let err = backup::read_http_reply(&mut client).expect_err("empty EOF response must fail");
+        srv.join().unwrap();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("bytes_received=0"),
+            "empty EOF error must report bytes_received=0: {msg}"
+        );
+    }
+}
