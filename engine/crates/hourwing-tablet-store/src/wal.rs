@@ -16,8 +16,8 @@ use hourwing_tablet_contract::error::{ContractError, Result};
 use hourwing_tablet_contract::fence::{NodeWalCheckpointTracker, WalSegmentSpan};
 use hourwing_tablet_contract::format::{
     TabletWalHeader, TabletWalSegmentHeader, WalFrameKind, MAX_WAL_FRAME_PAYLOAD_BYTES,
-    TABLET_WAL_HEADER_LEN, WAL_DEFINED_FLAGS_MASK, WAL_FLAG_COMPACT_FLOATS,
-    WAL_FLAG_HAS_EXEMPLARS, WAL_FLAG_HAS_INLINE_SERIES_DEFS, WAL_SEGMENT_HEADER_LEN,
+    TABLET_WAL_HEADER_LEN, WAL_DEFINED_FLAGS_MASK, WAL_FLAG_COMPACT_FLOATS, WAL_FLAG_HAS_EXEMPLARS,
+    WAL_FLAG_HAS_INLINE_SERIES_DEFS, WAL_SEGMENT_HEADER_LEN,
 };
 use hourwing_tablet_contract::ids::{
     Epoch, OriginSeq, ReadWatermark, ScopeId, SeriesId, SubBatchId, TabletId, TabletSeq,

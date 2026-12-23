@@ -171,10 +171,7 @@ fn unsupported_record(unsupported_header: bool) {
     };
     if unsupported_header {
         assert!(
-            matches!(
-                err,
-                ContractError::UnsupportedFormat { found: 0xff, .. }
-            ),
+            matches!(err, ContractError::UnsupportedFormat { found: 0xff, .. }),
             "expected UnsupportedFormat(255), got {err:?}"
         );
         assert!(

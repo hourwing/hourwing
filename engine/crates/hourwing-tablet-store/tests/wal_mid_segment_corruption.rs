@@ -115,7 +115,11 @@ fn build_post_manifest_x_y_fixture(also_cover_y_in_manifest: bool) -> PostManife
         }],
     });
     assert_eq!(
-        base_out.results[0].as_ref().expect("base write").receipt.tablet_seq,
+        base_out.results[0]
+            .as_ref()
+            .expect("base write")
+            .receipt
+            .tablet_seq,
         TabletSeq(1)
     );
     pool.advance_committed_seq(TABLET, EPOCH, TabletSeq(1))
@@ -141,7 +145,11 @@ fn build_post_manifest_x_y_fixture(also_cover_y_in_manifest: bool) -> PostManife
         }],
     });
     assert_eq!(
-        x_out.results[0].as_ref().expect("write X").receipt.tablet_seq,
+        x_out.results[0]
+            .as_ref()
+            .expect("write X")
+            .receipt
+            .tablet_seq,
         TabletSeq(2)
     );
     pool.advance_committed_seq(TABLET, EPOCH, TabletSeq(2))
@@ -169,7 +177,11 @@ fn build_post_manifest_x_y_fixture(also_cover_y_in_manifest: bool) -> PostManife
         }],
     });
     assert_eq!(
-        y_out.results[0].as_ref().expect("write Y").receipt.tablet_seq,
+        y_out.results[0]
+            .as_ref()
+            .expect("write Y")
+            .receipt
+            .tablet_seq,
         TabletSeq(3)
     );
     pool.advance_committed_seq(TABLET, EPOCH, TabletSeq(3))
@@ -245,12 +257,8 @@ fn counterexample_a_mid_active_segment_payload_bit_flip_fails_closed_and_preserv
     assert_eq!(before_open.len(), fix.final_len);
     assert_eq!(&before_open[fix.y_offset..], fix.orig_y_suffix.as_slice());
 
-    let err = match PersistentTabletPool::open(
-        cold.clone(),
-        ROOT,
-        Arc::clone(&fix.clock),
-        fix.cfg,
-    ) {
+    let err = match PersistentTabletPool::open(cold.clone(), ROOT, Arc::clone(&fix.clock), fix.cfg)
+    {
         Ok(_) => panic!(
             "Counterexample A: open MUST fail closed instead of truncating confirmed suffix Y"
         ),
@@ -287,15 +295,11 @@ fn counterexample_a_mid_active_segment_header_bit_flip_with_valid_y_fails_closed
     let before_open = read_all_bytes(&cold, &seg_path);
     assert_eq!(before_open.len(), fix.final_len);
 
-    let err = match PersistentTabletPool::open(
-        cold.clone(),
-        ROOT,
-        Arc::clone(&fix.clock),
-        fix.cfg,
-    ) {
-        Ok(_) => panic!(
-            "mid-segment header corruption with valid successor frames MUST fail closed"
-        ),
+    let err = match PersistentTabletPool::open(cold.clone(), ROOT, Arc::clone(&fix.clock), fix.cfg)
+    {
+        Ok(_) => {
+            panic!("mid-segment header corruption with valid successor frames MUST fail closed")
+        }
         Err(err) => err,
     };
     assert!(
@@ -466,22 +470,19 @@ fn counterexample_a_control_groups_closed_segment_genuine_torn_tail_and_manifest
         let seg_path = wal_path(fix.active_seg);
 
         let corrupted_fs = fix.fs.crash_image().recover();
-        let payload_flip_pos = (fix.x_offset + TABLET_WAL_HEADER_LEN + fix.x_payload_len / 2) as u64;
+        let payload_flip_pos =
+            (fix.x_offset + TABLET_WAL_HEADER_LEN + fix.x_payload_len / 2) as u64;
         flip_single_bit_and_sync(&corrupted_fs, &seg_path, payload_flip_pos, 0x01);
 
         let cold = corrupted_fs.crash_image().recover();
         let before_open = read_all_bytes(&cold, &seg_path);
         assert_eq!(before_open.len(), fix.final_len);
 
-        let err = match PersistentTabletPool::open(
-            cold.clone(),
-            ROOT,
-            Arc::clone(&fix.clock),
-            fix.cfg,
-        ) {
-            Ok(_) => panic!("MANIFEST-covered Y corruption must fail closed"),
-            Err(err) => err,
-        };
+        let err =
+            match PersistentTabletPool::open(cold.clone(), ROOT, Arc::clone(&fix.clock), fix.cfg) {
+                Ok(_) => panic!("MANIFEST-covered Y corruption must fail closed"),
+                Err(err) => err,
+            };
         assert!(
             matches!(err, ContractError::CorruptFormat(_)),
             "expected CorruptFormat when MANIFEST covers Y, got {err:?}"

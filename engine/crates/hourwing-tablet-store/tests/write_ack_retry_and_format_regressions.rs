@@ -216,12 +216,10 @@ impl DualPoolHarness {
         };
         let pri_fs = CrashFs::new();
         let sec_fs = CrashFs::new();
-        let mut pri =
-            PersistentTabletPool::open(pri_fs.clone(), "/pri", Arc::clone(&clock), cfg)
-                .expect("open primary");
-        let mut sec =
-            PersistentTabletPool::open(sec_fs.clone(), "/sec", Arc::clone(&clock), cfg)
-                .expect("open secondary");
+        let mut pri = PersistentTabletPool::open(pri_fs.clone(), "/pri", Arc::clone(&clock), cfg)
+            .expect("open primary");
+        let mut sec = PersistentTabletPool::open(sec_fs.clone(), "/sec", Arc::clone(&clock), cfg)
+            .expect("open secondary");
         let slots = SlotRange::new(0, 63).expect("slots");
         pri.register_tablet(TabletRegistration::standard(
             ScopeGroupId::SHARED,
@@ -410,11 +408,17 @@ impl DualPoolHarness {
                 .expect("reopen secondary");
 
         assert_eq!(
-            reopened_pri.tablet_fence_state(TABLET).expect("pf").committed_seq,
+            reopened_pri
+                .tablet_fence_state(TABLET)
+                .expect("pf")
+                .committed_seq,
             expected_seq
         );
         assert_eq!(
-            reopened_sec.tablet_fence_state(TABLET).expect("sf").committed_seq,
+            reopened_sec
+                .tablet_fence_state(TABLET)
+                .expect("sf")
+                .committed_seq,
             expected_seq
         );
         assert_eq!(
@@ -461,7 +465,10 @@ fn counterexample_b_retry_ledger_boundaries_across_dual_pools() {
         h.clock.advance_ms(TTL_MS - 1_001);
         let (seq_retry, dedup_retry, sync_retry) =
             h.write_and_replicate(RAW_A, false, TS_TARGET, 1.0);
-        assert_eq!((seq_retry, dedup_retry, sync_retry), (TabletSeq(1), true, 0));
+        assert_eq!(
+            (seq_retry, dedup_retry, sync_retry),
+            (TabletSeq(1), true, 0)
+        );
 
         h.assert_both_pools_live_and_after_checkpoint_reopen(TabletSeq(2), 2.0, None);
     }

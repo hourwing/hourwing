@@ -109,10 +109,7 @@ pub enum ContractError {
     /// Binary header, magic, reserved bits, length, or CRC32C/SHA-256 verification failed.
     CorruptFormat(&'static str),
     /// Checksum-valid on-disk header or frame uses a format version or kind unsupported by this build.
-    UnsupportedFormat {
-        format: &'static str,
-        found: u32,
-    },
+    UnsupportedFormat { format: &'static str, found: u32 },
     /// Target tablet is not registered on this node pool.
     UnknownTablet(TabletId),
     /// Underlying fail-stop filesystem session encountered an I/O or sync error.
