@@ -31,6 +31,13 @@ enum StoragePushdownCounter {
     Window,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RangeWindow {
+    start_ms: i64,
+    end_ms: i64,
+    step_secs: u64,
+}
+
 fn free_addr() -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     listener.local_addr().expect("local addr")
@@ -112,7 +119,8 @@ async fn query_instant(
         .append_pair("time", &ts_sec)
         .finish();
     let uri = format!("{route_prefix}/api/v1/query?{qs}");
-    let (status, body) = send_req(Arc::clone(runtime), Method::GET, &uri, Bytes::new(), false).await;
+    let (status, body) =
+        send_req(Arc::clone(runtime), Method::GET, &uri, Bytes::new(), false).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -140,7 +148,8 @@ async fn query_range(
         .append_pair("step", &step)
         .finish();
     let uri = format!("{route_prefix}/api/v1/query_range?{qs}");
-    let (status, body) = send_req(Arc::clone(runtime), Method::GET, &uri, Bytes::new(), false).await;
+    let (status, body) =
+        send_req(Arc::clone(runtime), Method::GET, &uri, Bytes::new(), false).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -173,9 +182,7 @@ fn parse_annotations(doc: &Value, field: &str) -> Vec<String> {
 }
 
 fn extract_series_points(doc: &Value) -> BTreeMap<BTreeMap<String, String>, Vec<(f64, String)>> {
-    let result_type = doc["data"]["resultType"]
-        .as_str()
-        .expect("data.resultType");
+    let result_type = doc["data"]["resultType"].as_str().expect("data.resultType");
     let rows = doc["data"]["result"].as_array().expect("data.result array");
     let mut out = BTreeMap::new();
     for row in rows {
@@ -217,8 +224,16 @@ fn assert_promql_responses_equivalent(
     raw: &Value,
     zero_sign_diffs: &mut Vec<String>,
 ) {
-    assert_eq!(pushed["status"].as_str(), Some("success"), "{case}: pushed status");
-    assert_eq!(raw["status"].as_str(), Some("success"), "{case}: raw status");
+    assert_eq!(
+        pushed["status"].as_str(),
+        Some("success"),
+        "{case}: pushed status"
+    );
+    assert_eq!(
+        raw["status"].as_str(),
+        Some("success"),
+        "{case}: raw status"
+    );
     assert_eq!(
         pushed["data"]["resultType"], raw["data"]["resultType"],
         "{case}: resultType mismatch"
@@ -361,14 +376,20 @@ async fn assert_storage_pushdown_range_parity(
     route_prefix: &str,
     case: &str,
     expr: &str,
-    start_ms: i64,
-    end_ms: i64,
-    step_secs: u64,
+    window: RangeWindow,
     expected_counter: StoragePushdownCounter,
     zero_sign_diffs: &mut Vec<String>,
 ) -> Value {
     let before = runtime.metrics_snapshot();
-    let pushed = query_range(runtime, route_prefix, expr, start_ms, end_ms, step_secs).await;
+    let pushed = query_range(
+        runtime,
+        route_prefix,
+        expr,
+        window.start_ms,
+        window.end_ms,
+        window.step_secs,
+    )
+    .await;
     let after_pushed = runtime.metrics_snapshot();
 
     match expected_counter {
@@ -393,7 +414,15 @@ async fn assert_storage_pushdown_range_parity(
     );
 
     let raw_expr = force_full_evaluator_expr(expr);
-    let raw = query_range(runtime, route_prefix, &raw_expr, start_ms, end_ms, step_secs).await;
+    let raw = query_range(
+        runtime,
+        route_prefix,
+        &raw_expr,
+        window.start_ms,
+        window.end_ms,
+        window.step_secs,
+    )
+    .await;
     let after_raw = runtime.metrics_snapshot();
 
     assert_eq!(
@@ -575,9 +604,11 @@ async fn t1_storage_pushdown_differential_vs_full_evaluator() {
     // batch 2 remains in active staging/memtable): Duplicate timestamps &
     // out-of-order samples across distinct storage layers.
     // -------------------------------------------------------------------------
-    let cp_rows_before =
-        sum_storage_counter(&storage_nodes, "hourwing_tablet_maintenance_checkpoint_rows_total")
-            .await;
+    let cp_rows_before = sum_storage_counter(
+        &storage_nodes,
+        "hourwing_tablet_maintenance_checkpoint_rows_total",
+    )
+    .await;
     let cp_parts_before = sum_storage_counter(
         &storage_nodes,
         "hourwing_tablet_maintenance_checkpoint_parts_total",
@@ -782,9 +813,11 @@ async fn t1_storage_pushdown_differential_vs_full_evaluator() {
         &route_prefix,
         "counter-reset-rate-range",
         "sum by (service) (rate(t1_reset_requests_total[1m]))",
-        t - 15_000,
-        t,
-        15,
+        RangeWindow {
+            start_ms: t - 15_000,
+            end_ms: t,
+            step_secs: 15,
+        },
         StoragePushdownCounter::Rate,
         &mut zero_sign_diffs,
     )
@@ -1036,8 +1069,11 @@ async fn t1_storage_pushdown_differential_vs_full_evaluator() {
     .await;
     assert!((single_value_for(&ext_min, "service", "s1") - 1.5).abs() < 1e-12);
 
-    // Ordinary NaN on product path: verify fail-closed `RateReply::UseRawEvaluator` fallback
-    // AND exact parity against the explicit `label_replace(...)` oracle.
+    // Ordinary NaN on product path: storage node declines via `RateReply::UseRawEvaluator`
+    // (`validate_and_reuse`), and for non-legacy window plans `try_product_partials` returns
+    // `ProductPartialOutcome::Ordinary(plan)` (`partial_rate.rs:648-657`) so the coordinator
+    // discards storage partials and re-evaluates on pinned views (`pushdown_queries_executed += 1`).
+    // Compare that result against the explicit `label_replace(...)` full `Evaluator` oracle.
     let nan_expr = "max by (service) (t1_extrema_nan_gauge)";
     let before_nan = gw_rt.metrics_snapshot();
     let nan_actual = query_instant(&gw_rt, &route_prefix, nan_expr, t).await;
@@ -1047,9 +1083,13 @@ async fn t1_storage_pushdown_differential_vs_full_evaluator() {
         "ordinary NaN must decline storage pushdown (`RateReply::UseRawEvaluator`)"
     );
     assert_eq!(
-        after_nan.fallback_queries_executed,
-        before_nan.fallback_queries_executed + 1,
-        "ordinary NaN must fall back to full Evaluator after storage refusal"
+        after_nan.pushdown_queries_executed,
+        before_nan.pushdown_queries_executed + 1,
+        "non-legacy ordinary NaN window declines to Ordinary coordinator pushdown path"
+    );
+    assert_eq!(
+        after_nan.fallback_queries_executed, before_nan.fallback_queries_executed,
+        "Ordinary coordinator pushdown path should complete without raw Evaluator fallback"
     );
     let nan_raw = query_instant(
         &gw_rt,
@@ -1058,6 +1098,16 @@ async fn t1_storage_pushdown_differential_vs_full_evaluator() {
         t,
     )
     .await;
+    let after_nan_raw = gw_rt.metrics_snapshot();
+    assert_eq!(
+        after_nan_raw.fallback_queries_executed,
+        after_nan.fallback_queries_executed + 1,
+        "ordinary NaN reference query must bypass pushdown into full Evaluator"
+    );
+    assert_eq!(
+        after_nan_raw.pushdown_queries_executed, after_nan.pushdown_queries_executed,
+        "ordinary NaN reference query must not increment pushdown_queries_executed"
+    );
     assert_promql_responses_equivalent(
         "extrema-ordinary-nan-fallback",
         &nan_actual,
@@ -1153,9 +1203,7 @@ async fn t1_storage_pushdown_differential_vs_full_evaluator() {
     .await;
     assert_eq!(extract_series_points(&sparse_rate).len(), 2);
     assert!((single_value_for(&sparse_rate, "service", "only_one") - (30.0 / 45.0)).abs() < 1e-9);
-    assert!(
-        (single_value_for(&sparse_rate, "service", "wide") - (12.0 * 3.0 / 45.0)).abs() < 1e-9
-    );
+    assert!((single_value_for(&sparse_rate, "service", "wide") - (12.0 * 3.0 / 45.0)).abs() < 1e-9);
 
     let sparse_count = assert_storage_pushdown_instant_parity(
         &gw_rt,
@@ -1245,8 +1293,14 @@ async fn t1_center_pushdown_extrema_with_nan_vs_full_evaluator() {
 
     let mut zero_sign_diffs = Vec::new();
     for (case, expr) in [
-        ("center-pushdown-max-nan", "max by (service) (t1_nan_extrema_gauge)"),
-        ("center-pushdown-min-nan", "min by (service) (t1_nan_extrema_gauge)"),
+        (
+            "center-pushdown-max-nan",
+            "max by (service) (t1_nan_extrema_gauge)",
+        ),
+        (
+            "center-pushdown-min-nan",
+            "min by (service) (t1_nan_extrema_gauge)",
+        ),
     ] {
         let before = runtime.metrics_snapshot();
         let pushed = query_instant(&runtime, "", expr, t).await;

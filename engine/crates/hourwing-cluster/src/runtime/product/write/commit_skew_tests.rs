@@ -235,7 +235,8 @@ async fn query_instant(
         .append_pair("time", &ts_sec)
         .finish();
     let uri = format!("{route_prefix}/api/v1/query?{qs}");
-    let (status, body) = send_req(Arc::clone(runtime), Method::GET, &uri, Bytes::new(), false).await;
+    let (status, body) =
+        send_req(Arc::clone(runtime), Method::GET, &uri, Bytes::new(), false).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -502,10 +503,19 @@ async fn t2_cross_tablet_histogram_commit_skew_and_convergence() {
         &gw_rt,
         &route_prefix,
         &[
-            (&[("__name__", fwd.metric.as_str()), ("le", "0.1")], &baseline),
-            (&[("__name__", fwd.metric.as_str()), ("le", "0.5")], &baseline),
+            (
+                &[("__name__", fwd.metric.as_str()), ("le", "0.1")],
+                &baseline,
+            ),
+            (
+                &[("__name__", fwd.metric.as_str()), ("le", "0.5")],
+                &baseline,
+            ),
             (&[("__name__", fwd.metric.as_str()), ("le", "1")], &baseline),
-            (&[("__name__", fwd.metric.as_str()), ("le", "+Inf")], &baseline),
+            (
+                &[("__name__", fwd.metric.as_str()), ("le", "+Inf")],
+                &baseline,
+            ),
         ],
     )
     .await;
@@ -519,10 +529,22 @@ async fn t2_cross_tablet_histogram_commit_skew_and_convergence() {
     );
 
     let fwd_body = encode_rw1(&[
-        (&[("__name__", fwd.metric.as_str()), ("le", "0.1")], &[(t, 4000.0)]),
-        (&[("__name__", fwd.metric.as_str()), ("le", "0.5")], &[(t, 4000.0)]),
-        (&[("__name__", fwd.metric.as_str()), ("le", "1")], &[(t, 4000.0)]),
-        (&[("__name__", fwd.metric.as_str()), ("le", "+Inf")], &[(t, 4000.0)]),
+        (
+            &[("__name__", fwd.metric.as_str()), ("le", "0.1")],
+            &[(t, 4000.0)],
+        ),
+        (
+            &[("__name__", fwd.metric.as_str()), ("le", "0.5")],
+            &[(t, 4000.0)],
+        ),
+        (
+            &[("__name__", fwd.metric.as_str()), ("le", "1")],
+            &[(t, 4000.0)],
+        ),
+        (
+            &[("__name__", fwd.metric.as_str()), ("le", "+Inf")],
+            &[(t, 4000.0)],
+        ),
     ]);
 
     {
@@ -612,10 +634,19 @@ async fn t2_cross_tablet_histogram_commit_skew_and_convergence() {
         &gw_rt,
         &route_prefix,
         &[
-            (&[("__name__", rev.metric.as_str()), ("le", "0.1")], &baseline),
-            (&[("__name__", rev.metric.as_str()), ("le", "0.5")], &baseline),
+            (
+                &[("__name__", rev.metric.as_str()), ("le", "0.1")],
+                &baseline,
+            ),
+            (
+                &[("__name__", rev.metric.as_str()), ("le", "0.5")],
+                &baseline,
+            ),
             (&[("__name__", rev.metric.as_str()), ("le", "1")], &baseline),
-            (&[("__name__", rev.metric.as_str()), ("le", "+Inf")], &baseline),
+            (
+                &[("__name__", rev.metric.as_str()), ("le", "+Inf")],
+                &baseline,
+            ),
         ],
     )
     .await;
@@ -625,10 +656,22 @@ async fn t2_cross_tablet_histogram_commit_skew_and_convergence() {
         rev.metric
     );
     let rev_body = encode_rw1(&[
-        (&[("__name__", rev.metric.as_str()), ("le", "0.1")], &[(t, 4000.0)]),
-        (&[("__name__", rev.metric.as_str()), ("le", "0.5")], &[(t, 4000.0)]),
-        (&[("__name__", rev.metric.as_str()), ("le", "1")], &[(t, 4000.0)]),
-        (&[("__name__", rev.metric.as_str()), ("le", "+Inf")], &[(t, 4000.0)]),
+        (
+            &[("__name__", rev.metric.as_str()), ("le", "0.1")],
+            &[(t, 4000.0)],
+        ),
+        (
+            &[("__name__", rev.metric.as_str()), ("le", "0.5")],
+            &[(t, 4000.0)],
+        ),
+        (
+            &[("__name__", rev.metric.as_str()), ("le", "1")],
+            &[(t, 4000.0)],
+        ),
+        (
+            &[("__name__", rev.metric.as_str()), ("le", "+Inf")],
+            &[(t, 4000.0)],
+        ),
     ]);
 
     {
