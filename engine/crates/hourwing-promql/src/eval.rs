@@ -28,6 +28,7 @@ mod sort;
 mod start_time;
 mod timing;
 mod windows;
+pub use preflight::NeedsStorageSource;
 pub use range::extrapolated;
 pub(crate) use range::{eval_series_window, Window};
 pub use timing::QueryRange;
@@ -867,6 +868,20 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
                 return Ok(value);
             }
         }
+        // Validate static string arguments when this node is actually visited on the evaluation
+        // grid so invalid label_replace/label_join calls fail before reading storage (matching
+        // count_values and extended range modifiers) while unreachable empty subquery grids still
+        // succeed without false rejections.
+        let label_replace = if name == "label_replace" {
+            Some(validate_label_replace_args(&args[1], &args[4])?)
+        } else {
+            None
+        };
+        let label_join = if name == "label_join" {
+            Some(validate_label_join_args(args)?)
+        } else {
+            None
+        };
         let mut values = Vec::with_capacity(args.len());
         let mut range_modifier = None;
         for arg in args {
@@ -1089,10 +1104,9 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
                 sample.drop_name = true;
                 true
             });
-        } else if name == "label_replace" {
+        } else if let Some((regex, dst)) = label_replace {
             let replacement = values.remove(1).string()?;
             let src = string_literal(&args[3])?.as_bytes();
-            let (regex, dst) = validate_label_replace_args(&args[1], &args[4])?;
             for s in &mut vector {
                 self.check_deadline()?;
                 let source = s.labels.get(src).map_or("", String::as_str);
@@ -1105,9 +1119,8 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
                     }
                 }
             }
-        } else if name == "label_join" {
+        } else if let Some((sources, dst)) = label_join {
             let sep = values.remove(1).string()?;
-            let (sources, dst) = validate_label_join_args(args)?;
             for s in &mut vector {
                 self.check_deadline()?;
                 let budget = self.label_budget();

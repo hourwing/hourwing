@@ -3018,6 +3018,11 @@ mod memory_tests {
                 "execution",
             ),
             (
+                "label_replace_up_regex",
+                "label_replace(up,%22dst%22,%22x%22,%22src%22,%22%5B%22)".into(),
+                "execution",
+            ),
+            (
                 "label_replace_empty_dst",
                 "label_replace(vector(1),%22%22,%22x%22,%22src%22,%22.*%22)".into(),
                 "execution",
@@ -3025,6 +3030,11 @@ mod memory_tests {
             (
                 "label_join_empty_src",
                 "label_join(vector(1),%22dst%22,%22-%22,%22%22)".into(),
+                "execution",
+            ),
+            (
+                "label_join_up_empty_src",
+                "label_join(up,%22dst%22,%22-%22,%22%22)".into(),
                 "execution",
             ),
             (
@@ -3061,6 +3071,11 @@ mod memory_tests {
                 "execution",
             ),
             (
+                "count_values_up_empty",
+                "count_values(%22%22,up)".into(),
+                "execution",
+            ),
+            (
                 "anchored_invalid_fn",
                 "avg_over_time(a%5B5m%5D%20anchored)".into(),
                 "execution",
@@ -3071,6 +3086,26 @@ mod memory_tests {
                 "execution",
             ),
             ("scalar_trim", "1%20%3C%2F%202".into(), "execution"),
+            (
+                "nested_257_subquery",
+                "max_over_time(label_replace(vector(1),%22dst%22,%22x%22,%22src%22,%22%5B%22)%5B1ms%3A2s%5D)%5B257s%3A1s%5D".into(),
+                "execution",
+            ),
+            (
+                "subquery_scalar_topk",
+                "topk(scalar(last_over_time(vector(1e30)%5B10s%3A1s%5D)),vector(1))".into(),
+                "execution",
+            ),
+            (
+                "double_exp_smoothing_const",
+                "double_exponential_smoothing(vector(1)%5B5m%3A1m%5D,2,0.5)".into(),
+                "execution",
+            ),
+            (
+                "duplicate_labelset_const",
+                "label_replace(label_replace(vector(1),%22d%22,%22a%22,%22s%22,%22.*%22)%20or%20vector(2),%22d%22,%22%22,%22s%22,%22.*%22)".into(),
+                "execution",
+            ),
             ("too_many_selectors", sixty_five_selectors, "cost_limit"),
             ("too_many_matchers", sixty_five_matchers, "cost_limit"),
         ];
@@ -3139,6 +3174,21 @@ mod memory_tests {
                 "valid/data-dependent expr rejected: {expr}"
             );
         }
+        // Data-dependent scalar parameters over storage selectors must pass prepare_promql_query
+        // without treating missing series as empty (which would yield scalar([])=NaN -> false 422).
+        for expr in [
+            "topk(scalar(my_metric), up)",
+            "topk(scalar(my_metric), vector(1))",
+            "bottomk(scalar(my_metric), up)",
+            "limitk(scalar(my_metric), up)",
+            "limit_ratio(scalar(my_metric), up)",
+        ] {
+            let params = vec![("query".to_string(), expr.to_string())];
+            assert!(
+                crate::runtime::prepare_promql_query(&params, false).is_ok(),
+                "data-dependent query rejected by preflight: {expr}"
+            );
+        }
         // Empty subquery grid (`1700000000.5` has no 10s-aligned step within 1ms) does not evaluate
         // its inner expression, so preflight must accept it and return HTTP 200.
         let empty_subquery = app
@@ -3154,6 +3204,32 @@ mod memory_tests {
             .await;
         assert_eq!(empty_subquery.status(), StatusCode::OK);
         drop(empty_subquery);
+
+        // Sparse empty nested subquery range grid (RC1 Blocking 1): outer points 1s and 3s never
+        // align with the inner 2s grid, so all three range queries must return HTTP 200 empty matrix.
+        for (start, end) in [(1, 1), (3, 3), (1, 3)] {
+            let resp = app
+                .clone()
+                .handle(
+                    Request::get(format!(
+                        "/api/v1/query_range?query=max_over_time(max_over_time(label_replace(vector(1),%22dst%22,%22x%22,%22src%22,%22%5B%22)%5B1ms%3A2s%5D)%5B1ms%3A1s%5D)&start={start}&end={end}&step=2&timeout=10s"
+                    ))
+                    .header("X-Scope-OrgID", "acme:a")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+                )
+                .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "sparse empty nested grid ({start}, {end}) falsely rejected"
+            );
+            let body: serde_json::Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(body["data"]["resultType"], "matrix");
+            assert_eq!(body["data"]["result"], serde_json::json!([]));
+        }
 
         // Default `time=now` must be sampled when execution acquires a slot, not at enqueue time.
         let now_ms = || {
@@ -3236,6 +3312,10 @@ mod memory_tests {
             "GET /api/v1/query?query=label_replace(vector(1),%22dst%22,%22x%22,%22src%22,%22%5B%22)&time=1700000000 HTTP/1.1\r\nHost: localhost\r\nX-Scope-OrgID: acme:b\r\nConnection: close\r\n\r\n",
             "GET /api/v1/query?query=vector(1)%5B1h%3A100ms%5D&time=1700000000 HTTP/1.1\r\nHost: localhost\r\nX-Scope-OrgID: acme:b\r\nConnection: close\r\n\r\n",
             "GET /api/v1/query?query=topk(1e30,vector(1))&time=1700000000 HTTP/1.1\r\nHost: localhost\r\nX-Scope-OrgID: acme:b\r\nConnection: close\r\n\r\n",
+            "GET /api/v1/query?query=max_over_time%28label_replace%28vector%281%29%2C%22dst%22%2C%22x%22%2C%22src%22%2C%22%5B%22%29%5B1ms%3A2s%5D%29%5B257s%3A1s%5D&time=257 HTTP/1.1\r\nHost: localhost\r\nX-Scope-OrgID: acme:b\r\nConnection: close\r\n\r\n",
+            "GET /api/v1/query?query=topk(scalar(last_over_time(vector(1e30)%5B10s%3A1s%5D)),vector(1))&time=257 HTTP/1.1\r\nHost: localhost\r\nX-Scope-OrgID: acme:b\r\nConnection: close\r\n\r\n",
+            "GET /api/v1/query?query=double_exponential_smoothing(vector(1)%5B5m%3A1m%5D,2,0.5)&time=257 HTTP/1.1\r\nHost: localhost\r\nX-Scope-OrgID: acme:b\r\nConnection: close\r\n\r\n",
+            "GET /api/v1/query?query=label_replace(label_replace(vector(1),%22d%22,%22a%22,%22s%22,%22.*%22)%20or%20vector(2),%22d%22,%22%22,%22s%22,%22.*%22)&time=257 HTTP/1.1\r\nHost: localhost\r\nX-Scope-OrgID: acme:b\r\nConnection: close\r\n\r\n",
         ] {
             let (mut b, task) = send_tcp(app.clone(), raw).await;
             let mut resp = String::new();

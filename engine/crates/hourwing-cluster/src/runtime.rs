@@ -1224,9 +1224,9 @@ pub(crate) struct PreparedPromqlQuery {
 }
 
 /// Pure request, time-grid, AST, dynamic-duration, storage-matcher, and
-/// evaluator preflight validation run before slot admission so invalid HTTP 400
-/// and deterministic pure-AST/pure-grid HTTP 422 queries never displace valid
-/// queued sibling queries.
+/// real-evaluator `NeedsStorageSource` preflight validation run before slot
+/// admission so invalid HTTP 400 and deterministic storage-independent HTTP 422
+/// queries never displace valid queued sibling queries.
 pub(crate) fn prepare_promql_query(
     params: &[(String, String)],
     is_range: bool,
@@ -1251,8 +1251,8 @@ pub(crate) fn prepare_promql_query(
         PromBounds::Instant(t) => (t, t, 0),
         PromBounds::Range(timing) => timing.grid(),
     };
-    let empty = MemorySource::default();
-    let mut preflight = Evaluator::new(&empty);
+    let preflight_source = hourwing_promql::eval::NeedsStorageSource;
+    let mut preflight = Evaluator::new(&preflight_source);
     let subquery_step = preflight.subquery_step;
     let storage_plan = plan_reads(expr, start, end, step, lookback, subquery_step)
         .map_err(ClusterHttpError::execution)?;

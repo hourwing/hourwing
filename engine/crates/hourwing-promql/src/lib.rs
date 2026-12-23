@@ -27,6 +27,9 @@ pub struct Error {
     pub unsupported: bool,
     /// Set when the query cannot be prepared with its requested time bounds.
     pub invalid_query: bool,
+    /// Internal sentinel raised by `NeedsStorageSource` during preflight when
+    /// evaluation reaches its first storage read.
+    pub(crate) needs_storage: bool,
 }
 impl Error {
     pub fn new(message: impl Into<String>) -> Self {
@@ -37,7 +40,17 @@ impl Error {
             column: 1,
             unsupported: false,
             invalid_query: false,
+            needs_storage: false,
         }
+    }
+    pub(crate) fn needs_storage() -> Self {
+        Self {
+            needs_storage: true,
+            ..Self::new("query requires storage access")
+        }
+    }
+    pub(crate) fn is_needs_storage(&self) -> bool {
+        self.needs_storage
     }
     pub fn at(mut self, text: &str, position: usize) -> Self {
         let mut position = position.min(text.len());
