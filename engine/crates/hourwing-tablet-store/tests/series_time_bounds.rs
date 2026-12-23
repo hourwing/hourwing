@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Exact part indexes across paging, cold queries and recovery.
-use hourwing_faultfs::{CrashFs, Fs, PageFile, RealFs};
+use hourwing_faultfs::{CrashFs, DescriptorLimitGuard, Fs, PageFile, PageKind, RealFs};
 use hourwing_tablet_contract::parts::{SeriesIdBitmap, SeriesTimeBatch};
 use hourwing_tablet_contract::{
     CanonicalLabel, CoverageManifest, Epoch, NodeReplicateBatch, NodeWriteBatch, OriginSeq,
@@ -495,5 +495,257 @@ fn maintenance_pages_new_checkpoint_indexes_and_keeps_unsupported_backends_on_he
     checkpoint(
         Pool::open(CrashFs::new(), "/bounds", clock, config).unwrap(),
         false,
+    );
+}
+
+#[test]
+fn stage2_bounds_multi_round_fd_coalescing_and_budget_red_then_green() {
+    let _serial = MAPPINGS.lock();
+    let base_snap = PageFile::metrics_snapshot();
+    let bounds_before = base_snap.kind(PageKind::Bounds);
+    let _fd_guard = DescriptorLimitGuard::new(base_snap.live_fds + 14);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(SimClock::new(1));
+    let config = TabletPoolConfig {
+        label_cache_bytes: Some(128 << 10),
+        ..TabletPoolConfig::default()
+    };
+    let mut pool = Pool::open(RealFs::default(), tmp.path(), clock, config).unwrap();
+    pool.enable_catalog_v2();
+
+    let group = ScopeGroupId::SHARED;
+    let tablet_count = 4u32;
+    let series_per_tablet = 500usize;
+    let rounds = 28usize;
+    let mut tablet_series: Vec<(TabletId, Vec<SeriesDef>)> =
+        Vec::with_capacity(tablet_count as usize);
+    for t in 0..tablet_count {
+        let tablet = TabletId(u64::from(t + 1));
+        let slot = SlotId((t * 128) as u16);
+        let slots = SlotRange::new(slot.0, slot.0 + 127).unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            group,
+            tablet,
+            slots,
+            EPOCH,
+            TabletRole::Primary,
+            CoverageManifest::new_full(group, tablet, slots, EPOCH),
+        ))
+        .unwrap();
+        let mut defs = Vec::with_capacity(series_per_tablet);
+        for i in 0..series_per_tablet {
+            let labels = vec![
+                CanonicalLabel::new("__name__", "stage2_bounds_metric").unwrap(),
+                CanonicalLabel::new("series", i.to_string()).unwrap(),
+                CanonicalLabel::new("tablet", t.to_string()).unwrap(),
+            ];
+            let (def, _) = pool
+                .allocate_series(tablet, SCOPE, slot, labels, OriginSeq::ZERO)
+                .unwrap();
+            defs.push(def);
+        }
+        tablet_series.push((tablet, defs));
+    }
+
+    let shared = Mutex::new(pool);
+    let mut maintenance = OnlineMaintenance::default();
+    let bucket_ms = 8 * 86_400_000i64;
+    for round in 0..rounds {
+        let base_ts = (round as i64 + 1) * bucket_ms;
+        let seq = TabletSeq(round as u64 + 1);
+        {
+            let mut pool = shared.lock();
+            let sub_batches = tablet_series
+                .iter()
+                .map(|(tablet, defs)| {
+                    let samples = defs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, def)| {
+                            (
+                                def.series_id,
+                                base_ts + (i as i64) * 200,
+                                SampleValue::Float((round * series_per_tablet + i) as f64),
+                            )
+                        })
+                        .collect();
+                    TabletWriteSubBatch {
+                        tablet_id: *tablet,
+                        epoch: EPOCH,
+                        scope_id: SCOPE,
+                        sub_batch_id: SubBatchId(
+                            ((round as u128 + 1) << 32) | u128::from(tablet.0),
+                        ),
+                        payload_sha256: [(round as u8).wrapping_add(1); 32],
+                        series_defs: if round == 0 { defs.clone() } else { Vec::new() },
+                        samples,
+                        exemplars: Vec::new(),
+                    }
+                })
+                .collect();
+            let ack = pool.submit_node_write_batch(NodeWriteBatch { sub_batches });
+            assert!(
+                ack.results.iter().all(Result::is_ok),
+                "round {round} write failed: {ack:?}"
+            );
+            for (tablet, _) in &tablet_series {
+                pool.advance_committed_seq(*tablet, EPOCH, seq).unwrap();
+            }
+        }
+        let wall_ms = base_ts + 200_000;
+        maintenance.step_at_wall_ms(&shared, wall_ms).unwrap();
+        maintenance
+            .step_at_wall_ms(&shared, wall_ms + 1_000)
+            .unwrap();
+    }
+
+    let after_paging = PageFile::metrics_snapshot().kind(PageKind::Bounds);
+    let uncaptured_delta = after_paging.uncaptured_total - bounds_before.uncaptured_total;
+    assert_eq!(
+        uncaptured_delta, 0,
+        "multi-round bounds paging must coalesce FDs instead of exhausting descriptor cap (uncaptured={uncaptured_delta}, captured_fds={})",
+        after_paging.captured_fds
+    );
+    assert!(
+        after_paging.captured_fds <= bounds_before.captured_fds + 6,
+        "bounds live FDs must stay bounded across {rounds} rounds via SharedPageBatch coalescing/repacking (got {} vs base {})",
+        after_paging.captured_fds,
+        bounds_before.captured_fds
+    );
+
+    // Scan every surviving part's SeriesTimeIndex across all 4 tablets and verify
+    // both exact row counts and zero stuck touched_bytes after views drop.
+    let mut total_rows = 0usize;
+    {
+        let pool = shared.lock();
+        for (tablet, _) in &tablet_series {
+            for part in pool.l0_parts(*tablet).unwrap() {
+                for sec in &part.sections {
+                    total_rows += sec.series_time_bounds.iter().count();
+                }
+            }
+            for part in pool.l1_parts(*tablet).unwrap() {
+                total_rows += part.series_time_bounds.iter().count();
+            }
+        }
+    }
+    assert_eq!(
+        total_rows,
+        tablet_count as usize * rounds * series_per_tablet,
+        "every round's series_time_bounds rows must remain intact after coalescing/repacking"
+    );
+
+    let after_read = PageFile::metrics_snapshot().kind(PageKind::Bounds);
+    assert_eq!(
+        after_read.touched_bytes, bounds_before.touched_bytes,
+        "cold bounds scans must not leave stuck touched_bytes (after={}, base={})",
+        after_read.touched_bytes, bounds_before.touched_bytes
+    );
+}
+
+#[test]
+fn stage2_bounds_cold_reads_use_copy_at_without_pin_or_remap_red_then_green() {
+    let _serial = MAPPINGS.lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let fs = RealFs::default();
+
+    let big_len = 2 * 8192 + 512;
+    let big_rows: Vec<SeriesTimeBounds> = (0..big_len)
+        .map(|i| {
+            let sid = SeriesId::encode(SlotId(3), (i as u64 + 1) * 2).unwrap();
+            let base = 1_700_000_000_000i64 + (i as i64) * 15;
+            SeriesTimeBounds {
+                series_id: sid,
+                time_range: TimeRange::inclusive(base, base + 60_000).unwrap(),
+            }
+        })
+        .collect();
+    let small_rows: Vec<SeriesTimeBounds> = (0..1024)
+        .map(|i| {
+            let sid = SeriesId::encode(SlotId(7), (i as u64 + 1) * 2).unwrap();
+            let base = 1_700_100_000_000i64 + (i as i64) * 30;
+            SeriesTimeBounds {
+                series_id: sid,
+                time_range: TimeRange::inclusive(base, base + 15_000).unwrap(),
+            }
+        })
+        .collect();
+
+    let big = SeriesTimeIndex::from(big_rows.clone());
+    let small = SeriesTimeIndex::from(small_rows.clone());
+    let mut big_bmp = SeriesIdBitmap::new();
+    for row in &big_rows {
+        big_bmp.insert(row.series_id);
+    }
+    big_bmp.share_index(&big).unwrap();
+
+    let mut batch = SeriesTimeBatch::default();
+    for block in 0..big.block_count() {
+        batch.push(&big, block);
+    }
+    for block in 0..small.block_count() {
+        batch.push(&small, block);
+    }
+    batch
+        .seal(fs.page_writer(tmp.path()).unwrap().unwrap())
+        .unwrap();
+    assert_eq!(big.heap_bytes(), 0);
+    assert_eq!(small.heap_bytes(), 0);
+
+    let before = PageFile::metrics_snapshot().kind(PageKind::Bounds);
+
+    for _ in 0..32 {
+        let view = big.view();
+        // 200 ascending hits spanning prefix block 0, prefix block 1, and tail.
+        for step in 0..200 {
+            let idx = (step * (big_len - 1)) / 199;
+            let row = big_rows[idx];
+            assert_eq!(view.lookup(row.series_id), Some(row.time_range));
+        }
+        // 50 ascending interior hole misses.
+        for step in 0..50 {
+            let idx = (step * (big_len - 1)) / 49;
+            let hole = SeriesId(big_rows[idx].series_id.0 + 1);
+            assert_eq!(view.lookup(hole), None);
+        }
+        assert_eq!(view.iter().count(), big_len);
+        drop(view);
+
+        assert!(big_bmp.contains(big_rows[4096].series_id));
+        assert!(!big_bmp.contains(SeriesId(big_rows[4096].series_id.0 + 1)));
+        let slot_bounds = big.slot_local_bounds();
+        assert!(slot_bounds.may_contain(big_rows[0].series_id));
+        assert!(slot_bounds.may_contain(big_rows[big_len - 1].series_id));
+
+        let small_view = small.view();
+        assert!(small_view.iter().eq(small_rows.iter().copied()));
+        drop(small_view);
+    }
+
+    let after = PageFile::metrics_snapshot().kind(PageKind::Bounds);
+    let pin_as_ref = after.pin_from_as_ref_total - before.pin_from_as_ref_total;
+    let remap_ok = after.retire_remap_ok_total - before.retire_remap_ok_total;
+    let copy_at_ok = after.copy_at_ok_total - before.copy_at_ok_total;
+
+    assert_eq!(
+        pin_as_ref, 0,
+        "cold SeriesTimeIndex reads must avoid pin_from_as_ref (got {pin_as_ref})"
+    );
+    assert_eq!(
+        remap_ok, 0,
+        "cold SeriesTimeIndex reads must avoid Darwin remap_ok churn (got {remap_ok})"
+    );
+    assert!(
+        copy_at_ok > 0,
+        "cold SeriesTimeIndex reads must be served via positional copy_at"
+    );
+    assert_eq!(
+        after.touched_bytes, before.touched_bytes,
+        "cold SeriesTimeIndex reads must leave bounds touched_bytes at baseline"
+    );
+    assert!(
+        copy_at_ok < 25_000,
+        "chunked copy_at must avoid per-row syscall explosion across >1.1M row reads (got {copy_at_ok})"
     );
 }
