@@ -179,6 +179,12 @@ pub struct TabletWalHeader {
     pub payload_crc32c: u32,
 }
 
+/// Error message returned by non-test builds when any caller attempts to encode
+/// a legacy `WalFrameKind::CoalescedBatch` (kind 6) WAL frame.
+#[cfg(not(test))]
+const COALESCED_WAL_ENCODING_DISABLED: &str =
+    "coalesced kind-6 WAL frame encoding is disabled in v0.1.0";
+
 impl TabletWalHeader {
     /// Constructs a validated header for `payload`.
     #[allow(clippy::too_many_arguments)]
@@ -192,6 +198,12 @@ impl TabletWalHeader {
         ordinal_count: u32,
         payload: &[u8],
     ) -> Result<Self> {
+        #[cfg(not(test))]
+        if kind == WalFrameKind::CoalescedBatch {
+            return Err(ContractError::InvalidArgument(
+                COALESCED_WAL_ENCODING_DISABLED,
+            ));
+        }
         let payload_len = u32::try_from(payload.len())
             .map_err(|_| ContractError::InvalidArgument("WAL payload exceeds u32"))?;
         let hdr = Self {
@@ -237,6 +249,12 @@ impl TabletWalHeader {
 
     /// Encodes this header into 48 little-endian bytes with trailing `header_crc32c`.
     pub fn encode(&self) -> Result<[u8; TABLET_WAL_HEADER_LEN]> {
+        #[cfg(not(test))]
+        if self.kind == WalFrameKind::CoalescedBatch {
+            return Err(ContractError::InvalidArgument(
+                COALESCED_WAL_ENCODING_DISABLED,
+            ));
+        }
         self.validate()?;
         let mut out = [0u8; TABLET_WAL_HEADER_LEN];
         self.encode_validated_into(&mut out);
@@ -246,6 +264,11 @@ impl TabletWalHeader {
     /// Writes an already-validated header directly into `out` without an intermediate copy.
     #[inline]
     pub fn encode_validated_into(&self, out: &mut [u8; TABLET_WAL_HEADER_LEN]) {
+        #[cfg(not(test))]
+        assert!(
+            self.kind != WalFrameKind::CoalescedBatch,
+            "{COALESCED_WAL_ENCODING_DISABLED}"
+        );
         out[0..8].copy_from_slice(&self.tablet_id.0.to_le_bytes());
         out[8..16].copy_from_slice(&self.epoch.0.to_le_bytes());
         out[16..24].copy_from_slice(&self.tablet_seq.0.to_le_bytes());
@@ -303,6 +326,12 @@ impl TabletWalHeader {
 
     /// Encodes a complete WAL logical frame (`48-byte header || payload`) into `out`.
     pub fn encode_frame(&self, payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        #[cfg(not(test))]
+        if self.kind == WalFrameKind::CoalescedBatch {
+            return Err(ContractError::InvalidArgument(
+                COALESCED_WAL_ENCODING_DISABLED,
+            ));
+        }
         if payload.len() != self.payload_len as usize {
             return Err(ContractError::InvalidArgument(
                 "payload length does not match TabletWalHeader.payload_len",

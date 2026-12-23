@@ -5,7 +5,9 @@
 mod page;
 
 use self::page::PageEncoder;
-use hourwing_encoding::varint::{put_len_bytes, put_uvarint, put_varint, zigzag, Reader};
+use hourwing_encoding::varint::{
+    put_len_bytes, put_uvarint, put_varint, uvarint_len, zigzag, Reader,
+};
 use hourwing_tablet_contract::coverage::TimeRange;
 use hourwing_tablet_contract::engine::{
     validate_exemplar_labels, LogicalSliceChunk, LogicalSliceSelector, TimedExemplar, TimedSample,
@@ -1812,6 +1814,40 @@ pub fn encode_series_time_bounds(
     bounds: &[SeriesTimeBounds],
 ) -> Result<()> {
     encode_series_time_bounds_iter(out, base_ts, bounds.iter().copied())
+}
+
+pub(crate) fn encoded_series_time_bounds_len(
+    base_ts: i64,
+    bounds: impl ExactSizeIterator<Item = SeriesTimeBounds>,
+) -> Result<usize> {
+    if bounds.len() > MAX_SERIES_TIME_BOUNDS {
+        return Err(ContractError::InvalidArgument(
+            "series_time_bounds count exceeds sanity bound",
+        ));
+    }
+    let mut len = uvarint_len(bounds.len() as u64);
+    let mut prev_sid = 0u64;
+    for (idx, b) in bounds.enumerate() {
+        SeriesId::try_from_raw(b.series_id.0)?;
+        if idx > 0 && b.series_id.0 <= prev_sid {
+            return Err(ContractError::InvalidArgument(
+                "series_time_bounds must be sorted by strictly ascending SeriesId",
+            ));
+        }
+        if b.time_range.min_ts < base_ts || b.time_range.min_ts > b.time_range.max_ts {
+            return Err(ContractError::InvalidArgument(
+                "series_time_bounds out of section base_ts range",
+            ));
+        }
+        let min_off = (b.time_range.min_ts as u64).wrapping_sub(base_ts as u64);
+        let span = (b.time_range.max_ts as u64).wrapping_sub(b.time_range.min_ts as u64);
+        len = len
+            .saturating_add(uvarint_len(b.series_id.0 - prev_sid))
+            .saturating_add(uvarint_len(min_off))
+            .saturating_add(uvarint_len(span));
+        prev_sid = b.series_id.0;
+    }
+    Ok(len)
 }
 
 pub(crate) fn encode_series_time_bounds_iter(

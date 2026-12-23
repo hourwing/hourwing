@@ -1137,6 +1137,81 @@ def extract_cert_spki_der(cert_der: bytes) -> bytes:
     return spki_tlv
 
 
+def _run_openssl(
+    args: list[str],
+    *,
+    input_bytes: bytes | None = None,
+    env: dict[str, str] | None = None,
+) -> bytes:
+    try:
+        proc = subprocess.run(
+            ["openssl", *args],
+            input=input_bytes,
+            capture_output=True,
+            check=False,
+            env=env,
+        )
+    except FileNotFoundError as exc:
+        raise offline.BackupError("required `openssl` CLI is not installed in PATH") from exc
+    if proc.returncode != 0:
+        stderr = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+        raise offline.BackupError(
+            f"openssl {' '.join(args)} failed: {stderr or f'exit {proc.returncode}'}"
+        )
+    return proc.stdout
+
+
+def extract_pubkey_spki_from_cert_pem(cert_pem: bytes) -> bytes:
+    """Extract canonical DER SubjectPublicKeyInfo from a certificate PEM via OpenSSL."""
+    pub_pem = _run_openssl(["x509", "-noout", "-pubkey"], input_bytes=cert_pem)
+    return pem_to_der(pub_pem, "PUBLIC KEY")
+
+
+def extract_pubkey_spki_from_key_pem(key_pem: bytes) -> bytes:
+    """Extract canonical DER SubjectPublicKeyInfo from a private key PEM via OpenSSL."""
+    pub_pem = _run_openssl(["pkey", "-pubout", "-passin", "pass:"], input_bytes=key_pem)
+    return pem_to_der(pub_pem, "PUBLIC KEY")
+
+
+def verify_cert_signed_by_ca_pem(ca_pem: bytes, cert_pem: bytes, label: str) -> None:
+    """Verify `cert_pem` chains strictly to `ca_pem` without consulting system trust stores."""
+    with tempfile.TemporaryDirectory(prefix="hw-tls-verify-") as tmp:
+        tmp_dir = Path(tmp)
+        os.chmod(tmp_dir, 0o700)
+        empty_capath = tmp_dir / "empty"
+        empty_capath.mkdir(mode=0o700)
+        ca_path = tmp_dir / "ca.pem"
+        cert_path = tmp_dir / "cert.pem"
+        ca_path.write_bytes(ca_pem)
+        cert_path.write_bytes(cert_pem)
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "OPENSSL_CONF": "/dev/null",
+            "SSL_CERT_FILE": str(ca_path),
+            "SSL_CERT_DIR": str(empty_capath),
+        }
+        proc = subprocess.run(
+            [
+                "openssl",
+                "verify",
+                "-CAfile",
+                str(ca_path),
+                "-CApath",
+                str(empty_capath),
+                str(cert_path),
+            ],
+            capture_output=True,
+            check=False,
+            env=env,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+            raise offline.BackupError(
+                f"B2 isolation violated: cert.pem for {label} failed CA verification against ca.pem "
+                f"({detail or f'exit {proc.returncode}'})"
+            )
+
+
 def validate_new_tls_dir_for_restore(
     new_tls_dir: Path,
     publish_ids: list[int],
@@ -1146,7 +1221,8 @@ def validate_new_tls_dir_for_restore(
 ) -> tuple[str, dict[int, Path]]:
     """Validates B2 new-CA isolation before publishing restored files (§4.3):
     - Rejects symlinks, source CA reuse, source leaf SPKI reuse, mixed CAs, ca.key inside
-      node identity dirs, unexpected files, and node SAN identity mismatch.
+      identity dirs, unexpected files, mismatched key.pem/cert.pem public keys, certs not
+      signed by ca.pem, and node/gateway SAN identity mismatch.
     - Returns `(new_ca_sha256, {node_id: identity_dir_path})`.
     """
     offline.require(
@@ -1161,73 +1237,137 @@ def validate_new_tls_dir_for_restore(
     shared_new_ca: str | None = None
     seen_new_spkis: set[str] = set()
     identity_dirs: dict[int, Path] = {}
+    direct_single_node_dir = False
 
-    for nid in publish_ids:
-        sub = resolved_root / f"node-{nid}"
-        if sub.exists():
-            offline.require(not sub.is_symlink() and sub.is_dir(), f"invalid node-{nid} TLS directory")
-            ident_dir = sub
-        elif single_node_mode and len(publish_ids) == 1 and (resolved_root / "cert.pem").is_file():
-            ident_dir = resolved_root
-        else:
-            raise offline.BackupError(
-                f"--new-tls-dir is missing identity directory for node-{nid}; issue a fresh CA with `hourwing cert --out NEW_CA --nodes H`"
-            )
-
+    def _validate_identity_dir(
+        ident_dir: Path,
+        *,
+        label: str,
+        expected_dns_name: str,
+        node_id: int | None,
+    ) -> None:
+        nonlocal shared_new_ca
+        offline.require(
+            not ident_dir.is_symlink() and ident_dir.is_dir(),
+            f"invalid {label} TLS directory",
+        )
         names = set(os.listdir(ident_dir))
-        offline.require("ca.key" not in names, f"refusing node-{nid} TLS dir containing ca.key")
+        offline.require("ca.key" not in names, f"refusing {label} TLS dir containing ca.key")
         offline.require(
             names <= allowed_files and {"ca.pem", "cert.pem", "key.pem"} <= names,
-            f"node-{nid} TLS directory must contain only ca.pem, cert.pem, key.pem (and optional crl.pem)",
+            f"{label} TLS directory must contain only ca.pem, cert.pem, key.pem (and optional crl.pem)",
         )
         for fname in sorted(names):
             fpath = ident_dir / fname
             offline.require(not fpath.is_symlink() and fpath.is_file(), f"invalid TLS file {fname}")
 
-        ca_der = pem_to_der(read_regular_bytes(None, ident_dir / "ca.pem", max_bytes=65536, allow_hardlinks=True), "CERTIFICATE")
-        cert_der = pem_to_der(read_regular_bytes(None, ident_dir / "cert.pem", max_bytes=65536, allow_hardlinks=True), "CERTIFICATE")
-        # Validate private key PEM exists and is non-empty (do not accept empty/corrupt key).
+        ca_raw = read_regular_bytes(None, ident_dir / "ca.pem", max_bytes=65536, allow_hardlinks=True)
+        cert_raw = read_regular_bytes(None, ident_dir / "cert.pem", max_bytes=65536, allow_hardlinks=True)
         key_raw = read_regular_bytes(None, ident_dir / "key.pem", max_bytes=65536, allow_hardlinks=True)
-        offline.require(b"PRIVATE KEY-----" in key_raw, f"invalid private key PEM for node-{nid}")
+        ca_der = pem_to_der(ca_raw, "CERTIFICATE")
+        cert_der = pem_to_der(cert_raw, "CERTIFICATE")
+        offline.require(b"PRIVATE KEY-----" in key_raw, f"invalid private key PEM for {label}")
+        offline.require(
+            cert_der != ca_der,
+            f"B2 isolation violated: cert.pem for {label} must be a leaf certificate, not ca.pem",
+        )
 
         new_ca_sha = sha256_bytes(ca_der)
         offline.require(
             new_ca_sha != source_ca_sha,
-            f"B2 isolation violated: --new-tls-dir node-{nid} reuses source cluster CA fingerprint ({source_ca_sha})",
+            f"B2 isolation violated: --new-tls-dir {label} reuses source cluster CA fingerprint ({source_ca_sha})",
         )
         if shared_new_ca is None:
             shared_new_ca = new_ca_sha
         else:
             offline.require(
                 shared_new_ca == new_ca_sha,
-                f"B2 isolation violated: mixed CAs detected across restored nodes (node-{nid})",
+                f"B2 isolation violated: mixed CAs detected across restored identities ({label})",
             )
 
-        spki_sha = sha256_bytes(extract_cert_spki_der(cert_der))
+        # Verify exact byte-for-byte SPKI match between key.pem and cert.pem, and reject
+        # any source leaf key reuse before publishing anything.
+        cert_spki_der = extract_cert_spki_der(cert_der)
+        openssl_cert_spki_der = extract_pubkey_spki_from_cert_pem(cert_raw)
+        key_spki_der = extract_pubkey_spki_from_key_pem(key_raw)
+        key_spki_sha = sha256_bytes(key_spki_der)
+        offline.require(
+            key_spki_sha not in source_spkis,
+            f"B2 isolation violated: {label} key.pem reuses a source cluster leaf private key",
+        )
+        offline.require(
+            cert_spki_der == openssl_cert_spki_der and key_spki_der == cert_spki_der,
+            f"B2 isolation violated: {label} key.pem public key does not match cert.pem",
+        )
+        spki_sha = sha256_bytes(cert_spki_der)
         offline.require(
             spki_sha not in source_spkis,
-            f"B2 isolation violated: node-{nid} reuses a source cluster leaf public key",
+            f"B2 isolation violated: {label} reuses a source cluster leaf public key",
         )
         offline.require(
             spki_sha not in seen_new_spkis,
-            f"B2 isolation violated: duplicate leaf public key across nodes (node-{nid})",
+            f"B2 isolation violated: duplicate leaf public key across identities ({label})",
         )
         seen_new_spkis.add(spki_sha)
 
-        # Verify leaf cert carries expected DNS identity `node-<nid>.hourwing` and no sibling node DNS name.
-        expected_dns = f"node-{nid}.hourwing".encode("ascii")
+        # Cryptographically verify cert.pem was issued by ca.pem.
+        verify_cert_signed_by_ca_pem(ca_raw, cert_raw, label)
+
+        # Verify leaf cert carries expected DNS identity and no sibling cluster identity.
+        expected_dns = expected_dns_name.encode("ascii")
         offline.require(
             expected_dns in cert_der,
-            f"B2 isolation violated: cert.pem for node-{nid} does not name node-{nid}.hourwing",
+            f"B2 isolation violated: cert.pem for {label} does not name {expected_dns_name}",
         )
-        for other_id in range(1, 33):
-            if other_id != nid:
+        if node_id is not None:
+            offline.require(
+                b"gateway.hourwing" not in cert_der,
+                f"B2 isolation violated: cert.pem for {label} names gateway.hourwing",
+            )
+            for other_id in range(1, 33):
+                if other_id != node_id:
+                    other_dns = f"node-{other_id}.hourwing".encode("ascii")
+                    offline.require(
+                        other_dns not in cert_der,
+                        f"B2 isolation violated: cert.pem for {label} names another node ({other_id})",
+                    )
+        else:
+            for other_id in range(1, 33):
                 other_dns = f"node-{other_id}.hourwing".encode("ascii")
                 offline.require(
                     other_dns not in cert_der,
-                    f"B2 isolation violated: cert.pem for node-{nid} names another node ({other_id})",
+                    f"B2 isolation violated: cert.pem for {label} names node-{other_id}.hourwing",
                 )
+
+    for nid in publish_ids:
+        sub = resolved_root / f"node-{nid}"
+        if sub.exists() or sub.is_symlink():
+            ident_dir = sub
+        elif single_node_mode and len(publish_ids) == 1 and (resolved_root / "cert.pem").is_file():
+            ident_dir = resolved_root
+            direct_single_node_dir = True
+        else:
+            raise offline.BackupError(
+                f"--new-tls-dir is missing identity directory for node-{nid}; issue a fresh CA with `hourwing cert --out NEW_CA --nodes H`"
+            )
+
+        _validate_identity_dir(
+            ident_dir,
+            label=f"node-{nid}",
+            expected_dns_name=f"node-{nid}.hourwing",
+            node_id=nid,
+        )
         identity_dirs[nid] = ident_dir
+
+    if not direct_single_node_dir:
+        gw_dir = resolved_root / "gateway"
+        if gw_dir.exists() or gw_dir.is_symlink():
+            _validate_identity_dir(
+                gw_dir,
+                label="gateway",
+                expected_dns_name="gateway.hourwing",
+                node_id=None,
+            )
 
     offline.require(shared_new_ca is not None, "no TLS identities validated")
     return shared_new_ca, identity_dirs

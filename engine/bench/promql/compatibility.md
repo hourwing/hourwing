@@ -320,6 +320,27 @@ set `drop_name = true` on `changes_metric_schema(op) || bool_` (`binary.rs:222-2
   Any future behavioral flag support must pass both standalone (`2,434/2,434`)
   and cluster (`539/539`) suites with full evidence receipts.
 
+### W4 Closure Fuzz Conclusions (`fuzz:1:195`, `fuzz:1:1025`)
+
+Full dual-mode Prometheus `3.16.0` replay (`2,434/2,434`) and `promql-compat`
+Compliance (`539/539`) closure receipts are recorded in
+[`docs/evidence/2026-12-15-promql-p0.md`](../../../docs/evidence/2026-12-15-promql-p0.md)
+(see also `ROADMAP.md`):
+
+- **`fuzz:1:195` (strict IEEE-754 rounding retained; arm64 Go `FMADDD` 1-ULP artifact)**:
+  Disassembly of the arm64 Go `v0.315.0` reference (`BucketQuantile`) confirms
+  Go contracted `bucketStart + (bucketEnd-bucketStart)*(rank/count)` into a
+  single-rounding hardware `FMADDD` instruction, producing a 1-ULP
+  (`3.47e-18`) difference that `count_values` converts into an exact derived
+  label string (`v="..."`). Hourwing intentionally retains platform-independent
+  IEEE-754 two-step rounding matching `amd64` Prometheus and the `3.16.0` corpus.
+- **`fuzz:1:1025` (resolved by W5 reserved replication lane; `3/3` + `8/8` zero refusals)**:
+  Moving `VERIFY`/`VERIFY_BATCH` onto the dedicated storage replication lane
+  and priority-2 peer lane eliminated read-lease ticket misses under concurrent
+  subqueries without relaxing D3 `MonotonicReadLease` semantics (`3/3` full
+  8-worker cluster `promql-compat` runs and `8/8` concurrent targeted probes
+  with zero lease refusals).
+
 In the dedicated RW2 sender run, the official Prometheus executable sent four
 float counter points, four exponential histograms and four custom histograms.
 All twelve carried exact millisecond start times. The sender changed each

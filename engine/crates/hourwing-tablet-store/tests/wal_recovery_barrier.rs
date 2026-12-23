@@ -1114,6 +1114,40 @@ struct LegacyCoalescedSecondarySub {
     rows: Vec<(SeriesId, f64)>,
 }
 
+/// Test-only raw wire encoder for legacy `WalFrameKind::CoalescedBatch` (kind 6) frames.
+/// Production `hourwing-tablet-contract` intentionally rejects kind-6 encoding under `cfg(not(test))`;
+/// integration tests construct on-disk compatibility fixtures directly with this helper.
+#[allow(clippy::too_many_arguments)]
+fn encode_legacy_kind6_frame_for_test(
+    tablet_id: TabletId,
+    epoch: Epoch,
+    tablet_seq: TabletSeq,
+    scope_id: ScopeId,
+    flags: u8,
+    ordinal_count: u32,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut frame =
+        Vec::with_capacity(hourwing_tablet_contract::TABLET_WAL_HEADER_LEN + body.len());
+    let mut hdr = [0u8; hourwing_tablet_contract::TABLET_WAL_HEADER_LEN];
+    hdr[0..8].copy_from_slice(&tablet_id.0.to_le_bytes());
+    hdr[8..16].copy_from_slice(&epoch.0.to_le_bytes());
+    hdr[16..24].copy_from_slice(&tablet_seq.0.to_le_bytes());
+    hdr[24..28].copy_from_slice(&scope_id.0.to_le_bytes());
+    hdr[28] = WalFrameKind::CoalescedBatch as u8;
+    hdr[29] = flags;
+    hdr[30..32].copy_from_slice(&0u16.to_le_bytes());
+    hdr[32..36].copy_from_slice(&ordinal_count.to_le_bytes());
+    hdr[36..40].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    let payload_crc = crc32c::crc32c(body);
+    hdr[40..44].copy_from_slice(&payload_crc.to_le_bytes());
+    let header_crc = crc32c::crc32c(&hdr[0..44]);
+    hdr[44..48].copy_from_slice(&header_crc.to_le_bytes());
+    frame.extend_from_slice(&hdr);
+    frame.extend_from_slice(body);
+    frame
+}
+
 /// Test-only encoder constructing early-dev `WalFrameKind::CoalescedBatch` (kind 6) primary
 /// super-frames directly on disk to verify read/recovery/GC compatibility after write-path
 /// emission is disabled in `v0.1.0`.
@@ -1150,20 +1184,15 @@ fn encode_legacy_coalesced_primary_frame(
         }
     }
     let first = &entries[0];
-    let hdr = TabletWalHeader::for_payload(
+    encode_legacy_kind6_frame_for_test(
         first.tablet_id,
         first.epoch,
         first.tablet_seq,
         scope_id,
-        WalFrameKind::CoalescedBatch,
         WAL_FLAG_COMPACT_FLOATS,
         total_samples,
         &body,
     )
-    .unwrap();
-    let mut frame = Vec::new();
-    hdr.encode_frame(&body, &mut frame).unwrap();
-    frame
 }
 
 /// Test-only encoder constructing early-dev `WalFrameKind::CoalescedBatch` (kind 6) secondary
@@ -1204,20 +1233,15 @@ fn encode_legacy_coalesced_secondary_frame(
         }
     }
     let first = &entries[0];
-    let hdr = TabletWalHeader::for_payload(
+    encode_legacy_kind6_frame_for_test(
         first.tablet_id,
         first.epoch,
         first.tablet_seq,
         scope_id,
-        WalFrameKind::CoalescedBatch,
         WAL_FLAG_COMPACT_FLOATS,
         total_samples,
         &body,
     )
-    .unwrap();
-    let mut frame = Vec::new();
-    hdr.encode_frame(&body, &mut frame).unwrap();
-    frame
 }
 
 #[test]
@@ -2831,19 +2855,15 @@ fn coalesced_super_frame_valid_crc_invalid_body_fails_closed_without_truncating(
 
     for (label, flags, ordinal_count, body) in cases {
         let fs = build_base_disk();
-        let header = TabletWalHeader::for_payload(
+        let frame = encode_legacy_kind6_frame_for_test(
             TabletId(1),
             EPOCH,
             TabletSeq(2),
             SCOPE,
-            WalFrameKind::CoalescedBatch,
             flags,
             ordinal_count,
             &body,
-        )
-        .unwrap();
-        let mut frame = Vec::new();
-        header.encode_frame(&body, &mut frame).unwrap();
+        );
 
         let file = fs.open(&wal(1), Open::RW).unwrap();
         let base_len = file.metadata().unwrap().len;
@@ -2872,4 +2892,152 @@ fn coalesced_super_frame_valid_crc_invalid_body_fails_closed_without_truncating(
             "{label}: WAL bytes must remain unchanged"
         );
     }
+}
+
+#[test]
+fn non_test_library_rejects_kind6_encoding_and_wal_append_with_zero_disk_writes() {
+    // Integration tests link against `hourwing-tablet-contract` and `hourwing-tablet-store`
+    // compiled with `cfg(not(test))`, verifying the exact production library behavior.
+    let legacy_frame = encode_legacy_coalesced_primary_frame(
+        10,
+        SCOPE,
+        1_000,
+        2_000,
+        0,
+        &[
+            LegacyCoalescedPrimarySub {
+                tablet_id: TabletId(1),
+                epoch: EPOCH,
+                tablet_seq: TabletSeq(3),
+                sub_batch_id: SubBatchId(101),
+                payload_sha256: [0x11; 32],
+                rows: vec![(SeriesId::encode(SlotId(0), 1).unwrap(), 1.5)],
+            },
+            LegacyCoalescedPrimarySub {
+                tablet_id: TabletId(2),
+                epoch: EPOCH,
+                tablet_seq: TabletSeq(4),
+                sub_batch_id: SubBatchId(102),
+                payload_sha256: [0x22; 32],
+                rows: vec![(SeriesId::encode(SlotId(16), 1).unwrap(), 2.5)],
+            },
+        ],
+    );
+
+    // Reading / decoding existing on-disk kind-6 bytes must remain intact.
+    let (decoded_hdr, payload, consumed) = TabletWalHeader::decode_frame(&legacy_frame).unwrap();
+    assert_eq!(decoded_hdr.kind, WalFrameKind::CoalescedBatch);
+    assert_eq!(consumed, legacy_frame.len());
+
+    // Public encoding entry points in `hourwing-tablet-contract` must reject kind 6.
+    let err = TabletWalHeader::for_payload(
+        decoded_hdr.tablet_id,
+        decoded_hdr.epoch,
+        decoded_hdr.tablet_seq,
+        decoded_hdr.scope_id,
+        WalFrameKind::CoalescedBatch,
+        decoded_hdr.flags,
+        decoded_hdr.ordinal_count,
+        payload,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ContractError::InvalidArgument(msg) if msg.contains("kind-6")),
+        "expected kind-6 InvalidArgument from for_payload, got {err:?}"
+    );
+
+    let err = decoded_hdr.encode().unwrap_err();
+    assert!(
+        matches!(err, ContractError::InvalidArgument(msg) if msg.contains("kind-6")),
+        "expected kind-6 InvalidArgument from encode, got {err:?}"
+    );
+
+    let mut out = Vec::new();
+    let err = decoded_hdr.encode_frame(payload, &mut out).unwrap_err();
+    assert!(
+        matches!(err, ContractError::InvalidArgument(msg) if msg.contains("kind-6")),
+        "expected kind-6 InvalidArgument from encode_frame, got {err:?}"
+    );
+    assert!(out.is_empty());
+
+    // Low-level WAL writers must also reject pre-encoded kind-6 bytes (single or trailing frame)
+    // with zero bytes written to the WAL segment.
+    let fs = CrashFs::new();
+    hourwing_faultfs::protocol::ensure_dir_durable(&fs, Path::new(ROOT)).unwrap();
+    let mut writer = hourwing_tablet_store::SharedWalWriter::open_recovered(
+        &fs,
+        PathBuf::from(ROOT),
+        4096,
+        1,
+        10,
+        Default::default(),
+        9,
+        Vec::new(),
+    )
+    .unwrap();
+    let before_wal = read_raw_wal(&fs, 1);
+    assert_eq!(
+        before_wal.len(),
+        hourwing_tablet_contract::WAL_SEGMENT_HEADER_LEN
+    );
+
+    let err = writer
+        .append_encoded_durable(
+            &fs,
+            &legacy_frame,
+            11,
+            &[(TabletId(1), TabletSeq(3)), (TabletId(2), TabletSeq(4))],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, ContractError::InvalidArgument(msg) if msg.contains("kind-6")),
+        "expected kind-6 InvalidArgument from append_encoded_durable, got {err:?}"
+    );
+    assert_eq!(read_raw_wal(&fs, 1), before_wal);
+    assert_eq!(writer.next_node_lsn(), 10);
+    assert_eq!(writer.total_syncs(), 0);
+
+    // Also reject a multi-frame batch where a valid frame precedes a kind-6 frame.
+    let mut valid_body = 10u64.to_le_bytes().to_vec();
+    valid_body.push(3u8);
+    hourwing_encoding::varint::put_uvarint(&mut valid_body, 1);
+    let valid_hdr = TabletWalHeader::for_payload(
+        TabletId(1),
+        EPOCH,
+        TabletSeq::ZERO,
+        ScopeId::DEFAULT,
+        WalFrameKind::Fence,
+        0,
+        0,
+        &valid_body,
+    )
+    .unwrap();
+    let mut mixed_batch = Vec::new();
+    valid_hdr
+        .encode_frame(&valid_body, &mut mixed_batch)
+        .unwrap();
+    mixed_batch.extend_from_slice(&legacy_frame);
+
+    let err = writer
+        .append_encoded_durable(&fs, &mixed_batch, 12, &[])
+        .unwrap_err();
+    assert!(
+        matches!(err, ContractError::InvalidArgument(msg) if msg.contains("kind-6")),
+        "expected kind-6 InvalidArgument on mixed batch, got {err:?}"
+    );
+    assert_eq!(read_raw_wal(&fs, 1), before_wal);
+    assert_eq!(writer.next_node_lsn(), 10);
+    assert_eq!(writer.total_syncs(), 0);
+
+    // WalIo::flush_encoded_batch must reject before queueing or poisoning.
+    let wal_io = hourwing_tablet_store::WalIo::new(writer);
+    let err = wal_io
+        .flush_encoded_batch(&fs, 10, 11, legacy_frame, Vec::new())
+        .unwrap_err();
+    assert!(
+        matches!(err, ContractError::InvalidArgument(msg) if msg.contains("kind-6")),
+        "expected kind-6 InvalidArgument from flush_encoded_batch, got {err:?}"
+    );
+    assert_eq!(read_raw_wal(&fs, 1), before_wal);
+    assert_eq!(wal_io.last_durable_node_lsn(), 9);
 }

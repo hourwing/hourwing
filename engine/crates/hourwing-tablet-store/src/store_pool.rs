@@ -17,8 +17,10 @@ use crate::l0_part::{
 #[cfg(test)]
 use crate::l1_part::write_l1_part_file;
 use crate::l1_part::{write_l1_part_file_with_exemplars, L1PartBuildParams, L1PartReader};
+#[cfg(test)]
+use crate::manifest::publish_manifest_ordered;
 use crate::manifest::{
-    is_catalog_file_name, publish_manifest_ordered, read_manifest_with_bounds,
+    is_catalog_file_name, publish_encoded_manifest, read_manifest_with_bounds,
     remove_obsolete_files, restore_retry_ledger, snapshot_retry_ledger, CatalogRoot,
     NodeManifestSnapshot, TabletManifestEntry,
 };
@@ -5520,22 +5522,23 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 Some(publication)
             })
         } else {
-            publish_manifest_ordered(
-                self.fs.as_ref(),
-                &self.root,
-                &snapshot,
-                new_outputs,
-                &[],
-                self.config.zstd_level,
+            // Encode purely in memory before touching disk so any argument/size
+            // refusal never poisons the pool.
+            let encoded = snapshot.encode(self.config.zstd_level)?;
+            publish_encoded_manifest(self.fs.as_ref(), &self.root, &encoded, new_outputs).map(
+                |()| {
+                    for tablet in staged_tablets.values_mut() {
+                        tablet.dirty_defs = Arc::new(BTreeMap::new());
+                    }
+                    None
+                },
             )
-            .map(|()| {
-                for tablet in staged_tablets.values_mut() {
-                    tablet.dirty_defs = Arc::new(BTreeMap::new());
-                }
-                None
-            })
         };
-        let publication = publish.inspect_err(|_| self.set_poisoned())?;
+        let publication = publish.inspect_err(|err| {
+            if !matches!(err, ContractError::InvalidArgument(_)) {
+                self.set_poisoned();
+            }
+        })?;
         if let Some(publication) = &publication {
             self.catalog_root = Some(Arc::new(publication.catalog.clone()));
         }

@@ -5,7 +5,7 @@
 use crate::codec::{
     compress_framed_block, decode_origin_seq, decode_series_bitmap, decode_series_time_bounds,
     decompress_framed_block, encode_origin_seq, encode_series_bitmap,
-    encode_series_time_bounds_iter, MAX_DECOMPRESSED_META_BYTES,
+    encode_series_time_bounds_iter, encoded_series_time_bounds_len, MAX_DECOMPRESSED_META_BYTES,
 };
 use crate::wal::ClosedWalSegmentMeta;
 use hourwing_encoding::varint::{put_uvarint, put_varint, uvarint_len, varint_len, Reader};
@@ -1489,6 +1489,64 @@ fn encode_tablet_entry(out: &mut Vec<u8>, t: &TabletManifestEntry) -> Result<()>
     )
 }
 
+#[inline]
+fn encoded_origin_seq_len(origin: hourwing_tablet_contract::ids::OriginSeq) -> usize {
+    uvarint_len(origin.epoch)
+        + uvarint_len(origin.tablet_seq)
+        + uvarint_len(u64::from(origin.ordinal))
+}
+
+fn encoded_series_def_len(d: &SeriesDef) -> usize {
+    let mut len = uvarint_len(u64::from(d.scope_id.0))
+        + uvarint_len(d.series_id.0)
+        + encoded_origin_seq_len(d.first_origin)
+        + uvarint_len(d.canonical_labels.len() as u64);
+    for lbl in &d.canonical_labels {
+        len = len
+            .saturating_add(uvarint_len(lbl.name.len() as u64))
+            .saturating_add(lbl.name.len())
+            .saturating_add(uvarint_len(lbl.value.len() as u64))
+            .saturating_add(lbl.value.len());
+    }
+    len
+}
+
+fn encoded_retry_ledger_entry_len(e: &PersistedRetryLedgerEntry) -> usize {
+    uvarint_len(u64::from(e.key.scope_id.0))
+        + 16
+        + 32
+        + uvarint_len(e.receipt.epoch.0)
+        + uvarint_len(e.receipt.tablet_seq.0)
+        + uvarint_len(e.recorded_at.0)
+        + uvarint_len(e.age_ms)
+}
+
+fn encoded_v1_index_len(
+    base_ts: i64,
+    bitmap: &SeriesIdBitmap,
+    bounds: &SeriesTimeIndex,
+) -> Result<usize> {
+    let (bitmap_raw_len, bounds_len) = if !bitmap.shares_index(bounds) {
+        bitmap.verify_index(bounds)?;
+        (
+            bitmap.as_roaring().serialized_size(),
+            encoded_series_time_bounds_len(base_ts, bounds.iter())?,
+        )
+    } else {
+        let mut tree = roaring::RoaringTreemap::new();
+        let bounds_len = encoded_series_time_bounds_len(
+            base_ts,
+            bounds.iter().inspect(|row| {
+                tree.insert(row.series_id.0);
+            }),
+        )?;
+        (tree.serialized_size(), bounds_len)
+    };
+    Ok(uvarint_len(bitmap_raw_len as u64)
+        .saturating_add(bitmap_raw_len)
+        .saturating_add(bounds_len))
+}
+
 pub(crate) fn validate_v1_manifest_snapshot(snapshot: &NodeManifestSnapshot) -> Result<()> {
     if snapshot.next_part_id == 0 {
         return Err(ContractError::InvalidArgument(
@@ -1505,19 +1563,39 @@ pub(crate) fn validate_v1_manifest_snapshot(snapshot: &NodeManifestSnapshot) -> 
             "HWTBMAN1 closed_wal_segments count exceeds decoder limit",
         ));
     }
+    if snapshot.tablets.len() > MAX_V1_TABLETS {
+        return Err(ContractError::InvalidArgument(
+            "HWTBMAN1 tablet_count exceeds decoder limit",
+        ));
+    }
+    let mut raw_bytes = uvarint_len(snapshot.manifest_node_lsn)
+        .saturating_add(uvarint_len(snapshot.next_part_id))
+        .saturating_add(uvarint_len(snapshot.active_wal_segment_seq))
+        .saturating_add(uvarint_len(snapshot.saved_at_millis))
+        .saturating_add(uvarint_len(snapshot.closed_wal_segments.len() as u64));
+    check_manifest_v1_size(raw_bytes)?;
+
     for seg in &snapshot.closed_wal_segments {
         if seg.span.per_tablet_max_seq.len() > MAX_V1_CLOSED_WAL_TABLETS {
             return Err(ContractError::InvalidArgument(
                 "HWTBMAN1 closed WAL per_tablet_max_seq count exceeds decoder limit",
             ));
         }
+        raw_bytes = raw_bytes
+            .saturating_add(uvarint_len(seg.span.segment_seq))
+            .saturating_add(uvarint_len(seg.max_node_lsn))
+            .saturating_add(uvarint_len(seg.span.per_tablet_max_seq.len() as u64));
+        for (&tid, &seq) in &seg.span.per_tablet_max_seq {
+            raw_bytes = raw_bytes
+                .saturating_add(uvarint_len(tid.0))
+                .saturating_add(uvarint_len(seq.0));
+        }
+        check_manifest_v1_size(raw_bytes)?;
     }
-    if snapshot.tablets.len() > MAX_V1_TABLETS {
-        return Err(ContractError::InvalidArgument(
-            "HWTBMAN1 tablet_count exceeds decoder limit",
-        ));
-    }
-    let mut min_raw_bytes = 0usize;
+
+    raw_bytes = raw_bytes.saturating_add(uvarint_len(snapshot.tablets.len() as u64));
+    check_manifest_v1_size(raw_bytes)?;
+
     for t in &snapshot.tablets {
         validate_fence_state_bounds(&t.fence)?;
         validate_coverage_manifest_bounds(&t.coverage)?;
@@ -1536,23 +1614,93 @@ pub(crate) fn validate_v1_manifest_snapshot(snapshot: &NodeManifestSnapshot) -> 
                 "HWTBMAN1 l0_parts count exceeds decoder limit",
             ));
         }
-        for l0 in &t.l0_parts {
-            if l0.sections.len() > MAX_V1_L0_SECTIONS {
-                return Err(ContractError::InvalidArgument(
-                    "HWTBMAN1 L0 section count exceeds decoder limit",
-                ));
-            }
-        }
         if t.l1_parts.len() > MAX_V1_L1_PARTS {
             return Err(ContractError::InvalidArgument(
                 "HWTBMAN1 l1_parts count exceeds decoder limit",
             ));
         }
-        min_raw_bytes = min_raw_bytes
+        raw_bytes = raw_bytes
             .saturating_add(uvarint_len(u64::from(t.scope_group.0)))
             .saturating_add(encoded_fence_state_len(&t.fence))
             .saturating_add(encoded_coverage_manifest_len(&t.coverage));
-        check_manifest_v1_size(min_raw_bytes)?;
+        check_manifest_v1_size(raw_bytes)?;
+
+        raw_bytes = raw_bytes.saturating_add(uvarint_len(t.series_defs.len() as u64));
+        check_manifest_v1_size(raw_bytes)?;
+        for d in &t.series_defs {
+            raw_bytes = raw_bytes.saturating_add(encoded_series_def_len(d));
+            check_manifest_v1_size(raw_bytes)?;
+        }
+
+        raw_bytes = raw_bytes.saturating_add(uvarint_len(t.retry_ledger_entries.len() as u64));
+        check_manifest_v1_size(raw_bytes)?;
+        for e in &t.retry_ledger_entries {
+            raw_bytes = raw_bytes.saturating_add(encoded_retry_ledger_entry_len(e));
+            check_manifest_v1_size(raw_bytes)?;
+        }
+
+        raw_bytes = raw_bytes.saturating_add(uvarint_len(t.l0_parts.len() as u64));
+        check_manifest_v1_size(raw_bytes)?;
+        for l0 in &t.l0_parts {
+            l0.validate()?;
+            if l0.sections.len() > MAX_V1_L0_SECTIONS {
+                return Err(ContractError::InvalidArgument(
+                    "HWTBMAN1 L0 section count exceeds decoder limit",
+                ));
+            }
+            raw_bytes = raw_bytes
+                .saturating_add(uvarint_len(l0.part_id))
+                .saturating_add(uvarint_len(l0.tablet_id.0))
+                .saturating_add(uvarint_len(l0.sections.len() as u64));
+            check_manifest_v1_size(raw_bytes)?;
+            for sec in &l0.sections {
+                raw_bytes = raw_bytes
+                    .saturating_add(uvarint_len(u64::from(sec.scope_id.0)))
+                    .saturating_add(uvarint_len(sec.page_offset))
+                    .saturating_add(uvarint_len(sec.page_len))
+                    .saturating_add(uvarint_len(sec.index_offset))
+                    .saturating_add(uvarint_len(sec.index_len))
+                    .saturating_add(uvarint_len(sec.exemplar_offset))
+                    .saturating_add(uvarint_len(sec.exemplar_len))
+                    .saturating_add(uvarint_len(sec.exemplar_count))
+                    .saturating_add(varint_len(sec.section_time_range.min_ts))
+                    .saturating_add(varint_len(sec.section_time_range.max_ts))
+                    .saturating_add(uvarint_len(sec.sample_count))
+                    .saturating_add(encoded_origin_seq_len(sec.min_origin))
+                    .saturating_add(encoded_origin_seq_len(sec.max_origin))
+                    .saturating_add(encoded_v1_index_len(
+                        sec.section_time_range.min_ts,
+                        &sec.series_bitmap,
+                        &sec.series_time_bounds,
+                    )?);
+                check_manifest_v1_size(raw_bytes)?;
+            }
+        }
+
+        raw_bytes = raw_bytes.saturating_add(uvarint_len(t.l1_parts.len() as u64));
+        check_manifest_v1_size(raw_bytes)?;
+        for l1 in &t.l1_parts {
+            l1.validate()?;
+            raw_bytes = raw_bytes
+                .saturating_add(uvarint_len(l1.part_id))
+                .saturating_add(1)
+                .saturating_add(uvarint_len(l1.tablet_id.0))
+                .saturating_add(uvarint_len(u64::from(l1.scope_id.0)))
+                .saturating_add(2)
+                .saturating_add(1)
+                .saturating_add(varint_len(l1.time_window.min_ts))
+                .saturating_add(varint_len(l1.time_window.max_ts))
+                .saturating_add(uvarint_len(l1.sample_count))
+                .saturating_add(uvarint_len(l1.exemplar_count))
+                .saturating_add(encoded_origin_seq_len(l1.min_origin))
+                .saturating_add(encoded_origin_seq_len(l1.max_origin))
+                .saturating_add(encoded_v1_index_len(
+                    l1.time_window.min_ts,
+                    &l1.series_bitmap,
+                    &l1.series_time_bounds,
+                )?);
+            check_manifest_v1_size(raw_bytes)?;
+        }
     }
     Ok(())
 }

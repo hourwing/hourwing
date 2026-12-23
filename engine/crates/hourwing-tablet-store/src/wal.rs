@@ -1322,6 +1322,8 @@ impl<F: Fs> SharedWalWriter<F> {
         if encoded_batch.is_empty() {
             return Ok(());
         }
+        #[cfg(not(test))]
+        reject_coalesced_frames_in_encoded_batch(encoded_batch)?;
         let mut next_lsn = end_lsn
             .checked_add(1)
             .ok_or(ContractError::InvalidArgument("node_lsn overflow"))?;
@@ -1354,6 +1356,8 @@ impl<F: Fs> SharedWalWriter<F> {
             )
         });
         if let Some(batch) = &late {
+            #[cfg(not(test))]
+            reject_coalesced_frames_in_encoded_batch(&batch.bytes)?;
             write_all_at(&self.active_file, &batch.bytes, offset)
                 .map_err(|e| ContractError::StorageIo(format!("write late WAL batch: {e}")))?;
             offset += batch.bytes.len() as u64;
@@ -1401,6 +1405,37 @@ impl<F: Fs> SharedWalWriter<F> {
             total_syncs: self.total_syncs,
         }
     }
+}
+
+/// Rejects any pre-encoded WAL buffer containing a legacy `WalFrameKind::CoalescedBatch`
+/// (kind 6) frame in non-test builds before touching disk.
+#[cfg(not(test))]
+fn reject_coalesced_frames_in_encoded_batch(encoded_batch: &[u8]) -> Result<()> {
+    let mut offset = 0usize;
+    while offset < encoded_batch.len() {
+        let rest = &encoded_batch[offset..];
+        if rest.len() < TABLET_WAL_HEADER_LEN {
+            return Err(ContractError::InvalidArgument(
+                "truncated WAL frame header in encoded batch",
+            ));
+        }
+        if rest[28] == WalFrameKind::CoalescedBatch as u8 {
+            return Err(ContractError::InvalidArgument(
+                "coalesced kind-6 WAL frame encoding is disabled in v0.1.0",
+            ));
+        }
+        let payload_len = u32::from_le_bytes([rest[36], rest[37], rest[38], rest[39]]) as usize;
+        let frame_len = TABLET_WAL_HEADER_LEN
+            .checked_add(payload_len)
+            .ok_or(ContractError::InvalidArgument("WAL frame length overflow"))?;
+        if frame_len > rest.len() {
+            return Err(ContractError::InvalidArgument(
+                "truncated WAL frame payload in encoded batch",
+            ));
+        }
+        offset += frame_len;
+    }
+    Ok(())
 }
 
 /// Encoded contiguous WAL bytes, inclusive `end_lsn`, and per-tablet `tablet_seq` updates.
@@ -1560,6 +1595,50 @@ pub(crate) struct CompactSecondaryEntry<'a> {
     pub rows: &'a [(SeriesId, f64)],
 }
 
+/// Test-only encoder for a legacy `WalFrameKind::CoalescedBatch` (kind 6) 48-byte header so
+/// unit tests can construct on-disk compatibility fixtures even though `hourwing-tablet-contract`
+/// rejects kind-6 encoding in non-test builds.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn encode_legacy_coalesced_header_into(
+    out: &mut [u8; TABLET_WAL_HEADER_LEN],
+    tablet_id: TabletId,
+    epoch: Epoch,
+    tablet_seq: TabletSeq,
+    scope_id: ScopeId,
+    flags: u8,
+    ordinal_count: u32,
+    payload: &[u8],
+) -> Result<()> {
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| ContractError::InvalidArgument("WAL payload exceeds u32"))?;
+    let hdr = TabletWalHeader {
+        tablet_id,
+        epoch,
+        tablet_seq,
+        scope_id,
+        kind: WalFrameKind::CoalescedBatch,
+        flags,
+        ordinal_count,
+        payload_len,
+        payload_crc32c: crc32c::crc32c(payload),
+    };
+    hdr.validate()?;
+    out[0..8].copy_from_slice(&hdr.tablet_id.0.to_le_bytes());
+    out[8..16].copy_from_slice(&hdr.epoch.0.to_le_bytes());
+    out[16..24].copy_from_slice(&hdr.tablet_seq.0.to_le_bytes());
+    out[24..28].copy_from_slice(&hdr.scope_id.0.to_le_bytes());
+    out[28] = WalFrameKind::CoalescedBatch as u8;
+    out[29] = hdr.flags;
+    out[30..32].copy_from_slice(&0u16.to_le_bytes());
+    out[32..36].copy_from_slice(&hdr.ordinal_count.to_le_bytes());
+    out[36..40].copy_from_slice(&hdr.payload_len.to_le_bytes());
+    out[40..44].copy_from_slice(&hdr.payload_crc32c.to_le_bytes());
+    let header_crc = crc32c::crc32c(&out[0..44]);
+    out[44..48].copy_from_slice(&header_crc.to_le_bytes());
+    Ok(())
+}
+
 /// Appends one multi-tablet [`WalFrameKind::CoalescedBatch`] super-frame carrying `>= 2`
 /// contiguous primary compact-float records (`node_lsn = base_node_lsn + i`) under one
 /// 48-byte `TabletWalHeader` and CRC32C pair.
@@ -1626,20 +1705,19 @@ pub(crate) fn append_coalesced_primary_floats_super_frame_into(
     let total_samples_u32 = u32::try_from(total_samples)
         .map_err(|_| ContractError::InvalidArgument("coalesced WAL sample count exceeds u32"))?;
     let first = &entries[0];
-    let hdr = TabletWalHeader::for_payload(
+    let (hdr_slice, body_slice) = out[frame_start..].split_at_mut(TABLET_WAL_HEADER_LEN);
+    let hdr_dst: &mut [u8; TABLET_WAL_HEADER_LEN] =
+        hdr_slice.try_into().expect("WAL header slice length");
+    encode_legacy_coalesced_header_into(
+        hdr_dst,
         first.tablet_id,
         first.epoch,
         first.tablet_seq,
         scope_id,
-        WalFrameKind::CoalescedBatch,
         WAL_FLAG_COMPACT_FLOATS,
         total_samples_u32,
-        &out[body_start..],
+        body_slice,
     )?;
-    let hdr_dst: &mut [u8; TABLET_WAL_HEADER_LEN] = (&mut out[frame_start..body_start])
-        .try_into()
-        .expect("WAL header slice length");
-    hdr.encode_validated_into(hdr_dst);
     Ok(())
 }
 
@@ -1712,20 +1790,19 @@ pub(crate) fn append_coalesced_secondary_floats_super_frame_into(
     let total_samples_u32 = u32::try_from(total_samples)
         .map_err(|_| ContractError::InvalidArgument("coalesced WAL sample count exceeds u32"))?;
     let first = &entries[0];
-    let hdr = TabletWalHeader::for_payload(
+    let (hdr_slice, body_slice) = out[frame_start..].split_at_mut(TABLET_WAL_HEADER_LEN);
+    let hdr_dst: &mut [u8; TABLET_WAL_HEADER_LEN] =
+        hdr_slice.try_into().expect("WAL header slice length");
+    encode_legacy_coalesced_header_into(
+        hdr_dst,
         first.tablet_id,
         first.epoch,
         first.tablet_seq,
         scope_id,
-        WalFrameKind::CoalescedBatch,
         WAL_FLAG_COMPACT_FLOATS,
         total_samples_u32,
-        &out[body_start..],
+        body_slice,
     )?;
-    let hdr_dst: &mut [u8; TABLET_WAL_HEADER_LEN] = (&mut out[frame_start..body_start])
-        .try_into()
-        .expect("WAL header slice length");
-    hdr.encode_validated_into(hdr_dst);
     Ok(())
 }
 
@@ -1984,6 +2061,8 @@ impl<F: Fs> WalIo<F> {
         seq_updates: Vec<(TabletId, TabletSeq)>,
         collect_until: Option<Instant>,
     ) -> Result<WalFlushMeta> {
+        #[cfg(not(test))]
+        reject_coalesced_frames_in_encoded_batch(&bytes)?;
         let mut prefix_wait = PrefixWait::default();
         let mut coord = self.coord.lock();
         if let Some(err) = &coord.poisoned {

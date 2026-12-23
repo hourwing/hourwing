@@ -1314,3 +1314,112 @@ fn hwtbman2_and_coverage_corruptions_fail_closed() {
         ));
     }
 }
+
+#[test]
+fn v1_manifest_64_mib_boundary_rejects_pre_io_without_poisoning_pool() {
+    let fs = large_crash_fs();
+    let clock = Arc::new(SimClock::new(1_000_000));
+    let mut pool = open_pool(&fs, Arc::clone(&clock)).unwrap();
+    let base = 1i64 << 50;
+
+    for i in 1..=4u64 {
+        let id = TabletId(i);
+        let slot = SlotRange::new(i as u16, i as u16).unwrap();
+        let n = (1i64 << 20) - if i == 4 { 14 } else { 0 };
+        let mut cm = CoverageManifest::new_enrolling_with_backfill(
+            GROUP,
+            id,
+            slot,
+            EPOCH,
+            TabletSeq(1),
+            Some(TimeRange::inclusive(base + 1, base + 2 * n - 1).unwrap()),
+            NodeId(2),
+        )
+        .unwrap();
+        for k in 1..n {
+            let t = base + 2 * k;
+            cm.install_backfill_window(TimeRange::inclusive(t, t).unwrap())
+                .unwrap();
+        }
+        for k in 1..=16 {
+            if cm.covered_time_ranges().len() == 1 {
+                break;
+            }
+            let t = base + 2 * n + 2 * k;
+            cm.record_committed_time_range(TimeRange::inclusive(t, t).unwrap());
+        }
+        let before_seq = pool.manifest_seq();
+        let res = pool.register_tablet(TabletRegistration::backfilling_secondary(
+            GROUP,
+            id,
+            slot,
+            EPOCH,
+            TabletSeq(1),
+            Default::default(),
+            cm,
+        ));
+        if i < 4 {
+            res.unwrap();
+            assert_eq!(pool.manifest_seq(), before_seq + 1);
+            assert!(!pool.is_poisoned());
+        } else {
+            assert!(
+                matches!(res, Err(ContractError::InvalidArgument(msg)) if msg.contains("64 MiB")),
+                "expected 64 MiB InvalidArgument refusal on 4th tablet, got {res:?}"
+            );
+            assert_eq!(pool.manifest_seq(), 3);
+            assert!(
+                !pool.is_poisoned(),
+                "pre-I/O V1 64 MiB refusal must not poison the pool"
+            );
+        }
+    }
+
+    // Pool must remain fully operational for subsequent valid registrations, writes, and reopen.
+    let valid_id = TabletId(5);
+    let valid_slot = SlotRange::new(5, 5).unwrap();
+    pool.register_tablet(TabletRegistration::standard(
+        GROUP,
+        valid_id,
+        valid_slot,
+        EPOCH,
+        TabletRole::Primary,
+        CoverageManifest::new_full(GROUP, valid_id, valid_slot, EPOCH),
+    ))
+    .unwrap();
+    assert_eq!(pool.manifest_seq(), 4);
+    assert!(!pool.is_poisoned());
+
+    let sid = SeriesId::encode(SlotId(5), 1).unwrap();
+    let def = SeriesDef::new(
+        SCOPE,
+        sid,
+        vec![CanonicalLabel::new("__name__", "after_v1_refusal").unwrap()],
+        OriginSeq::new(EPOCH, TabletSeq(1), 0),
+    )
+    .unwrap();
+    let out = pool.submit_node_write_batch(NodeWriteBatch {
+        sub_batches: vec![TabletWriteSubBatch {
+            tablet_id: valid_id,
+            epoch: EPOCH,
+            scope_id: SCOPE,
+            sub_batch_id: SubBatchId(501),
+            payload_sha256: [0x55; 32],
+            series_defs: vec![def],
+            samples: vec![(sid, 10_000, SampleValue::Float(42.0))],
+            exemplars: Vec::new(),
+        }],
+    });
+    assert!(out.results[0].is_ok());
+    pool.advance_committed_seq(valid_id, EPOCH, TabletSeq(1))
+        .unwrap();
+    drop(pool);
+
+    let reopened = open_pool(&fs, Arc::clone(&clock)).unwrap();
+    assert!(!reopened.is_poisoned());
+    assert_eq!(reopened.manifest_seq(), 4);
+    assert_eq!(
+        reopened.tablet_fence_state(valid_id).unwrap().committed_seq,
+        TabletSeq(1)
+    );
+}

@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -19,58 +19,111 @@ import offline  # noqa: E402
 import online  # noqa: E402
 
 
-def _der_tlv(tag: int, value: bytes) -> bytes:
-    n = len(value)
-    if n < 0x80:
-        length = bytes([n])
-    else:
-        lb = n.to_bytes((n.bit_length() + 7) // 8, "big")
-        length = bytes([0x80 | len(lb)]) + lb
-    return bytes([tag]) + length + value
+def _openssl(args: list[str]) -> None:
+    proc = subprocess.run(["openssl", *args], capture_output=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"openssl {' '.join(args)} failed: {(proc.stderr or proc.stdout).decode('utf-8', errors='replace')}"
+        )
 
 
-def _der_pem(label: str, der: bytes) -> bytes:
-    b64 = base64.b64encode(der).decode("ascii")
-    lines = [b64[i : i + 64] for i in range(0, len(b64), 64)]
-    return (f"-----BEGIN {label}-----\n" + "\n".join(lines) + f"\n-----END {label}-----\n").encode("ascii")
-
-
-def _make_synthetic_cert_der(dns_name: str, key_seed: bytes) -> tuple[bytes, str]:
-    """Minimal structurally valid X.509 DER carrying SubjectPublicKeyInfo and DNS SAN."""
-    spki = _der_tlv(0x30, _der_tlv(0x04, key_seed))
-    tbs_parts = [
-        _der_tlv(0xA0, _der_tlv(0x02, b"\x02")),  # v3
-        _der_tlv(0x02, b"\x01"),  # serial
-        _der_tlv(0x30, b""),  # sig alg
-        _der_tlv(0x30, b""),  # issuer
-        _der_tlv(0x30, b""),  # validity
-        _der_tlv(0x30, b""),  # subject
-        spki,  # SubjectPublicKeyInfo
-        _der_tlv(0xA3, _der_tlv(0x30, _der_tlv(0x82, dns_name.encode("ascii")))),  # SAN extension
-    ]
-    tbs = _der_tlv(0x30, b"".join(tbs_parts))
-    cert = _der_tlv(0x30, tbs + _der_tlv(0x30, b"") + _der_tlv(0x03, b"\x00"))
-    return cert, online.sha256_bytes(spki)
+def _issue_real_identity(
+    ident_dir: Path,
+    *,
+    ca_pem_path: Path,
+    ca_key_path: Path,
+    dns_name: str,
+    eku: str,
+    scratch_dir: Path,
+) -> str:
+    ident_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key_path = ident_dir / "key.pem"
+    cert_path = ident_dir / "cert.pem"
+    csr_path = scratch_dir / f"{dns_name}.csr"
+    ext_path = scratch_dir / f"{dns_name}.ext"
+    _openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key_path)])
+    os.chmod(key_path, 0o600)
+    _openssl(["req", "-new", "-key", str(key_path), "-subj", f"/CN={dns_name}", "-out", str(csr_path)])
+    ext_path.write_text(
+        f"basicConstraints=critical,CA:FALSE\n"
+        f"keyUsage=critical,digitalSignature\n"
+        f"extendedKeyUsage={eku}\n"
+        f"subjectAltName=DNS:{dns_name}\n",
+        encoding="utf-8",
+    )
+    _openssl(
+        [
+            "x509",
+            "-req",
+            "-in",
+            str(csr_path),
+            "-CA",
+            str(ca_pem_path),
+            "-CAkey",
+            str(ca_key_path),
+            "-CAcreateserial",
+            "-days",
+            "2",
+            "-extfile",
+            str(ext_path),
+            "-out",
+            str(cert_path),
+        ]
+    )
+    (ident_dir / "ca.pem").write_bytes(ca_pem_path.read_bytes())
+    cert_der = online.pem_to_der(cert_path.read_bytes(), "CERTIFICATE")
+    return online.sha256_bytes(online.extract_cert_spki_der(cert_der))
 
 
 def _make_synthetic_tls_dir(tls_root: Path, ca_seed: bytes, node_ids: tuple[int, ...] = (1, 2, 3)) -> tuple[str, dict[int, str]]:
+    """Create a real ECDSA P-256 CA and CA-signed node + gateway identities via OpenSSL."""
+    del ca_seed  # Fresh ECDSA keys are generated per CA directory.
     tls_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    ca_der, _ = _make_synthetic_cert_der("hourwing-ca", ca_seed)
+    ca_key_path = tls_root / "ca.key"
+    ca_pem_path = tls_root / "ca.pem"
+    _openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(ca_key_path)])
+    os.chmod(ca_key_path, 0o600)
+    _openssl(
+        [
+            "req",
+            "-x509",
+            "-new",
+            "-key",
+            str(ca_key_path),
+            "-subj",
+            "/CN=Hourwing test CA",
+            "-days",
+            "5",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE,pathlen:0",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign,digitalSignature",
+            "-out",
+            str(ca_pem_path),
+        ]
+    )
+    ca_der = online.pem_to_der(ca_pem_path.read_bytes(), "CERTIFICATE")
     ca_sha = online.sha256_bytes(ca_der)
-    ca_pem = _der_pem("CERTIFICATE", ca_der)
-    (tls_root / "ca.pem").write_bytes(ca_pem)
-    (tls_root / "ca.key").write_bytes(b"-----BEGIN PRIVATE KEY-----\nCAKEY\n-----END PRIVATE KEY-----\n")
-    os.chmod(tls_root / "ca.key", 0o600)
     spkis: dict[int, str] = {}
-    for nid in node_ids:
-        nd = tls_root / f"node-{nid}"
-        nd.mkdir(mode=0o700)
-        cert_der, spki_sha = _make_synthetic_cert_der(f"node-{nid}.hourwing", ca_seed + f"-n{nid}".encode("ascii"))
-        spkis[nid] = spki_sha
-        (nd / "ca.pem").write_bytes(ca_pem)
-        (nd / "cert.pem").write_bytes(_der_pem("CERTIFICATE", cert_der))
-        (nd / "key.pem").write_bytes(b"-----BEGIN PRIVATE KEY-----\nNODEKEY\n-----END PRIVATE KEY-----\n")
-        os.chmod(nd / "key.pem", 0o600)
+    with tempfile.TemporaryDirectory() as scratch:
+        scratch_dir = Path(scratch)
+        for nid in node_ids:
+            spkis[nid] = _issue_real_identity(
+                tls_root / f"node-{nid}",
+                ca_pem_path=ca_pem_path,
+                ca_key_path=ca_key_path,
+                dns_name=f"node-{nid}.hourwing",
+                eku="serverAuth,clientAuth",
+                scratch_dir=scratch_dir,
+            )
+        _issue_real_identity(
+            tls_root / "gateway",
+            ca_pem_path=ca_pem_path,
+            ca_key_path=ca_key_path,
+            dns_name="gateway.hourwing",
+            eku="clientAuth",
+            scratch_dir=scratch_dir,
+        )
     return ca_sha, spkis
 
 
@@ -689,6 +742,85 @@ class OnlineBackupTests(unittest.TestCase):
                 with self.assertRaises(offline.BackupError):
                     online.validate_new_tls_dir_for_restore(
                         swap_dir, [1, 2, 3], receipt, single_node_mode=False
+                    )
+
+                # B2: replacing node-1/key.pem with source cluster private key fails closed
+                # and NEVER creates or publishes the target restore directory.
+                src_tls_dir = root / "source-tls"
+                src_ca_sha, src_spkis = _make_synthetic_tls_dir(src_tls_dir, b"src-real")
+                receipt_with_src = json.loads(json.dumps(receipt))
+                receipt_with_src["source_ca_sha256"] = src_ca_sha
+                receipt_with_src["source_leaf_spki_sha256_by_node"] = {
+                    str(k): v for k, v in src_spkis.items()
+                }
+                src_key_mix = root / "mismatched-source-key"
+                _make_synthetic_tls_dir(src_key_mix, b"fresh-for-src-mix")
+                (src_key_mix / "node-1" / "key.pem").write_bytes(
+                    (src_tls_dir / "node-1" / "key.pem").read_bytes()
+                )
+                with self.assertRaises(offline.BackupError):
+                    online.validate_new_tls_dir_for_restore(
+                        src_key_mix, [1, 2, 3], receipt_with_src, single_node_mode=False
+                    )
+
+                # End-to-end CLI restore with mismatched node-1/key.pem must exit non-zero and not publish.
+                mismatched_out = root / "restored-mismatched-key"
+                rc = online.main(
+                    [
+                        "restore",
+                        "--backup",
+                        str(bundle),
+                        "--sha256",
+                        checksum,
+                        "--out",
+                        str(mismatched_out),
+                        "--isolation",
+                        "source-stopped",
+                        "--new-tls-dir",
+                        str(src_key_mix),
+                        "--hourwing-bin",
+                        str(fake_bin),
+                    ]
+                )
+                self.assertNotEqual(rc, 0)
+                self.assertFalse(mismatched_out.exists())
+
+                # B2: replacing node-1/key.pem with sibling node-2/key.pem fails closed.
+                sibling_key_mix = root / "mismatched-sibling-key"
+                _make_synthetic_tls_dir(sibling_key_mix, b"sibling-key-seed")
+                (sibling_key_mix / "node-1" / "key.pem").write_bytes(
+                    (sibling_key_mix / "node-2" / "key.pem").read_bytes()
+                )
+                with self.assertRaises(offline.BackupError):
+                    online.validate_new_tls_dir_for_restore(
+                        sibling_key_mix, [1, 2, 3], receipt, single_node_mode=False
+                    )
+
+                # B2: mismatched gateway/key.pem fails closed when gateway dir exists.
+                gw_key_mix = root / "mismatched-gateway-key"
+                _make_synthetic_tls_dir(gw_key_mix, b"gw-key-seed")
+                (gw_key_mix / "gateway" / "key.pem").write_bytes(
+                    (src_tls_dir / "gateway" / "key.pem").read_bytes()
+                )
+                with self.assertRaises(offline.BackupError):
+                    online.validate_new_tls_dir_for_restore(
+                        gw_key_mix, [1, 2, 3], receipt, single_node_mode=False
+                    )
+
+                # B2: cert.pem + key.pem pair signed by a different CA than ca.pem fails closed.
+                wrong_ca_sig = root / "wrong-ca-signature"
+                other_ca = root / "other-ca"
+                _make_synthetic_tls_dir(wrong_ca_sig, b"wrong-ca-base")
+                _make_synthetic_tls_dir(other_ca, b"other-ca-signer")
+                (wrong_ca_sig / "node-1" / "cert.pem").write_bytes(
+                    (other_ca / "node-1" / "cert.pem").read_bytes()
+                )
+                (wrong_ca_sig / "node-1" / "key.pem").write_bytes(
+                    (other_ca / "node-1" / "key.pem").read_bytes()
+                )
+                with self.assertRaises(offline.BackupError):
+                    online.validate_new_tls_dir_for_restore(
+                        wrong_ca_sig, [1, 2, 3], receipt, single_node_mode=False
                     )
 
 
