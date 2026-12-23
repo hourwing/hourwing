@@ -167,6 +167,32 @@ struct MonitorInner {
     nodes: BTreeMap<NodeId, NodeDiskUsage>,
 }
 
+/// Atomic point-in-time snapshot of filesystem watermarks for `live_nodes`, computed under one
+/// monitor lock and one monotonic timestamp.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DiskWatermarkSnapshot {
+    /// Nodes whose fresh report is High or Critical (must not receive new placements).
+    pub(crate) high_or_critical: BTreeSet<u64>,
+    /// Nodes whose fresh report is Critical (raw set; never cleared even if `< 2` healthy peers
+    /// remain, so callers never mistake an un-evacuable critical node for a healthy target).
+    pub(crate) critical: BTreeSet<u64>,
+    /// Live nodes with a missing or stale (`> REPORT_STALE_NS`) disk report.
+    pub(crate) unknown: BTreeSet<u64>,
+    /// Critical nodes eligible to be evacuated (`>= 2` non-critical live nodes remain).
+    pub(crate) evacuation_sources: BTreeSet<u64>,
+}
+
+impl DiskWatermarkSnapshot {
+    /// Complete set of nodes that must be excluded from proactive new placements:
+    /// high, critical, and unknown (missing/stale) disk telemetry.
+    pub(crate) fn avoid_targets(&self) -> BTreeSet<u64> {
+        let mut avoid = self.high_or_critical.clone();
+        avoid.extend(self.critical.iter().copied());
+        avoid.extend(self.unknown.iter().copied());
+        avoid
+    }
+}
+
 /// Thread-safe per-voter disk-watermark monitor shared across leadership handoffs.
 #[derive(Clone)]
 pub(crate) struct DiskWatermarkMonitor {
@@ -235,48 +261,60 @@ impl DiskWatermarkMonitor {
         );
     }
 
-    fn fresh_level(&self, inner: &MonitorInner, id: u64, now: MonoInstant) -> DiskWatermarkLevel {
-        inner
-            .nodes
-            .get(&NodeId(id))
-            .filter(|entry| now.0.saturating_sub(entry.at.0) <= REPORT_STALE_NS)
-            .map_or(DiskWatermarkLevel::Ok, |entry| entry.level)
+    /// Exports high/critical/unknown/evacuation_sources consistently under one lock and one `now`.
+    pub(crate) fn snapshot(
+        &self,
+        live_nodes: &BTreeSet<u64>,
+        now: MonoInstant,
+    ) -> DiskWatermarkSnapshot {
+        let inner = self.inner.lock();
+        let mut snap = DiskWatermarkSnapshot::default();
+        for &id in live_nodes {
+            match inner
+                .nodes
+                .get(&NodeId(id))
+                .filter(|entry| now.0.saturating_sub(entry.at.0) <= REPORT_STALE_NS)
+            {
+                None => {
+                    snap.unknown.insert(id);
+                }
+                Some(entry) => match entry.level {
+                    DiskWatermarkLevel::Critical => {
+                        snap.critical.insert(id);
+                        snap.high_or_critical.insert(id);
+                    }
+                    DiskWatermarkLevel::High => {
+                        snap.high_or_critical.insert(id);
+                    }
+                    DiskWatermarkLevel::Ok => {}
+                },
+            }
+        }
+        if live_nodes.len() >= 3 && live_nodes.len().saturating_sub(snap.critical.len()) >= 2 {
+            snap.evacuation_sources = snap.critical.clone();
+        }
+        snap
     }
 
     /// Nodes at or above the critical disk watermark among `live_nodes`.
     /// Returns empty if fewer than two non-critical peers remain (cannot evacuate RF=2 pairs).
+    #[cfg(test)]
     pub(crate) fn critical_nodes(
         &self,
         live_nodes: &BTreeSet<u64>,
         now: MonoInstant,
     ) -> BTreeSet<u64> {
-        if live_nodes.len() < 3 {
-            return BTreeSet::new();
-        }
-        let inner = self.inner.lock();
-        let critical: BTreeSet<u64> = live_nodes
-            .iter()
-            .copied()
-            .filter(|&id| self.fresh_level(&inner, id, now) == DiskWatermarkLevel::Critical)
-            .collect();
-        if live_nodes.len().saturating_sub(critical.len()) < 2 {
-            return BTreeSet::new();
-        }
-        critical
+        self.snapshot(live_nodes, now).evacuation_sources
     }
 
     /// Nodes at or above the high disk watermark (including critical) to avoid for new placements.
+    #[cfg(test)]
     pub(crate) fn high_or_critical_nodes(
         &self,
         live_nodes: &BTreeSet<u64>,
         now: MonoInstant,
     ) -> BTreeSet<u64> {
-        let inner = self.inner.lock();
-        live_nodes
-            .iter()
-            .copied()
-            .filter(|&id| self.fresh_level(&inner, id, now) >= DiskWatermarkLevel::High)
-            .collect()
+        self.snapshot(live_nodes, now).high_or_critical
     }
 
     pub(crate) fn note_evacuation(&self) {
@@ -291,6 +329,7 @@ impl DiskWatermarkMonitor {
         let inner = self.inner.lock();
         let mut high_nodes = Vec::new();
         let mut critical_nodes = Vec::new();
+        let mut unknown_nodes = Vec::new();
         let mut per_node = BTreeMap::new();
         for &id in live_nodes {
             if let Some(entry) = inner
@@ -313,6 +352,8 @@ impl DiskWatermarkMonitor {
                         "state": entry.level.as_str(),
                     }),
                 );
+            } else {
+                unknown_nodes.push(id);
             }
         }
         serde_json::json!({
@@ -320,6 +361,7 @@ impl DiskWatermarkMonitor {
             "critical_percent": self.config.critical_percent,
             "high_nodes": high_nodes,
             "critical_nodes": critical_nodes,
+            "unknown_nodes": unknown_nodes,
             "evacuations_triggered": self.evacuations_triggered.load(Ordering::Relaxed),
             "nodes": per_node,
         })
@@ -484,5 +526,19 @@ mod tests {
         // Cluster-wide critical (2 of 3 nodes full) suppresses evacuation to protect RF=2.
         mon.record(NodeId(2), t4, report_pct(96.0));
         assert!(mon.critical_nodes(&live, t4).is_empty());
+
+        // Snapshot still exposes raw critical nodes even when evacuation_sources is empty.
+        let snap = mon.snapshot(&live, t4);
+        assert_eq!(snap.critical, BTreeSet::from([1, 2]));
+        assert_eq!(snap.high_or_critical, BTreeSet::from([1, 2]));
+        assert!(snap.evacuation_sources.is_empty());
+        assert!(snap.unknown.is_empty());
+
+        // Stale reports move into `unknown` and are included in `avoid_targets()`.
+        let t_stale = MonoInstant(t4.0 + REPORT_STALE_NS + 1);
+        mon.record(NodeId(3), t_stale, report_pct(40.0));
+        let stale_snap = mon.snapshot(&live, t_stale);
+        assert_eq!(stale_snap.unknown, BTreeSet::from([1, 2]));
+        assert_eq!(stale_snap.avoid_targets(), BTreeSet::from([1, 2]));
     }
 }

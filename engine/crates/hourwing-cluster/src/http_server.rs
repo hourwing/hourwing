@@ -215,6 +215,8 @@ impl ClusterHttpApp {
         struct RelocateBody {
             old_voter: u64,
             new_voter: u64,
+            expected_membership_log_id: crate::control_plane::CpLogId,
+            expected_voters: std::collections::BTreeSet<u64>,
         }
         let parsed: RelocateBody = match serde_json::from_slice(&body) {
             Ok(v) => v,
@@ -222,14 +224,21 @@ impl ClusterHttpApp {
                 return api_error_json(
                     StatusCode::BAD_REQUEST,
                     "bad_data",
-                    &format!("invalid relocate payload (expected {{\"old_voter\": N, \"new_voter\": M}}): {e}"),
+                    &format!(
+                        "invalid relocate payload (expected {{\"old_voter\": N, \"new_voter\": M, \"expected_membership_log_id\": {{\"leader_id\": {{\"term\": T, \"node_id\": L}}, \"index\": I}}, \"expected_voters\": [...]}}): {e}"
+                    ),
                 );
             }
         };
         let rt = Arc::clone(&self.runtime);
         match tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            rt.relocate_voter(parsed.old_voter, parsed.new_voter)
+            rt.relocate_voter(
+                parsed.old_voter,
+                parsed.new_voter,
+                Some(parsed.expected_membership_log_id),
+                parsed.expected_voters,
+            )
         })
         .await
         {
@@ -247,6 +256,28 @@ impl ClusterHttpApp {
     }
 
     async fn handle_backup_cut<B: ClusterRequestBody>(
+        &self,
+        _req: Request<B>,
+    ) -> Response<Full<Bytes>> {
+        api_error_json(
+            StatusCode::BAD_REQUEST,
+            "bad_data",
+            "legacy backup V1 endpoint (/api/v1/cluster/backup/cut) is disabled; use POST /api/v1/cluster/backup/v2/cut",
+        )
+    }
+
+    async fn handle_backup_cleanup<B: ClusterRequestBody>(
+        &self,
+        _req: Request<B>,
+    ) -> Response<Full<Bytes>> {
+        api_error_json(
+            StatusCode::BAD_REQUEST,
+            "bad_data",
+            "legacy backup V1 endpoint (/api/v1/cluster/backup/cleanup) is disabled; use POST /api/v1/cluster/backup/v2/cleanup with attempt and per-node owners",
+        )
+    }
+
+    async fn handle_backup_cut_v2<B: ClusterRequestBody>(
         &self,
         req: Request<B>,
     ) -> Response<Full<Bytes>> {
@@ -289,12 +320,14 @@ impl ClusterHttpApp {
         };
         #[derive(Default, serde::Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct BackupCutBody {
+        struct BackupCutV2Body {
             #[serde(default)]
             cut_id: Option<String>,
+            #[serde(default)]
+            wait_ms: Option<u64>,
         }
-        let parsed: BackupCutBody = if body.iter().all(|b| b.is_ascii_whitespace()) {
-            BackupCutBody::default()
+        let parsed: BackupCutV2Body = if body.iter().all(|b| b.is_ascii_whitespace()) {
+            BackupCutV2Body::default()
         } else {
             match serde_json::from_slice(&body) {
                 Ok(v) => v,
@@ -302,7 +335,9 @@ impl ClusterHttpApp {
                     return api_error_json(
                         StatusCode::BAD_REQUEST,
                         "bad_data",
-                        &format!("invalid backup cut payload (expected optional {{\"cut_id\": \"...\"}}): {e}"),
+                        &format!(
+                            "invalid backup V2 cut payload (expected optional {{\"cut_id\": \"...\", \"wait_ms\": N}}): {e}"
+                        ),
                     );
                 }
             }
@@ -310,7 +345,7 @@ impl ClusterHttpApp {
         let rt = Arc::clone(&self.runtime);
         match tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            rt.execute_online_backup_cut(parsed.cut_id)
+            rt.start_online_backup_cut_v2(parsed.cut_id, parsed.wait_ms)
         })
         .await
         {
@@ -322,12 +357,12 @@ impl ClusterHttpApp {
             Err(err) => api_error_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
-                &format!("online backup cut task: {err}"),
+                &format!("online backup V2 cut task: {err}"),
             ),
         }
     }
 
-    async fn handle_backup_cleanup<B: ClusterRequestBody>(
+    async fn handle_backup_status_v2<B: ClusterRequestBody>(
         &self,
         req: Request<B>,
     ) -> Response<Full<Bytes>> {
@@ -338,7 +373,92 @@ impl ClusterHttpApp {
                 "too many concurrent admin requests",
             );
         };
-        const MAX_ADMIN_BODY_BYTES: usize = 4096;
+        let query_attempt = req.uri().query().and_then(|q| {
+            form_urlencoded::parse(q.as_bytes())
+                .find(|(k, _)| k == "attempt")
+                .map(|(_, v)| v.into_owned())
+        });
+        let attempt = if let Some(a) = query_attempt {
+            a
+        } else {
+            const MAX_ADMIN_BODY_BYTES: usize = 4096;
+            let body = match tokio::time::timeout(
+                BODY_DEADLINE,
+                Limited::new(req.into_body(), MAX_ADMIN_BODY_BYTES).collect(),
+            )
+            .await
+            {
+                Ok(Ok(collected)) => collected.to_bytes(),
+                Ok(Err(e)) if e.is::<LengthLimitError>() => {
+                    return api_error_json(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "bad_data",
+                        "admin request body exceeds 4 KiB",
+                    );
+                }
+                Ok(Err(e)) => {
+                    return api_error_json(
+                        StatusCode::BAD_REQUEST,
+                        "bad_data",
+                        &format!("read admin request body: {e}"),
+                    );
+                }
+                Err(_) => {
+                    return api_error_json(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "timeout",
+                        "admin request body timed out",
+                    );
+                }
+            };
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct BackupStatusV2Body {
+                attempt: String,
+            }
+            match serde_json::from_slice::<BackupStatusV2Body>(&body) {
+                Ok(v) => v.attempt,
+                Err(e) => {
+                    return api_error_json(
+                        StatusCode::BAD_REQUEST,
+                        "bad_data",
+                        &format!("invalid backup V2 status request (expected attempt query param or {{\"attempt\": \"...\"}}): {e}"),
+                    );
+                }
+            }
+        };
+        let rt = Arc::clone(&self.runtime);
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            rt.poll_online_backup_cut_v2(attempt)
+        })
+        .await
+        {
+            Ok(Ok(data)) => {
+                let body = json!({ "status": "success", "data": data }).to_string();
+                json_bytes_response(StatusCode::OK, body)
+            }
+            Ok(Err(err)) => json_error_response(&err),
+            Err(err) => api_error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                &format!("online backup V2 status task: {err}"),
+            ),
+        }
+    }
+
+    async fn handle_backup_cleanup_v2<B: ClusterRequestBody>(
+        &self,
+        req: Request<B>,
+    ) -> Response<Full<Bytes>> {
+        let Ok(permit) = Arc::clone(&self.inspection_slots).try_acquire_owned() else {
+            return api_error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many concurrent admin requests",
+            );
+        };
+        const MAX_ADMIN_BODY_BYTES: usize = 16 * 1024;
         let body = match tokio::time::timeout(
             BODY_DEADLINE,
             Limited::new(req.into_body(), MAX_ADMIN_BODY_BYTES).collect(),
@@ -350,7 +470,7 @@ impl ClusterHttpApp {
                 return api_error_json(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "bad_data",
-                    "admin request body exceeds 4 KiB",
+                    "admin request body exceeds 16 KiB",
                 );
             }
             Ok(Err(e)) => {
@@ -370,17 +490,19 @@ impl ClusterHttpApp {
         };
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct BackupCleanupBody {
+        struct BackupCleanupV2Body {
             cut_id: String,
+            attempt: String,
+            nodes: Vec<crate::runtime::product::backup::BackupCleanupNodeOwner>,
         }
-        let parsed: BackupCleanupBody = match serde_json::from_slice(&body) {
+        let parsed: BackupCleanupV2Body = match serde_json::from_slice(&body) {
             Ok(v) => v,
             Err(e) => {
                 return api_error_json(
                     StatusCode::BAD_REQUEST,
                     "bad_data",
                     &format!(
-                        "invalid backup cleanup payload (expected {{\"cut_id\": \"...\"}}): {e}"
+                        "invalid backup V2 cleanup payload (expected {{\"cut_id\", \"attempt\", \"nodes\": [{{\"node_id\", \"nonce\"}}]}}): {e}"
                     ),
                 );
             }
@@ -388,7 +510,7 @@ impl ClusterHttpApp {
         let rt = Arc::clone(&self.runtime);
         match tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            rt.cleanup_online_backup(parsed.cut_id)
+            rt.cleanup_online_backup_v2(parsed.cut_id, parsed.attempt, parsed.nodes)
         })
         .await
         {
@@ -400,7 +522,7 @@ impl ClusterHttpApp {
             Err(err) => api_error_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
-                &format!("online backup cleanup task: {err}"),
+                &format!("online backup V2 cleanup task: {err}"),
             ),
         }
     }
@@ -536,8 +658,17 @@ impl ClusterHttpApp {
         }
 
         if let Some(action) = parse_cluster_admin_path(&dispatch_path) {
-            if method != Method::POST {
-                return method_not_allowed("POST");
+            let allowed_method = match action {
+                ClusterAdminAction::BackupStatusV2 => {
+                    matches!(method, Method::GET | Method::POST)
+                }
+                _ => method == Method::POST,
+            };
+            if !allowed_method {
+                return match action {
+                    ClusterAdminAction::BackupStatusV2 => method_not_allowed("GET, POST"),
+                    _ => method_not_allowed("POST"),
+                };
             }
             if let Err(error) = self.runtime.authorize_diagnostics(req.headers()) {
                 return json_error_response(&error);
@@ -552,6 +683,9 @@ impl ClusterHttpApp {
                 ClusterAdminAction::RelocateVoter => self.handle_voter_relocate(req).await,
                 ClusterAdminAction::BackupCut => self.handle_backup_cut(req).await,
                 ClusterAdminAction::BackupCleanup => self.handle_backup_cleanup(req).await,
+                ClusterAdminAction::BackupCutV2 => self.handle_backup_cut_v2(req).await,
+                ClusterAdminAction::BackupStatusV2 => self.handle_backup_status_v2(req).await,
+                ClusterAdminAction::BackupCleanupV2 => self.handle_backup_cleanup_v2(req).await,
             };
         }
 
@@ -1691,6 +1825,9 @@ enum ClusterAdminAction {
     RelocateVoter,
     BackupCut,
     BackupCleanup,
+    BackupCutV2,
+    BackupStatusV2,
+    BackupCleanupV2,
 }
 
 fn parse_cluster_admin_path(path: &str) -> Option<ClusterAdminAction> {
@@ -1702,6 +1839,15 @@ fn parse_cluster_admin_path(path: &str) -> Option<ClusterAdminAction> {
     }
     if path == "/api/v1/cluster/backup/cleanup" {
         return Some(ClusterAdminAction::BackupCleanup);
+    }
+    if path == "/api/v1/cluster/backup/v2/cut" {
+        return Some(ClusterAdminAction::BackupCutV2);
+    }
+    if path == "/api/v1/cluster/backup/v2/status" {
+        return Some(ClusterAdminAction::BackupStatusV2);
+    }
+    if path == "/api/v1/cluster/backup/v2/cleanup" {
+        return Some(ClusterAdminAction::BackupCleanupV2);
     }
     let rest = path.strip_prefix("/api/v1/cluster/nodes/")?;
     let (id_str, action) = rest.split_once('/')?;
@@ -2655,6 +2801,154 @@ mod memory_tests {
         .await
         .expect("admission permits did not recover");
         assert_eq!(app.query_slots.available_permits(), 1);
+        runtime.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_voter_relocate_requires_precondition_token_and_rejects_legacy_body() {
+        let root = tempfile::tempdir().unwrap();
+        let config = ClusterRuntimeConfig::new(root.path());
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+
+        // Legacy ambiguous body omitting expected_membership_log_id / expected_voters must be
+        // rejected at JSON parse time before entering admin dispatch.
+        let legacy_req = Request::post("/api/v1/cluster/voters/relocate")
+            .body(Full::new(Bytes::from_static(
+                br#"{"old_voter":1,"new_voter":4}"#,
+            )))
+            .unwrap();
+        let legacy_resp = app.clone().handle(legacy_req).await;
+        assert_eq!(legacy_resp.status(), StatusCode::BAD_REQUEST);
+        let legacy_body = String::from_utf8(
+            legacy_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            legacy_body.contains("expected_membership_log_id")
+                || legacy_body.contains("expected_voters"),
+            "legacy relocate payload must fail schema validation for missing precondition token: {legacy_body}"
+        );
+
+        // V2 body with explicit (M0, A) precondition token must parse cleanly and reach admin dispatch.
+        let v2_req = Request::post("/api/v1/cluster/voters/relocate")
+            .body(Full::new(Bytes::from_static(
+                br#"{"old_voter":1,"new_voter":4,"expected_membership_log_id":{"leader_id":{"term":1,"node_id":1},"index":5},"expected_voters":[1,2,3]}"#,
+            )))
+            .unwrap();
+        let v2_resp = app.clone().handle(v2_req).await;
+        assert_eq!(v2_resp.status(), StatusCode::BAD_REQUEST);
+        let v2_body = String::from_utf8(
+            v2_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            v2_body.contains("multi-process product mode"),
+            "valid V2 relocate payload must pass schema validation and reach execute_node_admin: {v2_body}"
+        );
+        runtime.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_backup_v2_routes_reject_legacy_v1_endpoints_and_require_owner_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let config = ClusterRuntimeConfig::new(root.path());
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+
+        // Legacy V1 backup endpoints must be rejected explicitly (no silent V1 downgrade).
+        for (path, payload) in [
+            (
+                "/api/v1/cluster/backup/cut",
+                br#"{"cut_id":"nightly"}"#.as_slice(),
+            ),
+            (
+                "/api/v1/cluster/backup/cleanup",
+                br#"{"cut_id":"nightly"}"#.as_slice(),
+            ),
+        ] {
+            let req = Request::post(path)
+                .body(Full::new(Bytes::from_static(payload)))
+                .unwrap();
+            let resp = app.clone().handle(req).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "path={path}");
+            let body = String::from_utf8(
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(
+                body.contains("v2") || body.contains("V2"),
+                "legacy backup endpoint {path} must direct caller to V2 instead of running V1: {body}"
+            );
+        }
+
+        // V2 cut endpoint must be routed and reach product mode check.
+        let cut_req = Request::post("/api/v1/cluster/backup/v2/cut")
+            .body(Full::new(Bytes::from_static(br#"{"cut_id":"nightly"}"#)))
+            .unwrap();
+        let cut_resp = app.clone().handle(cut_req).await;
+        assert_ne!(cut_resp.status(), StatusCode::NOT_FOUND);
+        let cut_body = String::from_utf8(
+            cut_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            cut_body.contains("multi-process product mode"),
+            "V2 cut endpoint must reach backup V2 handler: {cut_body}"
+        );
+
+        // V2 cleanup must reject public-ID-only payload lacking attempt + per-node owner nonces.
+        let bad_cleanup_req = Request::post("/api/v1/cluster/backup/v2/cleanup")
+            .body(Full::new(Bytes::from_static(br#"{"cut_id":"nightly"}"#)))
+            .unwrap();
+        let bad_cleanup_resp = app.clone().handle(bad_cleanup_req).await;
+        assert_eq!(bad_cleanup_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_cleanup_body = String::from_utf8(
+            bad_cleanup_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            bad_cleanup_body.contains("attempt") || bad_cleanup_body.contains("nodes"),
+            "V2 cleanup must require attempt and owner nodes: {bad_cleanup_body}"
+        );
+
+        // V2 async status polling endpoint must be routed (GET with attempt query param).
+        let status_req = Request::get(
+            "/api/v1/cluster/backup/v2/status?attempt=0123456789abcdef0123456789abcdef",
+        )
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+        let status_resp = app.clone().handle(status_req).await;
+        assert_ne!(status_resp.status(), StatusCode::NOT_FOUND);
         runtime.close().unwrap();
     }
 }

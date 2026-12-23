@@ -27,6 +27,7 @@
 pub(crate) mod disk_watermarks;
 pub(crate) mod election;
 mod expansion;
+pub(crate) mod member_ops;
 mod rebalance;
 pub use disk_watermarks::{DiskWatermarkConfig, DiskWatermarkLevel};
 pub use expansion::StorageExpansion;
@@ -34,6 +35,7 @@ pub(crate) use rebalance::RebalanceCandidate;
 pub(crate) mod repair;
 pub(crate) mod slow_disk;
 pub(crate) mod socket;
+pub use socket::inspect_raft_state_file_for_backup;
 mod upgrade;
 
 use crate::types::{
@@ -81,7 +83,7 @@ use std::ops::RangeBounds;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 openraft::declare_raft_types!(
     pub CpTypeConfig:
@@ -2869,11 +2871,557 @@ impl Default for OpenRaftClusterConfig {
     }
 }
 
+#[derive(Default)]
+struct ProposalAdmissionState {
+    closed_owner: Option<String>,
+    closed_deadline: Option<Instant>,
+    inflight: usize,
+}
+
+/// Lightweight leader-local proposal admission gate enforcing the §3.1 lock order:
+/// `backup admission permit -> member_ops_gate -> version_gate -> short state read`.
+///
+/// Supports bounded `close_and_drain(owner, deadline)` / `reopen(owner)` for online backup V2
+/// catalog barrier pauses, with automatic deadline expiration so a crashed coordinator cannot
+/// wedge control-plane mutations indefinitely.
+#[derive(Default)]
+pub(crate) struct ProposalAdmissionGate {
+    state: Mutex<ProposalAdmissionState>,
+    drained: parking_lot::Condvar,
+}
+
+/// RAII permit representing one active control-plane proposal or member-operation critical
+/// section. Nested calls reuse a borrowed `&ProposalAdmissionPermit` instead of re-entering.
+pub(crate) struct ProposalAdmissionPermit {
+    gate: Arc<ProposalAdmissionGate>,
+}
+
+impl Drop for ProposalAdmissionPermit {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock();
+        state.inflight = state.inflight.saturating_sub(1);
+        if state.inflight == 0 {
+            self.gate.drained.notify_all();
+        }
+    }
+}
+
+impl ProposalAdmissionGate {
+    fn expire_if_needed(state: &mut ProposalAdmissionState, now: Instant) {
+        if state.closed_deadline.is_some_and(|d| now >= d) {
+            state.closed_owner = None;
+            state.closed_deadline = None;
+        }
+    }
+
+    pub(crate) fn try_acquire(
+        self: &Arc<Self>,
+    ) -> Result<ProposalAdmissionPermit, ControlPlaneError> {
+        let mut state = self.state.lock();
+        Self::expire_if_needed(&mut state, Instant::now());
+        if let Some(owner) = &state.closed_owner {
+            return Err(ControlPlaneError::QuorumUnavailable(format!(
+                "control-plane proposals temporarily paused by backup barrier ({owner}); retry"
+            )));
+        }
+        state.inflight += 1;
+        Ok(ProposalAdmissionPermit {
+            gate: Arc::clone(self),
+        })
+    }
+
+    /// Closes new proposal admission under `owner` until `deadline` and waits for all in-flight
+    /// proposals to drain (`inflight == 0`). Reopens automatically on timeout.
+    pub(crate) fn close_and_drain(
+        &self,
+        owner: &str,
+        deadline: Instant,
+    ) -> Result<(), ControlPlaneError> {
+        if owner.is_empty() {
+            return Err(ControlPlaneError::InvalidMutation(
+                "backup proposal barrier owner must be non-empty".into(),
+            ));
+        }
+        let mut state = self.state.lock();
+        let now = Instant::now();
+        Self::expire_if_needed(&mut state, now);
+        if now >= deadline {
+            return Err(ControlPlaneError::QuorumUnavailable(
+                "backup proposal barrier deadline already elapsed".into(),
+            ));
+        }
+        if let Some(active) = &state.closed_owner {
+            if active != owner {
+                return Err(ControlPlaneError::QuorumUnavailable(format!(
+                    "control-plane proposals already paused by backup barrier ({active}); retry"
+                )));
+            }
+        } else {
+            state.closed_owner = Some(owner.to_owned());
+            state.closed_deadline = Some(deadline);
+        }
+        while state.inflight > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                if state.closed_owner.as_deref() == Some(owner) {
+                    state.closed_owner = None;
+                    state.closed_deadline = None;
+                }
+                return Err(ControlPlaneError::QuorumUnavailable(
+                    "timed out draining in-flight control-plane proposals for backup barrier"
+                        .into(),
+                ));
+            }
+            let _ = self.drained.wait_until(&mut state, deadline);
+        }
+        let final_now = Instant::now();
+        Self::expire_if_needed(&mut state, final_now);
+        if state.closed_owner.as_deref() != Some(owner) || final_now >= deadline {
+            return Err(ControlPlaneError::QuorumUnavailable(
+                "backup proposal barrier expired before draining completed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reopens proposal admission only when currently closed by `owner`.
+    pub(crate) fn reopen(&self, owner: &str) -> bool {
+        let mut state = self.state.lock();
+        if state.closed_owner.as_deref() == Some(owner) {
+            state.closed_owner = None;
+            state.closed_deadline = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True if the gate is still actively closed by `owner` and has not reached its deadline.
+    pub(crate) fn is_closed_by(&self, owner: &str) -> bool {
+        let mut state = self.state.lock();
+        Self::expire_if_needed(&mut state, Instant::now());
+        state.closed_owner.as_deref() == Some(owner) && state.inflight == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inflight(&self) -> usize {
+        self.state.lock().inflight
+    }
+}
+
+/// Callback invoked before removing a founding peer from the catalog to freeze metadata,
+/// merge across the active founding majority, and re-apply to all remaining founding peers.
+pub(crate) type MetadataReconcileHook =
+    Arc<dyn Fn(&BTreeSet<u64>, &BTreeSet<u64>, u64) -> Result<(), ControlPlaneError> + Send + Sync>;
+
+/// Canonical cross-language Raft log identifier included in V2 backup cut points `K`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupCutLogId {
+    pub term: u64,
+    pub node_id: u64,
+    pub index: u64,
+}
+
+impl From<CpLogId> for BackupCutLogId {
+    fn from(id: CpLogId) -> Self {
+        Self {
+            term: id.leader_id.term,
+            node_id: id.leader_id.node_id,
+            index: id.index,
+        }
+    }
+}
+
+impl BackupCutLogId {
+    pub fn into_cp_log_id(self) -> CpLogId {
+        CpLogId::new(
+            openraft::impls::leader_id_adv::LeaderId {
+                term: self.term,
+                node_id: self.node_id,
+            },
+            self.index,
+        )
+    }
+}
+
+/// Complete, recomputable V2 online backup consistency cut point `K` (§2.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupCutPointK {
+    pub cluster_identity_digest: String,
+    pub cluster_version: u16,
+    pub catalog_version: u64,
+    pub barrier_log_id: BackupCutLogId,
+    pub membership_log_id: Option<BackupCutLogId>,
+    pub membership_digest: String,
+    pub catalog_digest: String,
+    pub active_node_ids: Vec<u64>,
+    pub topology_digest: String,
+}
+
+impl BackupCutPointK {
+    /// Deterministic domain-separated SHA-256 hex digest of `K`.
+    pub fn digest_sha256(&self) -> String {
+        canonical_domain_sha256("cut-point-k", self)
+    }
+}
+
+/// Expected per-tablet catalog assignment derived from `CpReplicatedCatalog` at cut point `K`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupExpectedTablet {
+    pub scope_group: u32,
+    pub tablet_id: u64,
+    pub epoch: u64,
+    pub allocated_epoch: u64,
+    pub primary: u64,
+    pub secondary: Option<u64>,
+    pub committed_seq: u64,
+}
+
+/// Full control-plane backup cut inspection result, shared by live V2 cuts and offline
+/// read-only `hourwing backup-inspect`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupRaftInspection {
+    pub cut_point: BackupCutPointK,
+    pub cut_point_sha256: String,
+    pub expected_tablets: Vec<BackupExpectedTablet>,
+    pub expected_tablets_sha256: String,
+    pub rf: u8,
+    pub genesis_peers: Vec<u64>,
+    pub cluster_name: String,
+    pub tablets: u16,
+}
+
+/// Domain-separated canonical JSON SHA-256 helper shared across Rust and Python verification.
+/// Every serialized struct contains deterministic sorted keys / `BTreeMap`s / sorted `Vec`s.
+pub(crate) fn canonical_domain_sha256<T: Serialize>(domain: &str, value: &T) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(value).expect("canonical backup JSON serialization");
+    let mut hasher = Sha256::new();
+    hasher.update(b"hourwing-backup-v2:");
+    hasher.update(domain.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(&bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Computes `K`, `expected_tablets`, and validates all §2.1(1)–(3) control-plane invariants from
+/// a single immutable `CpStoreInner` snapshot without mutating or starting Raft.
+fn inspect_cp_store_inner_for_backup(
+    state: &CpStoreInner,
+    cluster_name: &str,
+    tablets: u16,
+    genesis_peers: &BTreeMap<u64, String>,
+) -> Result<BackupRaftInspection, String> {
+    if genesis_peers.is_empty() {
+        return Err("genesis_peers must be non-empty".into());
+    }
+    let logical_tail = state
+        .log
+        .last_key_value()
+        .map(|(_, entry)| entry.log_id)
+        .or(state.last_purged_log_id);
+    let l = match (state.last_applied_log, state.committed, logical_tail) {
+        (Some(a), Some(c), Some(t)) if a == c && c == t => a,
+        (a, c, t) => {
+            return Err(format!(
+                "Raft log is not settled at a clean cut point (applied={a:?}, committed={c:?}, tail={t:?})"
+            ));
+        }
+    };
+
+    // Validate purge anchor, retained log continuity, and snapshot position against L.
+    if let Some(purged) = state.last_purged_log_id {
+        if purged.index > l.index {
+            return Err(format!(
+                "last_purged_log_id ({purged}) is ahead of applied barrier L ({l})"
+            ));
+        }
+    }
+    if !state.log.is_empty() {
+        let expected_first = state.last_purged_log_id.map_or_else(
+            || *state.log.keys().next().unwrap_or(&0),
+            |p| p.index.saturating_add(1),
+        );
+        let mut expected_idx = expected_first;
+        for (&key, entry) in &state.log {
+            if key != entry.log_id.index || key != expected_idx {
+                return Err(format!(
+                    "non-contiguous Raft log entry key={key} entry_index={} expected={expected_idx}",
+                    entry.log_id.index
+                ));
+            }
+            expected_idx = expected_idx.saturating_add(1);
+        }
+        if expected_idx.saturating_sub(1) != l.index {
+            return Err(format!(
+                "retained Raft log tail ({}) does not match barrier L ({})",
+                expected_idx.saturating_sub(1),
+                l.index
+            ));
+        }
+    } else if state.last_purged_log_id != Some(l) {
+        return Err(format!(
+            "empty retained Raft log requires last_purged_log_id == L ({l}), found {:?}",
+            state.last_purged_log_id
+        ));
+    }
+    if let Some((snap_meta, _snap_bytes)) = &state.current_snapshot {
+        if let Some(snap_last) = snap_meta.last_log_id {
+            if snap_last.index > l.index {
+                return Err(format!(
+                    "Raft snapshot last_log_id ({snap_last}) is ahead of barrier L ({l})"
+                ));
+            }
+            if let Some(purged) = state.last_purged_log_id {
+                if snap_last.index < purged.index {
+                    return Err(format!(
+                        "Raft snapshot last_log_id ({snap_last}) trails last_purged_log_id ({purged})"
+                    ));
+                }
+            }
+        } else if state.last_purged_log_id.is_some() {
+            return Err("Raft snapshot missing last_log_id despite purged log".into());
+        }
+    } else if state.last_purged_log_id.is_some() {
+        // A purged log with no snapshot cannot rebuild state before the purge anchor.
+        return Err(format!(
+            "Raft log purged through {:?} without a persisted snapshot",
+            state.last_purged_log_id
+        ));
+    }
+
+    // Validate membership and catalog stability invariants (§2.1(2)).
+    let membership = state.last_membership.membership();
+    let voter_configs_raw = membership.get_joint_config();
+    if voter_configs_raw.len() != 1 || voter_configs_raw[0].is_empty() {
+        return Err(format!(
+            "online backup requires a single stable voter configuration, found {} configs",
+            voter_configs_raw.len()
+        ));
+    }
+    let applied_nodes: BTreeSet<u64> = membership.nodes().map(|(&id, _)| id).collect();
+    let catalog_nodes: BTreeSet<u64> = state.catalog.storage_nodes.keys().copied().collect();
+    if catalog_nodes.is_empty() {
+        return Err("catalog has no active storage nodes".into());
+    }
+    if applied_nodes != catalog_nodes {
+        return Err(format!(
+            "applied Raft membership nodes ({applied_nodes:?}) differ from catalog storage_nodes ({catalog_nodes:?})"
+        ));
+    }
+    if let Some(&overlap) = state
+        .catalog
+        .removed_nodes
+        .iter()
+        .find(|id| catalog_nodes.contains(id) || applied_nodes.contains(id))
+    {
+        return Err(format!(
+            "tombstoned node {overlap} is still present in active storage_nodes or Raft membership"
+        ));
+    }
+    if state.catalog.expansion.is_some() {
+        return Err(
+            "refusing online backup while storage expansion/rebalance is in progress".into(),
+        );
+    }
+    if state.catalog.tablets.is_empty() {
+        return Err("refusing online backup of an empty tablet catalog".into());
+    }
+    // Metadata quorum invariant: active nodes must include a strict majority of founding peers.
+    let active_founding_count = genesis_peers
+        .keys()
+        .filter(|id| catalog_nodes.contains(id))
+        .count();
+    if active_founding_count <= genesis_peers.len() / 2 {
+        return Err(format!(
+            "active storage nodes ({catalog_nodes:?}) do not retain a strict majority of founding peers ({:?})",
+            genesis_peers.keys().copied().collect::<Vec<_>>()
+        ));
+    }
+
+    let is_single_node = genesis_peers.len() == 1
+        && catalog_nodes.len() == 1
+        && catalog_nodes.contains(&1)
+        && genesis_peers.contains_key(&1);
+    let rf: u8 = if is_single_node { 1 } else { 2 };
+
+    // Enumerate complete expected tablet table and verify unique tablet_ids & stable RF pairs.
+    let mut seen_tablet_ids = BTreeSet::new();
+    let mut expected_tablets = Vec::with_capacity(state.catalog.tablets.len());
+    for (&(scope_group, tablet_id), rec) in &state.catalog.tablets {
+        if rec.scope_group != scope_group || rec.tablet_id != tablet_id {
+            return Err(format!(
+                "tablet map key ({scope_group},{tablet_id}) mismatches record ({},{})",
+                rec.scope_group, rec.tablet_id
+            ));
+        }
+        if !seen_tablet_ids.insert(tablet_id) {
+            return Err(format!(
+                "duplicate tablet_id {tablet_id} across scope groups; cannot map watermarks unambiguously"
+            ));
+        }
+        if rec.active_migration.is_some() {
+            return Err(format!(
+                "tablet {tablet_id} has an active migration during online backup"
+            ));
+        }
+        if !rec.retained_donors.is_empty() {
+            return Err(format!(
+                "tablet {tablet_id} has uncollected retained_donors during online backup"
+            ));
+        }
+        if rec.backfill_started {
+            return Err(format!(
+                "tablet {tablet_id} has an active backfill during online backup"
+            ));
+        }
+        if rec.epoch != rec.allocated_epoch {
+            return Err(format!(
+                "tablet {tablet_id} has uninstalled epoch (epoch={}, allocated_epoch={})",
+                rec.epoch, rec.allocated_epoch
+            ));
+        }
+        if !catalog_nodes.contains(&rec.primary) {
+            return Err(format!(
+                "tablet {tablet_id} primary node {} is not an active storage node",
+                rec.primary
+            ));
+        }
+        if !rec.primary_is_verified_through_committed() {
+            return Err(format!(
+                "tablet {tablet_id} primary node {} is not verified through committed_seq {}",
+                rec.primary, rec.committed_seq
+            ));
+        }
+        if rf == 1 {
+            if rec.primary != 1 || rec.secondary.is_some() {
+                return Err(format!(
+                    "single-node tablet {tablet_id} must have primary=1 and secondary=None"
+                ));
+            }
+        } else {
+            let Some(sec) = rec.secondary else {
+                return Err(format!(
+                    "RF=2 tablet {tablet_id} is missing its secondary replica"
+                ));
+            };
+            if sec == rec.primary || !catalog_nodes.contains(&sec) {
+                return Err(format!(
+                    "RF=2 tablet {tablet_id} has invalid secondary {sec} (primary={})",
+                    rec.primary
+                ));
+            }
+            if !rec.secondary_is_verified_through_committed() {
+                return Err(format!(
+                    "RF=2 tablet {tablet_id} secondary node {sec} is not verified through committed_seq {}",
+                    rec.committed_seq
+                ));
+            }
+        }
+        expected_tablets.push(BackupExpectedTablet {
+            scope_group,
+            tablet_id,
+            epoch: rec.epoch,
+            allocated_epoch: rec.allocated_epoch,
+            primary: rec.primary,
+            secondary: rec.secondary,
+            committed_seq: rec.committed_seq,
+        });
+    }
+
+    #[derive(Serialize)]
+    struct CanonicalIdentity<'a> {
+        cluster: &'a str,
+        genesis_peers: &'a BTreeMap<u64, String>,
+        tablets: u16,
+    }
+    #[derive(Serialize)]
+    struct CanonicalMembership {
+        nodes: Vec<u64>,
+        voter_configs: Vec<Vec<u64>>,
+    }
+    #[derive(Serialize)]
+    struct CanonicalTopology<'a> {
+        active_node_ids: &'a [u64],
+        genesis_peers: &'a BTreeMap<u64, String>,
+    }
+
+    let active_node_ids: Vec<u64> = catalog_nodes.iter().copied().collect();
+    let voter_configs: Vec<Vec<u64>> = voter_configs_raw
+        .iter()
+        .map(|cfg| cfg.iter().copied().collect())
+        .collect();
+    let cluster_identity_digest = canonical_domain_sha256(
+        "cluster-identity",
+        &CanonicalIdentity {
+            cluster: cluster_name,
+            genesis_peers,
+            tablets,
+        },
+    );
+    let membership_digest = canonical_domain_sha256(
+        "membership",
+        &CanonicalMembership {
+            nodes: active_node_ids.clone(),
+            voter_configs,
+        },
+    );
+    let catalog_digest = canonical_domain_sha256("catalog", &state.catalog);
+    let topology_digest = canonical_domain_sha256(
+        "topology",
+        &CanonicalTopology {
+            active_node_ids: &active_node_ids,
+            genesis_peers,
+        },
+    );
+    let expected_tablets_sha256 = canonical_domain_sha256("expected-tablets", &expected_tablets);
+
+    let cut_point = BackupCutPointK {
+        cluster_identity_digest,
+        cluster_version: state.catalog.cluster_version,
+        catalog_version: state.catalog.catalog_version,
+        barrier_log_id: BackupCutLogId::from(l),
+        membership_log_id: state.last_membership.log_id().map(BackupCutLogId::from),
+        membership_digest,
+        catalog_digest,
+        active_node_ids,
+        topology_digest,
+    };
+    let cut_point_sha256 = cut_point.digest_sha256();
+
+    Ok(BackupRaftInspection {
+        cut_point,
+        cut_point_sha256,
+        expected_tablets,
+        expected_tablets_sha256,
+        rf,
+        genesis_peers: genesis_peers.keys().copied().collect(),
+        cluster_name: cluster_name.to_owned(),
+        tablets,
+    })
+}
+
 /// Handle to a single `openraft` voter (`NodeId(1..=N)`) implementing [`ControlPlaneService`].
 #[derive(Clone)]
 pub struct OpenRaftVoterHandle {
     voter_id: NodeId,
     genesis_voters: Vec<u64>,
+    /// Founding metadata peers (`manifest.peers` keys in product mode; initial storage nodes in
+    /// simulation). Used by M2 removal to enforce strict founding metadata majority.
+    pub(crate) founding_peers: BTreeSet<u64>,
+    /// Optional pre-removal hook invoked before retiring a founding peer to freeze metadata,
+    /// merge across the active founding majority, and re-apply to remaining founding peers.
+    pub(crate) metadata_reconcile_hook: Arc<RwLock<Option<MetadataReconcileHook>>>,
     raft: CpRaft,
     store: CpRaftStore,
     quorum_source: QuorumSource,
@@ -2892,6 +3440,11 @@ pub struct OpenRaftVoterHandle {
     pub(crate) slow_disk: slow_disk::SlowDiskMonitor,
     /// Per-node filesystem disk-watermark telemetry and hysteresis state.
     pub(crate) disk_watermarks: disk_watermarks::DiskWatermarkMonitor,
+    /// Outermost leader-local admission gate (Phase 2 backup barrier hook).
+    pub(crate) backup_admission: Arc<ProposalAdmissionGate>,
+    /// Serializes drain/undrain, voter relocation, node removal, auto learner join, and cluster
+    /// version raises. Lock order: `backup_admission -> member_ops_gate -> version_gate -> state`.
+    pub(crate) member_ops_gate: Arc<Mutex<()>>,
     /// Held while this leader raises the cluster version or adds a Raft learner, so that no
     /// raise lands between a join's check and its membership change (TLA+ `ProposeJoin`).
     version_gate: Arc<Mutex<()>>,
@@ -3307,6 +3860,227 @@ impl OpenRaftVoterHandle {
         Ok(term)
     }
 
+    pub(crate) fn try_acquire_proposal_permit(
+        &self,
+    ) -> Result<ProposalAdmissionPermit, ControlPlaneError> {
+        self.backup_admission.try_acquire()
+    }
+
+    /// Closes leader-local proposal admission under `owner`, drains in-flight proposals, commits
+    /// a `write_blank()` barrier entry `L` in the current term, and verifies `L` is settled
+    /// (`last_applied == committed == logical_tail == L`) with the gate still held.
+    pub(crate) fn begin_backup_barrier(
+        &self,
+        owner: &str,
+        lease: Duration,
+    ) -> Result<(u64, CpLogId), ControlPlaneError> {
+        let deadline = Instant::now() + lease;
+        let term = self.require_leader_with_quorum(self.clock.now())?;
+        let _ = self.ensure_linearizable_leader()?;
+        self.backup_admission.close_and_drain(owner, deadline)?;
+
+        let result = (|| -> Result<(u64, CpLogId), ControlPlaneError> {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ControlPlaneError::QuorumUnavailable(
+                    "backup barrier lease expired before write_blank".into(),
+                ));
+            }
+            let raft = self.raft.clone();
+            let write_res = self
+                .executor
+                .run_sync(async move { tokio::time::timeout(remaining, raft.write_blank()).await })?
+                .map_err(|_| {
+                    ControlPlaneError::QuorumUnavailable(
+                        "timed out committing backup barrier write_blank".into(),
+                    )
+                })?;
+            let resp = match write_res {
+                Ok(resp) => resp,
+                Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
+                    return Err(ControlPlaneError::NotLeader {
+                        leader_hint: fwd.leader_id.map(NodeId),
+                    });
+                }
+                Err(other) => return Err(ControlPlaneError::QuorumUnavailable(other.to_string())),
+            };
+            let barrier_log_id = resp.log_id;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ControlPlaneError::QuorumUnavailable(
+                    "backup barrier lease expired before barrier applied".into(),
+                ));
+            }
+            let raft = self.raft.clone();
+            let idx = barrier_log_id.index;
+            let _ = self.executor.run_sync(async move {
+                let _ = raft
+                    .wait(Some(remaining))
+                    .applied_index_at_least(Some(idx), "wait for backup barrier L")
+                    .await;
+            });
+            if self.require_leader_with_quorum(self.clock.now())? != term {
+                return Err(ControlPlaneError::NotLeader {
+                    leader_hint: self.raft_metrics().current_leader.map(NodeId),
+                });
+            }
+            if !self.backup_admission.is_closed_by(owner) {
+                return Err(ControlPlaneError::QuorumUnavailable(
+                    "backup barrier gate closed/expired during write_blank".into(),
+                ));
+            }
+            match self.settled_applied_log_id() {
+                Some(settled) if settled == barrier_log_id => Ok((term, barrier_log_id)),
+                other => Err(ControlPlaneError::QuorumUnavailable(format!(
+                    "backup barrier L ({barrier_log_id}) did not match settled applied log ({other:?})"
+                ))),
+            }
+        })();
+
+        if result.is_err() {
+            self.backup_admission.reopen(owner);
+        }
+        result
+    }
+
+    /// Confirms linearizable leadership (ReadIndex), term equality, active proposal barrier gate
+    /// for `owner`, and unchanged settled applied log `L`.
+    pub(crate) fn verify_backup_barrier(
+        &self,
+        owner: &str,
+        expected_term: u64,
+        expected_l: CpLogId,
+    ) -> Result<CpLogId, ControlPlaneError> {
+        let _ = self.ensure_linearizable_leader()?;
+        if self.require_leader_with_quorum(self.clock.now())? != expected_term {
+            return Err(ControlPlaneError::NotLeader {
+                leader_hint: self.raft_metrics().current_leader.map(NodeId),
+            });
+        }
+        if !self.backup_admission.is_closed_by(owner) {
+            return Err(ControlPlaneError::QuorumUnavailable(
+                "backup proposal barrier expired or was released before final check".into(),
+            ));
+        }
+        match self.settled_applied_log_id() {
+            Some(settled) if settled == expected_l => Ok(settled),
+            other => Err(ControlPlaneError::QuorumUnavailable(format!(
+                "control-plane log moved during backup cut (expected={expected_l}, actual={other:?})"
+            ))),
+        }
+    }
+
+    pub(crate) fn release_backup_barrier(&self, owner: &str) -> bool {
+        self.backup_admission.reopen(owner)
+    }
+
+    /// Waits boundedly for this local Raft node to apply at least `target` and reach a settled
+    /// state matching `target`.
+    pub(crate) fn wait_applied_log(
+        &self,
+        target: CpLogId,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out waiting for local Raft log to catch up to barrier L".into());
+        }
+        let raft = self.raft.clone();
+        let idx = target.index;
+        let _ = self.executor.run_sync(async move {
+            let _ = raft
+                .wait(Some(remaining))
+                .applied_index_at_least(Some(idx), "wait for local backup barrier L")
+                .await;
+        });
+        match self.settled_applied_log_id() {
+            Some(settled) if settled == target => Ok(()),
+            other => Err(format!(
+                "local Raft node did not settle at barrier L ({target}); current settled={other:?}"
+            )),
+        }
+    }
+
+    /// Computes the local node's cut point `K` and expected tablet table under a single read lock
+    /// of `CpStoreInner`.
+    pub(crate) fn local_backup_inspection(
+        &self,
+        cluster_name: &str,
+        tablets: u16,
+        genesis_peers: &BTreeMap<u64, String>,
+    ) -> Result<BackupRaftInspection, String> {
+        let state = self.store.inner.read();
+        inspect_cp_store_inner_for_backup(&state, cluster_name, tablets, genesis_peers)
+    }
+
+    /// Returns the applied log ID if and only if `last_applied_log == committed == logical_tail`
+    /// (non-empty and no uncommitted or unapplied tail remains).
+    pub(crate) fn settled_applied_log_id(&self) -> Option<CpLogId> {
+        let state = self.store.inner.read();
+        let logical_tail = state
+            .log
+            .last_key_value()
+            .map(|(_, entry)| entry.log_id)
+            .or(state.last_purged_log_id);
+        if state.last_applied_log.is_some()
+            && state.last_applied_log == state.committed
+            && state.committed == logical_tail
+        {
+            state.last_applied_log
+        } else {
+            None
+        }
+    }
+
+    /// Confirms linearizable leadership for `term`, waits for the ReadIndex log to apply, and if
+    /// an uncommitted tail still prevents `last_applied == committed == logical_tail`, orders it
+    /// with a bounded blank entry in `term`.
+    pub(crate) fn ensure_applied_settled(&self, term: u64) -> Result<CpLogId, ControlPlaneError> {
+        let read_log_id = self.ensure_linearizable_leader()?;
+        if let Some(l) = self.settled_applied_log_id() {
+            if l.index >= read_log_id.index
+                && self.require_leader_with_quorum(self.clock.now())? == term
+            {
+                return Ok(l);
+            }
+        }
+        let raft = self.raft.clone();
+        let target_index = read_log_id.index;
+        let _ = self.executor.run_sync(async move {
+            let _ = raft
+                .wait(Some(Duration::from_secs(2)))
+                .applied_index_at_least(Some(target_index), "wait for applied catalog")
+                .await;
+        });
+        if let Some(l) = self.settled_applied_log_id() {
+            if self.require_leader_with_quorum(self.clock.now())? == term {
+                return Ok(l);
+            }
+        }
+        let raft = self.raft.clone();
+        let _ = self
+            .executor
+            .run_sync(async move {
+                tokio::time::timeout(Duration::from_secs(2), raft.write_blank()).await
+            })?
+            .map_err(|_| {
+                ControlPlaneError::QuorumUnavailable(
+                    "timed out ordering uncommitted Raft tail".into(),
+                )
+            })?
+            .map_err(|e| ControlPlaneError::QuorumUnavailable(e.to_string()))?;
+        if self.require_leader_with_quorum(self.clock.now())? != term {
+            return Err(ControlPlaneError::NotLeader {
+                leader_hint: self.raft_metrics().current_leader.map(NodeId),
+            });
+        }
+        self.settled_applied_log_id().ok_or_else(|| {
+            ControlPlaneError::QuorumUnavailable(
+                "control-plane log has uncommitted or unapplied tail; retry".into(),
+            )
+        })
+    }
+
     /// Proposes `requests` as one entry: nothing for none, the request itself for one, and a
     /// [`CpRequest::Batch`] otherwise.
     pub fn propose_all(&self, mut requests: Vec<CpRequest>) -> Result<(), ControlPlaneError> {
@@ -3317,7 +4091,35 @@ impl OpenRaftVoterHandle {
         }
     }
 
+    /// Conditionally proposes `requests` as one entry only while `term` still leads and
+    /// `expected_last_log_id` is still the leader's last log ID.
+    pub fn propose_all_if(
+        &self,
+        term: u64,
+        expected_last_log_id: CpLogId,
+        mut requests: Vec<CpRequest>,
+    ) -> Result<(), ControlPlaneError> {
+        match requests.len() {
+            0 => Ok(()),
+            1 => self
+                .propose_if(term, expected_last_log_id, requests.remove(0))
+                .map(|_| ()),
+            _ => self
+                .propose_if(term, expected_last_log_id, CpRequest::Batch(requests))
+                .map(|_| ()),
+        }
+    }
+
     pub fn propose(&self, req: CpRequest) -> Result<CpResponse, ControlPlaneError> {
+        let permit = self.try_acquire_proposal_permit()?;
+        self.propose_with_permit(&permit, req)
+    }
+
+    pub(crate) fn propose_with_permit(
+        &self,
+        _permit: &ProposalAdmissionPermit,
+        req: CpRequest,
+    ) -> Result<CpResponse, ControlPlaneError> {
         // Epoch changes must go through the lease check and reservation. A
         // raw command (including one inside a batch) cannot bypass them.
         if req.changes_epoch() {
@@ -3351,6 +4153,82 @@ impl OpenRaftVoterHandle {
         }
     }
 
+    /// Proposes `req` only if this node is still the established Raft leader for `term` and its
+    /// last log ID right before appending is still `expected_last_log_id`.
+    pub fn propose_if(
+        &self,
+        term: u64,
+        expected_last_log_id: CpLogId,
+        req: CpRequest,
+    ) -> Result<CpResponse, ControlPlaneError> {
+        let permit = self.try_acquire_proposal_permit()?;
+        self.propose_if_with_permit(&permit, term, expected_last_log_id, req)
+    }
+
+    pub(crate) fn propose_if_with_permit(
+        &self,
+        _permit: &ProposalAdmissionPermit,
+        term: u64,
+        expected_last_log_id: CpLogId,
+        req: CpRequest,
+    ) -> Result<CpResponse, ControlPlaneError> {
+        if req.changes_epoch() {
+            return Err(ControlPlaneError::InvalidMutation(
+                "epoch change requires a fenced proposal".into(),
+            ));
+        }
+        if self.require_leader_with_quorum(self.clock.now())? != term
+            || !self.holds_leader_vote(term)
+        {
+            return Err(ControlPlaneError::NotLeader {
+                leader_hint: self.raft_metrics().current_leader.map(NodeId),
+            });
+        }
+        let raft = self.raft.clone();
+        let expected = openraft::impls::leader_id_adv::LeaderId {
+            term,
+            node_id: self.voter_id.0,
+        };
+        let option = openraft::raft::WriteOption::expect_leader(expected)
+            .with_last_log_id(expected_last_log_id);
+        let resp = self.executor.run_sync(async move {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let mut replies = raft
+                    .client_write_many([req], option)
+                    .await
+                    .map_err(|e| ControlPlaneError::QuorumUnavailable(e.to_string()))?;
+                match replies.next().await {
+                    Some(Ok(Ok(reply))) => Ok(reply.response),
+                    Some(Ok(Err(ClientWriteError::ForwardToLeader(fwd)))) => {
+                        Err(ControlPlaneError::NotLeader {
+                            leader_hint: fwd.leader_id.map(NodeId),
+                        })
+                    }
+                    Some(Ok(Err(ClientWriteError::PreconditionFailed(pf)))) => {
+                        Err(ControlPlaneError::InvalidMutation(format!(
+                            "stale conditional write precondition: {pf}"
+                        )))
+                    }
+                    Some(Ok(Err(e))) => Err(ControlPlaneError::QuorumUnavailable(e.to_string())),
+                    Some(Err(e)) => Err(ControlPlaneError::QuorumUnavailable(e.to_string())),
+                    None => Err(ControlPlaneError::QuorumUnavailable(
+                        "missing conditional write result".into(),
+                    )),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(ControlPlaneError::QuorumUnavailable(
+                    "openraft conditional write timed out".into(),
+                ))
+            })
+        })??;
+        match resp {
+            CpResponse::Rejected(msg) => Err(ControlPlaneError::InvalidMutation(msg)),
+            other => Ok(other),
+        }
+    }
+
     /// Admit the write only in the term that checked the leases. Checking
     /// metrics before enqueue alone misses a step-down and re-election
     /// between enqueue and RaftCore actually appending the entry.
@@ -3375,6 +4253,7 @@ impl OpenRaftVoterHandle {
         term: u64,
         req: CpRequest,
     ) -> Result<CpResponse, ControlPlaneError> {
+        let _permit = self.try_acquire_proposal_permit()?;
         if self.require_leader_with_quorum(self.clock.now())? != term
             || !self.holds_leader_vote(term)
         {
@@ -4288,11 +5167,18 @@ impl OpenRaftCluster {
             let Some(store) = all_stores.get(&vid).cloned() else {
                 return Err(ControlPlaneError::Internal("missing store instance".into()));
             };
+            let founding_peers: BTreeSet<u64> = if storage_nodes.is_empty() {
+                raw_voters.iter().copied().collect()
+            } else {
+                storage_nodes.iter().map(|n| n.0).collect()
+            };
             voters.insert(
                 nid,
                 OpenRaftVoterHandle {
                     voter_id: nid,
                     genesis_voters: raw_voters.clone(),
+                    founding_peers,
+                    metadata_reconcile_hook: Arc::new(RwLock::new(None)),
                     raft,
                     store,
                     quorum_source: QuorumSource::Simulation {
@@ -4308,6 +5194,8 @@ impl OpenRaftCluster {
                     presence: election::Presence::default(),
                     slow_disk: slow_disk::SlowDiskMonitor::default(),
                     disk_watermarks: disk_watermarks::DiskWatermarkMonitor::default(),
+                    backup_admission: Arc::default(),
+                    member_ops_gate: Arc::default(),
                     version_gate: Arc::default(),
                 },
             );
@@ -4968,6 +5856,113 @@ mod quorum_contact_tests {
         };
         assert_ne!(new_leader.voter_id(), leader_id);
         assert!(new_leader.current_term() > initial_term);
+        cluster.shutdown().unwrap();
+    }
+
+    #[test]
+    fn proposal_admission_gate_drains_inflight_and_blocks_until_reopen() {
+        let gate = Arc::new(ProposalAdmissionGate::default());
+        let permit = gate.try_acquire().expect("initial permit");
+        assert_eq!(gate.inflight(), 1);
+
+        let g2 = Arc::clone(&gate);
+        let closer = std::thread::spawn(move || {
+            g2.close_and_drain("att-1", Instant::now() + Duration::from_secs(2))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        // New proposals are blocked immediately while draining.
+        assert!(gate.try_acquire().is_err());
+        drop(permit);
+        closer.join().unwrap().expect("close_and_drain succeeds");
+        assert!(gate.is_closed_by("att-1"));
+        assert!(!gate.is_closed_by("other"));
+        assert!(gate.try_acquire().is_err());
+
+        // Wrong owner cannot reopen; right owner reopens and allows proposals again.
+        assert!(!gate.reopen("other"));
+        assert!(gate.is_closed_by("att-1"));
+        assert!(gate.reopen("att-1"));
+        let p2 = gate.try_acquire().expect("permit after reopen");
+        drop(p2);
+    }
+
+    #[test]
+    fn backup_barrier_and_cut_point_k_match_across_voters_and_reject_uncommitted_tail() {
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let clocks = [1, 2, 3]
+            .into_iter()
+            .map(|id| (NodeId(id), clock.clone() as Arc<dyn Clock>))
+            .collect();
+        let nodes = [NodeId(1), NodeId(2), NodeId(3)];
+        let specs = crate::runtime::build_uniform_shared_specs(3, 4).unwrap();
+        let cluster = OpenRaftCluster::bootstrap_three_voter(
+            OpenRaftClusterConfig::default(),
+            clocks,
+            &nodes,
+            2,
+            &specs,
+        )
+        .unwrap();
+        let leader = cluster.wait_for_leader(Duration::from_secs(3)).unwrap();
+        let (term, barrier_l) = leader
+            .begin_backup_barrier("att-cut-k", Duration::from_secs(5))
+            .expect("begin barrier");
+        // Proposals are blocked while barrier is held.
+        assert!(leader
+            .propose(CpRequest::SetNodeDrain {
+                node_id: 1,
+                draining: true,
+            })
+            .is_err());
+
+        let genesis_peers = BTreeMap::from([
+            (1u64, "127.0.0.1:9001".to_owned()),
+            (2u64, "127.0.0.1:9002".to_owned()),
+            (3u64, "127.0.0.1:9003".to_owned()),
+        ]);
+        let mut inspections = Vec::new();
+        for nid in nodes {
+            let voter = cluster.voter(nid).unwrap();
+            voter
+                .wait_applied_log(barrier_l, Instant::now() + Duration::from_secs(3))
+                .expect("follower catches up to barrier L");
+            inspections.push(
+                voter
+                    .local_backup_inspection("cut-k-test", 4, &genesis_peers)
+                    .expect("valid cut point K"),
+            );
+        }
+        assert_eq!(inspections[0].cut_point, inspections[1].cut_point);
+        assert_eq!(inspections[1].cut_point, inspections[2].cut_point);
+        assert_eq!(
+            inspections[0].cut_point_sha256,
+            inspections[2].cut_point_sha256
+        );
+        assert_eq!(inspections[0].rf, 2);
+        assert_eq!(inspections[0].expected_tablets.len(), 4);
+
+        // Verify barrier holds and rejects uncommitted tail on synthetic copy.
+        assert_eq!(
+            leader
+                .verify_backup_barrier("att-cut-k", term, barrier_l)
+                .unwrap(),
+            barrier_l
+        );
+        let mut dirty = leader.store().inner.read().clone();
+        let next_idx = barrier_l.index + 1;
+        dirty.log.insert(
+            next_idx,
+            CpEntry {
+                log_id: CpLogId::new(barrier_l.leader_id, next_idx),
+                payload: EntryPayload::Blank,
+            },
+        );
+        assert!(
+            inspect_cp_store_inner_for_backup(&dirty, "cut-k-test", 4, &genesis_peers).is_err(),
+            "uncommitted Raft tail must be rejected"
+        );
+
+        assert!(leader.release_backup_barrier("att-cut-k"));
         cluster.shutdown().unwrap();
     }
 }

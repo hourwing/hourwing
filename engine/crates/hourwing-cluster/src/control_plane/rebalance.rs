@@ -164,12 +164,13 @@ impl Transfer {
         None
     }
 
-    /// Selects either a bounded evacuation move (for draining, critical-disk, or slow-disk nodes)
-    /// or ordinary placement balancing excluding `high_disk_nodes` / `draining_nodes` / `slow_nodes`
-    /// from receiving new placements.
+    /// Selects either a bounded evacuation move (for draining, critical-disk, or evacuable
+    /// slow-disk nodes) or ordinary placement balancing excluding `high_disk_nodes` /
+    /// `draining_nodes` / `avoid_slow_nodes` from receiving new placements.
     fn choose_with_constraints(
         catalog: &CpReplicatedCatalog,
-        slow_nodes: &BTreeSet<u64>,
+        evacuate_slow_nodes: &BTreeSet<u64>,
+        avoid_slow_nodes: &BTreeSet<u64>,
         high_disk_nodes: &BTreeSet<u64>,
         critical_disk_nodes: &BTreeSet<u64>,
     ) -> Option<(Self, EvacuationReason)> {
@@ -199,7 +200,7 @@ impl Transfer {
                 evacuate_reason.insert(id, EvacuationReason::CriticalDisk);
             }
         }
-        for &id in slow_nodes {
+        for &id in evacuate_slow_nodes {
             if live_nodes.contains(&id)
                 && !evacuate_reason.contains_key(&id)
                 && live_nodes.len().saturating_sub(evacuate_reason.len() + 1) >= 2
@@ -211,163 +212,157 @@ impl Transfer {
         let mut avoid_targets: BTreeSet<u64> = evacuate_reason.keys().copied().collect();
         avoid_targets.extend(high_disk_nodes.iter().copied());
         avoid_targets.extend(critical_disk_nodes.iter().copied());
-        avoid_targets.extend(slow_nodes.iter().copied());
+        avoid_targets.extend(evacuate_slow_nodes.iter().copied());
+        avoid_targets.extend(avoid_slow_nodes.iter().copied());
         avoid_targets.extend(catalog.draining_nodes.iter().copied());
 
         if !evacuate_reason.is_empty() {
-            // Prefer targets outside avoid_targets (not draining, not slow, not high disk).
-            // If fewer than 2 such targets remain, fall back to all non-evacuating live nodes
-            // so draining / critical-disk evacuation can still finish safely.
-            let preferred: Vec<u64> = live_nodes
+            // Only targets outside avoid_targets (not draining, not slow, not high/critical/unknown
+            // disk) are eligible. Never fall back onto excluded peers when fewer than 2 healthy
+            // targets remain, and never fall through to normal balancing while evacuation is
+            // blocked.
+            let healthy_nodes: Vec<u64> = live_nodes
                 .iter()
                 .copied()
                 .filter(|id| !avoid_targets.contains(id))
                 .collect();
-            let healthy_nodes: Vec<u64> = if preferred.len() >= 2 {
-                preferred
-            } else {
-                live_nodes
-                    .iter()
-                    .copied()
-                    .filter(|id| !evacuate_reason.contains_key(id))
-                    .collect()
-            };
-            if healthy_nodes.len() >= 2 {
-                let mut primaries_per_node: BTreeMap<u64, usize> =
-                    healthy_nodes.iter().map(|&id| (id, 0)).collect();
-                let mut secondaries_per_node = primaries_per_node.clone();
-                for tablet in catalog.tablets.values() {
-                    if let Some(cnt) = primaries_per_node.get_mut(&tablet.primary) {
+            if healthy_nodes.len() < 2 {
+                return None;
+            }
+            let mut primaries_per_node: BTreeMap<u64, usize> =
+                healthy_nodes.iter().map(|&id| (id, 0)).collect();
+            let mut secondaries_per_node = primaries_per_node.clone();
+            for tablet in catalog.tablets.values() {
+                if let Some(cnt) = primaries_per_node.get_mut(&tablet.primary) {
+                    *cnt += 1;
+                }
+                if let Some(sec) = tablet.secondary {
+                    if let Some(cnt) = secondaries_per_node.get_mut(&sec) {
                         *cnt += 1;
                     }
-                    if let Some(sec) = tablet.secondary {
-                        if let Some(cnt) = secondaries_per_node.get_mut(&sec) {
-                            *cnt += 1;
-                        }
-                    }
                 }
+            }
 
-                // Priority 1a: zero-copy primary handoff from an evacuating node to an already
-                // caught-up healthy secondary, picking the target with the fewest primaries.
-                let mut primary_best: Option<(usize, usize, u64, u64, EvacuationReason)> = None;
-                for (&evac, &reason) in &evacuate_reason {
-                    for &target in &healthy_nodes {
-                        let paired = catalog
-                            .tablets
-                            .values()
-                            .filter(|t| {
-                                t.primary == evac
-                                    && t.secondary == Some(target)
-                                    && t.secondary_caught_up
-                            })
-                            .count();
-                        if paired == 0 {
-                            continue;
-                        }
-                        let target_load = primaries_per_node[&target];
-                        if primary_best.is_none_or(|(best_load, best_paired, _, _, _)| {
-                            target_load < best_load
-                                || (target_load == best_load && paired > best_paired)
-                        }) {
-                            primary_best = Some((target_load, paired, evac, target, reason));
-                        }
-                    }
-                }
-                if let Some((_, paired, from, to, reason)) = primary_best {
-                    return Some((
-                        Self {
-                            from,
-                            to,
-                            primary: true,
-                            limit: paired.min(MAX_SLOW_PRIMARY_MOVES),
-                        },
-                        reason,
-                    ));
-                }
-
-                // Priority 1b: if an evacuating primary's secondary is ALSO evacuating (no
-                // zero-copy target in `healthy_nodes`), copy + handoff onto the least-loaded
-                // healthy target.
-                let mut copy_primary_best: Option<(usize, usize, u64, u64, EvacuationReason)> =
-                    None;
-                for (&evac, &reason) in &evacuate_reason {
-                    let stuck_primaries = catalog
+            // Priority 1a: zero-copy primary handoff from an evacuating node to an already
+            // caught-up healthy secondary, picking the target with the fewest primaries.
+            let mut primary_best: Option<(usize, usize, u64, u64, EvacuationReason)> = None;
+            for (&evac, &reason) in &evacuate_reason {
+                for &target in &healthy_nodes {
+                    let paired = catalog
                         .tablets
                         .values()
                         .filter(|t| {
                             t.primary == evac
-                                && t.secondary.is_some_and(|sec| !healthy_nodes.contains(&sec))
+                                && t.secondary == Some(target)
+                                && t.secondary_caught_up
                         })
                         .count();
-                    if stuck_primaries == 0 {
+                    if paired == 0 {
                         continue;
                     }
-                    for &target in &healthy_nodes {
-                        let target_load = primaries_per_node[&target];
-                        if copy_primary_best.is_none_or(|(best_load, best_cnt, _, _, _)| {
-                            target_load < best_load
-                                || (target_load == best_load && stuck_primaries > best_cnt)
-                        }) {
-                            copy_primary_best =
-                                Some((target_load, stuck_primaries, evac, target, reason));
-                        }
+                    let target_load = primaries_per_node[&target];
+                    if primary_best.is_none_or(|(best_load, best_paired, _, _, _)| {
+                        target_load < best_load
+                            || (target_load == best_load && paired > best_paired)
+                    }) {
+                        primary_best = Some((target_load, paired, evac, target, reason));
                     }
                 }
-                if let Some((_, movable, from, to, reason)) = copy_primary_best {
-                    return Some((
-                        Self {
-                            from,
-                            to,
-                            primary: true,
-                            limit: movable.min(MAX_SLOW_SECONDARY_MOVES),
-                        },
-                        reason,
-                    ));
-                }
+            }
+            if let Some((_, paired, from, to, reason)) = primary_best {
+                return Some((
+                    Self {
+                        from,
+                        to,
+                        primary: true,
+                        limit: paired.min(MAX_SLOW_PRIMARY_MOVES),
+                    },
+                    reason,
+                ));
+            }
 
-                // Priority 2: once evacuating nodes hold zero primaries, evacuate their secondaries
-                // in bounded batches onto healthy spares outside each tablet's pair.
-                let mut secondary_best: Option<(usize, usize, u64, u64, EvacuationReason)> = None;
-                for (&evac, &reason) in &evacuate_reason {
-                    for &target in &healthy_nodes {
-                        let movable = catalog
-                            .tablets
-                            .values()
-                            .filter(|t| {
-                                t.secondary == Some(evac)
-                                    && !evacuate_reason.contains_key(&t.primary)
-                                    && t.primary != target
-                            })
-                            .count();
-                        if movable == 0 {
-                            continue;
-                        }
-                        let target_load = secondaries_per_node[&target];
-                        if secondary_best.is_none_or(|(best_load, best_movable, _, _, _)| {
-                            target_load < best_load
-                                || (target_load == best_load && movable > best_movable)
-                        }) {
-                            secondary_best = Some((target_load, movable, evac, target, reason));
-                        }
+            // Priority 1b: if an evacuating primary's secondary is ALSO evacuating (no
+            // zero-copy target in `healthy_nodes`), copy + handoff onto the least-loaded
+            // healthy target.
+            let mut copy_primary_best: Option<(usize, usize, u64, u64, EvacuationReason)> = None;
+            for (&evac, &reason) in &evacuate_reason {
+                let stuck_primaries = catalog
+                    .tablets
+                    .values()
+                    .filter(|t| {
+                        t.primary == evac
+                            && t.secondary.is_some_and(|sec| !healthy_nodes.contains(&sec))
+                    })
+                    .count();
+                if stuck_primaries == 0 {
+                    continue;
+                }
+                for &target in &healthy_nodes {
+                    let target_load = primaries_per_node[&target];
+                    if copy_primary_best.is_none_or(|(best_load, best_cnt, _, _, _)| {
+                        target_load < best_load
+                            || (target_load == best_load && stuck_primaries > best_cnt)
+                    }) {
+                        copy_primary_best =
+                            Some((target_load, stuck_primaries, evac, target, reason));
                     }
                 }
-                if let Some((_, movable, from, to, reason)) = secondary_best {
-                    return Some((
-                        Self {
-                            from,
-                            to,
-                            primary: false,
-                            limit: movable.min(MAX_SLOW_SECONDARY_MOVES),
-                        },
-                        reason,
-                    ));
+            }
+            if let Some((_, movable, from, to, reason)) = copy_primary_best {
+                return Some((
+                    Self {
+                        from,
+                        to,
+                        primary: true,
+                        limit: movable.min(MAX_SLOW_SECONDARY_MOVES),
+                    },
+                    reason,
+                ));
+            }
+
+            // Priority 2: once evacuating nodes hold zero primaries, evacuate their secondaries
+            // in bounded batches onto healthy spares outside each tablet's pair.
+            let mut secondary_best: Option<(usize, usize, u64, u64, EvacuationReason)> = None;
+            for (&evac, &reason) in &evacuate_reason {
+                for &target in &healthy_nodes {
+                    let movable = catalog
+                        .tablets
+                        .values()
+                        .filter(|t| {
+                            t.secondary == Some(evac)
+                                && !evacuate_reason.contains_key(&t.primary)
+                                && t.primary != target
+                        })
+                        .count();
+                    if movable == 0 {
+                        continue;
+                    }
+                    let target_load = secondaries_per_node[&target];
+                    if secondary_best.is_none_or(|(best_load, best_movable, _, _, _)| {
+                        target_load < best_load
+                            || (target_load == best_load && movable > best_movable)
+                    }) {
+                        secondary_best = Some((target_load, movable, evac, target, reason));
+                    }
                 }
+            }
+            if let Some((_, movable, from, to, reason)) = secondary_best {
+                return Some((
+                    Self {
+                        from,
+                        to,
+                        primary: false,
+                        limit: movable.min(MAX_SLOW_SECONDARY_MOVES),
+                    },
+                    reason,
+                ));
             }
         }
 
-        // Do not churn surviving peers with ordinary rebalancing during transient slow-disk
-        // suspicion once the slow node itself is evacuated.
-        if !slow_nodes.is_empty() {
+        // Do not churn surviving peers or migrate tablets back onto suspect disks while any
+        // slow-disk suspicion is active (even when evacuation itself is suppressed by the
+        // RF=2 healthy-peer guard).
+        if !evacuate_slow_nodes.is_empty() || !avoid_slow_nodes.is_empty() {
             return None;
         }
 
@@ -383,7 +378,7 @@ impl Transfer {
         slow_nodes: &BTreeSet<u64>,
     ) -> Option<(Self, bool)> {
         let empty = BTreeSet::new();
-        Self::choose_with_constraints(catalog, slow_nodes, &empty, &empty)
+        Self::choose_with_constraints(catalog, slow_nodes, slow_nodes, &empty, &empty)
             .map(|(transfer, reason)| (transfer, reason.is_urgent()))
     }
 
@@ -524,6 +519,234 @@ impl CpReplicatedCatalog {
     }
 }
 
+fn choose_rebalance_transfer(
+    slow_disk: &slow_disk::SlowDiskMonitor,
+    disk_watermarks: &disk_watermarks::DiskWatermarkMonitor,
+    catalog: &CpReplicatedCatalog,
+    up: &BTreeSet<u64>,
+    now: MonoInstant,
+) -> Option<(Transfer, EvacuationReason)> {
+    let slow = slow_disk.evaluate(up);
+    let disk = disk_watermarks.snapshot(up, now);
+    let avoid_disk = disk.avoid_targets();
+    Transfer::choose_with_constraints(
+        catalog,
+        &slow.evacuate,
+        &slow.avoid,
+        &avoid_disk,
+        &disk.evacuation_sources,
+    )
+}
+
+/// Unified set of live nodes eligible to receive new replica placements (interim spares,
+/// returning donors, and unstarted planned copies/handoffs) in this planning pass.
+/// Excludes draining nodes, high/critical/unknown disk nodes, and slow-disk nodes.
+pub(crate) fn eligible_new_targets(
+    catalog: &CpReplicatedCatalog,
+    slow_disk: &slow_disk::SlowDiskMonitor,
+    disk_watermarks: &disk_watermarks::DiskWatermarkMonitor,
+    up: &BTreeSet<u64>,
+    now: MonoInstant,
+) -> BTreeSet<u64> {
+    let slow = slow_disk.evaluate(up);
+    let disk = disk_watermarks.snapshot(up, now);
+    let avoid_disk = disk.avoid_targets();
+    up.iter()
+        .copied()
+        .filter(|id| {
+            !catalog.draining_nodes.contains(id)
+                && !slow.avoid.contains(id)
+                && !slow.evacuate.contains(id)
+                && !avoid_disk.contains(id)
+        })
+        .collect()
+}
+
+/// Validates that a prospective expansion destination `target` is safe for new placements
+/// (not draining, not slow-disk suspect, and has a fresh non-high/non-critical disk report).
+pub(crate) fn target_safe_for_new_placement(
+    target: u64,
+    catalog: &CpReplicatedCatalog,
+    slow_disk: &slow_disk::SlowDiskMonitor,
+    disk_watermarks: &disk_watermarks::DiskWatermarkMonitor,
+    now: MonoInstant,
+) -> Result<(), String> {
+    if catalog.draining_nodes.contains(&target) {
+        return Err(format!(
+            "refusing placement onto node {target}: node is marked draining"
+        ));
+    }
+    let target_set = BTreeSet::from([target]);
+    let disk = disk_watermarks.snapshot(&target_set, now);
+    if !disk.avoid_targets().is_empty() {
+        return Err(format!(
+            "refusing placement onto node {target}: disk watermark unsafe (critical={:?}, high_or_critical={:?}, unknown={:?})",
+            disk.critical, disk.high_or_critical, disk.unknown
+        ));
+    }
+    let slow = slow_disk.evaluate(&target_set);
+    if slow.avoid.contains(&target) || slow.evacuate.contains(&target) {
+        return Err(format!(
+            "refusing placement onto node {target}: node is marked slow-disk suspect"
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_blocked_reason(
+    action: &str,
+    eligible: &BTreeSet<u64>,
+    draining: &BTreeSet<u64>,
+    critical_disk: &BTreeSet<u64>,
+    high_disk: &BTreeSet<u64>,
+    unknown_disk: &BTreeSet<u64>,
+    slow_disk: &BTreeSet<u64>,
+    offline: &BTreeSet<u64>,
+) -> String {
+    let mut exclusions = Vec::new();
+    if !draining.is_empty() {
+        exclusions.push(format!("draining={draining:?}"));
+    }
+    if !critical_disk.is_empty() {
+        exclusions.push(format!("critical_disk={critical_disk:?}"));
+    }
+    let high_only: BTreeSet<u64> = high_disk.difference(critical_disk).copied().collect();
+    if !high_only.is_empty() {
+        exclusions.push(format!("high_disk={high_only:?}"));
+    }
+    if !unknown_disk.is_empty() {
+        exclusions.push(format!("unknown_disk={unknown_disk:?}"));
+    }
+    if !slow_disk.is_empty() {
+        exclusions.push(format!("slow_disk={slow_disk:?}"));
+    }
+    if !offline.is_empty() {
+        exclusions.push(format!("offline={offline:?}"));
+    }
+    let excluded_text = if exclusions.is_empty() {
+        "none".to_owned()
+    } else {
+        exclusions.join(", ")
+    };
+    format!(
+        "{action}: only {} eligible healthy target(s) {eligible:?} (need >= 2 for RF=2; excluded: {excluded_text}); recovery: undrain a node, add a healthy storage node, or clear disk/slow-disk pressure",
+        eligible.len()
+    )
+}
+
+/// Pre-flight check for a first `SetNodeDrain { node_id, draining: true }` request.
+/// Rehearses the merged exclusion sets (draining + critical/high/unknown disk + slow disk +
+/// offline). Repeat drains for an already-draining node remain idempotent and return `None`.
+pub(crate) fn drain_preflight_block(
+    catalog: &CpReplicatedCatalog,
+    node_id: u64,
+    slow_disk: &slow_disk::SlowDiskMonitor,
+    disk_watermarks: &disk_watermarks::DiskWatermarkMonitor,
+    live_nodes: &BTreeSet<u64>,
+    now: MonoInstant,
+) -> Option<String> {
+    if node_id == 0
+        || !catalog.storage_nodes.contains_key(&node_id)
+        || catalog.draining_nodes.contains(&node_id)
+    {
+        return None;
+    }
+    let mut draining_after = catalog.draining_nodes.clone();
+    draining_after.insert(node_id);
+    let offline: BTreeSet<u64> = catalog
+        .storage_nodes
+        .keys()
+        .copied()
+        .filter(|id| !live_nodes.contains(id))
+        .collect();
+    let slow = slow_disk.evaluate(live_nodes);
+    let mut slow_all = slow.avoid;
+    slow_all.extend(slow.evacuate);
+    let disk = disk_watermarks.snapshot(live_nodes, now);
+    let mut excluded = draining_after.clone();
+    excluded.extend(slow_all.iter().copied());
+    excluded.extend(disk.avoid_targets());
+    let eligible: BTreeSet<u64> = live_nodes
+        .iter()
+        .copied()
+        .filter(|id| !excluded.contains(id))
+        .collect();
+    if eligible.len() < 2 {
+        Some(format_blocked_reason(
+            &format!("cannot drain node {node_id}"),
+            &eligible,
+            &draining_after,
+            &disk.critical,
+            &disk.high_or_critical,
+            &disk.unknown,
+            &slow_all,
+            &offline,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Reports why active evacuation (drain, critical disk, or slow disk) is currently paused because
+/// fewer than 2 healthy targets remain under the merged exclusion sets.
+pub(crate) fn placement_blocked_reason(
+    catalog: &CpReplicatedCatalog,
+    slow_disk: &slow_disk::SlowDiskMonitor,
+    disk_watermarks: &disk_watermarks::DiskWatermarkMonitor,
+    live_nodes: &BTreeSet<u64>,
+    now: MonoInstant,
+) -> Option<String> {
+    if catalog.storage_nodes.len() < 2 {
+        return None;
+    }
+    let slow = slow_disk.evaluate(live_nodes);
+    let mut slow_all = slow.avoid.clone();
+    slow_all.extend(slow.evacuate.iter().copied());
+    let disk = disk_watermarks.snapshot(live_nodes, now);
+    let holds_tablets = |id: u64| {
+        catalog
+            .tablets
+            .values()
+            .any(|t| t.primary == id || t.secondary == Some(id))
+    };
+    let needs_evacuation = catalog.draining_nodes.iter().any(|&id| holds_tablets(id))
+        || disk.critical.iter().any(|&id| holds_tablets(id))
+        || slow.evacuate.iter().any(|&id| holds_tablets(id))
+        || slow.avoid.iter().any(|&id| holds_tablets(id));
+    if !needs_evacuation {
+        return None;
+    }
+    let offline: BTreeSet<u64> = catalog
+        .storage_nodes
+        .keys()
+        .copied()
+        .filter(|id| !live_nodes.contains(id))
+        .collect();
+    let mut excluded = catalog.draining_nodes.clone();
+    excluded.extend(slow_all.iter().copied());
+    excluded.extend(disk.avoid_targets());
+    let eligible: BTreeSet<u64> = live_nodes
+        .iter()
+        .copied()
+        .filter(|id| !excluded.contains(id))
+        .collect();
+    if eligible.len() < 2 {
+        Some(format_blocked_reason(
+            "evacuation paused",
+            &eligible,
+            &catalog.draining_nodes,
+            &disk.critical,
+            &disk.high_or_critical,
+            &disk.unknown,
+            &slow_all,
+            &offline,
+        ))
+    } else {
+        None
+    }
+}
+
 impl socket::SocketControlPlane {
     /// The placement watch runs even when a failed peer cannot answer probes.
     /// Retire a stranded intent here, before asking any peer for load data.
@@ -590,15 +813,8 @@ impl socket::SocketControlPlane {
         {
             return None;
         }
-        let slow_nodes = voter.slow_disk.suspect_nodes(&up, now);
-        let high_disk_nodes = voter.disk_watermarks.high_or_critical_nodes(&up, now);
-        let critical_disk_nodes = voter.disk_watermarks.critical_nodes(&up, now);
-        let (_, reason) = Transfer::choose_with_constraints(
-            catalog,
-            &slow_nodes,
-            &high_disk_nodes,
-            &critical_disk_nodes,
-        )?;
+        let (_, reason) =
+            choose_rebalance_transfer(&voter.slow_disk, &voter.disk_watermarks, catalog, &up, now)?;
         Some(RebalanceCandidate {
             term: vol.observed_leader_term,
             catalog_version: catalog.catalog_version,
@@ -630,14 +846,12 @@ impl socket::SocketControlPlane {
                 return Ok(());
             }
             let up = vol.up_nodes(catalog, now, self.voter.lease_timing.t_detect_ns);
-            let slow_nodes = self.voter.slow_disk.suspect_nodes(&up, now);
-            let high_disk_nodes = self.voter.disk_watermarks.high_or_critical_nodes(&up, now);
-            let critical_disk_nodes = self.voter.disk_watermarks.critical_nodes(&up, now);
-            let Some((transfer, reason)) = Transfer::choose_with_constraints(
+            let Some((transfer, reason)) = choose_rebalance_transfer(
+                &self.voter.slow_disk,
+                &self.voter.disk_watermarks,
                 catalog,
-                &slow_nodes,
-                &high_disk_nodes,
-                &critical_disk_nodes,
+                &up,
+                now,
             ) else {
                 return Ok(());
             };
@@ -1271,13 +1485,184 @@ mod tests {
         }
     }
 
+    fn disk_report_pct(pct: f64) -> disk_watermarks::DiskUsageReport {
+        let total = 100_000_000_000u64;
+        let avail = ((total as f64) * ((100.0 - pct) / 100.0)).round() as u64;
+        disk_watermarks::DiskUsageReport {
+            total_bytes: total,
+            available_bytes: avail,
+        }
+    }
+
+    #[test]
+    fn d1_drain_never_falls_back_to_critical_high_or_slow_targets() {
+        let mut state = initial(3, 16);
+        assert!(matches!(
+            state.apply_request(CpRequest::SetNodeDrain {
+                node_id: 1,
+                draining: true,
+            }),
+            CpResponse::CatalogVersion(_)
+        ));
+        let empty = BTreeSet::new();
+        let node2 = BTreeSet::from([2u64]);
+
+        // Node 2 at critical watermark leaves only node 3 healthy (< 2 targets for RF=2).
+        let chosen = Transfer::choose_with_constraints(&state, &empty, &empty, &node2, &node2);
+        assert!(
+            chosen.is_none(),
+            "drain must not fall back onto critical-disk node 2: {chosen:?}"
+        );
+
+        // Node 2 at high watermark leaves only node 3 healthy (< 2 targets for RF=2).
+        let chosen = Transfer::choose_with_constraints(&state, &empty, &empty, &node2, &empty);
+        assert!(
+            chosen.is_none(),
+            "drain must not fall back onto high-disk node 2: {chosen:?}"
+        );
+
+        // Node 2 in slow-disk avoid set leaves only node 3 healthy (< 2 targets for RF=2).
+        let chosen = Transfer::choose_with_constraints(&state, &empty, &node2, &empty, &empty);
+        assert!(
+            chosen.is_none(),
+            "drain must not fall back onto avoided slow-disk node 2: {chosen:?}"
+        );
+    }
+
+    #[test]
+    fn d1_double_critical_and_unknown_disk_reports_block_unsafe_evacuation() {
+        let mut state = initial(3, 16);
+        assert!(matches!(
+            state.apply_request(CpRequest::SetNodeDrain {
+                node_id: 1,
+                draining: true,
+            }),
+            CpResponse::CatalogVersion(_)
+        ));
+        let slow = slow_disk::SlowDiskMonitor::default();
+        let live: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+        let t0 = MonoInstant(10_000_000_000);
+
+        // Both nodes 1 and 2 are critical (so critical_nodes() alone would return empty),
+        // leaving only node 3 healthy: evacuation must refuse to place onto critical node 2.
+        let both_crit = disk_watermarks::DiskWatermarkMonitor::default();
+        both_crit.record(NodeId(1), t0, disk_report_pct(96.0));
+        both_crit.record(NodeId(2), t0, disk_report_pct(96.0));
+        both_crit.record(NodeId(3), t0, disk_report_pct(40.0));
+        let chosen = choose_rebalance_transfer(&slow, &both_crit, &state, &live, t0);
+        assert!(
+            chosen.is_none(),
+            "double-critical cluster must not evacuate draining node 1 onto critical node 2: {chosen:?}"
+        );
+
+        // Node 2 has no disk report (unknown watermark): must not treat unknown as safe target.
+        let missing_report = disk_watermarks::DiskWatermarkMonitor::default();
+        missing_report.record(NodeId(1), t0, disk_report_pct(40.0));
+        missing_report.record(NodeId(3), t0, disk_report_pct(40.0));
+        let chosen = choose_rebalance_transfer(&slow, &missing_report, &state, &live, t0);
+        assert!(
+            chosen.is_none(),
+            "missing disk report on node 2 must defer evacuation instead of assuming safe: {chosen:?}"
+        );
+
+        // Node 2 report became stale (> 15s old): must not treat stale report as safe target.
+        let stale_report = disk_watermarks::DiskWatermarkMonitor::default();
+        stale_report.record(NodeId(1), t0, disk_report_pct(40.0));
+        stale_report.record(NodeId(2), t0, disk_report_pct(40.0));
+        stale_report.record(NodeId(3), t0, disk_report_pct(40.0));
+        let t_stale = MonoInstant(t0.0 + 20_000_000_000);
+        stale_report.record(NodeId(1), t_stale, disk_report_pct(40.0));
+        stale_report.record(NodeId(3), t_stale, disk_report_pct(40.0));
+        let chosen = choose_rebalance_transfer(&slow, &stale_report, &state, &live, t_stale);
+        assert!(
+            chosen.is_none(),
+            "stale disk report on node 2 must defer evacuation instead of assuming safe: {chosen:?}"
+        );
+    }
+
+    #[test]
+    fn d1_four_node_cluster_with_two_healthy_targets_and_preflight_blocked_reason() {
+        let mut state3 = initial(3, 16);
+        let slow = slow_disk::SlowDiskMonitor::default();
+        let disk = disk_watermarks::DiskWatermarkMonitor::default();
+        let live3: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+        let t0 = MonoInstant(10_000_000_000);
+        disk.record(NodeId(1), t0, disk_report_pct(40.0));
+        disk.record(NodeId(2), t0, disk_report_pct(96.0));
+        disk.record(NodeId(3), t0, disk_report_pct(40.0));
+
+        // Node 2 is already critical -> preflight rejects draining node 1 and names exclusions.
+        let reason = drain_preflight_block(&state3, 1, &slow, &disk, &live3, t0)
+            .expect("first drain of node 1 must be rejected while node 2 is critical");
+        assert!(reason.contains("critical_disk={2}"), "{reason}");
+        assert!(reason.contains("draining={1}"), "{reason}");
+
+        // Order reversal: node 1 drained while node 2 was healthy, then node 2 crosses critical.
+        disk.record(
+            NodeId(2),
+            MonoInstant(t0.0 + 1_000_000_000),
+            disk_report_pct(40.0),
+        );
+        let t1 = MonoInstant(t0.0 + 1_000_000_000);
+        assert!(drain_preflight_block(&state3, 1, &slow, &disk, &live3, t1).is_none());
+        assert!(matches!(
+            state3.apply_request(CpRequest::SetNodeDrain {
+                node_id: 1,
+                draining: true,
+            }),
+            CpResponse::CatalogVersion(_)
+        ));
+        // Repeat drain of node 1 remains idempotent even after node 2 goes critical.
+        let t2 = MonoInstant(t1.0 + 1_000_000_000);
+        disk.record(NodeId(1), t2, disk_report_pct(40.0));
+        disk.record(NodeId(2), t2, disk_report_pct(96.0));
+        disk.record(NodeId(3), t2, disk_report_pct(40.0));
+        assert!(drain_preflight_block(&state3, 1, &slow, &disk, &live3, t2).is_none());
+        let blocked = placement_blocked_reason(&state3, &slow, &disk, &live3, t2)
+            .expect("drain + critical on 3-node cluster must expose blocked_reason");
+        assert!(blocked.contains("draining={1}"), "{blocked}");
+        assert!(blocked.contains("critical_disk={2}"), "{blocked}");
+        assert!(choose_rebalance_transfer(&slow, &disk, &state3, &live3, t2).is_none());
+
+        // Clearing disk pressure on node 2 clears blocked_reason and resumes drain.
+        let t3 = MonoInstant(t2.0 + 1_000_000_000);
+        disk.record(NodeId(1), t3, disk_report_pct(40.0));
+        disk.record(NodeId(2), t3, disk_report_pct(40.0));
+        disk.record(NodeId(3), t3, disk_report_pct(40.0));
+        assert!(placement_blocked_reason(&state3, &slow, &disk, &live3, t3).is_none());
+        let (transfer, ev_reason) = choose_rebalance_transfer(&slow, &disk, &state3, &live3, t3)
+            .expect("evacuation resumes once 2 healthy targets exist");
+        assert_eq!(ev_reason, EvacuationReason::Drain);
+        assert!(transfer.to == 2 || transfer.to == 3);
+
+        // 4-node cluster with node 1 draining and node 2 critical still has 2 healthy targets {3, 4}.
+        let mut state4 = initial(4, 16);
+        assert!(matches!(
+            state4.apply_request(CpRequest::SetNodeDrain {
+                node_id: 1,
+                draining: true,
+            }),
+            CpResponse::CatalogVersion(_)
+        ));
+        let disk4 = disk_watermarks::DiskWatermarkMonitor::default();
+        disk4.record(NodeId(1), t0, disk_report_pct(40.0));
+        disk4.record(NodeId(2), t0, disk_report_pct(96.0));
+        disk4.record(NodeId(3), t0, disk_report_pct(40.0));
+        disk4.record(NodeId(4), t0, disk_report_pct(40.0));
+        let live4: BTreeSet<u64> = [1, 2, 3, 4].into_iter().collect();
+        assert!(placement_blocked_reason(&state4, &slow, &disk4, &live4, t0).is_none());
+        let (t4, _) = choose_rebalance_transfer(&slow, &disk4, &state4, &live4, t0)
+            .expect("4-node cluster with 2 healthy targets {3, 4} must still evacuate");
+        assert!(t4.to == 3 || t4.to == 4);
+    }
+
     #[test]
     fn high_watermark_refuses_new_placements_without_evacuating_existing() {
         let mut state = initial(4, 16);
         let empty = BTreeSet::new();
         let high = BTreeSet::from([1u64]);
         // Balanced cluster with node 1 at high watermark does not churn.
-        assert!(Transfer::choose_with_constraints(&state, &empty, &high, &empty).is_none());
+        assert!(Transfer::choose_with_constraints(&state, &empty, &empty, &high, &empty).is_none());
 
         // Skewed cluster where node 1 is at high watermark and has fewer tablets:
         // rebalancing must NOT place new tablets onto node 1.
@@ -1300,7 +1685,7 @@ mod tests {
         let loads = BTreeMap::new();
         for _ in 0..32 {
             let Some((transfer, reason)) =
-                Transfer::choose_with_constraints(&state, &empty, &high, &empty)
+                Transfer::choose_with_constraints(&state, &empty, &empty, &high, &empty)
             else {
                 break;
             };
@@ -1381,7 +1766,7 @@ mod tests {
         let loads = BTreeMap::new();
         for _ in 0..32 {
             let Some((transfer, reason)) =
-                Transfer::choose_with_constraints(&state, &empty, &empty, &empty)
+                Transfer::choose_with_constraints(&state, &empty, &empty, &empty, &empty)
             else {
                 break;
             };
@@ -1419,13 +1804,15 @@ mod tests {
             .tablets
             .values()
             .all(|t| t.primary != 4 && t.secondary != Some(4)));
-        assert!(Transfer::choose_with_constraints(&state, &empty, &empty, &empty).is_none());
+        assert!(
+            Transfer::choose_with_constraints(&state, &empty, &empty, &empty, &empty).is_none()
+        );
 
         // Now mark node 1 critical disk while node 4 is still draining: {2, 3} survive (2 nodes).
         let crit = BTreeSet::from([1u64]);
         for _ in 0..32 {
             let Some((transfer, reason)) =
-                Transfer::choose_with_constraints(&state, &empty, &crit, &crit)
+                Transfer::choose_with_constraints(&state, &empty, &empty, &crit, &crit)
             else {
                 break;
             };
@@ -1462,5 +1849,154 @@ mod tests {
         assert!(state.tablets.values().all(|t| {
             (t.primary == 2 && t.secondary == Some(3)) || (t.primary == 3 && t.secondary == Some(2))
         }));
+    }
+
+    #[test]
+    fn two_suspect_nodes_never_rebalance_tablets_back_onto_evacuated_slow_node() {
+        let mut state = initial(3, 32);
+        // Primary distribution 0/22/10, secondary distribution 0/10/22 (post-evacuation of node 1).
+        for (idx, tablet) in state.tablets.values_mut().enumerate() {
+            if idx < 22 {
+                tablet.primary = 2;
+                tablet.secondary = Some(3);
+            } else {
+                tablet.primary = 3;
+                tablet.secondary = Some(2);
+            }
+        }
+
+        let mon = slow_disk::SlowDiskMonitor::default();
+        let mut r1 = slow_disk::SyncHealthReport::default();
+        let mut r2 = slow_disk::SyncHealthReport::default();
+        let mut r3 = slow_disk::SyncHealthReport::default();
+        let record_node =
+            |id: u64, rep: &mut slow_disk::SyncHealthReport, sec: u64, avg_ms: u64| {
+                rep.sync_count += 10;
+                rep.sync_sum_us += 10 * avg_ms * 1_000;
+                mon.record(NodeId(id), MonoInstant(sec * 1_000_000_000), *rep);
+            };
+
+        for s in 1..=2 {
+            record_node(1, &mut r1, s, 4);
+            record_node(2, &mut r2, s, 4);
+            record_node(3, &mut r3, s, 4);
+        }
+        // Node 1 becomes slow for 3 windows -> flagged suspect.
+        for s in 3..=5 {
+            record_node(1, &mut r1, s, 85);
+            record_node(2, &mut r2, s, 4);
+            record_node(3, &mut r3, s, 4);
+        }
+        let live: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+        assert_eq!(
+            mon.suspect_nodes(&live, MonoInstant(5_000_000_000)),
+            BTreeSet::from([1])
+        );
+        // Node 1 is evacuated/idle; after its window stales (>8s), node 2 becomes slow
+        // relative to healthy peer node 3 -> {1, 2} are both suspect.
+        for s in 14..=16 {
+            record_node(3, &mut r3, s, 4);
+            record_node(2, &mut r2, s, 85);
+        }
+        let now = MonoInstant(16_000_000_000);
+        let view = mon.evaluate(&live);
+        assert!(
+            view.evacuate.is_empty(),
+            "RF=2 guard must clear evacuate set when {{1, 2}} are both suspect"
+        );
+        assert_eq!(
+            view.avoid,
+            BTreeSet::from([1, 2]),
+            "avoid set must retain both suspect nodes"
+        );
+
+        let disk_watermarks = disk_watermarks::DiskWatermarkMonitor::default();
+        for id in [1u64, 2, 3] {
+            disk_watermarks.record(NodeId(id), now, disk_report_pct(40.0));
+        }
+        let chosen = choose_rebalance_transfer(&mon, &disk_watermarks, &state, &live, now);
+        assert!(
+            chosen.as_ref().is_none_or(|(t, _)| t.to != 1),
+            "planner must never migrate tablets back onto suspect node 1: {chosen:?}"
+        );
+        assert!(
+            chosen.is_none(),
+            "planner must not rebalance while {{1, 2}} are both suspect: {chosen:?}"
+        );
+    }
+
+    #[test]
+    fn two_node_offline_peer_and_all_slow_preserve_no_evacuation_and_no_rebalance_to_suspect() {
+        let disk_watermarks = disk_watermarks::DiskWatermarkMonitor::default();
+        let mon = slow_disk::SlowDiskMonitor::default();
+        let mut r1 = slow_disk::SyncHealthReport::default();
+        let mut r2 = slow_disk::SyncHealthReport::default();
+        let mut r3 = slow_disk::SyncHealthReport::default();
+        let record_node =
+            |id: u64, rep: &mut slow_disk::SyncHealthReport, sec: u64, avg_ms: u64| {
+                rep.sync_count += 10;
+                rep.sync_sum_us += 10 * avg_ms * 1_000;
+                mon.record(NodeId(id), MonoInstant(sec * 1_000_000_000), *rep);
+            };
+        for s in 1..=2 {
+            record_node(1, &mut r1, s, 4);
+            record_node(2, &mut r2, s, 4);
+            record_node(3, &mut r3, s, 4);
+        }
+        for s in 3..=5 {
+            record_node(1, &mut r1, s, 85);
+            record_node(2, &mut r2, s, 4);
+            record_node(3, &mut r3, s, 4);
+        }
+        let now = MonoInstant(5_000_000_000);
+        for id in [1u64, 2, 3] {
+            disk_watermarks.record(NodeId(id), now, disk_report_pct(40.0));
+        }
+
+        // Two-node cluster skewed toward node 2 with node 1 suspect: must not evacuate and must
+        // not rebalance primaries back onto suspect node 1.
+        let mut two_node = initial(2, 16);
+        for tablet in two_node.tablets.values_mut() {
+            tablet.primary = 2;
+            tablet.secondary = Some(1);
+        }
+        let up2: BTreeSet<u64> = [1, 2].into_iter().collect();
+        assert!(choose_rebalance_transfer(&mon, &disk_watermarks, &two_node, &up2, now).is_none());
+
+        // Three-node cluster with node 3 offline (`up = {1, 2}`) and node 1 suspect: must not
+        // evacuate or migrate onto suspect node 1.
+        let mut offline_three = initial(3, 16);
+        offline_three.storage_nodes.insert(3, false);
+        for tablet in offline_three.tablets.values_mut() {
+            tablet.primary = 2;
+            tablet.secondary = Some(1);
+        }
+        assert!(
+            choose_rebalance_transfer(&mon, &disk_watermarks, &offline_three, &up2, now).is_none()
+        );
+
+        // Three nodes simultaneously slow: balanced cluster triggers no slow-disk migrations.
+        let all_slow = slow_disk::SlowDiskMonitor::default();
+        let mut a1 = slow_disk::SyncHealthReport::default();
+        let mut a2 = slow_disk::SyncHealthReport::default();
+        let mut a3 = slow_disk::SyncHealthReport::default();
+        let rec_all = |id: u64, rep: &mut slow_disk::SyncHealthReport, sec: u64, avg_ms: u64| {
+            rep.sync_count += 10;
+            rep.sync_sum_us += 10 * avg_ms * 1_000;
+            all_slow.record(NodeId(id), MonoInstant(sec * 1_000_000_000), *rep);
+        };
+        for s in 1..=5 {
+            rec_all(1, &mut a1, s, 75);
+            rec_all(2, &mut a2, s, 72);
+            rec_all(3, &mut a3, s, 78);
+        }
+        let balanced3 = initial(3, 16);
+        let up3: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+        let all_view = all_slow.evaluate(&up3);
+        assert!(all_view.evacuate.is_empty());
+        assert!(all_view.avoid.is_empty());
+        assert!(
+            choose_rebalance_transfer(&all_slow, &disk_watermarks, &balanced3, &up3, now).is_none()
+        );
     }
 }

@@ -62,7 +62,7 @@ mod v2;
 #[cfg(test)]
 pub(crate) use v2::read_manifest_generation;
 pub(crate) use v2::{
-    is_catalog_file_name, publish_manifest_v2, read_manifest_with_bounds,
+    is_catalog_file_name, publish_manifest_v2, read_manifest_readonly, read_manifest_with_bounds,
     validate_v2_manifest_snapshot, CatalogEdit, CatalogPublication, CatalogRoot,
 };
 
@@ -1770,6 +1770,23 @@ fn read_v1_with_bounds<F: Fs>(
     dir: &Path,
     visit: &mut dyn FnMut(&SeriesTimeIndex),
 ) -> Result<Option<NodeManifestSnapshot>> {
+    read_v1_with_bounds_inner(fs, dir, visit, true)
+}
+
+pub(crate) fn read_v1_readonly<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    visit: &mut dyn FnMut(&SeriesTimeIndex),
+) -> Result<Option<NodeManifestSnapshot>> {
+    read_v1_with_bounds_inner(fs, dir, visit, false)
+}
+
+fn read_v1_with_bounds_inner<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    visit: &mut dyn FnMut(&SeriesTimeIndex),
+    stabilize: bool,
+) -> Result<Option<NodeManifestSnapshot>> {
     let manifest_path = dir.join(MANIFEST_FILENAME);
     let file = match fs.open(&manifest_path, Open::READ) {
         Ok(f) => f,
@@ -1792,8 +1809,10 @@ fn read_v1_with_bounds<F: Fs>(
         .map_err(|e| ContractError::StorageIo(format!("read MANIFEST: {e}")))?;
     drop(file);
 
-    stabilize_manifest(fs, &manifest_path)
-        .map_err(|e| ContractError::StorageIo(format!("stabilize MANIFEST: {e}")))?;
+    if stabilize {
+        stabilize_manifest(fs, &manifest_path)
+            .map_err(|e| ContractError::StorageIo(format!("stabilize MANIFEST: {e}")))?;
+    }
 
     let snapshot = NodeManifestSnapshot::decode_with_bounds(&bytes, visit)?;
     Ok(Some(snapshot))

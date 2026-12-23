@@ -171,25 +171,41 @@ impl OpenRaftVoterHandle {
     /// TLA+ `ProposeRaise`: on the leader, raises the cluster version by one once this build and
     /// every storage node and Raft member, learners included, announced within failure detection
     /// a build that runs it. Returns the version it raised to.
+    ///
+    /// Lock order (§3.1): `backup_admission permit -> member_ops_gate -> version_gate -> state`.
     pub fn raise_cluster_version_if_ready(&self) -> Result<Option<u16>, ControlPlaneError> {
         if !self.is_raft_leader() {
             return Ok(None);
         }
+        let Ok(permit) = self.try_acquire_proposal_permit() else {
+            return Ok(None);
+        };
+        let Some(_member_ops) = self.member_ops_gate.try_lock() else {
+            return Ok(None);
+        };
         // A join in progress checked the version in force; raise on a later pass.
         let Some(_gate) = self.version_gate.try_lock() else {
             return Ok(None);
         };
         let (next, participants) = {
             let state = self.store.inner.read();
+            let membership = state.last_membership.membership();
+            if membership.get_joint_config().len() != 1 {
+                return Ok(None);
+            }
             let Some(next) = state.catalog.cluster_version.checked_add(1) else {
                 return Ok(None);
             };
-            let members = state
-                .last_membership
-                .membership()
-                .nodes()
-                .map(|(&id, _)| id)
-                .collect();
+            let members: BTreeSet<u64> = membership.nodes().map(|(&id, _)| id).collect();
+            // Defer version raise while any tombstoned node is still awaiting Raft learner cleanup.
+            if state
+                .catalog
+                .removed_nodes
+                .iter()
+                .any(|id| members.contains(id))
+            {
+                return Ok(None);
+            }
             (next, state.catalog.version_participants(&members))
         };
         if !self.store.versions.contains(next) || participants.is_empty() {
@@ -201,10 +217,13 @@ impl OpenRaftVoterHandle {
         {
             return Ok(None);
         }
-        self.propose(CpRequest::RaiseClusterVersion {
-            version: next,
-            checked: participants,
-        })?;
+        self.propose_with_permit(
+            &permit,
+            CpRequest::RaiseClusterVersion {
+                version: next,
+                checked: participants,
+            },
+        )?;
         Ok(Some(next))
     }
 
@@ -223,19 +242,30 @@ impl OpenRaftVoterHandle {
     /// TLA+ `ProposeJoin`: runs `add`, which makes `node` a Raft learner, only if `node` may join.
     /// Raft cannot refuse a membership change once it is in the log, so this leader raises no
     /// cluster version until `add` returns.
+    ///
+    /// Acquires the full §3.1 lock order (`backup_admission -> member_ops_gate -> version_gate`).
+    /// Callers that already hold `backup_admission` and `member_ops_gate` must acquire
+    /// `version_gate` and call [`Self::check_join_under_version_gate`] directly instead of
+    /// recursing into `join_learner`.
+    #[cfg(test)]
     pub(crate) fn join_learner<T>(
         &self,
         node: NodeId,
         add: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
+        let _permit = self
+            .try_acquire_proposal_permit()
+            .map_err(|e| e.to_string())?;
+        let _member_ops = self.member_ops_gate.lock();
         let _gate = self.version_gate.lock();
-        self.check_join(node)?;
+        self.check_join_under_version_gate(node)?;
         add()
     }
 
-    /// Whether `node` may join: it announced within failure detection a build that runs the
-    /// cluster version in force, as seen by a leader that has applied its whole log.
-    fn check_join(&self, node: NodeId) -> Result<(), String> {
+    /// Whether `node` may join while the caller already holds `version_gate`: it announced within
+    /// failure detection a build that runs the cluster version in force, as seen by a leader that
+    /// has applied its whole log.
+    pub(crate) fn check_join_under_version_gate(&self, node: NodeId) -> Result<(), String> {
         let metrics = self.raft_metrics();
         if metrics.state != ServerState::Leader
             || metrics.last_applied.map(|id| id.index) != metrics.last_log_index
@@ -251,6 +281,11 @@ impl OpenRaftVoterHandle {
                 node.0
             ))
         }
+    }
+
+    #[cfg(test)]
+    fn check_join(&self, node: NodeId) -> Result<(), String> {
+        self.check_join_under_version_gate(node)
     }
 }
 
@@ -768,6 +803,139 @@ mod tests {
         assert_eq!(leader.check_join(NodeId(4)), Ok(()));
         // This build runs nothing newer.
         assert_eq!(leader.raise_cluster_version_if_ready().unwrap(), None);
+    }
+
+    #[test]
+    fn raise_cluster_version_defers_while_tombstoned_learner_remains_in_raft_membership() {
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let clocks = [1, 2, 3]
+            .into_iter()
+            .map(|id| (NodeId(id), clock.clone() as Arc<dyn Clock>))
+            .collect();
+        let config = OpenRaftClusterConfig {
+            cluster_versions: NEXT,
+            ..OpenRaftClusterConfig::default()
+        };
+        // Node 4 is in storage_nodes with zero tablets placed on it (specs only use 1..=3).
+        let nodes = [NodeId(1), NodeId(2), NodeId(3), NodeId(4)];
+        let specs = crate::runtime::build_uniform_shared_specs(3, 4).unwrap();
+        let cluster =
+            OpenRaftCluster::bootstrap_three_voter(config, clocks, &nodes, 2, &specs).unwrap();
+        let leader = cluster.wait_for_leader(Duration::from_secs(3)).unwrap();
+        let raft = leader.raft.clone();
+        leader
+            .executor
+            .run_sync(async move {
+                raft.add_learner(
+                    4,
+                    BasicNode {
+                        addr: "inmem://cp-learner-4".into(),
+                    },
+                    false,
+                )
+                .await
+            })
+            .unwrap()
+            .unwrap();
+        leader
+            .propose(CpRequest::SetNodeDrain {
+                node_id: 4,
+                draining: true,
+            })
+            .unwrap();
+        leader
+            .propose(CpRequest::RemoveStorageNode { node_id: 4 })
+            .unwrap();
+
+        // Even if every node (including tombstoned learner 4) reported NEXT, upgrade must defer
+        // until the pending M2 learner removal finishes cleanly.
+        for id in 1..=4 {
+            leader.record_build(NodeId(id), report(NEXT));
+        }
+        assert_eq!(
+            leader.raise_cluster_version_if_ready().unwrap(),
+            None,
+            "cluster version raise must defer while a tombstoned learner remains in Raft membership"
+        );
+    }
+
+    #[test]
+    fn conditional_write_rejects_stale_health_batch_and_prevents_tombstone_resurrection() {
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let clocks = [1, 2, 3]
+            .into_iter()
+            .map(|id| (NodeId(id), clock.clone() as Arc<dyn Clock>))
+            .collect();
+        let nodes = [NodeId(1), NodeId(2), NodeId(3), NodeId(4)];
+        let specs = crate::runtime::build_uniform_shared_specs(3, 4).unwrap();
+        let cluster = OpenRaftCluster::bootstrap_three_voter(
+            OpenRaftClusterConfig::default(),
+            clocks,
+            &nodes,
+            2,
+            &specs,
+        )
+        .unwrap();
+        let leader = cluster.wait_for_leader(Duration::from_secs(3)).unwrap();
+        leader
+            .propose(CpRequest::SetNodeDrain {
+                node_id: 4,
+                draining: true,
+            })
+            .unwrap();
+        let term = leader.current_term();
+        let stale_log_id = leader.ensure_applied_settled(term).unwrap();
+
+        // Concurrent removal commits after `stale_log_id` was observed.
+        leader
+            .propose(CpRequest::RemoveStorageNode { node_id: 4 })
+            .unwrap();
+        let snap = leader.store().catalog_snapshot();
+        assert!(!snap.storage_nodes.contains_key(&4));
+        assert!(snap.removed_nodes.contains(&4));
+
+        // Submitting a stale SetNodeMembership conditioned on `stale_log_id` must be rejected by
+        // RaftCore without appending, so node 4 is never resurrected into `storage_nodes`.
+        let err = leader
+            .propose_if(
+                term,
+                stale_log_id,
+                CpRequest::SetNodeMembership {
+                    node_id: 4,
+                    healthy: false,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, ControlPlaneError::InvalidMutation(ref m) if m.contains("stale conditional write precondition")),
+            "expected stale precondition rejection, got {err:?}"
+        );
+        let after = leader.store().catalog_snapshot();
+        assert!(!after.storage_nodes.contains_key(&4));
+        assert!(after.removed_nodes.contains(&4));
+
+        // Conditional write at the fresh settled log ID succeeds cleanly.
+        let fresh_log_id = leader.ensure_applied_settled(term).unwrap();
+        leader
+            .propose_if(
+                term,
+                fresh_log_id,
+                CpRequest::SetNodeMembership {
+                    node_id: 3,
+                    healthy: true,
+                },
+            )
+            .unwrap();
+
+        // Admission permit hook tracks in-flight count accurately.
+        assert_eq!(leader.backup_admission.inflight(), 0);
+        {
+            let _permit = leader.try_acquire_proposal_permit().unwrap();
+            assert_eq!(leader.backup_admission.inflight(), 1);
+            let _member_ops = leader.member_ops_gate.lock();
+            assert_eq!(leader.raise_cluster_version_if_ready().unwrap(), None);
+        }
+        assert_eq!(leader.backup_admission.inflight(), 0);
     }
 
     #[test]

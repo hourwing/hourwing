@@ -25,7 +25,7 @@ mod write;
 pub(crate) use fanout::FanoutPool;
 pub(super) use partial_rate::{ProductPartialOutcome, RateReplies};
 pub(crate) use scheduler::StorageScheduler;
-pub(crate) use write::PrimaryWrites;
+pub(crate) use write::{BackupFreezeOwner, PrimaryWrites};
 
 pub(crate) type NodeAdminHandler = Arc<
     dyn Fn(
@@ -34,6 +34,137 @@ pub(crate) type NodeAdminHandler = Arc<
         + Send
         + Sync,
 >;
+
+pub(crate) type BackupBeginBarrierFn = Box<
+    dyn Fn(&str, Duration) -> Result<(u64, crate::control_plane::CpLogId), ControlPlaneError>
+        + Send
+        + Sync,
+>;
+pub(crate) type BackupVerifyBarrierFn = Box<
+    dyn Fn(
+            &str,
+            u64,
+            crate::control_plane::CpLogId,
+        ) -> Result<crate::control_plane::CpLogId, ControlPlaneError>
+        + Send
+        + Sync,
+>;
+pub(crate) type BackupLocalInspectionFn = Box<
+    dyn Fn(
+            &str,
+            u16,
+            &BTreeMap<u64, String>,
+        ) -> Result<crate::control_plane::BackupRaftInspection, String>
+        + Send
+        + Sync,
+>;
+
+/// Restricted control-plane callbacks exposed to `ProductRuntime` for online backup V2 barrier
+/// coordination and single-lock cut-point `K` inspection (§2.3).
+pub(crate) struct BackupControlCallbacks {
+    pub begin_barrier: BackupBeginBarrierFn,
+    pub verify_barrier: BackupVerifyBarrierFn,
+    pub release_barrier: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    pub wait_applied_log:
+        Box<dyn Fn(crate::control_plane::CpLogId, Instant) -> Result<(), String> + Send + Sync>,
+    pub local_inspection: BackupLocalInspectionFn,
+    pub current_leader: Box<dyn Fn() -> Option<u64> + Send + Sync>,
+}
+
+#[derive(Default)]
+struct MaintenanceGateState {
+    in_step: bool,
+    paused_owner: Option<(String, Instant)>,
+}
+
+/// Coordinates `product_maintenance_step` with online backup freezes (§2.3): pauses new
+/// maintenance/retention publications during a freeze and drains any in-flight step before
+/// returning from `pause_and_drain`.
+#[derive(Default)]
+pub(crate) struct BackupMaintenanceGate {
+    state: Mutex<MaintenanceGateState>,
+    wake: parking_lot::Condvar,
+}
+
+pub(crate) struct MaintenanceStepGuard<'a> {
+    gate: &'a BackupMaintenanceGate,
+}
+
+impl Drop for MaintenanceStepGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock();
+        st.in_step = false;
+        self.gate.wake.notify_all();
+    }
+}
+
+impl BackupMaintenanceGate {
+    fn expire_if_needed(st: &mut MaintenanceGateState, now: Instant) {
+        if st.paused_owner.as_ref().is_some_and(|(_, d)| now >= *d) {
+            st.paused_owner = None;
+        }
+    }
+
+    pub(crate) fn try_enter_step(&self) -> Option<MaintenanceStepGuard<'_>> {
+        let mut st = self.state.lock();
+        Self::expire_if_needed(&mut st, Instant::now());
+        if st.paused_owner.is_some() || st.in_step {
+            return None;
+        }
+        st.in_step = true;
+        Some(MaintenanceStepGuard { gate: self })
+    }
+
+    pub(crate) fn pause_and_drain(&self, owner: &str, deadline: Instant) -> Result<(), String> {
+        if owner.is_empty() {
+            return Err("maintenance pause owner must be non-empty".into());
+        }
+        let mut st = self.state.lock();
+        let now = Instant::now();
+        Self::expire_if_needed(&mut st, now);
+        if now >= deadline {
+            return Err("maintenance pause deadline already elapsed".into());
+        }
+        if let Some((active, _)) = &st.paused_owner {
+            if active != owner {
+                return Err(format!(
+                    "maintenance already paused by another backup owner ({active})"
+                ));
+            }
+        } else {
+            st.paused_owner = Some((owner.to_owned(), deadline));
+        }
+        while st.in_step {
+            let now = Instant::now();
+            if now >= deadline {
+                if st.paused_owner.as_ref().is_some_and(|(o, _)| o == owner) {
+                    st.paused_owner = None;
+                }
+                return Err(
+                    "timed out waiting for in-flight maintenance step to exit before backup freeze"
+                        .into(),
+                );
+            }
+            let _ = self.wake.wait_until(&mut st, deadline);
+        }
+        let final_now = Instant::now();
+        Self::expire_if_needed(&mut st, final_now);
+        if st.paused_owner.as_ref().is_none_or(|(o, _)| o != owner) || final_now >= deadline {
+            return Err("maintenance pause expired before draining completed".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resume(&self, owner: &str) -> bool {
+        let mut st = self.state.lock();
+        if st.paused_owner.as_ref().is_some_and(|(o, _)| o == owner) {
+            st.paused_owner = None;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 pub(crate) struct ProductRuntime {
     pub cluster_name: String,
@@ -45,7 +176,13 @@ pub(crate) struct ProductRuntime {
     pub cardinality: RwLock<cardinality::PrimaryCardinality>,
     pub maintenance: Mutex<MaintenanceStatus>,
     pub maintenance_backlog: MaintenanceBacklog,
+    pub maintenance_gate: BackupMaintenanceGate,
     pub repair: repair::RepairStats,
+    /// Serializes per-node online backup directory creation, finalization, and cleanup.
+    pub backup_op_lock: Mutex<()>,
+    /// Per-node and coordinator V2 online backup session & async Finalize state.
+    pub backup_v2: Mutex<backup::BackupV2RuntimeState>,
+    pub backup_control: Option<Arc<BackupControlCallbacks>>,
     pub local_disk: Option<Arc<crate::control_plane::disk_watermarks::LocalDiskState>>,
     pub local_draining: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub node_admin: Option<NodeAdminHandler>,
@@ -944,6 +1081,9 @@ impl ClusterRuntime {
     /// Runs on a blocking worker with its own cadence, independently of lease renewal.
     pub(crate) fn product_maintenance_step(&self, worker: &mut OnlineMaintenance) {
         let (Ok(product), Ok((_, node))) = (self.product(), self.product_node()) else {
+            return;
+        };
+        let Some(_maint_guard) = product.maintenance_gate.try_enter_step() else {
             return;
         };
         if node.exclusive_waiting.load(Ordering::Acquire) > 0 {
@@ -3382,5 +3522,28 @@ mod maintenance_tests {
         assert!(!status.defer_checkpoint(true, &backlog, target, at(16)));
         status.record_visit(false);
         assert!(status.defer_checkpoint(true, &backlog, target, at(17)));
+    }
+
+    #[test]
+    fn backup_maintenance_gate_drains_active_step_and_blocks_new_steps_until_resume() {
+        let gate = Arc::new(BackupMaintenanceGate::default());
+        let step_guard = gate.try_enter_step().expect("enter maintenance step");
+        // Re-entry while active is skipped.
+        assert!(gate.try_enter_step().is_none());
+
+        let g2 = Arc::clone(&gate);
+        let pauser = std::thread::spawn(move || {
+            g2.pause_and_drain("bak-1", Instant::now() + Duration::from_secs(2))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        drop(step_guard);
+        pauser.join().unwrap().expect("pause drains in-flight step");
+
+        // While paused, maintenance steps cannot enter.
+        assert!(gate.try_enter_step().is_none());
+        assert!(!gate.resume("other"));
+        assert!(gate.try_enter_step().is_none());
+        assert!(gate.resume("bak-1"));
+        assert!(gate.try_enter_step().is_some());
     }
 }

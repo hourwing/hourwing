@@ -303,7 +303,7 @@ impl Clock for SystemMonoClock {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct PersistedMetricRecord {
+pub(crate) struct PersistedMetricRecord {
     kind: String,
     help: String,
     unit: String,
@@ -1202,6 +1202,7 @@ pub struct ClusterRuntime {
     quotas: Mutex<QuotaEnforcer>,
     nodes: BTreeMap<NodeId, Arc<StorageNode>>,
     metadata_by_scope: RwLock<BTreeMap<ScopeId, Arc<MetadataCatalog>>>,
+    metadata_gate: metadata::MetadataFreezeGate,
     persist_lock: Mutex<()>,
     metrics: ClusterAtomicMetrics,
     window_planner: Arc<window_cost::Planner>,
@@ -1628,6 +1629,7 @@ impl ClusterRuntime {
             quotas: Mutex::new(quotas),
             nodes,
             metadata_by_scope: RwLock::new(metadata_map),
+            metadata_gate: metadata::MetadataFreezeGate::default(),
             persist_lock: Mutex::new(()),
             metrics: ClusterAtomicMetrics::default(),
             window_planner: Arc::default(),
@@ -2093,6 +2095,11 @@ impl ClusterRuntime {
             ));
         };
         admin(req).map_err(|err| match err {
+            ControlPlaneError::InvalidMutation(msg)
+                if msg.contains("stale voter relocation precondition") =>
+            {
+                ClusterHttpError::new(409, "conflict", msg, true)
+            }
             ControlPlaneError::InvalidMutation(msg) => ClusterHttpError::bad_data(msg),
             ControlPlaneError::NotLeader { .. }
             | ControlPlaneError::QuorumUnavailable(_)
@@ -2128,11 +2135,15 @@ impl ClusterRuntime {
         &self,
         old_voter: u64,
         new_voter: u64,
+        expected_membership_log_id: Option<crate::control_plane::CpLogId>,
+        expected_voters: BTreeSet<u64>,
     ) -> Result<serde_json::Value, ClusterHttpError> {
         self.execute_node_admin(
-            crate::control_plane::socket::NodeAdminRequest::RelocateVoter {
+            crate::control_plane::socket::NodeAdminRequest::RelocateVoterV2 {
                 old_voter,
                 new_voter,
+                expected_membership_log_id,
+                expected_voters,
             },
         )
     }
@@ -2294,6 +2305,26 @@ impl ClusterRuntime {
                 .and_then(|raft| raft.get("disk_watermarks"))
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
+            let blocked_reason = leader_raft
+                .and_then(|raft| raft.get("blocked_reason"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let applied_voter_configs = leader_raft
+                .and_then(|raft| raft.get("applied_voter_configs"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let membership_log_id = leader_raft
+                .and_then(|raft| raft.get("membership_log_id"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let pending_removals = leader_raft
+                .and_then(|raft| raft.get("pending_removals"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let pending_handoff = leader_raft
+                .and_then(|raft| raft.get("pending_handoff"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
             let draining_nodes_vec: Vec<u64> = leader_raft
                 .and_then(|raft| raft.get("draining_nodes"))
                 .and_then(serde_json::Value::as_array)
@@ -2434,6 +2465,11 @@ impl ClusterRuntime {
                     "expansion": expansion,
                     "slow_disk": slow_disk,
                     "disk_watermarks": disk_watermarks,
+                    "blocked_reason": blocked_reason,
+                    "applied_voter_configs": applied_voter_configs,
+                    "membership_log_id": membership_log_id,
+                    "pending_removals": pending_removals,
+                    "pending_handoff": pending_handoff,
                 }),
                 nodes,
                 summary,

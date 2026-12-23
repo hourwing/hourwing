@@ -58,7 +58,8 @@ impl StorageExpansion {
             primaries: BTreeSet::new(),
             secondaries: BTreeSet::new(),
         };
-        let share = catalog.tablets.len() / node as usize;
+        let count = catalog.storage_nodes.len() + 1;
+        let share = catalog.tablets.len() / count;
         let weight = |id: u64| loads.get(&id).copied().unwrap_or(0);
         let mut owned = BTreeMap::<u64, Vec<&CpTabletRecord>>::new();
         let mut backups = BTreeMap::<u64, usize>::new();
@@ -70,7 +71,7 @@ impl StorageExpansion {
                 *backups.entry(secondary).or_default() += 1;
             }
         }
-        let mean = active.values().sum::<u64>() / node;
+        let mean = active.values().sum::<u64>() / count as u64;
         let mut donations = BTreeMap::<u64, usize>::new();
         for _ in 0..share {
             let Some((&source, _)) = owned.iter().max_by_key(|(id, tablets)| {
@@ -246,6 +247,12 @@ impl socket::SocketControlPlane {
     }
 
     pub(crate) fn add_storage_learner(&self, target: u64, addr: PeerAddr) -> Result<(), String> {
+        // Lock order (§3.1): backup_admission permit -> member_ops_gate -> version_gate -> state.
+        let _permit = self
+            .voter
+            .try_acquire_proposal_permit()
+            .map_err(|error| error.to_string())?;
+        let _member_ops = self.voter.member_ops_gate.lock();
         if self.has_learner(target) || self.next_join() != Some(target) {
             return Ok(());
         }
@@ -255,20 +262,20 @@ impl socket::SocketControlPlane {
         };
         // A learner must run the cluster version in force: Raft cannot drop it once it is in
         // the log, and a build that cannot apply the log stops.
-        self.voter.join_learner(NodeId(target), || {
-            self.voter
-                .executor
-                .run_sync(async move {
-                    tokio::time::timeout(
-                        Duration::from_secs(4),
-                        raft.add_learner(target, node, false),
-                    )
-                    .await
-                })
-                .map_err(|error| error.to_string())?
-                .map_err(|_| "learner membership timed out".to_string())?
-                .map_err(|error| error.to_string())
-        })?;
+        let _version_gate = self.voter.version_gate.lock();
+        self.voter.check_join_under_version_gate(NodeId(target))?;
+        self.voter
+            .executor
+            .run_sync(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(4),
+                    raft.add_learner(target, node, false),
+                )
+                .await
+            })
+            .map_err(|error| error.to_string())?
+            .map_err(|_| "learner membership timed out".to_string())?
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -277,18 +284,133 @@ impl socket::SocketControlPlane {
         target: u64,
         loads: &BTreeMap<u64, u64>,
     ) -> Result<(), String> {
+        let permit = self
+            .voter
+            .try_acquire_proposal_permit()
+            .map_err(|error| error.to_string())?;
+        let _member_ops = self.voter.member_ops_gate.lock();
         if !self.has_learner(target) || self.next_join() != Some(target) {
             return Ok(());
         }
         let catalog = self.voter.store.catalog_snapshot();
+        super::rebalance::target_safe_for_new_placement(
+            target,
+            &catalog,
+            &self.voter.slow_disk,
+            &self.voter.disk_watermarks,
+            self.voter.clock.now(),
+        )?;
         let plan = StorageExpansion::placement(&catalog, target, loads);
         self.voter
-            .propose(CpRequest::BeginExpansion {
-                version: catalog.catalog_version,
-                plan,
-            })
+            .propose_with_permit(
+                &permit,
+                CpRequest::BeginExpansion {
+                    version: catalog.catalog_version,
+                    plan,
+                },
+            )
             .map_err(|error| error.to_string())?;
         tracing::info!(storage_nodes = target, "began online expansion");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expansion_placement_uses_active_storage_node_count_after_removal_hole() {
+        let mut catalog = CpReplicatedCatalog::default();
+        for spec in crate::runtime::build_uniform_shared_specs(4, 32).unwrap() {
+            catalog
+                .insert_tablet_spec(&SerTabletSpec::from(&spec))
+                .unwrap();
+        }
+        // Evacuate node 4 onto {1, 2, 3}, drain it, and remove it from catalog.
+        for tablet in catalog.tablets.values_mut() {
+            if tablet.primary == 4 {
+                tablet.primary = if tablet.secondary == Some(1) { 2 } else { 1 };
+            }
+            if tablet.secondary == Some(4) {
+                tablet.secondary = Some(if tablet.primary == 1 { 2 } else { 1 });
+            }
+            assert_ne!(Some(tablet.primary), tablet.secondary);
+        }
+        assert!(matches!(
+            catalog.apply_request(CpRequest::SetNodeDrain {
+                node_id: 4,
+                draining: true,
+            }),
+            CpResponse::CatalogVersion(_)
+        ));
+        let members: BTreeSet<u64> = [1, 2, 3, 4].into_iter().collect();
+        let voters: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+        assert!(matches!(
+            catalog.apply_entry(
+                CpRequest::RemoveStorageNode { node_id: 4 },
+                &members,
+                &voters
+            ),
+            CpResponse::CatalogVersion(_)
+        ));
+        assert_eq!(catalog.storage_nodes.len(), 3);
+        assert_eq!(catalog.removed_nodes, BTreeSet::from([4]));
+
+        // Next node ID is 5 due to removed node 4 hole, while active count after join is 3 + 1 = 4.
+        let plan = StorageExpansion::placement(&catalog, 5, &BTreeMap::new());
+        assert_eq!(plan.node, 5);
+        assert_eq!(
+            plan.primaries.len(),
+            8,
+            "share denominator must be storage_nodes.len() + 1 = 4, not node_id = 5"
+        );
+        assert_eq!(plan.secondaries.len(), 8);
+        let version = catalog.catalog_version;
+        let reply = catalog.start_expansion(version, plan);
+        assert!(
+            matches!(reply, CpResponse::CatalogVersion(_)),
+            "start_expansion must accept placement after node-ID hole: {reply:?}"
+        );
+    }
+
+    #[test]
+    fn target_safety_check_blocks_high_critical_unknown_and_slow_expansion_targets() {
+        let catalog = CpReplicatedCatalog::default();
+        let slow = slow_disk::SlowDiskMonitor::default();
+        let disk = disk_watermarks::DiskWatermarkMonitor::default();
+        let t0 = MonoInstant(10_000_000_000);
+        let report_pct = |pct: f64| {
+            let total = 100_000_000_000u64;
+            let avail = ((total as f64) * ((100.0 - pct) / 100.0)).round() as u64;
+            disk_watermarks::DiskUsageReport {
+                total_bytes: total,
+                available_bytes: avail,
+            }
+        };
+
+        // Missing disk report -> rejected.
+        assert!(rebalance::target_safe_for_new_placement(5, &catalog, &slow, &disk, t0).is_err());
+        // High disk watermark -> rejected.
+        disk.record(NodeId(5), t0, report_pct(88.0));
+        assert!(rebalance::target_safe_for_new_placement(5, &catalog, &slow, &disk, t0).is_err());
+        // Critical disk watermark -> rejected.
+        disk.record(
+            NodeId(5),
+            MonoInstant(t0.0 + 1_000_000_000),
+            report_pct(96.0),
+        );
+        assert!(rebalance::target_safe_for_new_placement(
+            5,
+            &catalog,
+            &slow,
+            &disk,
+            MonoInstant(t0.0 + 1_000_000_000),
+        )
+        .is_err());
+        // Healthy disk report -> accepted.
+        let t_ok = MonoInstant(t0.0 + 2_000_000_000);
+        disk.record(NodeId(5), t_ok, report_pct(40.0));
+        assert!(rebalance::target_safe_for_new_placement(5, &catalog, &slow, &disk, t_ok).is_ok());
     }
 }

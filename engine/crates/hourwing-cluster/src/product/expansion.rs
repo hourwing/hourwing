@@ -303,9 +303,15 @@ impl PeerExpansion {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 let (config, rpc, local) = (config.clone(), rpc.clone(), local.clone());
                 let outcome = tokio::task::spawn_blocking(move || {
-                    config.refresh(&rpc)?;
                     if let Some((control, runtime)) = local {
+                        // Reconcile pending joint-consensus finalization, leadership handoff, or
+                        // tombstoned learner cleanup BEFORE manifest refresh or new placement
+                        // admission so refresh errors or learner barriers cannot starve recovery.
+                        control.reconcile_membership_once()?;
+                        config.refresh(&rpc)?;
                         config.admit(&rpc, &control, &runtime)?;
+                    } else {
+                        config.refresh(&rpc)?;
                     }
                     Ok::<_, String>(())
                 })

@@ -33,8 +33,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use crate::peer_tls::{
-    create_peer_certificates, create_peer_certificates_for_nodes, revoke_peer_certificate,
-    RevokedCertificate,
+    create_peer_certificates, create_peer_certificates_for_nodes, inspect_peer_tls_fingerprints,
+    revoke_peer_certificate, verify_isolated_restore_tls_dir, PeerTlsClusterFingerprints,
+    PeerTlsFingerprints, RevokedCertificate,
 };
 
 mod auth_config;
@@ -337,6 +338,30 @@ impl ProductNode {
         let control_for_status = control.clone();
         let control_for_admin = control.clone();
         let control_for_draining = control.clone();
+        let control_for_begin = control.clone();
+        let control_for_verify = control.clone();
+        let control_for_release = control.clone();
+        let control_for_wait = control.clone();
+        let control_for_inspect = control.clone();
+        let control_for_leader = control.clone();
+        let backup_control = Arc::new(crate::runtime::product::BackupControlCallbacks {
+            begin_barrier: Box::new(move |owner, lease| {
+                control_for_begin.begin_backup_barrier(owner, lease)
+            }),
+            verify_barrier: Box::new(move |owner, term, l| {
+                control_for_verify.verify_backup_barrier(owner, term, l)
+            }),
+            release_barrier: Box::new(move |owner| {
+                control_for_release.release_backup_barrier(owner)
+            }),
+            wait_applied_log: Box::new(move |target, deadline| {
+                control_for_wait.wait_applied_log(target, deadline)
+            }),
+            local_inspection: Box::new(move |cluster_name, tablets, genesis_peers| {
+                control_for_inspect.local_backup_inspection(cluster_name, tablets, genesis_peers)
+            }),
+            current_leader: Box::new(move || control_for_leader.current_leader()),
+        });
         let runtime = ClusterRuntime::open_product(
             cfg,
             options.role,
@@ -354,7 +379,11 @@ impl ProductNode {
                 cardinality: RwLock::new(cardinality),
                 maintenance: Mutex::default(),
                 maintenance_backlog: Default::default(),
+                maintenance_gate: Default::default(),
                 repair: Default::default(),
+                backup_op_lock: Mutex::new(()),
+                backup_v2: Mutex::default(),
+                backup_control: Some(backup_control),
                 local_disk: Some(local_disk),
                 local_draining: Some(Arc::new(move || control_for_draining.is_local_draining())),
                 node_admin: Some(Arc::new(move |req| control_for_admin.node_admin(req))),
@@ -364,6 +393,22 @@ impl ProductNode {
             &specs,
             enrolled,
         )?;
+        let runtime_for_meta = Arc::downgrade(&runtime);
+        control.set_metadata_reconcile_hook(Arc::new(
+            move |active_founding, remaining_founding, removing_node| {
+                let Some(rt) = runtime_for_meta.upgrade() else {
+                    return Err(crate::types::ControlPlaneError::QuorumUnavailable(
+                        "storage runtime unavailable for pre-removal metadata reconciliation"
+                            .into(),
+                    ));
+                };
+                rt.reconcile_founding_metadata_before_removal(
+                    active_founding,
+                    remaining_founding,
+                    removing_node,
+                )
+            },
+        ));
         if !enrolled {
             if node == 1 {
                 publish(&genesis_pending_marker, &fs, b"pending\n").map_err(|e| e.to_string())?;
@@ -512,9 +557,9 @@ impl ProductNode {
                             })
                             .await?,
                         peer_rpc::BACKUP_SNAPSHOT => scheduler
-                            .run_control(move || {
+                            .run_backup(move || {
                                 runtime
-                                    .handle_backup_snapshot_rpc(&body)
+                                    .handle_backup_snapshot_rpc(peer, &body)
                                     .map(bytes::Bytes::from)
                             })
                             .await?,
@@ -645,6 +690,39 @@ impl ProductNode {
             }
         });
         let _abort_heartbeat = AbortOnDrop(heartbeat.abort_handle());
+        let probe_control = self.control.clone();
+        let probe_dir = self.runtime.cluster_dir().to_path_buf();
+        let slow_disk_probe = tokio::spawn(async move {
+            let mut probe = crate::control_plane::slow_disk::LocalSyncProbe::new(probe_dir);
+            let poll_interval =
+                Duration::from_millis(crate::control_plane::slow_disk::LOCAL_PROBE_POLL_MS);
+            loop {
+                tokio::time::sleep(poll_interval).await;
+                let ctx = probe_control.local_sync_probe_context();
+                if let Some(work) = probe.poll(ctx) {
+                    let synced = match tokio::task::spawn_blocking(move || work.execute()).await {
+                        Ok(outcome) => {
+                            if let Err(err) = outcome.result {
+                                tracing::warn!(
+                                    error = %err,
+                                    "slow-disk recovery probe sync failed"
+                                );
+                            }
+                            outcome.synced
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "slow-disk recovery probe task failed"
+                            );
+                            false
+                        }
+                    };
+                    probe.finish_probe(synced);
+                }
+            }
+        });
+        let _abort_slow_disk_probe = AbortOnDrop(slow_disk_probe.abort_handle());
         let (stop_reconcile, stopping) = tokio::sync::oneshot::channel();
         let reconcile = tokio::spawn(crate::runtime::product::repair::reconcile_loop(
             self.runtime.clone(),
@@ -835,7 +913,11 @@ impl GatewayNode {
                 cardinality: RwLock::new(cardinality),
                 maintenance: Mutex::default(),
                 maintenance_backlog: Default::default(),
+                maintenance_gate: Default::default(),
                 repair: Default::default(),
+                backup_op_lock: Mutex::new(()),
+                backup_v2: Mutex::default(),
+                backup_control: None,
                 local_disk: None,
                 local_draining: None,
                 node_admin: Some(Arc::new(move |req| control_for_admin.node_admin(req))),
