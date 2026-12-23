@@ -277,12 +277,12 @@ impl SlowDiskMonitor {
             })
             .collect();
         // Never evacuate if fewer than two healthy peers exist to hold RF=2 pairs.
-        let evacuate =
-            if live_nodes.len() >= 3 && live_nodes.len().saturating_sub(avoid.len()) >= 2 {
-                avoid.clone()
-            } else {
-                BTreeSet::new()
-            };
+        let evacuate = if live_nodes.len() >= 3 && live_nodes.len().saturating_sub(avoid.len()) >= 2
+        {
+            avoid.clone()
+        } else {
+            BTreeSet::new()
+        };
         SlowDiskView { evacuate, avoid }
     }
 
