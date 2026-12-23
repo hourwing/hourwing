@@ -217,6 +217,27 @@ pub fn format_float_with_exponent(x: f64, use_exponent: impl FnOnce(i32) -> bool
     }
     out
 }
+pub(crate) fn validate_topk_parameters(values: impl IntoIterator<Item = f64>) -> Result<()> {
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    let mut nan = false;
+    for k in values {
+        min = crate::math::min(min, k);
+        max = crate::math::max(max, k);
+        nan |= k.is_nan();
+    }
+    if max < 1.0 {
+        return Ok(());
+    }
+    if nan {
+        return Err(Error::new("Parameter value is NaN"));
+    }
+    if min <= i64::MIN as f64 || max >= i64::MAX as f64 {
+        return Err(Error::new("parameter value is out of range"));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_count_values_label(name: &StringLiteral) -> Result<()> {
     name.label_name()
         .map(|_| ())
@@ -295,12 +316,7 @@ pub(crate) fn aggregate_annotated(
         if k < 1.0 {
             return Ok(vec![]);
         }
-        if k.is_nan() {
-            return Err(Error::new("Parameter value is NaN"));
-        }
-        if k <= i64::MIN as f64 || k >= i64::MAX as f64 {
-            return Err(Error::new("parameter value is out of range"));
-        }
+        validate_topk_parameters([k])?;
     }
     if ignored_histograms {
         annotations.info(format_args!("ignored histogram in {op} aggregation"));

@@ -1,7 +1,7 @@
 //! Eager reference evaluator; deliberately independent of storage and networking.
 use crate::aggregate::{
     aggregate_annotated, histogram_fraction_annotated, histogram_quantile_annotated,
-    quantile_out_of_range, sort_value_order, validate_count_values_label,
+    quantile_out_of_range, sort_value_order, validate_count_values_label, validate_topk_parameters,
 };
 use crate::annotations::{invalid_quantile, Annotations};
 use crate::histogram::{self, float, is_stale, map_floats};
@@ -20,6 +20,7 @@ use std::time::Instant;
 mod binary;
 mod extended;
 mod info;
+mod preflight;
 mod quantiles;
 mod range;
 mod sampling;
@@ -354,24 +355,11 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
                 if let Some(param) = param {
                     self.prepare_grid_for(param, times, need)?;
                     if matches!(op.as_str(), "topk" | "bottomk") {
-                        let mut min = f64::INFINITY;
-                        let mut max = f64::NEG_INFINITY;
-                        let mut nan = false;
+                        let mut values = Vec::with_capacity(times.len());
                         for &t in times {
-                            let k = self.eval(param, t)?.scalar()?;
-                            min = crate::math::min(min, k);
-                            max = crate::math::max(max, k);
-                            nan |= k.is_nan();
+                            values.push(self.eval(param, t)?.scalar()?);
                         }
-                        if max < 1.0 {
-                            return Ok(());
-                        }
-                        if nan {
-                            return Err(Error::new("Parameter value is NaN"));
-                        }
-                        if min <= i64::MIN as f64 || max >= i64::MAX as f64 {
-                            return Err(Error::new("parameter value is out of range"));
-                        }
+                        validate_topk_parameters(values)?;
                     }
                 }
             }
@@ -1104,29 +1092,7 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
         } else if name == "label_replace" {
             let replacement = values.remove(1).string()?;
             let src = string_literal(&args[3])?.as_bytes();
-            let pattern = string_literal(&args[4])?;
-            let invalid_pattern = || {
-                Error::new(format!(
-                    "invalid regular expression in label_replace(): {}",
-                    pattern.to_string_lossy()
-                ))
-            };
-            let regex = crate::prom_regex(pattern.as_str().ok_or_else(invalid_pattern)?).map_err(
-                |error| {
-                    if error.unsupported {
-                        error
-                    } else {
-                        invalid_pattern()
-                    }
-                },
-            )?;
-            let dst = string_literal(&args[1])?;
-            let dst = dst.label_name().ok_or_else(|| {
-                Error::new(format!(
-                    "invalid destination label name in label_replace(): {}",
-                    dst.to_string_lossy()
-                ))
-            })?;
+            let (regex, dst) = validate_label_replace_args(&args[1], &args[4])?;
             for s in &mut vector {
                 self.check_deadline()?;
                 let source = s.labels.get(src).map_or("", String::as_str);
@@ -1141,23 +1107,7 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
             }
         } else if name == "label_join" {
             let sep = values.remove(1).string()?;
-            let mut sources = Vec::with_capacity(args.len() - 3);
-            for arg in &args[3..] {
-                let source = string_literal(arg)?;
-                sources.push(source.label_name().ok_or_else(|| {
-                    Error::new(format!(
-                        "invalid source label name in label_join(): {}",
-                        source.to_string_lossy()
-                    ))
-                })?);
-            }
-            let dst = string_literal(&args[1])?;
-            let dst = dst.label_name().ok_or_else(|| {
-                Error::new(format!(
-                    "invalid destination label name in label_join(): {}",
-                    dst.to_string_lossy()
-                ))
-            })?;
+            let (sources, dst) = validate_label_join_args(args)?;
             for s in &mut vector {
                 self.check_deadline()?;
                 let budget = self.label_budget();
@@ -1251,6 +1201,56 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
         }
     }
 }
+fn validate_label_replace_args<'a>(
+    dst_arg: &'a Expr,
+    pattern_arg: &'a Expr,
+) -> Result<(regex::Regex, &'a str)> {
+    let pattern = string_literal(pattern_arg)?;
+    let invalid_pattern = || {
+        Error::new(format!(
+            "invalid regular expression in label_replace(): {}",
+            pattern.to_string_lossy()
+        ))
+    };
+    let regex =
+        crate::prom_regex(pattern.as_str().ok_or_else(invalid_pattern)?).map_err(|error| {
+            if error.unsupported {
+                error
+            } else {
+                invalid_pattern()
+            }
+        })?;
+    let dst = string_literal(dst_arg)?;
+    let dst = dst.label_name().ok_or_else(|| {
+        Error::new(format!(
+            "invalid destination label name in label_replace(): {}",
+            dst.to_string_lossy()
+        ))
+    })?;
+    Ok((regex, dst))
+}
+
+fn validate_label_join_args(args: &[Expr]) -> Result<(Vec<&str>, &str)> {
+    let mut sources = Vec::with_capacity(args.len().saturating_sub(3));
+    for arg in &args[3..] {
+        let source = string_literal(arg)?;
+        sources.push(source.label_name().ok_or_else(|| {
+            Error::new(format!(
+                "invalid source label name in label_join(): {}",
+                source.to_string_lossy()
+            ))
+        })?);
+    }
+    let dst = string_literal(&args[1])?;
+    let dst = dst.label_name().ok_or_else(|| {
+        Error::new(format!(
+            "invalid destination label name in label_join(): {}",
+            dst.to_string_lossy()
+        ))
+    })?;
+    Ok((sources, dst))
+}
+
 fn string_literal(expr: &Expr) -> Result<&StringLiteral> {
     match expr.without_parens() {
         Expr::String(value) => Ok(value),

@@ -154,6 +154,15 @@ fn sample_operation(
     Ok(result)
 }
 
+pub(super) fn validate_scalar_operator(op: &str) -> Result<()> {
+    if is_trim(op) {
+        return Err(Error::new(format!(
+            "operator {op:?} not allowed for Scalar operations"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn evaluate(
     op: &str,
     left: Value,
@@ -169,10 +178,8 @@ pub(super) fn evaluate(
         last_annotation: None,
     };
     let result = match (left, right) {
-        (Value::Scalar(_), Value::Scalar(_)) if is_trim(op) => Err(Error::new(format!(
-            "operator {op:?} not allowed for Scalar operations"
-        ))),
         (Value::Scalar(a), Value::Scalar(b)) => {
+            validate_scalar_operator(op)?;
             let (v, keep) = operation(op, a, b);
             Ok(Value::Scalar(if m.bool_ {
                 u8::from(keep) as f64

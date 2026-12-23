@@ -2966,6 +2966,322 @@ mod memory_tests {
         assert_ne!(status_resp.status(), StatusCode::NOT_FOUND);
         runtime.close().unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pure_ast_422_queries_never_evict_valid_waiters_and_preserve_default_time_now() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut config = ClusterRuntimeConfig::new(root.path());
+        config.memory = MemoryBudget::detect(60, Some(128)).unwrap();
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+        let get_query = |org: &str, expr: &str| {
+            Request::get(format!(
+                "/api/v1/query?query={expr}&timeout=10s&time=1700000000"
+            ))
+            .header("X-Scope-OrgID", org)
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+        };
+
+        // Balanced sum of 65 distinct selectors stays well within parser MAX_DEPTH=64 while
+        // exceeding PROMQL_MAX_SELECTIONS=64 (deterministic 422 cost_limit).
+        let group = |lo: usize, hi: usize| {
+            format!(
+                "({})",
+                (lo..hi)
+                    .map(|i| format!("m{i}"))
+                    .collect::<Vec<_>>()
+                    .join("%2B")
+            )
+        };
+        let sixty_five_selectors = format!(
+            "{}%2B{}%2B{}%2Bm64",
+            group(0, 22),
+            group(22, 44),
+            group(44, 64)
+        );
+        // Single selector with 65 label matchers passes parser and exceeds PROMQL_MAX_MATCHERS=64.
+        let sixty_five_matchers = format!(
+            "m%7B{}%7D",
+            (0..65)
+                .map(|i| format!("a{i}%3D%221%22"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+
+        let cases: Vec<(&str, String, &str)> = vec![
+            (
+                "label_replace_regex",
+                "label_replace(vector(1),%22dst%22,%22x%22,%22src%22,%22%5B%22)".into(),
+                "execution",
+            ),
+            (
+                "label_replace_empty_dst",
+                "label_replace(vector(1),%22%22,%22x%22,%22src%22,%22.*%22)".into(),
+                "execution",
+            ),
+            (
+                "label_join_empty_src",
+                "label_join(vector(1),%22dst%22,%22-%22,%22%22)".into(),
+                "execution",
+            ),
+            (
+                "label_join_empty_dst",
+                "label_join(vector(1),%22%22,%22-%22,%22src%22)".into(),
+                "execution",
+            ),
+            (
+                "subquery_step_budget",
+                "vector(1)%5B1h%3A100ms%5D".into(),
+                "cost_limit",
+            ),
+            ("topk_overflow", "topk(1e30,vector(1))".into(), "execution"),
+            (
+                "bottomk_overflow",
+                "bottomk(1e30,vector(1))".into(),
+                "execution",
+            ),
+            ("topk_nan", "topk(0%2F0,vector(1))".into(), "execution"),
+            (
+                "limitk_overflow",
+                "limitk(1e30,vector(1))".into(),
+                "execution",
+            ),
+            ("limitk_nan", "limitk(0%2F0,vector(1))".into(), "execution"),
+            (
+                "limit_ratio_nan",
+                "limit_ratio(0%2F0,vector(1))".into(),
+                "execution",
+            ),
+            (
+                "count_values_empty",
+                "count_values(%22%22,vector(1))".into(),
+                "execution",
+            ),
+            (
+                "anchored_invalid_fn",
+                "avg_over_time(a%5B5m%5D%20anchored)".into(),
+                "execution",
+            ),
+            (
+                "smoothed_invalid_fn",
+                "changes(a%5B5m%5D%20smoothed)".into(),
+                "execution",
+            ),
+            ("scalar_trim", "1%20%3C%2F%202".into(), "execution"),
+            ("too_many_selectors", sixty_five_selectors, "cost_limit"),
+            ("too_many_matchers", sixty_five_matchers, "cost_limit"),
+        ];
+
+        for (name, expr, expected_error_type) in &cases {
+            let control = app.clone().handle(get_query("acme:b", expr)).await;
+            assert_eq!(
+                control.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "control status mismatch for {name}"
+            );
+            let control_bytes = control.into_body().collect().await.unwrap().to_bytes();
+            let parsed: serde_json::Value = serde_json::from_slice(&control_bytes).unwrap();
+            assert_eq!(parsed["status"], "error", "case={name}");
+            assert_eq!(parsed["errorType"], *expected_error_type, "case={name}");
+
+            let held = app.clone().handle(get_query("acme:a", "1")).await;
+            assert_eq!(held.status(), StatusCode::OK);
+            let mut waiting = Vec::new();
+            for _ in 0..15 {
+                waiting.push(Box::pin(app.clone().handle(get_query("acme:a", "1"))));
+                assert!(futures_util::poll!(waiting.last_mut().unwrap()).is_pending());
+            }
+
+            let mut bad = Box::pin(app.clone().handle(get_query("acme:b", expr)));
+            let polled = futures_util::poll!(&mut bad);
+            assert!(
+                polled.is_ready(),
+                "pure AST 422 case {name} must fail synchronously before queuing"
+            );
+            for f in &mut waiting {
+                assert!(
+                    futures_util::poll!(f).is_pending(),
+                    "pure AST 422 case {name} displaced a valid queued waiter"
+                );
+            }
+            drop(waiting);
+            drop(held);
+            let resp = match polled {
+                std::task::Poll::Ready(r) => r,
+                std::task::Poll::Pending => unreachable!(),
+            };
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(control_bytes, body, "body drift for {name}");
+            assert_eq!(
+                app.query_admission.available_permits(),
+                MAX_INFLIGHT_QUERIES
+            );
+            assert_eq!(app.query_slots.available_permits(), 1);
+        }
+
+        // Negative controls: valid/data-dependent expressions must still succeed with HTTP 200.
+        for expr in [
+            "topk(-1,vector(1))",
+            "limitk(-Inf,vector(1))",
+            "limit_ratio(2.0,vector(1))",
+            "quantile(1e30,vector(1))",
+            "double_exponential_smoothing(missing%5B5m%5D,2.0,0.5)",
+            "histogram_quantiles(missing,%22%22,0.5)",
+        ] {
+            let resp = app.clone().handle(get_query("acme:a", expr)).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "valid/data-dependent expr rejected: {expr}"
+            );
+        }
+        // Empty subquery grid (`1700000000.5` has no 10s-aligned step within 1ms) does not evaluate
+        // its inner expression, so preflight must accept it and return HTTP 200.
+        let empty_subquery = app
+            .clone()
+            .handle(
+                Request::get(
+                    "/api/v1/query?query=label_replace(vector(1),%22dst%22,%22x%22,%22src%22,%22%5B%22)%5B1ms%3A10s%5D&timeout=10s&time=1700000000.5",
+                )
+                .header("X-Scope-OrgID", "acme:a")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(empty_subquery.status(), StatusCode::OK);
+        drop(empty_subquery);
+
+        // Default `time=now` must be sampled when execution acquires a slot, not at enqueue time.
+        let now_ms = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+        };
+        let held = app.clone().handle(get_query("acme:a", "1")).await;
+        assert_eq!(held.status(), StatusCode::OK);
+        let mut queued_now = Box::pin(
+            app.clone().handle(
+                Request::get("/api/v1/query?query=time()&timeout=10s")
+                    .header("X-Scope-OrgID", "acme:a")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            ),
+        );
+        assert!(futures_util::poll!(&mut queued_now).is_pending());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let released = now_ms();
+        drop(held);
+        let now_resp = queued_now.await;
+        assert_eq!(now_resp.status(), StatusCode::OK);
+        let now_body: serde_json::Value =
+            serde_json::from_slice(&now_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let reported_ms = (now_body["data"]["result"][0].as_f64().unwrap() * 1000.0).round() as i64;
+        assert!(
+            reported_ms >= released - 5,
+            "default time() was frozen before slot acquisition: reported={reported_ms}, released={released}"
+        );
+
+        // Real loopback TCP verification: 15 queued valid acme:a connections suffer 0 evictions
+        // when acme:b sends pure-AST 422 queries over TCP.
+        let send_tcp = |app: Arc<ClusterHttpApp>, raw: &'static str| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let task = tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let a = app.clone();
+                    async move { Ok::<_, Infallible>(a.handle(req).await) }
+                });
+                let _ = http1::Builder::new()
+                    .keep_alive(true)
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(Duration::from_secs(30))
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+            client.write_all(raw.as_bytes()).await.unwrap();
+            (client, task)
+        };
+
+        let held = app.clone().handle(get_query("acme:a", "1")).await;
+        assert_eq!(held.status(), StatusCode::OK);
+        let mut conns = Vec::new();
+        for _ in 0..15 {
+            conns.push(
+                send_tcp(
+                    app.clone(),
+                    "GET /api/v1/query?query=1 HTTP/1.1\r\nHost: localhost\r\nX-Scope-OrgID: acme:a\r\nConnection: close\r\n\r\n",
+                )
+                .await,
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while app.query_admission.available_permits() != MAX_INFLIGHT_QUERIES - 15 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("15 valid TCP waiters did not reach queue");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        for raw in [
+            "GET /api/v1/query?query=label_replace(vector(1),%22dst%22,%22x%22,%22src%22,%22%5B%22)&time=1700000000 HTTP/1.1\r\nHost: localhost\r\nX-Scope-OrgID: acme:b\r\nConnection: close\r\n\r\n",
+            "GET /api/v1/query?query=vector(1)%5B1h%3A100ms%5D&time=1700000000 HTTP/1.1\r\nHost: localhost\r\nX-Scope-OrgID: acme:b\r\nConnection: close\r\n\r\n",
+            "GET /api/v1/query?query=topk(1e30,vector(1))&time=1700000000 HTTP/1.1\r\nHost: localhost\r\nX-Scope-OrgID: acme:b\r\nConnection: close\r\n\r\n",
+        ] {
+            let (mut b, task) = send_tcp(app.clone(), raw).await;
+            let mut resp = String::new();
+            tokio::time::timeout(Duration::from_secs(3), b.read_to_string(&mut resp))
+                .await
+                .unwrap()
+                .unwrap();
+            task.await.unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 422"),
+                "expected 422 over TCP, got {resp:?}"
+            );
+        }
+
+        drop(held);
+        let mut codes = Vec::with_capacity(15);
+        for (mut stream, handle) in conns {
+            let mut resp = String::new();
+            tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut resp))
+                .await
+                .unwrap()
+                .unwrap();
+            handle.await.unwrap();
+            codes.push(
+                resp.split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<u16>()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            codes,
+            vec![200; 15],
+            "pure AST 422 TCP queries evicted valid queued waiters"
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while app.query_admission.available_permits() != MAX_INFLIGHT_QUERIES {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("admission permits did not recover");
+        assert_eq!(app.query_slots.available_permits(), 1);
+        runtime.close().unwrap();
+    }
 }
 
 #[cfg(test)]

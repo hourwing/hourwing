@@ -1217,15 +1217,16 @@ pub struct ClusterRuntime {
 /// execution cannot drift.
 pub(crate) struct PreparedPromqlQuery {
     limit: usize,
-    bounds: PromBounds,
+    bounds: PreparedPromBounds,
     lookback: i64,
     query: parser::ParsedQuery,
     subquery_step: i64,
 }
 
-/// Pure request, time-grid, AST, dynamic-duration, and storage-matcher
-/// validation run before slot admission so invalid HTTP 400 (and pure-request
-/// planning failure) queries never displace valid queued sibling queries.
+/// Pure request, time-grid, AST, dynamic-duration, storage-matcher, and
+/// evaluator preflight validation run before slot admission so invalid HTTP 400
+/// and deterministic pure-AST/pure-grid HTTP 422 queries never displace valid
+/// queued sibling queries.
 pub(crate) fn prepare_promql_query(
     params: &[(String, String)],
     is_range: bool,
@@ -1245,11 +1246,14 @@ pub(crate) fn prepare_promql_query(
             "range query requires a scalar or instant vector expression",
         ));
     }
-    let (start, end, step) = match bounds {
+    let preview_bounds = bounds.resolve();
+    let (start, end, step) = match preview_bounds {
         PromBounds::Instant(t) => (t, t, 0),
         PromBounds::Range(timing) => timing.grid(),
     };
-    let subquery_step = Evaluator::new(&MemorySource::default()).subquery_step;
+    let empty = MemorySource::default();
+    let mut preflight = Evaluator::new(&empty);
+    let subquery_step = preflight.subquery_step;
     let storage_plan = plan_reads(expr, start, end, step, lookback, subquery_step)
         .map_err(ClusterHttpError::execution)?;
     // Validate every selector matcher and window through the same storage
@@ -1261,6 +1265,16 @@ pub(crate) fn prepare_promql_query(
     for (prom_matchers, _) in &storage_plan.selectors {
         let _ = compile_prom_matchers_for_storage(prom_matchers)?;
     }
+    let _ = plan_merged_selections(&storage_plan.selectors, storage_plan.info.len())?;
+    preflight.lookback = lookback;
+    preflight.max_points = PROMQL_MAX_POINTS;
+    preflight.max_steps = PROMQL_MAX_STEPS;
+    preflight.max_eval_steps = PROMQL_MAX_EVAL_WORK;
+    match preview_bounds {
+        PromBounds::Instant(t) => preflight.preflight_instant(expr, t),
+        PromBounds::Range(timing) => preflight.preflight_range_with_timing(expr, timing),
+    }
+    .map_err(ClusterHttpError::execution)?;
     Ok(PreparedPromqlQuery {
         limit,
         bounds,
@@ -4933,7 +4947,7 @@ impl ClusterRuntime {
         cancel: &Arc<AtomicBool>,
     ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
         let limit = prepared.limit;
-        let bounds = prepared.bounds;
+        let bounds = prepared.bounds.resolve();
         let lookback = prepared.lookback;
         let expression = first_param(params, "query").unwrap_or_default();
         let query = &prepared.query;
@@ -8187,6 +8201,39 @@ impl ClusterSeriesSource<'_> {
     }
 }
 
+fn plan_merged_selections<'a>(
+    selectors: &[hourwing_promql::plan::ReadWindow<'a>],
+    info_len: usize,
+) -> Result<Vec<hourwing_promql::plan::ReadWindow<'a>>, ClusterHttpError> {
+    let mut windows = selectors.to_vec();
+    windows.sort_unstable_by_key(|(_, r)| *r.start());
+    let mut merged: Vec<hourwing_promql::plan::ReadWindow<'a>> = Vec::new();
+    for (matchers, range) in windows {
+        if let Some(prev) = merged
+            .iter_mut()
+            .rev()
+            .find(|(m, r)| *range.start() <= *r.end() && same_prom_matchers(m, matchers))
+        {
+            prev.1 = *prev.1.start()..=(*prev.1.end()).max(*range.end());
+        } else {
+            if merged.len() + info_len >= PROMQL_MAX_SELECTIONS
+                || matchers.len() > PROMQL_MAX_MATCHERS
+            {
+                return Err(ClusterHttpError::cost_limit(
+                    "too many selectors or matchers",
+                ));
+            }
+            merged.push((matchers, range));
+        }
+    }
+    if info_len > PROMQL_MAX_SELECTIONS {
+        return Err(ClusterHttpError::cost_limit(
+            "too many selectors or matchers",
+        ));
+    }
+    Ok(merged)
+}
+
 fn load_cluster_series_source<'a>(
     retained: QueryReservation,
     plan: StoragePlan<'a>,
@@ -8195,38 +8242,16 @@ fn load_cluster_series_source<'a>(
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<ClusterSeriesSource<'a>, ClusterHttpError> {
-    let mut windows = plan.selectors;
-    windows.sort_unstable_by_key(|(_, r)| *r.start());
-    let mut selections: Vec<ClusterSelection<'a>> = Vec::new();
-
-    for (matchers, range) in windows {
-        check_deadline_or_cancel(deadline, cancel)?;
-        if let Some(prev) = selections
-            .iter_mut()
-            .rev()
-            .find(|s| *range.start() <= *s.range.end() && same_prom_matchers(s.matchers, matchers))
-        {
-            prev.range = *prev.range.start()..=(*prev.range.end()).max(*range.end());
-        } else {
-            if selections.len() + plan.info.len() >= PROMQL_MAX_SELECTIONS
-                || matchers.len() > PROMQL_MAX_MATCHERS
-            {
-                return Err(ClusterHttpError::cost_limit(
-                    "too many selectors or matchers",
-                ));
-            }
-            selections.push(ClusterSelection {
-                matchers,
-                range,
-                series: Vec::new(),
-            });
-        }
-    }
-    if plan.info.len() > PROMQL_MAX_SELECTIONS {
-        return Err(ClusterHttpError::cost_limit(
-            "too many selectors or matchers",
-        ));
-    }
+    check_deadline_or_cancel(deadline, cancel)?;
+    let merged = plan_merged_selections(&plan.selectors, plan.info.len())?;
+    let mut selections: Vec<ClusterSelection<'a>> = merged
+        .into_iter()
+        .map(|(matchers, range)| ClusterSelection {
+            matchers,
+            range,
+            series: Vec::new(),
+        })
+        .collect();
 
     let mut budget = StreamReadBudget::new();
     let mut retained = SeriesMemory::new(retained);
@@ -8524,6 +8549,30 @@ enum PromBounds {
     Range(QueryRange),
 }
 
+#[derive(Clone, Copy)]
+enum PreparedPromBounds {
+    InstantNow,
+    Instant(i64),
+    Range(QueryRange),
+}
+
+impl PreparedPromBounds {
+    fn resolve(self) -> PromBounds {
+        match self {
+            Self::InstantNow => PromBounds::Instant(current_unix_ms()),
+            Self::Instant(ts) => PromBounds::Instant(ts),
+            Self::Range(timing) => PromBounds::Range(timing),
+        }
+    }
+}
+
+fn current_unix_ms() -> i64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_millis() as i64,
+        Err(error) => (-(error.duration().as_nanos() as i128)).div_euclid(1_000_000) as i64,
+    }
+}
+
 fn check_deadline(deadline: Instant) -> Result<(), ClusterHttpError> {
     if Instant::now() >= deadline {
         return Err(ClusterHttpError::timeout());
@@ -8609,14 +8658,13 @@ fn parse_prom_timestamp_param<T: Copy>(
 fn parse_promql_bounds(
     params: &[(String, String)],
     is_range: bool,
-) -> Result<PromBounds, ClusterHttpError> {
+) -> Result<PreparedPromBounds, ClusterHttpError> {
     if !is_range {
-        let now = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-            Ok(elapsed) => elapsed.as_millis() as i64,
-            Err(error) => (-(error.duration().as_nanos() as i128)).div_euclid(1_000_000) as i64,
-        };
-        return parse_prom_timestamp_param(params, "time", Some(now), parse_timestamp_ms)
-            .map(PromBounds::Instant);
+        if first_param(params, "time").is_none() {
+            return Ok(PreparedPromBounds::InstantNow);
+        }
+        return parse_prom_timestamp_param(params, "time", Some(0), parse_timestamp_ms)
+            .map(PreparedPromBounds::Instant);
     }
     let start = parse_prom_timestamp_param(params, "start", None, parse_timestamp_nanos)?;
     let end = parse_prom_timestamp_param(params, "end", None, parse_timestamp_nanos)?;
@@ -8652,7 +8700,7 @@ fn parse_promql_bounds(
             "exceeded maximum resolution of 11,000 intervals per time series",
         ));
     }
-    Ok(PromBounds::Range(timing))
+    Ok(PreparedPromBounds::Range(timing))
 }
 
 fn format_parse_error(error: &EvalError) -> String {
