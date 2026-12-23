@@ -1555,26 +1555,35 @@ impl SocketControlPlane {
 
     /// Confirms that `leader` itself has both applied its current-term entry and established
     /// fresh check-quorum majority contact (using the existing read-only `ProbeCapabilities`
-    /// admin check) before reporting `handoff_status = "completed"`.
+    /// admin check) within `timeout` before reporting `handoff_status = "completed"`.
     fn wait_leader_quorum_ready(&self, leader: u64, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
             let probe: Result<serde_json::Value, ControlPlaneError> = if leader == self.rpc.id {
                 self.leader_node_admin(NodeAdminRequest::ProbeCapabilities)
             } else {
                 self.rpc
-                    .call(
+                    .call_with_timeout(
                         leader,
                         peer_rpc::NODE_ADMIN,
                         &NodeAdminRequest::ProbeCapabilities,
+                        remaining,
                     )
                     .map_err(rpc_error)
                     .and_then(|inner| inner)
             };
             if probe.is_ok() {
-                return true;
+                return Instant::now() <= deadline;
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
             if remaining.is_zero() {
                 return false;
             }
@@ -1599,10 +1608,11 @@ impl SocketControlPlane {
                 .map_err(rpc_error)?
         }?;
         if is_relocate && res["handoff_status"].as_str() == Some("completed") {
-            if let Some(new_leader) = res["leader"].as_u64() {
-                if !self.wait_leader_quorum_ready(new_leader, Duration::from_secs(2)) {
-                    res["handoff_status"] = serde_json::json!("pending");
-                }
+            let confirmed = res["leader"].as_u64().is_some_and(|new_leader| {
+                self.wait_leader_quorum_ready(new_leader, Duration::from_secs(2))
+            });
+            if !confirmed {
+                res["handoff_status"] = serde_json::json!("pending");
             }
         }
         self.routing_cache.expire();
@@ -2670,5 +2680,78 @@ mod tests {
         assert!(serde_json::from_slice::<LegacyNodeAdmin>(&probe_bytes).is_err());
 
         control.voter.raft.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_leader_quorum_ready_enforces_hard_deadline_for_self_and_remote_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = crate::control_plane::disk_watermarks::LocalDiskState::new(
+            dir.path().to_path_buf(),
+            Default::default(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let new_control = |rpc, name: &str| {
+            SocketControlPlane::open(
+                rpc,
+                Arc::new(SimClock::new(10 * SECOND)),
+                dir.path().join(name),
+                false,
+                BTreeMap::new(),
+                crate::control_plane::repair::DEFAULT_DEAD_NODE_DELAY_NS,
+                local.clone(),
+            )
+            .unwrap()
+        };
+
+        // 1. Self target before initialization fails closed within budget.
+        let self_cp = new_control(
+            PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1u64, addr)]))),
+            "self.json",
+        );
+        let start = Instant::now();
+        assert!(!self_cp.wait_leader_quorum_ready(1, Duration::from_millis(100)));
+        assert!(start.elapsed() < Duration::from_millis(350));
+
+        // 2. Self target once initialized & leader succeeds without modifying applied log.
+        self_cp.initialize_genesis_voter().await.unwrap();
+        for _ in 0..100 {
+            if self_cp.voter.is_raft_leader() && self_cp.voter.settled_applied_log_id().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let log_before = self_cp.voter.settled_applied_log_id().unwrap();
+        assert!(self_cp.wait_leader_quorum_ready(1, Duration::from_secs(2)));
+        assert_eq!(Some(log_before), self_cp.voter.settled_applied_log_id());
+        self_cp.voter.raft.shutdown().await.unwrap();
+
+        // 3. Remote peer delaying ProbeCapabilities by 2,700ms under a 2s budget must time out
+        // strictly within the 2s budget and NEVER accept a late success at 2.7s.
+        let rpc = PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1u64, addr), (2, addr)])));
+        let server = rpc.with_id(2);
+        let remote = new_control(rpc, "remote.json");
+        let task = tokio::spawn(server.serve(listener, |_from, method, body| async move {
+            let req: NodeAdminRequest = serde_json::from_slice(&body).unwrap();
+            assert_eq!(method, peer_rpc::NODE_ADMIN);
+            assert!(matches!(req, NodeAdminRequest::ProbeCapabilities));
+            tokio::time::sleep(Duration::from_millis(2700)).await;
+            let reply: Result<serde_json::Value, ControlPlaneError> =
+                Ok(serde_json::json!({"rpc": 36, "relocate_voter_v2": true}));
+            peer_rpc::reply(Ok(reply)).map_err(|e| e.to_string())
+        }));
+
+        let start = Instant::now();
+        let ready = tokio::task::spawn_blocking(move || {
+            remote.wait_leader_quorum_ready(2, Duration::from_secs(2))
+        })
+        .await
+        .unwrap();
+        let elapsed = start.elapsed();
+        task.abort();
+        assert!(
+            !ready && elapsed < Duration::from_millis(2250),
+            "late remote ProbeCapabilities must time out within 2s budget: ready={ready} elapsed={elapsed:?}"
+        );
     }
 }

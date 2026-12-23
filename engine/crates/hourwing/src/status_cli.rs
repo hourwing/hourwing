@@ -19,7 +19,8 @@ const SUBMIT_RETRY_BACKOFF: Duration = Duration::from_millis(200);
 /// Returns true only for explicit transient server-side unavailability (HTTP 503) where the
 /// admin request was rejected before admission (e.g. leader handoff, check-quorum contact refresh,
 /// current-term entry not yet applied, or transient admin concurrency limit).
-/// Non-transient 4xx (400/401/403/404/409/412/422) and 500 errors are NEVER retried.
+/// Non-transient 4xx (400/401/403/404/409/412/422), 500, and JSON 503 responses whose `errorType`
+/// is missing, non-string, or anything other than `"unavailable"` are NEVER retried.
 fn is_retryable_transient_503(status_code: u16, body: &[u8]) -> bool {
     if status_code != 503 {
         return false;
@@ -27,35 +28,69 @@ fn is_retryable_transient_503(status_code: u16, body: &[u8]) -> bool {
     let Ok(doc) = serde_json::from_slice::<Value>(body) else {
         return true;
     };
-    matches!(
-        doc.get("errorType").and_then(Value::as_str),
-        Some("unavailable") | None
-    )
+    doc.get("errorType").and_then(Value::as_str) == Some("unavailable")
 }
 
 /// Submits an idempotent admin HTTP request, retrying transient HTTP 503 responses only when
-/// `wait_deadline` is `Some` (explicit `--wait` mode) and budget remains.
+/// `wait_deadline` is `Some` (explicit `--wait` mode) and positive budget remains both before
+/// sending and after backoff.
 fn submit_with_wait_retry<F>(
     wait_deadline: Option<Instant>,
     retry_backoff: Duration,
     mut send: F,
 ) -> Result<(u16, Vec<u8>), String>
 where
-    F: FnMut() -> Result<(u16, Vec<u8>), String>,
+    F: FnMut(Option<Instant>) -> Result<(u16, Vec<u8>), String>,
 {
+    let mut last_503: Option<(u16, Vec<u8>)> = None;
     loop {
-        let (status_code, body) = send()?;
+        if let Some(deadline) = wait_deadline {
+            if deadline
+                .checked_duration_since(Instant::now())
+                .is_none_or(|rem| rem.is_zero())
+            {
+                if let Some(prev) = last_503 {
+                    return Ok(prev);
+                }
+                return Err("timed out before drain request could be submitted".into());
+            }
+        }
+        let (status_code, body) = match send(wait_deadline) {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(prev) = last_503 {
+                    return Ok(prev);
+                }
+                return Err(err);
+            }
+        };
         let Some(deadline) = wait_deadline else {
             return Ok((status_code, body));
         };
+        if Instant::now() > deadline {
+            if is_retryable_transient_503(status_code, &body) {
+                return Ok((status_code, body));
+            }
+            if let Some(prev) = last_503 {
+                return Ok(prev);
+            }
+            return Err(format!(
+                "timed out after receiving HTTP {status_code}: {}",
+                String::from_utf8_lossy(&body).trim()
+            ));
+        }
         if !is_retryable_transient_503(status_code, &body) {
             return Ok((status_code, body));
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok((status_code, body));
+        last_503 = Some((status_code, body));
+        // Only sleep and retry if positive budget will still remain to send another attempt.
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or(Duration::ZERO);
+        if remaining <= retry_backoff {
+            return Ok(last_503.unwrap());
         }
-        std::thread::sleep(retry_backoff.min(remaining));
+        std::thread::sleep(retry_backoff);
     }
 }
 
@@ -137,10 +172,11 @@ pub fn run_drain(mut args: impl Iterator<Item = String>, draining: bool) -> Resu
         .ok_or_else(|| format!("hourwing {cmd} requires --node ID (>= 1)"))?;
     let token = load_bearer_token(token_file)?;
     let endpoint = format!("/api/v1/cluster/nodes/{node_id}/{cmd}");
-    let deadline = wait.then(|| Instant::now() + Duration::from_secs(timeout_secs.max(1)));
-    let (status_code, body) = submit_with_wait_retry(deadline, SUBMIT_RETRY_BACKOFF, || {
-        http_request("POST", &url, &endpoint, token.as_deref(), b"")
-    })?;
+    let deadline = wait.then(|| Instant::now() + Duration::from_secs(timeout_secs));
+    let (status_code, body) =
+        submit_with_wait_retry(deadline, SUBMIT_RETRY_BACKOFF, |req_deadline| {
+            http_request_with_deadline("POST", &url, &endpoint, token.as_deref(), b"", req_deadline)
+        })?;
     if status_code != 200 {
         let snippet = String::from_utf8_lossy(&body);
         return Err(format!(
@@ -157,7 +193,36 @@ pub fn run_drain(mut args: impl Iterator<Item = String>, draining: bool) -> Resu
     };
 
     loop {
-        let (code, status_body) = fetch_cluster_status(&url, token.as_deref())?;
+        if deadline
+            .checked_duration_since(Instant::now())
+            .is_none_or(|rem| rem.is_zero())
+        {
+            return Err(format!(
+                "timed out after {timeout_secs}s waiting for node-{node_id} to finish draining (drain already committed at catalog_version={catalog_ver})"
+            ));
+        }
+        let (code, status_body) = match fetch_cluster_status_with_deadline(
+            &url,
+            token.as_deref(),
+            Some(deadline),
+        ) {
+            Ok(res) => res,
+            Err(err) if Instant::now() >= deadline || err.contains("deadline exceeded") => {
+                return Err(format!(
+                        "timed out after {timeout_secs}s waiting for node-{node_id} to finish draining (drain already committed at catalog_version={catalog_ver}): {err}"
+                    ));
+            }
+            Err(err) => {
+                return Err(format!(
+                        "node-{node_id} drain committed (catalog_version={catalog_ver}), but status poll failed: {err}"
+                    ));
+            }
+        };
+        if Instant::now() > deadline {
+            return Err(format!(
+                "timed out after {timeout_secs}s waiting for node-{node_id} to finish draining (drain already committed at catalog_version={catalog_ver})"
+            ));
+        }
         if code == 200 {
             if let Ok(status_doc) = serde_json::from_slice::<Value>(&status_body) {
                 let node_entry = status_doc["data"]["nodes"].as_array().and_then(|nodes| {
@@ -187,12 +252,15 @@ pub fn run_drain(mut args: impl Iterator<Item = String>, draining: bool) -> Resu
                 }
             }
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or(Duration::ZERO);
+        if remaining.is_zero() {
             return Err(format!(
-                "timed out after {timeout_secs}s waiting for node-{node_id} to finish draining"
+                "timed out after {timeout_secs}s waiting for node-{node_id} to finish draining (drain already committed at catalog_version={catalog_ver})"
             ));
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(500).min(remaining));
     }
 }
 
@@ -622,7 +690,25 @@ pub(super) fn fetch_cluster_status(
     url: &str,
     token: Option<&str>,
 ) -> Result<(u16, Vec<u8>), String> {
-    http_request("GET", url, "/api/v1/status/cluster", token, b"")
+    fetch_cluster_status_with_deadline(url, token, None)
+}
+
+fn fetch_cluster_status_with_deadline(
+    url: &str,
+    token: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<(u16, Vec<u8>), String> {
+    http_request_with_deadline("GET", url, "/api/v1/status/cluster", token, b"", deadline)
+}
+
+fn remaining_io_timeout(deadline: Option<Instant>) -> Result<Duration, String> {
+    let Some(deadline) = deadline else {
+        return Ok(HTTP_TIMEOUT);
+    };
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(rem) if !rem.is_zero() => Ok(HTTP_TIMEOUT.min(rem)),
+        _ => Err("deadline exceeded".into()),
+    }
 }
 
 pub(super) fn http_request(
@@ -632,6 +718,17 @@ pub(super) fn http_request(
     token: Option<&str>,
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), String> {
+    http_request_with_deadline(method, url, endpoint, token, body, None)
+}
+
+fn http_request_with_deadline(
+    method: &str,
+    url: &str,
+    endpoint: &str,
+    token: Option<&str>,
+    body: &[u8],
+    deadline: Option<Instant>,
+) -> Result<(u16, Vec<u8>), String> {
     let (host, port, path) = parse_http_url(url, endpoint)?;
     let addr_str = format!("{host}:{port}");
     let addr = addr_str
@@ -639,10 +736,11 @@ pub(super) fn http_request(
         .map_err(|e| format!("resolve {addr_str}: {e}"))?
         .next()
         .ok_or_else(|| format!("no address resolved for {addr_str}"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT)
+    let connect_timeout = remaining_io_timeout(deadline)?;
+    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)
         .map_err(|e| format!("connect to {addr_str}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
+    let write_timeout = remaining_io_timeout(deadline)?;
+    let _ = stream.set_write_timeout(Some(write_timeout));
     let authorization = token
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
         .unwrap_or_default();
@@ -665,15 +763,30 @@ pub(super) fn http_request(
         .write_all(req.as_bytes())
         .map_err(|e| format!("write request to {addr_str}: {e}"))?;
     if !body.is_empty() {
+        let body_timeout = remaining_io_timeout(deadline)?;
+        let _ = stream.set_write_timeout(Some(body_timeout));
         stream
             .write_all(body)
             .map_err(|e| format!("write body to {addr_str}: {e}"))?;
     }
     let mut raw = Vec::new();
-    stream
-        .take(MAX_STATUS_BYTES as u64)
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read response from {addr_str}: {e}"))?;
+    let mut chunk = [0u8; 8192];
+    while raw.len() < MAX_STATUS_BYTES {
+        let read_timeout = remaining_io_timeout(deadline)?;
+        let _ = stream.set_read_timeout(Some(read_timeout));
+        let max_read = (MAX_STATUS_BYTES - raw.len()).min(chunk.len());
+        match stream.read(&mut chunk[..max_read]) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read response from {addr_str}: {e}")),
+        }
+    }
+    if let Some(deadline) = deadline {
+        if Instant::now() > deadline {
+            return Err("deadline exceeded".into());
+        }
+    }
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -958,7 +1071,7 @@ mod tests {
         let (code, body) = submit_with_wait_retry(
             Some(Instant::now() + Duration::from_secs(2)),
             Duration::from_millis(5),
-            || {
+            |_| {
                 attempts += 1;
                 if attempts < 3 {
                     Ok((503, body_503.to_vec()))
@@ -973,27 +1086,42 @@ mod tests {
             (3, 200, body_200.as_slice())
         );
 
+        // 1b. Non-JSON 503 is treated as transient proxy/readiness 503 and retries.
+        let mut non_json_attempts = 0usize;
+        let (code, _) = submit_with_wait_retry(
+            Some(Instant::now() + Duration::from_secs(2)),
+            Duration::from_millis(5),
+            |_| {
+                non_json_attempts += 1;
+                if non_json_attempts == 1 {
+                    Ok((503, b"Service Unavailable".to_vec()))
+                } else {
+                    Ok((200, body_200.to_vec()))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!((non_json_attempts, code), (2, 200));
+
         // 2. Without --wait: 503 fails immediately on attempt 1 with zero retries.
         let mut no_wait_attempts = 0usize;
-        let (code, _) = submit_with_wait_retry(None, Duration::from_millis(5), || {
+        let (code, _) = submit_with_wait_retry(None, Duration::from_millis(5), |_| {
             no_wait_attempts += 1;
             Ok((503, body_503.to_vec()))
         })
         .unwrap();
         assert_eq!((no_wait_attempts, code), (1, 503));
 
-        // 3. With --wait: non-transient 400/401/403/409/412/422/500 fail immediately on attempt 1.
-        for bad_code in [400u16, 401, 403, 409, 412, 422, 500] {
+        // 3. With --wait: non-transient 400/401/403/404/409/412/422/500 fail immediately on attempt 1
+        // even when body carries `"errorType":"unavailable"`.
+        for bad_code in [400u16, 401, 403, 404, 409, 412, 422, 500] {
             let mut bad_attempts = 0usize;
             let (code, _) = submit_with_wait_retry(
                 Some(Instant::now() + Duration::from_secs(2)),
                 Duration::from_millis(5),
-                || {
+                |_| {
                     bad_attempts += 1;
-                    Ok((
-                        bad_code,
-                        br#"{"error":"rejected","errorType":"bad_data","status":"error"}"#.to_vec(),
-                    ))
+                    Ok((bad_code, body_503.to_vec()))
                 },
             )
             .unwrap();
@@ -1004,19 +1132,182 @@ mod tests {
             );
         }
 
-        // 4. With --wait and persistent 503: stops when deadline expires and returns 503.
+        // 3b. Valid JSON 503 with missing, null, numeric, or non-unavailable errorType MUST NOT retry.
+        for bad_json_503 in [
+            br#"{"error":"not classified"}"#.as_slice(),
+            br#"{"errorType":null,"error":"not classified"}"#.as_slice(),
+            br#"{"errorType":7,"error":"not classified"}"#.as_slice(),
+            br#"{"errorType":"bad_data","error":"original"}"#.as_slice(),
+            br#"{"errorType":[],"error":"not classified"}"#.as_slice(),
+        ] {
+            let mut json_attempts = 0usize;
+            let (code, returned) = submit_with_wait_retry(
+                Some(Instant::now() + Duration::from_secs(2)),
+                Duration::from_millis(5),
+                |_| {
+                    json_attempts += 1;
+                    Ok((503, bad_json_503.to_vec()))
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                (json_attempts, code, returned.as_slice()),
+                (1, 503, bad_json_503),
+                "unclassified JSON 503 must fail immediately without retry"
+            );
+        }
+
+        // 4. With --wait and persistent 503: stops BEFORE exceeding deadline and never sends after deadline.
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(60);
         let mut expired_attempts = 0usize;
-        let (code, _) = submit_with_wait_retry(
-            Some(Instant::now() + Duration::from_millis(25)),
-            Duration::from_millis(10),
-            || {
-                expired_attempts += 1;
-                Ok((503, body_503.to_vec()))
-            },
-        )
+        let (code, _) = submit_with_wait_retry(Some(deadline), Duration::from_millis(20), |_| {
+            assert!(
+                Instant::now() <= deadline,
+                "must never send a retry past deadline"
+            );
+            expired_attempts += 1;
+            Ok((503, body_503.to_vec()))
+        })
         .unwrap();
         assert_eq!(code, 503);
         assert!(expired_attempts >= 2, "expected retries before deadline");
+    }
+
+    #[test]
+    fn run_drain_with_wait_enforces_hard_deadline_on_slow_submit_slow_poll_and_after_backoff() {
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+
+        // Helper that serves scripted responses and records (verb, elapsed) for every received request.
+        fn run_scripted_drain(
+            delays_ms: Vec<u64>,
+            post_failures: usize,
+            timeout_secs: &str,
+        ) -> (Result<(), String>, Duration, Vec<(String, Duration)>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _ = listener.set_nonblocking(true);
+            let seen = Arc::new(Mutex::new(Vec::<(String, Duration)>::new()));
+            let seen_srv = Arc::clone(&seen);
+            let stop = Arc::new(AtomicUsize::new(0));
+            let stop_srv = Arc::clone(&stop);
+            let start = Instant::now();
+
+            let server = std::thread::spawn(move || {
+                while stop_srv.load(Ordering::Relaxed) == 0 {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 2048];
+                            let Ok(n) = stream.read(&mut buf) else {
+                                continue;
+                            };
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let verb = req.split_whitespace().next().unwrap_or("").to_owned();
+                            let idx = {
+                                let mut guard = seen_srv.lock().unwrap();
+                                let idx = guard.len();
+                                guard.push((verb.clone(), start.elapsed()));
+                                idx
+                            };
+                            if let Some(&delay) = delays_ms.get(idx) {
+                                if delay > 0 {
+                                    std::thread::sleep(Duration::from_millis(delay));
+                                }
+                            }
+                            let (status, body) = if verb == "GET" {
+                                (
+                                    "200 OK",
+                                    r#"{"status":"success","data":{"nodes":[{"node_id":1,"primary_tablets":0,"secondary_tablets":0}],"raft":{"expansion":null},"tablets":[{"primary_caught_up":true,"secondary_caught_up":true}]}}"#,
+                                )
+                            } else if idx < post_failures {
+                                (
+                                    "503 Service Unavailable",
+                                    r#"{"errorType":"unavailable","error":"handoff"}"#,
+                                )
+                            } else {
+                                (
+                                    "200 OK",
+                                    r#"{"status":"success","data":{"catalog_version":8}}"#,
+                                )
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let url = format!("http://{addr}");
+            let args = [
+                "--node".to_owned(),
+                "1".to_owned(),
+                "--url".to_owned(),
+                url,
+                "--wait".to_owned(),
+                "--timeout".to_owned(),
+                timeout_secs.to_owned(),
+            ];
+            let res = run_drain(args.into_iter(), true);
+            let elapsed = start.elapsed();
+            stop.store(1, Ordering::Relaxed);
+            server.join().unwrap();
+            let recorded = seen.lock().unwrap().clone();
+            (res, elapsed, recorded)
+        }
+
+        // Case A: after-backoff (910ms 503 -> remaining < 200ms -> no second POST past 1s).
+        let (res, elapsed, seen) = run_scripted_drain(vec![910, 450], 1, "1");
+        assert!(res.is_err(), "after-backoff must fail with 503");
+        assert!(elapsed < Duration::from_millis(1150), "elapsed={elapsed:?}");
+        assert_eq!(
+            seen.len(),
+            1,
+            "must not issue a second POST past deadline: {seen:?}"
+        );
+        assert!(seen.iter().all(|(_, t)| *t < Duration::from_secs(1)));
+
+        // Case B: slow-submit (POST delayed 1450ms -> aborted at 1s timeout, zero GET).
+        let (res, elapsed, seen) = run_scripted_drain(vec![1450], 0, "1");
+        assert!(res.is_err(), "slow-submit must fail at 1s deadline");
+        assert!(elapsed < Duration::from_millis(1150), "elapsed={elapsed:?}");
+        assert_eq!(
+            seen.len(),
+            1,
+            "must not poll after slow-submit timeout: {seen:?}"
+        );
+
+        // Case C: slow-poll (POST succeeds, GET delayed 1450ms -> aborted at 1s, preserves committed info).
+        let (res, elapsed, seen) = run_scripted_drain(vec![0, 1450], 0, "1");
+        let err = res.expect_err("slow-poll must fail at 1s deadline");
+        assert!(
+            err.contains("catalog_version=8"),
+            "timeout error after committed drain must retain catalog_version: {err}"
+        );
+        assert!(elapsed < Duration::from_millis(1150), "elapsed={elapsed:?}");
+        assert!(seen.iter().all(|(_, t)| *t < Duration::from_secs(1)));
+
+        // Case D: persistent 503s -> all POSTs strictly before 1s, total < 1.15s.
+        let (res, elapsed, seen) = run_scripted_drain(vec![], 999, "1");
+        let err = res.expect_err("persistent 503 must fail");
+        assert!(err.contains("HTTP 503"), "err={err}");
+        assert!(elapsed < Duration::from_millis(1150), "elapsed={elapsed:?}");
+        assert!(
+            seen.iter().all(|(_, t)| *t < Duration::from_secs(1)),
+            "no request may be issued at/after 1s: {seen:?}"
+        );
     }
 
     #[test]
