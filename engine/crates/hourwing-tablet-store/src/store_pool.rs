@@ -12414,13 +12414,14 @@ mod tests {
             assert_eq!(end_lsn, 10 + n as u64 - 1);
             assert_eq!(updates.len(), n);
             let frames = decode_frame_kinds(&bytes, 10);
-            assert_eq!(frames.len(), n, "primary n={n} must emit 1 frame per tablet");
+            assert_eq!(
+                frames.len(),
+                n,
+                "primary n={n} must emit 1 frame per tablet"
+            );
             assert!(
                 frames.iter().all(|&(k, f, c, ord)| {
-                    k == WalFrameKind::Samples
-                        && f == WAL_FLAG_COMPACT_FLOATS
-                        && c == 1
-                        && ord == 1
+                    k == WalFrameKind::Samples && f == WAL_FLAG_COMPACT_FLOATS && c == 1 && ord == 1
                 }),
                 "primary n={n} must emit only compact Samples frames (0 CoalescedBatch)"
             );
@@ -12447,10 +12448,7 @@ mod tests {
             );
             assert!(
                 sec_frames.iter().all(|&(k, f, c, ord)| {
-                    k == WalFrameKind::Samples
-                        && f == WAL_FLAG_COMPACT_FLOATS
-                        && c == 1
-                        && ord == 1
+                    k == WalFrameKind::Samples && f == WAL_FLAG_COMPACT_FLOATS && c == 1 && ord == 1
                 }),
                 "secondary n={n} must emit only compact Samples frames (0 CoalescedBatch)"
             );

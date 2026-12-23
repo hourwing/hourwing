@@ -2189,8 +2189,16 @@ fn multi_tablet_compact_float_boundaries_never_emit_coalesced_kind6_end_to_end()
     assert_eq!(
         new_64,
         vec![
-            (WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32),
-            (WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32),
+            (
+                WalFrameKind::Samples,
+                WAL_FLAG_COMPACT_FLOATS,
+                rows_64 as u32
+            ),
+            (
+                WalFrameKind::Samples,
+                WAL_FLAG_COMPACT_FLOATS,
+                rows_64 as u32
+            ),
         ]
     );
     seen += new_64.len();
@@ -2227,7 +2235,14 @@ fn multi_tablet_compact_float_boundaries_never_emit_coalesced_kind6_end_to_end()
     let new_scope = count_frames_since(&fs, seen);
     assert_eq!(
         new_scope,
-        vec![(WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32); 4]
+        vec![
+            (
+                WalFrameKind::Samples,
+                WAL_FLAG_COMPACT_FLOATS,
+                rows_64 as u32
+            );
+            4
+        ]
     );
     seen += new_scope.len();
 
@@ -2246,7 +2261,14 @@ fn multi_tablet_compact_float_boundaries_never_emit_coalesced_kind6_end_to_end()
     let new_ts = count_frames_since(&fs, seen);
     assert_eq!(
         new_ts,
-        vec![(WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32); 4]
+        vec![
+            (
+                WalFrameKind::Samples,
+                WAL_FLAG_COMPACT_FLOATS,
+                rows_64 as u32
+            );
+            4
+        ]
     );
     seen += new_ts.len();
 
@@ -2289,15 +2311,31 @@ fn multi_tablet_compact_float_boundaries_never_emit_coalesced_kind6_end_to_end()
     assert_eq!(
         new_mid,
         vec![
-            (WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32),
-            (WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32),
+            (
+                WalFrameKind::Samples,
+                WAL_FLAG_COMPACT_FLOATS,
+                rows_64 as u32
+            ),
+            (
+                WalFrameKind::Samples,
+                WAL_FLAG_COMPACT_FLOATS,
+                rows_64 as u32
+            ),
             (
                 WalFrameKind::SamplesWithDefs,
                 hourwing_tablet_contract::WAL_FLAG_HAS_INLINE_SERIES_DEFS,
                 (rows_64 + 1) as u32,
             ),
-            (WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32),
-            (WalFrameKind::Samples, WAL_FLAG_COMPACT_FLOATS, rows_64 as u32),
+            (
+                WalFrameKind::Samples,
+                WAL_FLAG_COMPACT_FLOATS,
+                rows_64 as u32
+            ),
+            (
+                WalFrameKind::Samples,
+                WAL_FLAG_COMPACT_FLOATS,
+                rows_64 as u32
+            ),
         ]
     );
     assert_eq!(
