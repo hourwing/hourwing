@@ -1553,21 +1553,58 @@ impl SocketControlPlane {
         Ok(())
     }
 
+    /// Confirms that `leader` itself has both applied its current-term entry and established
+    /// fresh check-quorum majority contact (using the existing read-only `ProbeCapabilities`
+    /// admin check) before reporting `handoff_status = "completed"`.
+    fn wait_leader_quorum_ready(&self, leader: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let probe: Result<serde_json::Value, ControlPlaneError> = if leader == self.rpc.id {
+                self.leader_node_admin(NodeAdminRequest::ProbeCapabilities)
+            } else {
+                self.rpc
+                    .call(
+                        leader,
+                        peer_rpc::NODE_ADMIN,
+                        &NodeAdminRequest::ProbeCapabilities,
+                    )
+                    .map_err(rpc_error)
+                    .and_then(|inner| inner)
+            };
+            if probe.is_ok() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50).min(remaining));
+        }
+    }
+
     pub(crate) fn node_admin(
         &self,
         req: NodeAdminRequest,
     ) -> Result<serde_json::Value, ControlPlaneError> {
         let leader = self.leader()?;
-        let res = if leader == self.rpc.id {
+        let is_relocate = matches!(req, NodeAdminRequest::RelocateVoterV2 { .. });
+        let mut res = if leader == self.rpc.id {
             self.leader_node_admin(req)
         } else {
-            if matches!(req, NodeAdminRequest::RelocateVoterV2 { .. }) {
+            if is_relocate {
                 self.verify_remote_rpc36_v2(leader)?;
             }
             self.rpc
                 .call(leader, peer_rpc::NODE_ADMIN, &req)
                 .map_err(rpc_error)?
         }?;
+        if is_relocate && res["handoff_status"].as_str() == Some("completed") {
+            if let Some(new_leader) = res["leader"].as_u64() {
+                if !self.wait_leader_quorum_ready(new_leader, Duration::from_secs(2)) {
+                    res["handoff_status"] = serde_json::json!("pending");
+                }
+            }
+        }
         self.routing_cache.expire();
         Ok(res)
     }

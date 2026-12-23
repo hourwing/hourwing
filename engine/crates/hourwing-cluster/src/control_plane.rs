@@ -3560,13 +3560,19 @@ impl OpenRaftVoterHandle {
     /// Refreshes D3 leader term state & majority check-quorum contact timestamps against
     /// reachable peers that have NOT voted for any higher term.
     pub fn refresh_quorum_contact(&self, now_mono: MonoInstant) -> (bool, u64, u64) {
+        let (applied_in_term, fresh_quorum, term, silence_rem) =
+            self.refresh_quorum_contact_detail(now_mono);
+        (applied_in_term && fresh_quorum, term, silence_rem)
+    }
+
+    fn refresh_quorum_contact_detail(&self, now_mono: MonoInstant) -> (bool, bool, u64, u64) {
         let mut vol = self.volatile.lock();
         let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.state != ServerState::Leader
             || self.store.disk.as_ref().is_some_and(|d| d.is_failed())
         {
             vol.reset_on_step_down();
-            return (false, metrics.current_term, 0);
+            return (false, false, metrics.current_term, 0);
         }
 
         let term = metrics.current_term;
@@ -3652,11 +3658,8 @@ impl OpenRaftVoterHandle {
         vol.quorum_ack_sent_mono.insert(self.voter_id.0, checked_at);
         let silence_rem = vol.silence_remaining_ns(now_mono);
         let applied_in_term = vol.applied_as_leader(self.voter_id, metrics.last_applied);
-        (
-            applied_in_term && self.fresh_quorum(&vol, checked_at, &voter_configs),
-            term,
-            silence_rem,
-        )
+        let fresh_quorum = self.fresh_quorum(&vol, checked_at, &voter_configs);
+        (applied_in_term, fresh_quorum, term, silence_rem)
     }
 
     /// TLA+ `MembershipRelocation::QuorumForAll`: check-quorum requires a fresh majority of
@@ -3863,8 +3866,14 @@ impl OpenRaftVoterHandle {
                 leader_hint: metrics.current_leader.map(NodeId),
             });
         }
-        let (quorum_ok, term, _) = self.refresh_quorum_contact(now_mono);
-        if !quorum_ok {
+        let (applied_in_term, fresh_quorum, term, _) = self.refresh_quorum_contact_detail(now_mono);
+        if !applied_in_term {
+            return Err(ControlPlaneError::QuorumUnavailable(format!(
+                "leader {:?} in term {} has not yet applied its current-term entry",
+                self.voter_id, term
+            )));
+        }
+        if !fresh_quorum {
             return Err(ControlPlaneError::QuorumUnavailable(format!(
                 "leader {:?} in term {} lost check-quorum majority contact",
                 self.voter_id, term
@@ -5664,6 +5673,13 @@ mod quorum_contact_tests {
         assert!(leader.refresh_quorum_contact(received).0);
         clock.advance_ns(1);
         assert!(!leader.refresh_quorum_contact(received).0);
+        let err = leader.require_leader_with_quorum(clock.now()).expect_err(
+            "expired check-quorum majority contact must fail closed with QuorumUnavailable",
+        );
+        assert!(
+            matches!(err, ControlPlaneError::QuorumUnavailable(ref msg) if msg.contains("lost check-quorum majority contact")),
+            "expected lost check-quorum majority contact error, got {err:?}"
+        );
         cluster.shutdown().unwrap();
     }
 

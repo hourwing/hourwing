@@ -14,6 +14,50 @@ const DEFAULT_URL: &str = "http://127.0.0.1:9201";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_STATUS_BYTES: usize = 8 << 20;
 const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 120;
+const SUBMIT_RETRY_BACKOFF: Duration = Duration::from_millis(200);
+
+/// Returns true only for explicit transient server-side unavailability (HTTP 503) where the
+/// admin request was rejected before admission (e.g. leader handoff, check-quorum contact refresh,
+/// current-term entry not yet applied, or transient admin concurrency limit).
+/// Non-transient 4xx (400/401/403/404/409/412/422) and 500 errors are NEVER retried.
+fn is_retryable_transient_503(status_code: u16, body: &[u8]) -> bool {
+    if status_code != 503 {
+        return false;
+    }
+    let Ok(doc) = serde_json::from_slice::<Value>(body) else {
+        return true;
+    };
+    matches!(
+        doc.get("errorType").and_then(Value::as_str),
+        Some("unavailable") | None
+    )
+}
+
+/// Submits an idempotent admin HTTP request, retrying transient HTTP 503 responses only when
+/// `wait_deadline` is `Some` (explicit `--wait` mode) and budget remains.
+fn submit_with_wait_retry<F>(
+    wait_deadline: Option<Instant>,
+    retry_backoff: Duration,
+    mut send: F,
+) -> Result<(u16, Vec<u8>), String>
+where
+    F: FnMut() -> Result<(u16, Vec<u8>), String>,
+{
+    loop {
+        let (status_code, body) = send()?;
+        let Some(deadline) = wait_deadline else {
+            return Ok((status_code, body));
+        };
+        if !is_retryable_transient_503(status_code, &body) {
+            return Ok((status_code, body));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok((status_code, body));
+        }
+        std::thread::sleep(retry_backoff.min(remaining));
+    }
+}
 
 fn load_bearer_token(token_file: Option<String>) -> Result<Option<String>, String> {
     let token = token_file
@@ -93,7 +137,10 @@ pub fn run_drain(mut args: impl Iterator<Item = String>, draining: bool) -> Resu
         .ok_or_else(|| format!("hourwing {cmd} requires --node ID (>= 1)"))?;
     let token = load_bearer_token(token_file)?;
     let endpoint = format!("/api/v1/cluster/nodes/{node_id}/{cmd}");
-    let (status_code, body) = http_request("POST", &url, &endpoint, token.as_deref(), b"")?;
+    let deadline = wait.then(|| Instant::now() + Duration::from_secs(timeout_secs.max(1)));
+    let (status_code, body) = submit_with_wait_retry(deadline, SUBMIT_RETRY_BACKOFF, || {
+        http_request("POST", &url, &endpoint, token.as_deref(), b"")
+    })?;
     if status_code != 200 {
         let snippet = String::from_utf8_lossy(&body);
         return Err(format!(
@@ -105,11 +152,10 @@ pub fn run_drain(mut args: impl Iterator<Item = String>, draining: bool) -> Resu
         serde_json::from_slice(&body).map_err(|e| format!("parse {cmd} response JSON: {e}"))?;
     let catalog_ver = doc["data"]["catalog_version"].as_u64().unwrap_or(0);
     println!("node-{node_id}: {cmd} committed (catalog_version={catalog_ver})");
-    if !wait {
+    let Some(deadline) = deadline else {
         return Ok(());
-    }
+    };
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
     loop {
         let (code, status_body) = fetch_cluster_status(&url, token.as_deref())?;
         if code == 200 {
@@ -900,5 +946,137 @@ mod tests {
         assert_eq!(parse_expected_voters_csv("3,1,2").unwrap(), vec![1, 2, 3]);
         assert!(parse_expected_voters_csv("1,2").is_err());
         assert!(parse_expected_voters_csv("0,1,2").is_err());
+    }
+
+    #[test]
+    fn wait_submit_retries_transient_503_but_fails_closed_on_4xx_500_and_non_wait() {
+        let body_503 = br#"{"error":"control plane quorum unavailable: leader NodeId(2) in term 2 lost check-quorum majority contact","errorType":"unavailable","status":"error"}"#;
+        let body_200 = br#"{"status":"success","data":{"catalog_version":7}}"#;
+
+        // 1. With --wait deadline: first two 503s retry and 3rd attempt succeeds (200).
+        let mut attempts = 0usize;
+        let (code, body) = submit_with_wait_retry(
+            Some(Instant::now() + Duration::from_secs(2)),
+            Duration::from_millis(5),
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Ok((503, body_503.to_vec()))
+                } else {
+                    Ok((200, body_200.to_vec()))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (attempts, code, body.as_slice()),
+            (3, 200, body_200.as_slice())
+        );
+
+        // 2. Without --wait: 503 fails immediately on attempt 1 with zero retries.
+        let mut no_wait_attempts = 0usize;
+        let (code, _) = submit_with_wait_retry(None, Duration::from_millis(5), || {
+            no_wait_attempts += 1;
+            Ok((503, body_503.to_vec()))
+        })
+        .unwrap();
+        assert_eq!((no_wait_attempts, code), (1, 503));
+
+        // 3. With --wait: non-transient 400/401/403/409/412/422/500 fail immediately on attempt 1.
+        for bad_code in [400u16, 401, 403, 409, 412, 422, 500] {
+            let mut bad_attempts = 0usize;
+            let (code, _) = submit_with_wait_retry(
+                Some(Instant::now() + Duration::from_secs(2)),
+                Duration::from_millis(5),
+                || {
+                    bad_attempts += 1;
+                    Ok((
+                        bad_code,
+                        br#"{"error":"rejected","errorType":"bad_data","status":"error"}"#.to_vec(),
+                    ))
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                (bad_attempts, code),
+                (1, bad_code),
+                "HTTP {bad_code} must never be retried"
+            );
+        }
+
+        // 4. With --wait and persistent 503: stops when deadline expires and returns 503.
+        let mut expired_attempts = 0usize;
+        let (code, _) = submit_with_wait_retry(
+            Some(Instant::now() + Duration::from_millis(25)),
+            Duration::from_millis(10),
+            || {
+                expired_attempts += 1;
+                Ok((503, body_503.to_vec()))
+            },
+        )
+        .unwrap();
+        assert_eq!(code, 503);
+        assert!(expired_attempts >= 2, "expected retries before deadline");
+    }
+
+    #[test]
+    fn run_drain_with_wait_recovers_after_two_transient_503s_over_http() {
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits_srv = Arc::clone(&post_hits);
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.starts_with("POST /api/v1/cluster/nodes/1/drain ") {
+                    let hit = post_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    if hit <= 2 {
+                        (
+                            "503 Service Unavailable",
+                            r#"{"error":"control plane quorum unavailable: leader NodeId(2) in term 2 lost check-quorum majority contact","errorType":"unavailable","status":"error"}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"status":"success","data":{"catalog_version":9}}"#,
+                        )
+                    }
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"status":"success","data":{"nodes":[{"node_id":1,"primary_tablets":0,"secondary_tablets":0}],"raft":{"expansion":null},"tablets":[{"primary_caught_up":true,"secondary_caught_up":true}]}}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let args = [
+            "--node".to_owned(),
+            "1".to_owned(),
+            "--url".to_owned(),
+            url,
+            "--wait".to_owned(),
+            "--timeout".to_owned(),
+            "5".to_owned(),
+        ];
+        run_drain(args.into_iter(), true).expect("drain --wait should succeed on 3rd POST");
+        server.join().unwrap();
+        assert_eq!(post_hits.load(Ordering::SeqCst), 3);
     }
 }
