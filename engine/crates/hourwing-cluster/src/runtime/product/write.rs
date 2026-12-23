@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{mpsc, OnceLock, Weak};
 
 mod colocated;
+#[cfg(test)]
+mod commit_skew_tests;
 mod membership;
 mod pressure;
 
@@ -1679,6 +1681,11 @@ impl ClusterRuntime {
         if durable.is_empty() {
             return Ok((failed, None));
         }
+        #[cfg(test)]
+        commit_skew_tests::maybe_pause_before_commit(
+            &product.cluster_name,
+            durable.keys().copied(),
+        );
         let snapshot = self.refresh_snapshot()?;
         let gate_wait = crate::latency::WAL_GATE.timer();
         let _wal = node.wal_gate.read();
