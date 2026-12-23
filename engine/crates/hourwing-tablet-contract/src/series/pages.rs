@@ -115,7 +115,9 @@ impl SlabRun {
 
     fn slab_bounds_cold(&self, id: usize) -> Option<Range<usize>> {
         let ends_bytes = self.ids.len().checked_mul(size_of::<u64>())?;
-        let pos = id.checked_sub(self.ids.start)?.checked_mul(size_of::<u64>())?;
+        let pos = id
+            .checked_sub(self.ids.start)?
+            .checked_mul(size_of::<u64>())?;
         let mut buf = [0u8; 16];
         let (start_off, end_off) = if pos == 0 {
             self.bytes.copy_at(0, &mut buf[..8]);
@@ -264,7 +266,10 @@ impl LabelSlabs {
         };
         let prefix = field(4);
         let suffix = field(6);
-        let Some(middle_len) = packed.len().checked_sub(prefix).and_then(|v| v.checked_sub(suffix))
+        let Some(middle_len) = packed
+            .len()
+            .checked_sub(prefix)
+            .and_then(|v| v.checked_sub(suffix))
         else {
             return false;
         };
@@ -1957,12 +1962,13 @@ impl IdentityPagePlan {
         batch.preflight_batch(expected_total)?;
         let mut staged = Vec::with_capacity(plans.len());
         for plan in plans {
+            let entry_kind = plan.page_kind();
             let start = batch.begin_subrange()?;
             let parts = match &plan.0 {
                 Base::Directory(base) => base.stage(batch.writer_mut(), start, plan.1)?,
                 Base::Allocator(base) => base.stage(batch.writer_mut(), start, plan.1)?,
             };
-            batch.finish_subrange(start)?;
+            batch.finish_subrange_with_kind(start, entry_kind)?;
             staged.push((plan.0, parts));
         }
         let files = batch.seal()?;
@@ -1970,7 +1976,9 @@ impl IdentityPagePlan {
         for ((original, parts), pages) in staged.into_iter().zip(files) {
             let paged = match &original {
                 Base::Directory(base) => Base::Directory(base.finish_staged(parts, pages)),
-                Base::Allocator(base) => Base::Allocator(Arc::new(base.finish_staged(parts, pages))),
+                Base::Allocator(base) => {
+                    Base::Allocator(Arc::new(base.finish_staged(parts, pages)))
+                }
             };
             out.push(PreparedIdentityPages { original, paged });
         }

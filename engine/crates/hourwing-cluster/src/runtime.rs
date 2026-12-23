@@ -3328,8 +3328,8 @@ impl ClusterRuntime {
             }
         }
         fn return_ids_buf(mut buf: Vec<Option<hourwing_tablet_contract::SeriesId>>) {
-            let bytes = buf.capacity()
-                * std::mem::size_of::<Option<hourwing_tablet_contract::SeriesId>>();
+            let bytes =
+                buf.capacity() * std::mem::size_of::<Option<hourwing_tablet_contract::SeriesId>>();
             if bytes == 0 || bytes > HOT_IDS_SINGLE_MAX_BYTES {
                 return;
             }

@@ -844,6 +844,7 @@ impl PageWriter {
         self.finish(File::sync_data, true, kind)
     }
 
+    #[cfg(test)]
     fn seal_with(self, writeback: impl FnOnce(&File) -> io::Result<()>) -> io::Result<PageFile> {
         self.finish(writeback, cfg!(target_os = "macos"), PageKind::Other)
     }
@@ -950,7 +951,7 @@ impl Drop for PageWriter {
 pub struct SharedPageBatch {
     writer: PageWriter,
     kind: PageKind,
-    entries: Vec<(u64, usize)>,
+    entries: Vec<(u64, usize, PageKind)>,
     page_size: usize,
 }
 
@@ -1001,8 +1002,19 @@ impl SharedPageBatch {
         &mut self.writer
     }
 
-    /// Record the finished logical subrange that started at `start_offset`.
+    /// Record the finished logical subrange that started at `start_offset`,
+    /// tagged with the batch's default [`PageKind`].
     pub fn finish_subrange(&mut self, start_offset: usize) -> io::Result<usize> {
+        self.finish_subrange_with_kind(start_offset, self.kind)
+    }
+
+    /// Record the finished logical subrange with an explicit per-subrange
+    /// [`PageKind`] while still sharing the single immutable backing FD.
+    pub fn finish_subrange_with_kind(
+        &mut self,
+        start_offset: usize,
+        kind: PageKind,
+    ) -> io::Result<usize> {
         if start_offset % self.page_size != 0 {
             return Err(io::Error::other("unaligned shared page subrange start"));
         }
@@ -1013,7 +1025,7 @@ impl SharedPageBatch {
         if len == 0 {
             return Err(io::Error::other("empty shared page subrange"));
         }
-        self.entries.push((start_offset as u64, len));
+        self.entries.push((start_offset as u64, len, kind));
         Ok(len)
     }
 
@@ -1059,7 +1071,7 @@ impl SharedPageBatch {
         // Map all subranges before committing any counters so an error mid-map
         // leaves zero leaked mappings or accounting drift.
         let mut mmaps = Vec::with_capacity(self.entries.len());
-        for &(offset, len) in &self.entries {
+        for &(offset, len, kind) in &self.entries {
             let end = offset
                 .checked_add(len as u64)
                 .ok_or_else(|| errno(libc::EFBIG))?;
@@ -1074,14 +1086,14 @@ impl SharedPageBatch {
                     .len(len)
                     .map_copy_read_only(&file)?
             };
-            mmaps.push((offset, pages));
+            mmaps.push((offset, pages, kind));
         }
 
         let subrange_count = mmaps.len();
         let backing = ReopenFile::capture(file, self.kind, subrange_count).map(Arc::new);
-        let counters = &KIND_COUNTERS[self.kind.index()];
         let mut out = Vec::with_capacity(subrange_count);
-        for (file_offset, pages) in mmaps {
+        for (file_offset, pages, entry_kind) in mmaps {
+            let counters = &KIND_COUNTERS[entry_kind.index()];
             let len = pages.len();
             let len_u64 = len as u64;
             MAPPED_BYTES.fetch_add(len_u64, Ordering::Relaxed);
@@ -1096,7 +1108,7 @@ impl SharedPageBatch {
             out.push(PageFile {
                 view: OnceLock::new(),
                 mapping: Arc::new(Mapping {
-                    kind: self.kind,
+                    kind: entry_kind,
                     backing: backing.clone(),
                     file_offset,
                     len,
@@ -1480,7 +1492,9 @@ mod tests {
             "384 B of no-FD copy_at requests must charge full 96 MiB conservatively"
         );
         assert_eq!(
-            after_read.kind(PageKind::Label).copy_at_no_fd_fallback_total
+            after_read
+                .kind(PageKind::Label)
+                .copy_at_no_fd_fallback_total
                 - before.kind(PageKind::Label).copy_at_no_fd_fallback_total,
             COUNT as u64
         );
@@ -1522,7 +1536,10 @@ mod tests {
         drop(images);
         let after_drop = PageFile::metrics_snapshot();
         assert_eq!(after_drop.touched_bytes, before.touched_bytes);
-        assert_eq!(after_drop.mapped_bytes, before.mapped_bytes - 2 * (64 << 10));
+        assert_eq!(
+            after_drop.mapped_bytes,
+            before.mapped_bytes - 2 * (64 << 10)
+        );
         #[cfg(target_os = "macos")]
         assert_eq!(
             after_drop.kind(PageKind::Label).drop_while_touched_total
@@ -1651,7 +1668,8 @@ mod tests {
             "§5.1 RED on pre-§4A: {no_fd_fallbacks}/24 logical images lost FD capture and fell back to mmap"
         );
         assert_eq!(
-            touched_delta, 0,
+            touched_delta,
+            0,
             "§5.1 RED on pre-§4A: 384 B positional reads left {} MiB touched after 2 unpin rounds",
             touched_delta / (1 << 20)
         );

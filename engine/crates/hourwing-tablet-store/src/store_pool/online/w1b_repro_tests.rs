@@ -2,12 +2,13 @@
 //! §5.2 six-generation sync boundary + natural stagger tests and
 //! §5.3 combined single-process causal reproduction fixture (4 FD/reader
 //! conditions + hot/checkpoint overlap barrier + process RSS breakdown).
+#![allow(clippy::needless_range_loop)]
 
 use super::*;
 use hourwing_faultfs::{DescriptorLimitGuard, PageFile, PageKind, RealFs};
 use hourwing_tablet_contract::{
-    encode_canonical_label_bytes, label_page_build_stats, LabelIndexStats, LabelTerm,
-    SeriesTimeBounds, SeriesTimeIndex, ValueSelector, MAX_LABEL_RUNS, PART_MAGIC,
+    encode_canonical_label_bytes, label_page_build_stats, LabelIndexStats, LabelTerm, SampleValue,
+    SimClock, ValueSelector, MAX_LABEL_RUNS,
 };
 use std::collections::BTreeSet;
 use std::sync::Barrier;
@@ -161,6 +162,7 @@ fn sample_process_rss_breakdown() -> ProcessRssBreakdown {
 ///   (<= 65,536 total input rows) per step and draining all 8 cleanly.
 #[test]
 fn s52_six_gen_sync_boundary_total_input_budget_red_then_green() {
+    let _serial = PAGE_DIAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     const TABLETS: usize = 8;
     const GEN_ROWS: usize = 8_192;
     let dir = tempfile::tempdir().unwrap();
@@ -276,8 +278,7 @@ fn s52_six_gen_sync_boundary_total_input_budget_red_then_green() {
 
     let step1_total_input_rows =
         build_after_step1.total_input_rows_total - build_before.total_input_rows_total;
-    let step1_published =
-        build_after_step1.builds_published - build_before.builds_published;
+    let step1_published = build_after_step1.builds_published - build_before.builds_published;
     let l_after_step1 = aggregate_label_stats(&shared.read());
 
     // A single step must budget actual `source + merged` rows (~57,344 per 6->1 merge)
@@ -303,7 +304,10 @@ fn s52_six_gen_sync_boundary_total_input_budget_red_then_green() {
     let post_l = aggregate_label_stats(&pool_r);
     assert_eq!(post_l.sealed_generations, 0, "all 8 tablets must drain");
     assert_eq!(post_l.paged_images, TABLETS as u64);
-    assert_eq!(post_l.demoted, 0);
+    assert!(pool_r
+        .series_directories()
+        .iter()
+        .all(|dir| !dir.label_index_demoted()));
     assert_eq!(
         post_l.active_heap_bytes + post_l.sealed_heap_bytes + post_l.meta_heap_bytes,
         post_l.heap_bytes
@@ -318,7 +322,10 @@ fn s52_six_gen_sync_boundary_total_input_budget_red_then_green() {
     for t in 0..TABLETS {
         let tid = TabletId((t + 1) as u64);
         let live_dir = &pool_r.tablets[&tid].directory;
-        assert_eq!(live_dir.label_index_stats().paged_series, 7 * GEN_ROWS as u64);
+        assert_eq!(
+            live_dir.label_index_stats().paged_series,
+            7 * GEN_ROWS as u64
+        );
         let mut expected = expected_inst0_ns0[t].clone();
         expected.sort_unstable();
         let got_live = live_dir.label_candidates(S52_SCOPE, &query).unwrap();
@@ -339,6 +346,7 @@ fn s52_six_gen_sync_boundary_total_input_budget_red_then_green() {
 /// - Commit 3 (§4B): GREEN (tablets stagger across >= 3 waves, paged_images <= 6, 0 demotions).
 #[test]
 fn s52_natural_eight_tablets_stagger_red_then_green() {
+    let _serial = PAGE_DIAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     const TABLETS: usize = 8;
     const GEN_ROWS: usize = 8_192;
     const WAVE_ROWS: usize = 256;
@@ -433,7 +441,13 @@ fn s52_natural_eight_tablets_stagger_red_then_green() {
                 t + 1,
                 st.paged_images
             );
-            assert_eq!(st.demoted, 0, "tablet {} demoted unexpectedly", t + 1);
+            assert!(
+                !pool_r.tablets[&TabletId((t + 1) as u64)]
+                    .directory
+                    .label_index_demoted(),
+                "tablet {} demoted unexpectedly",
+                t + 1
+            );
             if first_gen_paged[t] == 0 && st.paged_images >= 1 {
                 first_gen_paged[t] = st.paged_series;
             }
@@ -460,7 +474,8 @@ fn s52_natural_eight_tablets_stagger_red_then_green() {
     // 1. First generation must remain a full 8,192 rows so 1x small corpora never fragment.
     for (t, &first_rows) in first_gen_paged.iter().enumerate() {
         assert_eq!(
-            first_rows, GEN_ROWS as u64,
+            first_rows,
+            GEN_ROWS as u64,
             "tablet {} first generation must stay full {GEN_ROWS}, got {first_rows}",
             t + 1
         );
@@ -470,8 +485,7 @@ fn s52_natural_eight_tablets_stagger_red_then_green() {
     let distinct_waves: BTreeSet<usize> = first_merge_wave.iter().flatten().copied().collect();
     assert!(
         distinct_waves.len() >= 3 && max_simultaneous_merges < TABLETS,
-        "§5.2 RED on pre-§4B: all 8 tablets synchronized onto {:?} (max simultaneous merges = {max_simultaneous_merges})",
-        first_merge_wave
+        "§5.2 RED on pre-§4B: all 8 tablets synchronized onto {first_merge_wave:?} (max simultaneous merges = {max_simultaneous_merges})"
     );
 
     // 3. Exact reference intersection check across all 8 tablets.
@@ -581,38 +595,39 @@ fn run_s53_condition(
         }
         local_next[t] = (GEN_ROWS as u64) + 1;
 
-        // Attach multiple L1 parts with real SeriesTimeIndex bounds per tablet.
+        // Attach multiple real on-disk L1 parts with genuine SeriesTimeIndex bounds per tablet.
         let l1_mut = Arc::make_mut(&mut state.l1_parts);
-        let time = TimeRange::inclusive(1_000, 2_000).unwrap();
         for p in 0..4u64 {
             let part_id = (t as u64) * 16 + p + 1;
-            let mut part = SingleScopePartMeta {
-                part_id,
-                level: 1,
-                tablet_id: tid,
-                scope_id: S52_SCOPE,
-                magic: *PART_MAGIC,
-                time_window: time,
-                hash_shard: (0, 0),
-                series_bitmap: Default::default(),
-                series_time_bounds: Default::default(),
-                sample_count: 128,
-                exemplar_count: 0,
-                min_origin: OriginSeq::new(S52_EPOCH, TabletSeq(1), 0),
-                max_origin: OriginSeq::new(S52_EPOCH, TabletSeq(1), 0),
-            };
-            let mut rows = Vec::with_capacity(128);
+            let base_ts = 1_000 + (p as i64) * 3_600_000;
+            let mut samples = Vec::with_capacity(128);
             for k in 1..=128u64 {
                 let sid = SeriesId::encode(SlotId(start_slot), p * 128 + k).unwrap();
-                part.series_bitmap.insert(sid);
-                rows.push(SeriesTimeBounds {
+                samples.push(TimedSample {
                     series_id: sid,
-                    time_range: time,
+                    timestamp_ms: base_ts + (k as i64),
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(k as f64),
+                    origin: OriginSeq::new(S52_EPOCH, TabletSeq(1), k as u32),
                 });
             }
-            part.series_time_bounds = SeriesTimeIndex::from(rows);
+            let part = write_l1_part_file(
+                &fs,
+                &dir.path().join(l1_part_filename(part_id)),
+                L1PartBuildParams {
+                    part_id,
+                    level: 1,
+                    tablet_id: tid,
+                    scope_id: S52_SCOPE,
+                    hash_shard: (0, 0),
+                    zstd_level: 1,
+                },
+                samples,
+            )
+            .unwrap();
             l1_mut.insert(part_id, part);
         }
+        pool.next_part_id = pool.next_part_id.max(((t as u64) + 1) * 16 + 1);
         pool.tablets.insert(tid, state);
     }
 
@@ -841,15 +856,19 @@ fn run_s53_condition(
 ///   residual touched bytes after quiet-period trim stay within target.
 #[test]
 fn s53_combined_causal_matrix_and_hot_checkpoint_barrier_red_then_green() {
-    let _serial = PAGE_DIAG_LOCK.lock().unwrap();
+    let _serial = PAGE_DIAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let trim_target: u64 = (32 << 20) / 4; // 8 MiB (matches production 256 MiB node target / 4)
 
     let c1 = run_s53_condition("sufficient_fd_no_reader", 512, false, true, true);
     let c2 = run_s53_condition("limited_fd_no_reader", 20, false, true, true);
     let c3 = run_s53_condition("sufficient_fd_held_snapshot", 512, true, true, true);
     let c4 = run_s53_condition("limited_fd_and_held_snapshot", 20, true, true, true);
-    let _iso_hot_only = run_s53_condition("label_frozen_hot_lookups_only", 20, false, true, false);
-    let _iso_label_only = run_s53_condition("label_publish_only_no_identity", 20, false, false, true);
+    let iso_hot_only = run_s53_condition("label_frozen_hot_lookups_only", 20, false, true, false);
+    let iso_label_only =
+        run_s53_condition("label_publish_only_no_identity", 20, false, false, true);
+    eprintln!(
+        "§5.3 CAUSAL MATRIX:\n  c1={c1:?}\n  c2={c2:?}\n  c3={c3:?}\n  c4={c4:?}\n  iso_hot_only={iso_hot_only:?}\n  iso_label_only={iso_label_only:?}"
+    );
 
     // Sufficient FD with no live reader must always retire below target.
     assert!(

@@ -534,7 +534,9 @@ impl LabelPagePlan {
         let kept = &old_images[..kept_count];
         let merged = &old_images[kept_count..];
         let source_rows = source.series.len();
-        let merged_old_rows = merged.iter().fold(0usize, |acc, img| acc + img.series_count);
+        let merged_old_rows = merged
+            .iter()
+            .fold(0usize, |acc, img| acc + img.series_count);
         let total_input_rows = source_rows.saturating_add(merged_old_rows);
         let ord_w = if total_input_rows <= u16::MAX as usize + 1 {
             2usize
@@ -585,9 +587,9 @@ impl LabelPagePlan {
             .saturating_mul(ID)
             .saturating_add((max_postings as usize).saturating_mul(KEY))
             .saturating_add((total_entries as usize).saturating_mul(ord_w));
-        let wait_age_ms = source
-            .sealed_at
-            .map_or(0, |at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let wait_age_ms = source.sealed_at.map_or(0, |at| {
+            u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
         LabelPlanCost {
             source_rows,
             merged_old_rows,
@@ -648,7 +650,9 @@ impl LabelPagePlan {
         let kept = &old_images[..kept_count];
         let merged = &old_images[kept_count..];
 
-        let merged_old_rows = merged.iter().fold(0usize, |acc, img| acc + img.series_count);
+        let merged_old_rows = merged
+            .iter()
+            .fold(0usize, |acc, img| acc + img.series_count);
         let total_series = source.series.len() + merged_old_rows;
         let ordinal_width: u8 = if total_series <= u16::MAX as usize + 1 {
             2
@@ -966,12 +970,7 @@ impl LabelPagePlan {
                                     }
                                     collision_ords.sort_unstable();
                                     for &ord in &collision_ords {
-                                        write_ordinal(
-                                            writer,
-                                            &mut buffer,
-                                            ord,
-                                            ordinal_width,
-                                        )?;
+                                        write_ordinal(writer, &mut buffer, ord, ordinal_width)?;
                                     }
                                 } else {
                                     copy_image_ordinals(

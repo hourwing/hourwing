@@ -3515,6 +3515,10 @@ impl ReplicaSeriesDirectory {
         self.label_index.stats()
     }
 
+    pub fn label_index_demoted(&self) -> bool {
+        self.label_index.is_demoted()
+    }
+
     /// Pin a sealed generation without blocking a writer. Build its optional
     /// acceleration page outside all storage locks.
     pub fn label_page_plan(&self) -> Option<crate::label_index::LabelPagePlan> {
@@ -4921,7 +4925,9 @@ mod tests {
         assert!(!live.has_definition_after(TabletSeq(32)));
         assert!(live.unpin_identity_pages().is_none());
         assert!(live.has_definition_after(TabletSeq(31)));
-        assert!(live.unpin_identity_pages().is_some());
+        // §4A cold short-read path reads 32 B slots via positional copy_at
+        // without pinning the entire directory mapping.
+        assert!(live.unpin_identity_pages().is_none());
 
         let pinned = directory.clone();
         let mut corrected = cold_definition(32, 2, "h32");

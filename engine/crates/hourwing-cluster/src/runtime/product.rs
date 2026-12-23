@@ -1313,9 +1313,11 @@ impl ClusterRuntime {
                 }
             }
             let mut definitions = 0u64;
+            let mut demoted_label_indexes = 0u64;
             let mut index = hourwing_tablet_contract::LabelIndexStats::default();
             for directory in &directories {
                 definitions += directory.len() as u64;
+                demoted_label_indexes += u64::from(directory.label_index_demoted());
                 index += directory.label_index_stats();
             }
             let _ = writeln!(out, "# TYPE hourwing_series_directory_entries gauge\nhourwing_series_directory_entries {definitions}");
@@ -1329,7 +1331,7 @@ impl ClusterRuntime {
                 ("meta_heap_bytes", index.meta_heap_bytes),
                 ("sealed_generations", index.sealed_generations),
                 ("max_sealed_wait_ms", index.max_sealed_wait_ms),
-                ("demoted", index.demoted),
+                ("demoted", demoted_label_indexes),
                 ("paged_series", index.paged_series),
                 ("page_bytes", index.page_bytes),
                 ("paged_images", index.paged_images),
@@ -1393,7 +1395,12 @@ impl ClusterRuntime {
             let _ = writeln!(out, "hourwing_pagefile_live_fds {}", pf_stats.live_fds);
             let _ = writeln!(out, "# TYPE hourwing_pagefile_fd_limit gauge");
             let _ = writeln!(out, "hourwing_pagefile_fd_limit {}", pf_stats.fd_limit);
-            let pf_specs: &[(&str, &str, fn(&hourwing_faultfs::PageKindMetrics) -> u64)] = &[
+            type PageKindMetricSpec = (
+                &'static str,
+                &'static str,
+                fn(&hourwing_faultfs::PageKindMetrics) -> u64,
+            );
+            let pf_specs: &[PageKindMetricSpec] = &[
                 ("mappings", "gauge", |m| m.live_mappings),
                 ("peak_mappings", "gauge", |m| m.peak_mappings),
                 ("mapped_bytes", "gauge", |m| m.mapped_bytes),

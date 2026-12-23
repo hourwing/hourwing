@@ -81,8 +81,8 @@ pub(super) fn run_label_paging_step<F: Fs>(
             let cost = plan.cost();
             let oversized = cost.total_input_rows > LABEL_ROWS_PER_STEP
                 || cost.estimated_transient_bytes > byte_budget;
-            let fits = cost.total_input_rows <= rows_left
-                && cost.estimated_transient_bytes <= bytes_left;
+            let fits =
+                cost.total_input_rows <= rows_left && cost.estimated_transient_bytes <= bytes_left;
 
             if !fits {
                 // Guarantee exclusive progress when the head task itself exceeds
@@ -94,7 +94,8 @@ pub(super) fn run_label_paging_step<F: Fs>(
                     rows_left = 0;
                     bytes_left = 0;
                     files_left = 0;
-                    wave_expected_bytes = wave_expected_bytes.saturating_add(cost.estimated_output_bytes);
+                    wave_expected_bytes =
+                        wave_expected_bytes.saturating_add(cost.estimated_output_bytes);
                     wave_tablets.insert(id);
                     wave.push((id, plan));
                     break;

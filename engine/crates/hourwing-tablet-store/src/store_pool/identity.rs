@@ -396,6 +396,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     }
 
     /// Detach only uniquely owned views. Retire the images after releasing the pool lock.
+    #[cfg(test)]
     pub(super) fn trim_identity_pages(
         &mut self,
         after: &mut Option<TabletId>,
@@ -715,60 +716,45 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 }
 
 pub(super) fn prepare<F: Fs>(fs: &F, root: &Path, plans: Plans) -> (Ready, u64) {
-    use hourwing_faultfs::PageKind;
-
     let mut ready = Vec::new();
     let mut errors = 0u64;
-    let mut dir_seals: Vec<(TabletId, IdentityPagePlan)> = Vec::new();
-    let mut alloc_seals: Vec<(TabletId, IdentityPagePlan)> = Vec::new();
+    let mut seals: Vec<(TabletId, IdentityPagePlan)> = Vec::new();
     let mut folds: Vec<(TabletId, Plan)> = Vec::new();
 
     for (id, plan) in plans {
         match plan {
-            Plan::Seal(seal_plan) => match seal_plan.page_kind() {
-                PageKind::Directory => dir_seals.push((id, seal_plan)),
-                PageKind::Allocator => alloc_seals.push((id, seal_plan)),
-                _ => folds.push((id, Plan::Seal(seal_plan))),
-            },
+            Plan::Seal(seal_plan) => seals.push((id, seal_plan)),
             other => folds.push((id, other)),
         }
     }
 
-    // Coalesce >= 2 same-kind identity seals in one maintenance pass into a
-    // single shared immutable anonymous backing (1 FD instead of N FDs).
-    // Preserve directory-before-allocator order so filter reuse still hits.
-    for (kind, batch_plans) in [
-        (PageKind::Directory, dir_seals),
-        (PageKind::Allocator, alloc_seals),
-    ] {
-        if batch_plans.is_empty() {
-            continue;
-        }
-        if batch_plans.len() >= 2 {
-            let ids: Vec<TabletId> = batch_plans.iter().map(|(id, _)| *id).collect();
-            let raw_plans: Vec<IdentityPagePlan> =
-                batch_plans.into_iter().map(|(_, p)| p).collect();
-            match fs.page_writer(root) {
-                Ok(Some(writer)) => match IdentityPagePlan::prepare_batch(raw_plans, writer, kind) {
+    // Coalesce >= 2 same-pass identity seals (Directory + Allocator) into one
+    // shared immutable anonymous backing (1 FD per pass instead of N FDs),
+    // preserving exact per-subrange PageKind accounting and directory-before-allocator order.
+    if seals.len() >= 2 {
+        let primary_kind = seals[0].1.page_kind();
+        let ids: Vec<TabletId> = seals.iter().map(|(id, _)| *id).collect();
+        let raw_plans: Vec<IdentityPagePlan> = seals.into_iter().map(|(_, p)| p).collect();
+        match fs.page_writer(root) {
+            Ok(Some(writer)) => {
+                match IdentityPagePlan::prepare_batch(raw_plans, writer, primary_kind) {
                     Ok(prepared) => {
                         for (id, pages) in ids.into_iter().zip(prepared) {
                             ready.push((id, Prepared::Seal(pages)));
                         }
-                        continue;
                     }
                     Err(_) => {
                         errors = errors.saturating_add(ids.len() as u64);
-                        continue;
                     }
-                },
-                Ok(None) => return (ready, errors),
-                Err(_) => {
-                    errors = errors.saturating_add(ids.len() as u64);
-                    continue;
                 }
             }
+            Ok(None) => return (ready, errors),
+            Err(_) => {
+                errors = errors.saturating_add(ids.len() as u64);
+            }
         }
-        for (id, plan) in batch_plans {
+    } else {
+        for (id, plan) in seals {
             match fs
                 .page_writer(root)
                 .and_then(|writer| writer.map(|file| plan.prepare(file)).transpose())

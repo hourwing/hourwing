@@ -818,12 +818,12 @@ impl OnlineMaintenance {
                 return;
             }
             let take = remaining.min(TRIM_TABLETS_PER_LOCK);
-            let (candidates, counts) = pool.trim_identity_pages_observed(&mut self.trim_cursor, take);
+            let (candidates, counts) =
+                pool.trim_identity_pages_observed(&mut self.trim_cursor, take);
             drop(pool);
             TRIM_TABLETS_VISITED.fetch_add(counts.tablets_visited, Ordering::Relaxed);
             TRIM_SHARED_DIR_SKIPPED.fetch_add(counts.shared_directory_skipped, Ordering::Relaxed);
-            TRIM_SHARED_ALLOC_SKIPPED
-                .fetch_add(counts.shared_allocator_skipped, Ordering::Relaxed);
+            TRIM_SHARED_ALLOC_SKIPPED.fetch_add(counts.shared_allocator_skipped, Ordering::Relaxed);
             TRIM_CANDIDATES.fetch_add(candidates.len() as u64, Ordering::Relaxed);
             remaining -= take;
             for mut image in candidates {
@@ -4484,7 +4484,7 @@ mod tests {
         let mut samples = Vec::new();
         for i in 0..count {
             let local = base_series + i;
-            let sid = SeriesId::encode(SlotId(0), local).unwrap();
+            let sid = SeriesId::encode(SlotId((scope.0 % 64) as u16), local).unwrap();
             let origin = OriginSeq::new(EPOCH, tablet_seq, i as u32);
             if define_from.is_some_and(|from| local >= from) {
                 defs.push(
@@ -4524,6 +4524,14 @@ mod tests {
             frames: vec![frame],
         });
         assert!(res.results[0].is_ok());
+    }
+
+    fn f2_crash_fs() -> CrashFs {
+        CrashFs::with_limits(hourwing_faultfs::CrashLimits {
+            max_file_bytes: 4 << 20,
+            max_total_bytes: 64 << 20,
+            max_nodes: 4096,
+        })
     }
 
     fn open_v2_single_tablet_pool(fs: CrashFs) -> Mutex<PersistentTabletPool<CrashFs, SimClock>> {
@@ -4669,7 +4677,7 @@ mod tests {
 
     #[test]
     fn untracked_scope_with_minor_churn_keeps_bounded_l1_parts() {
-        let pool = open_v2_single_tablet_pool(CrashFs::new());
+        let pool = open_v2_single_tablet_pool(f2_crash_fs());
         let mut worker = OnlineMaintenance::default();
         worker.set_max_tracked_tablet_scopes(1);
         let scope_a = ScopeId(101);
@@ -4709,7 +4717,7 @@ mod tests {
 
     #[test]
     fn untracked_scope_with_fixed_series_still_merges_without_window_slot() {
-        let pool = open_v2_single_tablet_pool(CrashFs::new());
+        let pool = open_v2_single_tablet_pool(f2_crash_fs());
         let mut worker = OnlineMaintenance::default();
         worker.set_max_tracked_tablet_scopes(1);
         let scope_a = ScopeId(103);
@@ -4746,7 +4754,7 @@ mod tests {
         // Both scopes flush in the same L0->L1 split with cap=1, so scope_b evicts
         // scope_a from the LRU cache before scope_a's L1 merge runs; stateless
         // base-window derivation still bounds both scopes.
-        let pool = open_v2_single_tablet_pool(CrashFs::new());
+        let pool = open_v2_single_tablet_pool(f2_crash_fs());
         let mut worker = OnlineMaintenance::default();
         worker.set_max_tracked_tablet_scopes(1);
         let scope_a = ScopeId(105);
@@ -4789,7 +4797,7 @@ mod tests {
 
     #[test]
     fn zero_tracked_scope_slots_bounds_minor_churn_and_blocks_full_churn_snowball() {
-        let fs = CrashFs::new();
+        let fs = f2_crash_fs();
         let pool = open_v2_single_tablet_pool(fs.clone());
         let mut worker = OnlineMaintenance::default();
         worker.set_max_tracked_tablet_scopes(0);
@@ -4868,7 +4876,7 @@ mod tests {
     #[test]
     fn stopped_scope_yields_tracking_slot_and_prunes_on_retention_expiry() {
         // Part A: LRU reclaims a stopped scope's slot as soon as an active scope needs it.
-        let pool = open_v2_single_tablet_pool(CrashFs::new());
+        let pool = open_v2_single_tablet_pool(f2_crash_fs());
         let mut worker = OnlineMaintenance::default();
         worker.set_max_tracked_tablet_scopes(1);
         let scope_stopped = ScopeId(109);

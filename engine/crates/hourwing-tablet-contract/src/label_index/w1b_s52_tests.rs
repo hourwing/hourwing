@@ -84,7 +84,7 @@ fn s52_u32_wide_ordinal_7x11000_retry_and_snapshot() {
                 plan.publish(dirty_writer).is_err(),
                 "non-empty writer must fail cleanly without demoting"
             );
-            assert_eq!(index.stats().demoted, 0);
+            assert!(!index.is_demoted());
         }
 
         while let Some(plan) = index.page_plan() {
@@ -108,7 +108,7 @@ fn s52_u32_wide_ordinal_7x11000_retry_and_snapshot() {
                 st.heap_bytes
             );
             assert!(st.paged_images <= MAX_LABEL_RUNS as u64);
-            assert_eq!(st.demoted, 0);
+            assert!(!index.is_demoted());
         }
     }
 
@@ -143,7 +143,7 @@ fn s52_u32_wide_ordinal_7x11000_retry_and_snapshot() {
         .expect("u32 intersection 123");
     assert_eq!(got0, expected_inst0_ns0);
     assert_eq!(got123, expected_inst123_ns3);
-    assert_eq!(index.stats().demoted, 0);
+    assert!(!index.is_demoted());
 
     drop(index);
     assert_eq!((cache.stats().eager_bytes, cache.measured_bytes()), (0, 0));
@@ -179,7 +179,9 @@ fn s53_fanout_128_indexes_three_node_budgets_43_43_42() {
             for k in 0..GEN_ROWS {
                 let n = seq;
                 seq += 1;
-                let sid = SeriesId::encode(SlotId((k % 4) as u16), (gen * GEN_ROWS + k) as u64 / 4 + 1).unwrap();
+                let sid =
+                    SeriesId::encode(SlotId((k % 4) as u16), (gen * GEN_ROWS + k) as u64 / 4 + 1)
+                        .unwrap();
                 idx.insert(scope, sid, &churn_labels(n, GROUPS));
             }
         }
@@ -198,7 +200,7 @@ fn s53_fanout_128_indexes_three_node_budgets_43_43_42() {
                 assert!(plan.publish(test_page_writer()).unwrap());
                 let st = idx.stats();
                 assert!(st.paged_images <= MAX_LABEL_RUNS as u64);
-                assert_eq!(st.demoted, 0);
+                assert!(!idx.is_demoted());
                 assert_eq!(
                     st.active_heap_bytes + st.sealed_heap_bytes + st.meta_heap_bytes,
                     st.heap_bytes
@@ -212,7 +214,7 @@ fn s53_fanout_128_indexes_three_node_budgets_43_43_42() {
         assert_eq!(st.paged_images, 1);
         assert_eq!(st.paged_series, (GENS * GEN_ROWS) as u64);
         assert_eq!(st.sealed_generations, 0);
-        assert_eq!(st.demoted, 0);
+        assert!(!idx.is_demoted());
     }
 
     drop(indexes);

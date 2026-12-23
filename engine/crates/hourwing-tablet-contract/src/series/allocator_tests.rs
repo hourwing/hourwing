@@ -1726,13 +1726,16 @@ fn append_only_cuts_share_old_files_bound_filters_and_merge_sorted_runs() {
             total as usize
         );
         assert!(!directory.has_label_aliases());
+        // §4A cold short-read path keeps newly probed allocator runs cold;
+        // retire any run touched by earlier full-decode checks cleanly.
+        let mut alloc_retired = 0usize;
+        while let Some(mut pages) = Arc::get_mut(&mut allocator).unwrap().unpin_identity_pages() {
+            assert!(pages.unpin());
+            alloc_retired += 1;
+        }
+        assert!(alloc_retired <= expected);
         for _ in 0..expected {
             let mut pages = Arc::get_mut(&mut directory)
-                .unwrap()
-                .unpin_identity_pages()
-                .unwrap();
-            assert!(pages.unpin());
-            let mut pages = Arc::get_mut(&mut allocator)
                 .unwrap()
                 .unpin_identity_pages()
                 .unwrap();

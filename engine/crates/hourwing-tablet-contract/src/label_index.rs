@@ -100,8 +100,6 @@ pub struct LabelIndexStats {
     pub sealed_generations: u64,
     /// Age in milliseconds of the oldest queued sealed generation.
     pub max_sealed_wait_ms: u64,
-    /// Count of indexes permanently demoted to full scan.
-    pub demoted: u64,
     /// Subset of series served from immutable scratch pages.
     pub paged_series: u64,
     /// Logical file lengths, independent of OS page residency.
@@ -121,7 +119,6 @@ impl std::ops::AddAssign for LabelIndexStats {
         self.meta_heap_bytes += other.meta_heap_bytes;
         self.sealed_generations += other.sealed_generations;
         self.max_sealed_wait_ms = self.max_sealed_wait_ms.max(other.max_sealed_wait_ms);
-        self.demoted += other.demoted;
         self.paged_series += other.paged_series;
         self.page_bytes += other.page_bytes;
         self.paged_images += other.paged_images;
@@ -1825,8 +1822,12 @@ impl LabelIndex {
         if let Ok(queued) = self.queued.lock() {
             stats.series += queued.len() as u64;
         }
-        stats.demoted = u64::from(self.demoted.load(Ordering::Relaxed));
         stats
+    }
+
+    /// Returns true if this index has been permanently demoted to full scan.
+    pub fn is_demoted(&self) -> bool {
+        self.demoted.load(Ordering::Relaxed)
     }
 }
 
