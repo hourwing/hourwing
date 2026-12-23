@@ -428,9 +428,7 @@ impl ShardedHintsAssembler {
             if existing == &hints {
                 return Ok((self.received.len() as u32, self.assembled.is_some()));
             }
-            return Err(format!(
-                "conflicting duplicate hints chunk {chunk_index}"
-            ));
+            return Err(format!("conflicting duplicate hints chunk {chunk_index}"));
         }
         self.received.insert(chunk_index, hints);
         if self.received.len() as u32 == self.total_chunks {
@@ -519,7 +517,7 @@ struct CoordinatorV2Job {
 
 enum CoordinatorJobOutcome {
     Pending,
-    Complete(CutReceiptV2),
+    Complete(Box<CutReceiptV2>),
     Failed(String),
 }
 
@@ -582,9 +580,7 @@ pub(crate) fn validate_hex_token(name: &str, token: &str) -> Result<(), String> 
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     {
-        return Err(format!(
-            "{name} must be 16..=64 lowercase hex characters"
-        ));
+        return Err(format!("{name} must be 16..=64 lowercase hex characters"));
     }
     Ok(())
 }
@@ -797,6 +793,7 @@ fn read_owner_file_strict(snap_dir: &Path) -> Result<BackupOwnerFile, String> {
 /// 2. optional recorded `expected_inode` matches `snap_dir`,
 /// 3. `owner.json` is a regular non-symlink file matching `(cut_id, attempt, node_id, nonce)`,
 /// 4. when `forbid_complete` is true (AbortV2), `complete.json` is absent.
+///
 /// Moves `<cut_id>` atomically into `backups-v2/.trash/<unique>` before recursive removal.
 pub(crate) fn remove_owned_v2_dir(
     cluster_dir: &Path,
@@ -896,8 +893,8 @@ pub(crate) fn remove_owned_v2_dir(
 
 fn stream_file_sha256(path: &Path) -> Result<(u64, String), String> {
     use sha2::{Digest, Sha256};
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(format!(
             "refusing to hash non-regular/symlink path {}",
@@ -973,7 +970,8 @@ fn collect_actual_payload_files(
 
 /// Runs source-side streaming SHA-256 verification of every captured payload file and atomically
 /// publishes `<snap_dir>/complete.json` (outside `payload/`, never self-hashed).
-pub(crate) fn finalize_node_snapshot_v2(
+#[allow(clippy::too_many_arguments)]
+fn finalize_node_snapshot_v2(
     snap_dir: &Path,
     cut_id: &str,
     attempt: &str,
@@ -1031,8 +1029,8 @@ pub(crate) fn finalize_node_snapshot_v2(
         total_bytes,
         files: entries,
     };
-    let manifest_bytes = serde_json::to_vec(&manifest)
-        .map_err(|e| format!("serialize complete.json: {e}"))?;
+    let manifest_bytes =
+        serde_json::to_vec(&manifest).map_err(|e| format!("serialize complete.json: {e}"))?;
     let complete_sha256 = crate::peer_tls::sha256_hex(&manifest_bytes);
 
     let tmp_path = snap_dir.join(COMPLETE_TMP_FILE_NAME);
@@ -1081,6 +1079,7 @@ impl<'a> ReleaseGuardV2<'a> {
         }
         self.released = true;
         // 1) Release primary writes, metadata freeze, and maintenance pause on all nodes first.
+        let runtime = self.runtime;
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(self.node_owners.len());
             for (nid, nonce, generation) in &self.node_owners {
@@ -1092,7 +1091,7 @@ impl<'a> ReleaseGuardV2<'a> {
                     generation: *generation,
                 };
                 handles.push(scope.spawn(move || {
-                    let _ = self.runtime.call_node_backup_rpc(nid, &req);
+                    let _ = runtime.call_node_backup_rpc(nid, &req);
                 }));
             }
             for h in handles {
@@ -2126,10 +2125,9 @@ impl ClusterRuntime {
             };
         }
 
-        let ctrl = product
-            .backup_control
-            .as_ref()
-            .ok_or_else(|| ClusterHttpError::internal("backup control callbacks missing on leader"))?;
+        let ctrl = product.backup_control.as_ref().ok_or_else(|| {
+            ClusterHttpError::internal("backup control callbacks missing on leader")
+        })?;
         let cut_id = requested_cut_id.unwrap_or_else(default_cut_id);
         let attempt = random_hex_128();
         let genesis_peers = self
@@ -2185,8 +2183,9 @@ impl ClusterRuntime {
                 }
             }
         }
-        let source_ca_sha256 = source_ca_sha256
-            .ok_or_else(|| ClusterHttpError::unavailable("no nodes answered V2 capability probe"))?;
+        let source_ca_sha256 = source_ca_sha256.ok_or_else(|| {
+            ClusterHttpError::unavailable("no nodes answered V2 capability probe")
+        })?;
 
         // Phase 1: per-node exclusive ReserveV2 with unique 128-bit nonce.
         let mut nonces: BTreeMap<u64, String> = BTreeMap::new();
@@ -2344,9 +2343,8 @@ impl ClusterRuntime {
                         });
                     }
                     Ok((nid, Err(err))) => {
-                        freeze_err.get_or_insert_with(|| {
-                            format!("FreezeV2 failed on node-{nid}: {err}")
-                        });
+                        freeze_err
+                            .get_or_insert_with(|| format!("FreezeV2 failed on node-{nid}: {err}"));
                     }
                     Err(_) => {
                         freeze_err.get_or_insert_with(|| "FreezeV2 worker panicked".to_owned());
@@ -2525,9 +2523,8 @@ impl ClusterRuntime {
                         });
                     }
                     Ok((nid, Err(err))) => {
-                        check_err.get_or_insert_with(|| {
-                            format!("CheckV2 failed on node-{nid}: {err}")
-                        });
+                        check_err
+                            .get_or_insert_with(|| format!("CheckV2 failed on node-{nid}: {err}"));
                     }
                     Err(_) => {
                         check_err.get_or_insert_with(|| "CheckV2 worker panicked".to_owned());
@@ -2661,7 +2658,11 @@ impl ClusterRuntime {
         };
         validate_hex_token("attempt", &attempt).map_err(ClusterHttpError::bad_data)?;
 
-        let is_local_job = product.backup_v2.lock().coordinator_jobs.contains_key(&attempt);
+        let is_local_job = product
+            .backup_v2
+            .lock()
+            .coordinator_jobs
+            .contains_key(&attempt);
         if !is_local_job {
             let leader = self.find_backup_leader()?;
             if leader != product.rpc.id || !self.nodes.contains_key(&NodeId(product.rpc.id)) {
@@ -2836,7 +2837,7 @@ impl ClusterRuntime {
                     freeze_ms = receipt.freeze_ms,
                     "completed V2 online consistent backup cut"
                 );
-                job.outcome = CoordinatorJobOutcome::Complete(receipt);
+                job.outcome = CoordinatorJobOutcome::Complete(Box::new(receipt));
             }
         }
 
@@ -3023,7 +3024,10 @@ fn validate_captured_tablets_v2(
                         .insert((t.scope_group, t.tablet_id), (nid, t))
                         .is_some()
                     {
-                        return Err(format!("duplicate captured primary for tablet {}", t.tablet_id));
+                        return Err(format!(
+                            "duplicate captured primary for tablet {}",
+                            t.tablet_id
+                        ));
                     }
                 }
                 "secondary" => {
@@ -3073,7 +3077,10 @@ fn validate_captured_tablets_v2(
     for exp in expected_tablets {
         let key = (exp.scope_group, exp.tablet_id);
         let Some(&(p_node, p)) = observed_primaries.get(&key) else {
-            return Err(format!("missing captured primary for tablet {}", exp.tablet_id));
+            return Err(format!(
+                "missing captured primary for tablet {}",
+                exp.tablet_id
+            ));
         };
         if p_node != exp.primary || p.epoch != exp.epoch || p.committed_seq < exp.committed_seq {
             return Err(format!(
@@ -3219,16 +3226,10 @@ mod tests {
             let victim = cluster_dir.join("victim");
             std::fs::create_dir(&victim).unwrap();
             std::os::unix::fs::symlink(&victim, v2_root.join("sym-cut")).unwrap();
-            assert!(remove_owned_v2_dir(
-                cluster_dir,
-                "sym-cut",
-                &attempt,
-                1,
-                &nonce,
-                None,
-                false
-            )
-            .is_err());
+            assert!(
+                remove_owned_v2_dir(cluster_dir, "sym-cut", &attempt, 1, &nonce, None, false)
+                    .is_err()
+            );
             assert!(victim.is_dir());
         }
     }
@@ -3296,7 +3297,10 @@ mod tests {
         assert_eq!(summary.complete_sha256.len(), 64);
 
         let complete_raw = std::fs::read(snap_dir.join(COMPLETE_FILE_NAME)).unwrap();
-        assert_eq!(crate::peer_tls::sha256_hex(&complete_raw), summary.complete_sha256);
+        assert_eq!(
+            crate::peer_tls::sha256_hex(&complete_raw),
+            summary.complete_sha256
+        );
         let parsed: NodeCompleteManifestV2 = serde_json::from_slice(&complete_raw).unwrap();
         assert_eq!(parsed.files.len(), 2);
         assert!(

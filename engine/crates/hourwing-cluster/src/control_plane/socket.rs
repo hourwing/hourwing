@@ -127,7 +127,6 @@ pub fn inspect_raft_state_file_for_backup(
 }
 
 impl RaftDisk {
-
     pub(super) fn persist(&self, state: &CpStoreInner) -> io::Result<()> {
         if self.is_failed() {
             return Err(io::Error::other(
@@ -730,7 +729,7 @@ impl RoutingCache {
     /// After this node committed a catalog change through the leader, no snapshot from before it
     /// may be served again. Every committed change raises the catalog version, so the next
     /// snapshot must be newer than the cached one.
-    fn expire(&self) {
+    pub(super) fn expire(&self) {
         let mut state = self.state.lock();
         state.retry_at = MonoInstant::ZERO;
         if let Some(version) = state.entry.as_ref().map(BorrowedRouting::catalog_version) {
@@ -864,7 +863,7 @@ pub(crate) struct SocketControlPlane {
     pub(super) coverage_batch: super::repair::CoverageBatch,
     route_key_shared_k: BTreeMap<String, u16>,
     leader_routing_cache: Mutex<Option<CachedLeaderRouting>>,
-    routing_cache: RoutingCache,
+    pub(super) routing_cache: RoutingCache,
 }
 
 impl SocketControlPlane {
@@ -978,7 +977,11 @@ impl SocketControlPlane {
         self.voter.release_backup_barrier(owner)
     }
 
-    pub(crate) fn wait_applied_log(&self, target: CpLogId, deadline: Instant) -> Result<(), String> {
+    pub(crate) fn wait_applied_log(
+        &self,
+        target: CpLogId,
+        deadline: Instant,
+    ) -> Result<(), String> {
         self.voter.wait_applied_log(target, deadline)
     }
 
@@ -1506,7 +1509,11 @@ impl SocketControlPlane {
     fn verify_remote_rpc36_v2(&self, leader: u64) -> Result<(), ControlPlaneError> {
         let caps: Result<serde_json::Value, ControlPlaneError> = self
             .rpc
-            .call(leader, peer_rpc::NODE_ADMIN, &NodeAdminRequest::ProbeCapabilities)
+            .call(
+                leader,
+                peer_rpc::NODE_ADMIN,
+                &NodeAdminRequest::ProbeCapabilities,
+            )
             .map_err(rpc_error)?;
         let caps = caps.map_err(|err| match err {
             ControlPlaneError::NotLeader { leader_hint } => {

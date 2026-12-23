@@ -303,7 +303,7 @@ impl Clock for SystemMonoClock {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct PersistedMetricRecord {
+pub(crate) struct PersistedMetricRecord {
     kind: String,
     help: String,
     unit: String,
@@ -2218,6 +2218,26 @@ impl ClusterRuntime {
                 .and_then(|raft| raft.get("disk_watermarks"))
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
+            let blocked_reason = leader_raft
+                .and_then(|raft| raft.get("blocked_reason"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let applied_voter_configs = leader_raft
+                .and_then(|raft| raft.get("applied_voter_configs"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let membership_log_id = leader_raft
+                .and_then(|raft| raft.get("membership_log_id"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let pending_removals = leader_raft
+                .and_then(|raft| raft.get("pending_removals"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let pending_handoff = leader_raft
+                .and_then(|raft| raft.get("pending_handoff"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
             let draining_nodes_vec: Vec<u64> = leader_raft
                 .and_then(|raft| raft.get("draining_nodes"))
                 .and_then(serde_json::Value::as_array)
@@ -2358,6 +2378,11 @@ impl ClusterRuntime {
                     "expansion": expansion,
                     "slow_disk": slow_disk,
                     "disk_watermarks": disk_watermarks,
+                    "blocked_reason": blocked_reason,
+                    "applied_voter_configs": applied_voter_configs,
+                    "membership_log_id": membership_log_id,
+                    "pending_removals": pending_removals,
+                    "pending_handoff": pending_handoff,
                 }),
                 nodes,
                 summary,

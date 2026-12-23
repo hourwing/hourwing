@@ -36,7 +36,11 @@ fn issue_fresh_ca(out: &Path, nodes: usize) {
         .args(["--nodes", &nodes.to_string()])
         .status()
         .expect("run hourwing cert");
-    assert!(status.success(), "hourwing cert failed for {}", out.display());
+    assert!(
+        status.success(),
+        "hourwing cert failed for {}",
+        out.display()
+    );
 }
 
 fn encode_metric_metadata(raw: &mut Vec<u8>, family: &str, help: &str, unit: &str) {
@@ -311,7 +315,10 @@ fn s5_online_consistent_backup_verify_and_restore_under_writes() {
     let restored_tls = restored_dir.join("tls");
     let mut restored_nodes = Vec::new();
     for (id, external, peer) in original_addrs {
-        assert!(!restored_tls.join(format!("node-{id}")).join("ca.key").exists());
+        assert!(!restored_tls
+            .join(format!("node-{id}"))
+            .join("ca.key")
+            .exists());
         let log = File::create(root.join(format!("restored-node-{id}.log"))).unwrap();
         let mut cmd = Command::new(config.with_file_name("hourwing-test-server"));
         cmd.arg("--tablet-cluster-dir")
@@ -734,21 +741,19 @@ fn v2_backup_b4_multihost_cut_export_assemble_verify_single_node_restore_and_cle
     // 3. assemble
     let bundle = root.join("bundle-mh");
     let mut cmd = Command::new("python3");
-    cmd.args(["-B"])
-        .arg(&online_py)
-        .args([
-            "assemble",
-            "--receipt",
-            receipt.to_str().unwrap(),
-            "--receipt-sha256",
-            &r_sha,
-            "--config",
-            config.to_str().unwrap(),
-            "--backup",
-            bundle.to_str().unwrap(),
-            "--hourwing-bin",
-            bin.to_str().unwrap(),
-        ]);
+    cmd.args(["-B"]).arg(&online_py).args([
+        "assemble",
+        "--receipt",
+        receipt.to_str().unwrap(),
+        "--receipt-sha256",
+        &r_sha,
+        "--config",
+        config.to_str().unwrap(),
+        "--backup",
+        bundle.to_str().unwrap(),
+        "--hourwing-bin",
+        bin.to_str().unwrap(),
+    ]);
     for (id, dir) in &exports {
         cmd.args(["--node-dir", &format!("{id}={}", dir.display())]);
     }
@@ -940,8 +945,9 @@ fn v2_backup_b2_isolated_ca_rejects_source_ca_and_cross_ca_mtls() {
         String::from_utf8_lossy(&ok_out.stderr)
     );
 
-    let src_fp = hourwing_cluster::product::inspect_peer_tls_fingerprints(&source_tls.join("node-1"))
-        .expect("source CA fingerprints");
+    let src_fp =
+        hourwing_cluster::product::inspect_peer_tls_fingerprints(&source_tls.join("node-1"))
+            .expect("source CA fingerprints");
     let mut src_spkis = BTreeMap::new();
     for nid in 1..=3u64 {
         let fp = hourwing_cluster::product::inspect_peer_tls_fingerprints(

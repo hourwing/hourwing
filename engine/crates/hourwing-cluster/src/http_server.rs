@@ -373,14 +373,11 @@ impl ClusterHttpApp {
                 "too many concurrent admin requests",
             );
         };
-        let query_attempt = req
-            .uri()
-            .query()
-            .and_then(|q| {
-                form_urlencoded::parse(q.as_bytes())
-                    .find(|(k, _)| k == "attempt")
-                    .map(|(_, v)| v.into_owned())
-            });
+        let query_attempt = req.uri().query().and_then(|q| {
+            form_urlencoded::parse(q.as_bytes())
+                .find(|(k, _)| k == "attempt")
+                .map(|(_, v)| v.into_owned())
+        });
         let attempt = if let Some(a) = query_attempt {
             a
         } else {
@@ -2315,8 +2312,14 @@ mod memory_tests {
 
         // Legacy V1 backup endpoints must be rejected explicitly (no silent V1 downgrade).
         for (path, payload) in [
-            ("/api/v1/cluster/backup/cut", br#"{"cut_id":"nightly"}"#.as_slice()),
-            ("/api/v1/cluster/backup/cleanup", br#"{"cut_id":"nightly"}"#.as_slice()),
+            (
+                "/api/v1/cluster/backup/cut",
+                br#"{"cut_id":"nightly"}"#.as_slice(),
+            ),
+            (
+                "/api/v1/cluster/backup/cleanup",
+                br#"{"cut_id":"nightly"}"#.as_slice(),
+            ),
         ] {
             let req = Request::post(path)
                 .body(Full::new(Bytes::from_static(payload)))
@@ -2324,7 +2327,12 @@ mod memory_tests {
             let resp = app.clone().handle(req).await;
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "path={path}");
             let body = String::from_utf8(
-                resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
             )
             .unwrap();
             assert!(
@@ -2340,7 +2348,13 @@ mod memory_tests {
         let cut_resp = app.clone().handle(cut_req).await;
         assert_ne!(cut_resp.status(), StatusCode::NOT_FOUND);
         let cut_body = String::from_utf8(
-            cut_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            cut_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
         )
         .unwrap();
         assert!(

@@ -351,7 +351,9 @@ impl ProductNode {
             verify_barrier: Box::new(move |owner, term, l| {
                 control_for_verify.verify_backup_barrier(owner, term, l)
             }),
-            release_barrier: Box::new(move |owner| control_for_release.release_backup_barrier(owner)),
+            release_barrier: Box::new(move |owner| {
+                control_for_release.release_backup_barrier(owner)
+            }),
             wait_applied_log: Box::new(move |target, deadline| {
                 control_for_wait.wait_applied_log(target, deadline)
             }),

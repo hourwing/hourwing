@@ -49,8 +49,8 @@ mod v2;
 #[cfg(test)]
 pub(crate) use v2::read_manifest_generation;
 pub(crate) use v2::{
-    is_catalog_file_name, publish_manifest_v2, read_manifest_with_bounds, CatalogEdit,
-    CatalogPublication, CatalogRoot,
+    is_catalog_file_name, publish_manifest_v2, read_manifest_readonly, read_manifest_with_bounds,
+    CatalogEdit, CatalogPublication, CatalogRoot,
 };
 
 /// Dual-clock retry ledger snapshot entry preserving both local `recorded_at` and portable `age_ms`.

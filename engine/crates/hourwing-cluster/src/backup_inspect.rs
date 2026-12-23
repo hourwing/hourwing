@@ -69,8 +69,8 @@ pub struct BackupNodeInspection {
 }
 
 fn ensure_regular_non_symlink(path: &Path) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(format!(
             "{} must be a regular non-symlink file",

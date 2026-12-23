@@ -247,6 +247,7 @@ impl OpenRaftVoterHandle {
     /// Callers that already hold `backup_admission` and `member_ops_gate` must acquire
     /// `version_gate` and call [`Self::check_join_under_version_gate`] directly instead of
     /// recursing into `join_learner`.
+    #[cfg(test)]
     pub(crate) fn join_learner<T>(
         &self,
         node: NodeId,

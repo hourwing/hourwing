@@ -549,7 +549,8 @@ impl PrimaryWrites {
         if let Some(slot) = &state.backup_freeze {
             if slot.phase.is_live() {
                 if slot.owner == *owner && slot.phase == BackupFreezePhase::Reserved {
-                    let remaining_ms = slot.deadline.saturating_duration_since(now).as_millis() as u64;
+                    let remaining_ms =
+                        slot.deadline.saturating_duration_since(now).as_millis() as u64;
                     return Ok(BackupFreezeReceipt {
                         generation: slot.generation,
                         phase: slot.phase,
@@ -608,6 +609,7 @@ impl PrimaryWrites {
         }
         let now = clock();
         state.expire_backup_freeze_if_needed(now);
+        let no_active = state.active_tablets.is_empty();
         let deadline = {
             let Some(slot) = state.backup_freeze.as_mut() else {
                 return Err(ClusterHttpError::unavailable(
@@ -625,7 +627,7 @@ impl PrimaryWrites {
                     slot.deadline
                 }
                 BackupFreezePhase::Frozen => {
-                    if state.active_tablets.is_empty() && now < slot.deadline {
+                    if no_active && now < slot.deadline {
                         return Ok(BackupFreezeReceipt {
                             generation: slot.generation,
                             phase: slot.phase,
@@ -773,6 +775,7 @@ impl PrimaryWrites {
             queue.idle_ready.notify_all();
             queue.collect_ready.notify_all();
         }
+        let no_active = state.active_tablets.is_empty();
         let Some(slot) = state.backup_freeze.as_mut() else {
             return Err(ClusterHttpError::unavailable("no active backup freeze"));
         };
@@ -781,7 +784,7 @@ impl PrimaryWrites {
                 "backup capture owner or generation mismatch",
             ));
         }
-        if now >= slot.deadline || !state.active_tablets.is_empty() {
+        if now >= slot.deadline || !no_active {
             return Err(ClusterHttpError::unavailable(
                 "backup freeze expired before capture completed",
             ));
@@ -836,6 +839,7 @@ impl PrimaryWrites {
             queue.idle_ready.notify_all();
             queue.collect_ready.notify_all();
         }
+        let no_active = state.active_tablets.is_empty();
         let Some(slot) = state.backup_freeze.as_mut() else {
             return Err(ClusterHttpError::unavailable("no active backup freeze"));
         };
@@ -844,7 +848,7 @@ impl PrimaryWrites {
                 "backup check owner or generation mismatch",
             ));
         }
-        if now >= slot.deadline || !state.active_tablets.is_empty() {
+        if now >= slot.deadline || !no_active {
             return Err(ClusterHttpError::unavailable(
                 "backup freeze expired before final check",
             ));
@@ -902,6 +906,7 @@ impl PrimaryWrites {
     /// Compatibility wrapper used prior to V2 RPCs: allocates a unique per-call attempt/nonce,
     /// rejects unstarted queues and same-ID renewal, waits for active tablets, and verifies
     /// continuous validity after draining.
+    #[cfg(test)]
     pub(super) fn freeze_for_backup(
         &self,
         cut_id: &str,
@@ -940,6 +945,7 @@ impl PrimaryWrites {
     }
 
     /// Releases a legacy freeze matching `cut_id` (only for legacy non-V2 attempts).
+    #[cfg(test)]
     pub(super) fn unfreeze_for_backup(&self, cut_id: &str) {
         let owner = BackupFreezeOwner {
             cut_id: cut_id.to_owned(),
@@ -4599,12 +4605,20 @@ mod tests {
 
         // Released attempt can NEVER be reopened.
         assert!(writes
-            .reserve_backup_at(&owner1, Duration::from_secs(1), t0 + Duration::from_millis(300))
+            .reserve_backup_at(
+                &owner1,
+                Duration::from_secs(1),
+                t0 + Duration::from_millis(300)
+            )
             .is_err());
 
         // New attempt gets strictly higher monotonic generation; expiry at Check fails closed.
         let r2 = writes
-            .reserve_backup_at(&imposter, Duration::from_millis(400), t0 + Duration::from_millis(300))
+            .reserve_backup_at(
+                &imposter,
+                Duration::from_millis(400),
+                t0 + Duration::from_millis(300),
+            )
             .expect("new attempt reserves");
         assert_eq!(r2.generation, 2);
         let _ = writes
@@ -4618,7 +4632,11 @@ mod tests {
             .check_backup_freeze_at(&imposter, r2.generation, t0 + Duration::from_millis(701))
             .is_err());
         assert!(writes
-            .reserve_backup_at(&imposter, Duration::from_secs(1), t0 + Duration::from_millis(800))
+            .reserve_backup_at(
+                &imposter,
+                Duration::from_secs(1),
+                t0 + Duration::from_millis(800)
+            )
             .is_err());
     }
 }

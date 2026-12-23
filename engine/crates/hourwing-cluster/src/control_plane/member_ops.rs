@@ -46,6 +46,7 @@ impl AppliedMemberView {
 
     /// True when Raft is in a single voter configuration and the current leader is no longer a
     /// voter in that configuration (retained learner awaiting leadership handoff).
+    #[cfg(test)]
     pub(crate) fn pending_handoff(&self) -> bool {
         self.voter_configs.len() == 1
             && self
@@ -82,9 +83,7 @@ pub(crate) enum RelocateAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RemoveAction {
     RemoveCatalogAndLearner,
-    FinalizeLearnerRemoval {
-        membership_log_id: Option<CpLogId>,
-    },
+    FinalizeLearnerRemoval { membership_log_id: Option<CpLogId> },
     AlreadyRemoved,
     Busy(String),
     Reject(String),
@@ -683,66 +682,65 @@ impl OpenRaftVoterHandle {
             term: view.term,
             node_id: self.voter_id.0,
         };
-        let (target_voters, already_satisfied) = match classify_relocate(
-            &view,
-            old_voter,
-            new_voter,
-            precondition,
-        ) {
-            RelocateAction::StartFresh { target } => {
-                let _version_gate = self.version_gate.lock();
-                self.check_join_under_version_gate(NodeId(new_voter))
-                    .map_err(|msg| {
-                        if msg.contains("cluster version") || msg.contains("applied its whole log")
-                        {
-                            ControlPlaneError::InvalidMutation(msg)
-                        } else {
-                            ControlPlaneError::QuorumUnavailable(msg)
-                        }
-                    })?;
-                let preconditions = vec![
-                    openraft::raft::Precondition::CommittedLeaderId {
-                        committed_leader_id: expected_leader,
-                    },
-                    openraft::raft::Precondition::LastMembershipLogId {
-                        last_membership_log_id: view.membership_log_id,
-                    },
-                    openraft::raft::Precondition::LastLogId {
-                        last_log_id: Some(view.applied_log_id),
-                    },
-                ];
-                self.execute_change_membership_if(
-                    target.clone(),
-                    true,
-                    preconditions,
-                    Duration::from_secs(10),
-                )?;
-                (target, false)
-            }
-            RelocateAction::FinalizeJoint {
-                target,
-                joint_membership_log_id,
-            } => {
-                let preconditions = vec![
-                    openraft::raft::Precondition::CommittedLeaderId {
-                        committed_leader_id: expected_leader,
-                    },
-                    openraft::raft::Precondition::LastMembershipLogId {
-                        last_membership_log_id: joint_membership_log_id,
-                    },
-                ];
-                self.execute_change_membership_if(
-                    target.clone(),
-                    true,
-                    preconditions,
-                    Duration::from_secs(10),
-                )?;
-                (target, false)
-            }
-            RelocateAction::AlreadySatisfied { target } => (target, true),
-            RelocateAction::Busy(msg) => return Err(ControlPlaneError::QuorumUnavailable(msg)),
-            RelocateAction::Conflict(msg) => return Err(ControlPlaneError::InvalidMutation(msg)),
-        };
+        let (target_voters, already_satisfied) =
+            match classify_relocate(&view, old_voter, new_voter, precondition) {
+                RelocateAction::StartFresh { target } => {
+                    let _version_gate = self.version_gate.lock();
+                    self.check_join_under_version_gate(NodeId(new_voter))
+                        .map_err(|msg| {
+                            if msg.contains("cluster version")
+                                || msg.contains("applied its whole log")
+                            {
+                                ControlPlaneError::InvalidMutation(msg)
+                            } else {
+                                ControlPlaneError::QuorumUnavailable(msg)
+                            }
+                        })?;
+                    let preconditions = vec![
+                        openraft::raft::Precondition::CommittedLeaderId {
+                            committed_leader_id: expected_leader,
+                        },
+                        openraft::raft::Precondition::LastMembershipLogId {
+                            last_membership_log_id: view.membership_log_id,
+                        },
+                        openraft::raft::Precondition::LastLogId {
+                            last_log_id: Some(view.applied_log_id),
+                        },
+                    ];
+                    self.execute_change_membership_if(
+                        target.clone(),
+                        true,
+                        preconditions,
+                        Duration::from_secs(10),
+                    )?;
+                    (target, false)
+                }
+                RelocateAction::FinalizeJoint {
+                    target,
+                    joint_membership_log_id,
+                } => {
+                    let preconditions = vec![
+                        openraft::raft::Precondition::CommittedLeaderId {
+                            committed_leader_id: expected_leader,
+                        },
+                        openraft::raft::Precondition::LastMembershipLogId {
+                            last_membership_log_id: joint_membership_log_id,
+                        },
+                    ];
+                    self.execute_change_membership_if(
+                        target.clone(),
+                        true,
+                        preconditions,
+                        Duration::from_secs(10),
+                    )?;
+                    (target, false)
+                }
+                RelocateAction::AlreadySatisfied { target } => (target, true),
+                RelocateAction::Busy(msg) => return Err(ControlPlaneError::QuorumUnavailable(msg)),
+                RelocateAction::Conflict(msg) => {
+                    return Err(ControlPlaneError::InvalidMutation(msg))
+                }
+            };
 
         // Verify completion from applied state (never from cached voter union).
         let (applied_voter_configs, membership_log_id, members, learners) = {
@@ -1149,7 +1147,10 @@ mod tests {
         // 1) Active drained non-voter node 4 with zero references -> RemoveCatalogAndLearner.
         let mut active = base_view();
         active.draining_nodes.insert(4);
-        assert_eq!(classify_remove(&active, 4), RemoveAction::RemoveCatalogAndLearner);
+        assert_eq!(
+            classify_remove(&active, 4),
+            RemoveAction::RemoveCatalogAndLearner
+        );
 
         // 2) Tombstone exists, removed from storage_nodes, still a Raft learner -> FinalizeLearnerRemoval
         //    (does NOT require node 4 to remain in draining_nodes or online).
@@ -1183,13 +1184,19 @@ mod tests {
         let mut joining = base_view();
         joining.all_members.insert(5);
         joining.learners.insert(5);
-        assert!(matches!(classify_remove(&joining, 5), RemoveAction::Reject(_)));
+        assert!(matches!(
+            classify_remove(&joining, 5),
+            RemoveAction::Reject(_)
+        ));
         assert_eq!(classify_reconcile(&joining), ReconcileAction::None);
 
         // 5) Contradiction (node in both storage_nodes and removed_nodes) -> Reject, never guess.
         let mut corrupt = base_view();
         corrupt.removed_nodes.insert(4);
-        assert!(matches!(classify_remove(&corrupt, 4), RemoveAction::Reject(_)));
+        assert!(matches!(
+            classify_remove(&corrupt, 4),
+            RemoveAction::Reject(_)
+        ));
         assert!(matches!(
             classify_reconcile(&corrupt),
             ReconcileAction::Anomaly(_)
@@ -1281,12 +1288,14 @@ mod tests {
             NodeId(5),
             NodeId(6),
         ];
+        // Place tablets only on voters {1, 2, 3} so founding learners {4, 5, 6} are unreferenced.
+        let specs = crate::runtime::build_uniform_shared_specs(3, 4).unwrap();
         let cluster = OpenRaftCluster::bootstrap_three_voter(
             OpenRaftClusterConfig::default(),
             clocks,
             &nodes,
             2,
-            &[],
+            &specs,
         )
         .unwrap();
         let leader = cluster.wait_for_leader(Duration::from_secs(3)).unwrap();
@@ -1326,9 +1335,9 @@ mod tests {
 
         // Removing 6 leaves 3/6 founding peers (not > 3): must be rejected even though 3 storage
         // nodes would remain.
-        let err = leader
-            .execute_remove_node(6)
-            .expect_err("must reject removing founding peer 6 when only 3/6 founding peers would remain");
+        let err = leader.execute_remove_node(6).expect_err(
+            "must reject removing founding peer 6 when only 3/6 founding peers would remain",
+        );
         assert!(
             matches!(err, ControlPlaneError::InvalidMutation(_)),
             "expected InvalidMutation for founding metadata majority violation, got {err:?}"

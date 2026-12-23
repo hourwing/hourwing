@@ -267,8 +267,11 @@ impl socket::SocketControlPlane {
         self.voter
             .executor
             .run_sync(async move {
-                tokio::time::timeout(Duration::from_secs(4), raft.add_learner(target, node, false))
-                    .await
+                tokio::time::timeout(
+                    Duration::from_secs(4),
+                    raft.add_learner(target, node, false),
+                )
+                .await
             })
             .map_err(|error| error.to_string())?
             .map_err(|_| "learner membership timed out".to_string())?
@@ -344,7 +347,11 @@ mod tests {
         let members: BTreeSet<u64> = [1, 2, 3, 4].into_iter().collect();
         let voters: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
         assert!(matches!(
-            catalog.apply_entry(CpRequest::RemoveStorageNode { node_id: 4 }, &members, &voters),
+            catalog.apply_entry(
+                CpRequest::RemoveStorageNode { node_id: 4 },
+                &members,
+                &voters
+            ),
             CpResponse::CatalogVersion(_)
         ));
         assert_eq!(catalog.storage_nodes.len(), 3);
@@ -388,7 +395,11 @@ mod tests {
         disk.record(NodeId(5), t0, report_pct(88.0));
         assert!(rebalance::target_safe_for_new_placement(5, &catalog, &slow, &disk, t0).is_err());
         // Critical disk watermark -> rejected.
-        disk.record(NodeId(5), MonoInstant(t0.0 + 1_000_000_000), report_pct(96.0));
+        disk.record(
+            NodeId(5),
+            MonoInstant(t0.0 + 1_000_000_000),
+            report_pct(96.0),
+        );
         assert!(rebalance::target_safe_for_new_placement(
             5,
             &catalog,

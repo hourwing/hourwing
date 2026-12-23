@@ -593,6 +593,7 @@ pub(crate) fn target_safe_for_new_placement(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_blocked_reason(
     action: &str,
     eligible: &BTreeSet<u64>,
@@ -812,13 +813,8 @@ impl socket::SocketControlPlane {
         {
             return None;
         }
-        let (_, reason) = choose_rebalance_transfer(
-            &voter.slow_disk,
-            &voter.disk_watermarks,
-            catalog,
-            &up,
-            now,
-        )?;
+        let (_, reason) =
+            choose_rebalance_transfer(&voter.slow_disk, &voter.disk_watermarks, catalog, &up, now)?;
         Some(RebalanceCandidate {
             term: vol.observed_leader_term,
             catalog_version: catalog.catalog_version,
@@ -1602,7 +1598,11 @@ mod tests {
         assert!(reason.contains("draining={1}"), "{reason}");
 
         // Order reversal: node 1 drained while node 2 was healthy, then node 2 crosses critical.
-        disk.record(NodeId(2), MonoInstant(t0.0 + 1_000_000_000), disk_report_pct(40.0));
+        disk.record(
+            NodeId(2),
+            MonoInstant(t0.0 + 1_000_000_000),
+            disk_report_pct(40.0),
+        );
         let t1 = MonoInstant(t0.0 + 1_000_000_000);
         assert!(drain_preflight_block(&state3, 1, &slow, &disk, &live3, t1).is_none());
         assert!(matches!(
@@ -1869,11 +1869,12 @@ mod tests {
         let mut r1 = slow_disk::SyncHealthReport::default();
         let mut r2 = slow_disk::SyncHealthReport::default();
         let mut r3 = slow_disk::SyncHealthReport::default();
-        let record_node = |id: u64, rep: &mut slow_disk::SyncHealthReport, sec: u64, avg_ms: u64| {
-            rep.sync_count += 10;
-            rep.sync_sum_us += 10 * avg_ms * 1_000;
-            mon.record(NodeId(id), MonoInstant(sec * 1_000_000_000), *rep);
-        };
+        let record_node =
+            |id: u64, rep: &mut slow_disk::SyncHealthReport, sec: u64, avg_ms: u64| {
+                rep.sync_count += 10;
+                rep.sync_sum_us += 10 * avg_ms * 1_000;
+                mon.record(NodeId(id), MonoInstant(sec * 1_000_000_000), *rep);
+            };
 
         for s in 1..=2 {
             record_node(1, &mut r1, s, 4);
@@ -1931,11 +1932,12 @@ mod tests {
         let mut r1 = slow_disk::SyncHealthReport::default();
         let mut r2 = slow_disk::SyncHealthReport::default();
         let mut r3 = slow_disk::SyncHealthReport::default();
-        let record_node = |id: u64, rep: &mut slow_disk::SyncHealthReport, sec: u64, avg_ms: u64| {
-            rep.sync_count += 10;
-            rep.sync_sum_us += 10 * avg_ms * 1_000;
-            mon.record(NodeId(id), MonoInstant(sec * 1_000_000_000), *rep);
-        };
+        let record_node =
+            |id: u64, rep: &mut slow_disk::SyncHealthReport, sec: u64, avg_ms: u64| {
+                rep.sync_count += 10;
+                rep.sync_sum_us += 10 * avg_ms * 1_000;
+                mon.record(NodeId(id), MonoInstant(sec * 1_000_000_000), *rep);
+            };
         for s in 1..=2 {
             record_node(1, &mut r1, s, 4);
             record_node(2, &mut r2, s, 4);

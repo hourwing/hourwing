@@ -3116,7 +3116,7 @@ pub(crate) fn canonical_domain_sha256<T: Serialize>(domain: &str, value: &T) -> 
 
 /// Computes `K`, `expected_tablets`, and validates all §2.1(1)–(3) control-plane invariants from
 /// a single immutable `CpStoreInner` snapshot without mutating or starting Raft.
-pub(crate) fn inspect_cp_store_inner_for_backup(
+fn inspect_cp_store_inner_for_backup(
     state: &CpStoreInner,
     cluster_name: &str,
     tablets: u16,
@@ -3230,7 +3230,9 @@ pub(crate) fn inspect_cp_store_inner_for_backup(
         ));
     }
     if state.catalog.expansion.is_some() {
-        return Err("refusing online backup while storage expansion/rebalance is in progress".into());
+        return Err(
+            "refusing online backup while storage expansion/rebalance is in progress".into(),
+        );
     }
     if state.catalog.tablets.is_empty() {
         return Err("refusing online backup of an empty tablet catalog".into());
@@ -3974,7 +3976,11 @@ impl OpenRaftVoterHandle {
 
     /// Waits boundedly for this local Raft node to apply at least `target` and reach a settled
     /// state matching `target`.
-    pub(crate) fn wait_applied_log(&self, target: CpLogId, deadline: Instant) -> Result<(), String> {
+    pub(crate) fn wait_applied_log(
+        &self,
+        target: CpLogId,
+        deadline: Instant,
+    ) -> Result<(), String> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err("timed out waiting for local Raft log to catch up to barrier L".into());
@@ -5928,7 +5934,10 @@ mod quorum_contact_tests {
         }
         assert_eq!(inspections[0].cut_point, inspections[1].cut_point);
         assert_eq!(inspections[1].cut_point, inspections[2].cut_point);
-        assert_eq!(inspections[0].cut_point_sha256, inspections[2].cut_point_sha256);
+        assert_eq!(
+            inspections[0].cut_point_sha256,
+            inspections[2].cut_point_sha256
+        );
         assert_eq!(inspections[0].rf, 2);
         assert_eq!(inspections[0].expected_tablets.len(), 4);
 

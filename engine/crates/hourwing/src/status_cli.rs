@@ -319,11 +319,10 @@ pub fn run_relocate_voter(mut args: impl Iterator<Item = String>) -> Result<(), 
                 );
             }
             "--expected-membership-log-id" => {
-                expected_membership_log_id_arg = Some(
-                    val_opt
-                        .or_else(|| args.next())
-                        .ok_or_else(|| "missing value for --expected-membership-log-id".to_owned())?,
-                );
+                expected_membership_log_id_arg =
+                    Some(val_opt.or_else(|| args.next()).ok_or_else(|| {
+                        "missing value for --expected-membership-log-id".to_owned()
+                    })?);
             }
             "--expected-voters" => {
                 expected_voters_arg = Some(

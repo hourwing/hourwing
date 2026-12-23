@@ -604,7 +604,9 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8], &[u8]), String> {
+type DerTlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
+
+fn read_der_tlv(input: &[u8]) -> Result<DerTlv<'_>, String> {
     let (&tag, rest) = input
         .split_first()
         .ok_or_else(|| "truncated DER TLV tag".to_owned())?;
@@ -633,7 +635,12 @@ fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8], &[u8]), String> {
         return Err("truncated DER TLV value".into());
     }
     let total_len = 1 + len_bytes + value_len;
-    Ok((tag, &input[..total_len], &rest[..value_len], &rest[value_len..]))
+    Ok((
+        tag,
+        &input[..total_len],
+        &rest[..value_len],
+        &rest[value_len..],
+    ))
 }
 
 /// Extracts the exact DER-encoded `SubjectPublicKeyInfo` TLV bytes from an X.509 certificate DER.
@@ -1429,19 +1436,26 @@ mod tests {
         ]);
 
         // Fresh independent CA succeeds.
-        let ok = verify_isolated_restore_tls_dir(&new_dir, &[1, 2, 3], &src_n1.ca_sha256, &src_spkis)
-            .expect("fresh CA should pass B2 isolation verification");
+        let ok =
+            verify_isolated_restore_tls_dir(&new_dir, &[1, 2, 3], &src_n1.ca_sha256, &src_spkis)
+                .expect("fresh CA should pass B2 isolation verification");
         assert_ne!(ok.ca_sha256, src_n1.ca_sha256);
 
         // Reusing source CA fails closed.
-        let err = verify_isolated_restore_tls_dir(&src_dir, &[1, 2, 3], &src_n1.ca_sha256, &src_spkis)
-            .unwrap_err();
+        let err =
+            verify_isolated_restore_tls_dir(&src_dir, &[1, 2, 3], &src_n1.ca_sha256, &src_spkis)
+                .unwrap_err();
         assert!(err.contains("reuses source cluster CA"), "err={err}");
 
         // Copying ca.key into node-1 fails closed.
-        std::fs::copy(new_dir.join(CA_KEY_FILE), new_dir.join("node-1").join(CA_KEY_FILE)).unwrap();
-        let err = verify_isolated_restore_tls_dir(&new_dir, &[1, 2, 3], &src_n1.ca_sha256, &src_spkis)
-            .unwrap_err();
+        std::fs::copy(
+            new_dir.join(CA_KEY_FILE),
+            new_dir.join("node-1").join(CA_KEY_FILE),
+        )
+        .unwrap();
+        let err =
+            verify_isolated_restore_tls_dir(&new_dir, &[1, 2, 3], &src_n1.ca_sha256, &src_spkis)
+                .unwrap_err();
         assert!(err.contains(CA_KEY_FILE), "err={err}");
         std::fs::remove_file(new_dir.join("node-1").join(CA_KEY_FILE)).unwrap();
 
@@ -1470,9 +1484,12 @@ mod tests {
             )
             .unwrap();
         }
-        assert!(
-            verify_isolated_restore_tls_dir(&swap_dir, &[1, 2, 3], &src_n1.ca_sha256, &src_spkis)
-                .is_err()
-        );
+        assert!(verify_isolated_restore_tls_dir(
+            &swap_dir,
+            &[1, 2, 3],
+            &src_n1.ca_sha256,
+            &src_spkis
+        )
+        .is_err());
     }
 }

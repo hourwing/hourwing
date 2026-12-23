@@ -619,6 +619,7 @@ impl CpReplicatedCatalog {
     /// Plans at most one reconfiguration per tablet. `up` excludes departing nodes.
     /// Defaults `eligible_new_targets` to non-draining nodes in `up`; live leader planning uses
     /// [`Self::plan_reconfigurations_with_targets`] with disk-watermark and slow-disk exclusions.
+    #[cfg(test)]
     fn plan_reconfigurations(
         &self,
         up: &BTreeSet<u64>,
@@ -1037,14 +1038,7 @@ impl socket::SocketControlPlane {
                 })
                 .map(|plan| plan.node);
             let attempt = vol.reserve_reconfigurations(term, catalog, &changes)?;
-            (
-                changes,
-                attempt,
-                backfills,
-                retirements,
-                summary,
-                finished,
-            )
+            (changes, attempt, backfills, retirements, summary, finished)
         };
         if let Some(node) = finished {
             v.propose(CpRequest::FinishExpansion { node })?;
@@ -2469,8 +2463,8 @@ mod tests {
     }
 
     #[test]
-    fn repair_planner_excludes_high_critical_targets_from_spares_returns_and_copies_while_keeping_failover()
-    {
+    fn repair_planner_excludes_high_critical_targets_from_spares_returns_and_copies_while_keeping_failover(
+    ) {
         // 4-node cluster: tablet 1 on (1, 2), tablet 2 on (2, 3), tablet 3 on (1, 3), tablet 4 on (3, 1).
         let mut catalog = CpReplicatedCatalog::default();
         for (tid, pri, sec) in [(1, 1, 2), (2, 2, 3), (3, 1, 3), (4, 3, 1)] {
@@ -2550,7 +2544,7 @@ mod tests {
         //    NOT be reinstated over healthy interim secondary 3.
         let mut returning_catalog = catalog.clone();
         assert!(matches!(
-            returning_catalog.apply_request(CpRequest::ReconfigureTablets(vec![t1_failover.clone()])),
+            returning_catalog.apply_request(CpRequest::ReconfigureTablets(vec![*t1_failover])),
             CpResponse::Reconfigured { .. }
         ));
         vol.installed.insert((TabletId(1), NodeId(1)), Epoch(2));

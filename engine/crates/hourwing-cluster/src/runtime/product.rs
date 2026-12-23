@@ -25,9 +25,7 @@ mod write;
 pub(crate) use fanout::FanoutPool;
 pub(super) use partial_rate::{ProductPartialOutcome, RateReplies};
 pub(crate) use scheduler::StorageScheduler;
-pub(crate) use write::{
-    BackupFreezeOwner, BackupFreezePhase, BackupFreezeReceipt, PrimaryWrites,
-};
+pub(crate) use write::{BackupFreezeOwner, PrimaryWrites};
 
 pub(crate) type NodeAdminHandler = Arc<
     dyn Fn(
@@ -37,35 +35,39 @@ pub(crate) type NodeAdminHandler = Arc<
         + Sync,
 >;
 
+pub(crate) type BackupBeginBarrierFn = Box<
+    dyn Fn(&str, Duration) -> Result<(u64, crate::control_plane::CpLogId), ControlPlaneError>
+        + Send
+        + Sync,
+>;
+pub(crate) type BackupVerifyBarrierFn = Box<
+    dyn Fn(
+            &str,
+            u64,
+            crate::control_plane::CpLogId,
+        ) -> Result<crate::control_plane::CpLogId, ControlPlaneError>
+        + Send
+        + Sync,
+>;
+pub(crate) type BackupLocalInspectionFn = Box<
+    dyn Fn(
+            &str,
+            u16,
+            &BTreeMap<u64, String>,
+        ) -> Result<crate::control_plane::BackupRaftInspection, String>
+        + Send
+        + Sync,
+>;
+
 /// Restricted control-plane callbacks exposed to `ProductRuntime` for online backup V2 barrier
 /// coordination and single-lock cut-point `K` inspection (§2.3).
 pub(crate) struct BackupControlCallbacks {
-    pub begin_barrier: Box<
-        dyn Fn(&str, Duration) -> Result<(u64, crate::control_plane::CpLogId), ControlPlaneError>
-            + Send
-            + Sync,
-    >,
-    pub verify_barrier: Box<
-        dyn Fn(
-                &str,
-                u64,
-                crate::control_plane::CpLogId,
-            ) -> Result<crate::control_plane::CpLogId, ControlPlaneError>
-            + Send
-            + Sync,
-    >,
+    pub begin_barrier: BackupBeginBarrierFn,
+    pub verify_barrier: BackupVerifyBarrierFn,
     pub release_barrier: Box<dyn Fn(&str) -> bool + Send + Sync>,
     pub wait_applied_log:
         Box<dyn Fn(crate::control_plane::CpLogId, Instant) -> Result<(), String> + Send + Sync>,
-    pub local_inspection: Box<
-        dyn Fn(
-                &str,
-                u16,
-                &BTreeMap<u64, String>,
-            ) -> Result<crate::control_plane::BackupRaftInspection, String>
-            + Send
-            + Sync,
-    >,
+    pub local_inspection: BackupLocalInspectionFn,
     pub current_leader: Box<dyn Fn() -> Option<u64> + Send + Sync>,
 }
 

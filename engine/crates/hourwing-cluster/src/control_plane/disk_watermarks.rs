@@ -290,9 +290,7 @@ impl DiskWatermarkMonitor {
                 },
             }
         }
-        if live_nodes.len() >= 3
-            && live_nodes.len().saturating_sub(snap.critical.len()) >= 2
-        {
+        if live_nodes.len() >= 3 && live_nodes.len().saturating_sub(snap.critical.len()) >= 2 {
             snap.evacuation_sources = snap.critical.clone();
         }
         snap
@@ -300,6 +298,7 @@ impl DiskWatermarkMonitor {
 
     /// Nodes at or above the critical disk watermark among `live_nodes`.
     /// Returns empty if fewer than two non-critical peers remain (cannot evacuate RF=2 pairs).
+    #[cfg(test)]
     pub(crate) fn critical_nodes(
         &self,
         live_nodes: &BTreeSet<u64>,
@@ -309,6 +308,7 @@ impl DiskWatermarkMonitor {
     }
 
     /// Nodes at or above the high disk watermark (including critical) to avoid for new placements.
+    #[cfg(test)]
     pub(crate) fn high_or_critical_nodes(
         &self,
         live_nodes: &BTreeSet<u64>,

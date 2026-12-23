@@ -475,9 +475,7 @@ impl ClusterRuntime {
         let mut read_ok = 0usize;
         for (nid, res) in self.fanout_backup_rpc(&read_nodes, &read_req) {
             match res {
-                Ok(crate::runtime::product::backup::BackupRpcReply::MetadataAllV2 {
-                    by_scope,
-                }) => {
+                Ok(crate::runtime::product::backup::BackupRpcReply::MetadataAllV2 { by_scope }) => {
                     read_ok += 1;
                     for (scope_raw, fams) in by_scope {
                         merge_families_dedup(merged_by_scope.entry(scope_raw).or_default(), fams);

@@ -156,10 +156,7 @@ pub(crate) fn read_manifest_with_bounds<F: Fs>(
 
 /// Strictly read-only V1/V2 MANIFEST loader used by `hourwing backup-inspect`: never writes,
 /// never truncates, and never calls `sync_dir` / `stabilize_manifest`.
-pub(crate) fn read_manifest_readonly<F: Fs>(
-    fs: &F,
-    dir: &Path,
-) -> Result<Option<OpenedManifest>> {
+pub(crate) fn read_manifest_readonly<F: Fs>(fs: &F, dir: &Path) -> Result<Option<OpenedManifest>> {
     read_manifest_inner(fs, dir, &mut |_| {}, false)
 }
 

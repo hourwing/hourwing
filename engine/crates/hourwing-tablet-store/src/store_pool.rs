@@ -154,8 +154,9 @@ pub fn inspect_store_readonly(store_dir: &Path) -> Result<ReadonlyStoreInspectio
         ));
     }
     let fs = hourwing_faultfs::RealFs::default();
-    let opened = crate::manifest::v2::read_manifest_readonly(&fs, store_dir)?
-        .ok_or(ContractError::CorruptFormat("MANIFEST missing in tablet store"))?;
+    let opened = crate::manifest::read_manifest_readonly(&fs, store_dir)?.ok_or(
+        ContractError::CorruptFormat("MANIFEST missing in tablet store"),
+    )?;
     let snapshot = opened.snapshot;
     let is_v2_catalog = opened.catalog.is_some();
 
@@ -165,21 +166,24 @@ pub fn inspect_store_readonly(store_dir: &Path) -> Result<ReadonlyStoreInspectio
     // Verify all V2 catalog pack files, tree refs, and series definitions.
     if let Some(catalog) = &opened.catalog {
         catalog.visit_live_files(&fs, store_dir, |path| {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or(ContractError::CorruptFormat("invalid catalog pack filename"))?;
+            let name =
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or(ContractError::CorruptFormat(
+                        "invalid catalog pack filename",
+                    ))?;
             referenced.insert(name.to_owned());
             Ok(())
         })?;
-        for &tid in snapshot.tablets.keys() {
-            catalog.visit_tablet_defs(&fs, store_dir, tid, |_def| Ok(()))?;
+        for entry in &snapshot.tablets {
+            catalog.visit_tablet_defs(&fs, store_dir, entry.fence.tablet_id, |_def| Ok(()))?;
         }
     }
 
     // Verify every referenced L0 and L1 part file (magic, header, footer, CRC32C).
     let mut fences: BTreeMap<TabletId, (ScopeGroupId, TabletFenceState)> = BTreeMap::new();
-    for (&tid, entry) in &snapshot.tablets {
+    for entry in &snapshot.tablets {
+        let tid = entry.fence.tablet_id;
         fences.insert(tid, (entry.scope_group, entry.fence.clone()));
         for l0 in &entry.l0_parts {
             let name = l0_part_filename(l0.part_id);
@@ -188,7 +192,9 @@ pub fn inspect_store_readonly(store_dir: &Path) -> Result<ReadonlyStoreInspectio
                 ContractError::StorageIo(format!("stat L0 part {}: {e}", path.display()))
             })?;
             if fmeta.file_type().is_symlink() || !fmeta.file_type().is_file() {
-                return Err(ContractError::CorruptFormat("L0 part is not a regular file"));
+                return Err(ContractError::CorruptFormat(
+                    "L0 part is not a regular file",
+                ));
             }
             let file = fs.open(&path, Open::READ).map_err(|e| {
                 ContractError::StorageIo(format!("open L0 part {}: {e}", path.display()))
@@ -203,7 +209,9 @@ pub fn inspect_store_readonly(store_dir: &Path) -> Result<ReadonlyStoreInspectio
                 ContractError::StorageIo(format!("stat L1 part {}: {e}", path.display()))
             })?;
             if fmeta.file_type().is_symlink() || !fmeta.file_type().is_file() {
-                return Err(ContractError::CorruptFormat("L1 part is not a regular file"));
+                return Err(ContractError::CorruptFormat(
+                    "L1 part is not a regular file",
+                ));
             }
             let file = fs.open(&path, Open::READ).map_err(|e| {
                 ContractError::StorageIo(format!("open L1 part {}: {e}", path.display()))
@@ -233,7 +241,9 @@ pub fn inspect_store_readonly(store_dir: &Path) -> Result<ReadonlyStoreInspectio
             ContractError::StorageIo(format!("stat WAL segment {}: {e}", path.display()))
         })?;
         if fmeta.file_type().is_symlink() || !fmeta.file_type().is_file() {
-            return Err(ContractError::CorruptFormat("WAL segment is not a regular file"));
+            return Err(ContractError::CorruptFormat(
+                "WAL segment is not a regular file",
+            ));
         }
         referenced.insert(name);
         match scan_wal_segment(&fs, &path)? {
@@ -330,9 +340,9 @@ pub fn inspect_store_readonly(store_dir: &Path) -> Result<ReadonlyStoreInspectio
 
     // Check directory file closure: reject symlinks/subdirs and list any unreferenced extra files.
     let mut extra_files = Vec::new();
-    for entry in std::fs::read_dir(store_dir).map_err(|e| {
-        ContractError::StorageIo(format!("read_dir {}: {e}", store_dir.display()))
-    })? {
+    for entry in std::fs::read_dir(store_dir)
+        .map_err(|e| ContractError::StorageIo(format!("read_dir {}: {e}", store_dir.display())))?
+    {
         let entry = entry.map_err(|e| {
             ContractError::StorageIo(format!("read_dir entry {}: {e}", store_dir.display()))
         })?;
@@ -4783,7 +4793,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
         if strict_local_hints {
             for state in self.tablets.values() {
-                if matches!(state.fence.role, TabletRole::Primary | TabletRole::Secondary) {
+                if matches!(
+                    state.fence.role,
+                    TabletRole::Primary | TabletRole::Secondary
+                ) {
                     if state.fence.installed_epoch != state.fence.fenced_epoch {
                         return Err(ContractError::InvalidArgument(
                             "active tablet installed_epoch differs from fenced_epoch during backup capture",
@@ -12804,15 +12817,10 @@ mod tests {
     fn capture_online_snapshot_rejects_mismatched_secondary_hint_and_duplicate_hints() {
         let dir = tempfile::tempdir().unwrap();
         let store_dir = dir.path().join("node-2");
-        let fs = Arc::new(hourwing_faultfs::RealFs::default());
+        let fs = hourwing_faultfs::RealFs::default();
         let clock = Arc::new(SimClock::new(1_000));
-        let mut pool = PersistentTabletPool::open(
-            fs,
-            &store_dir,
-            clock,
-            TabletPoolConfig::default(),
-        )
-        .unwrap();
+        let mut pool =
+            PersistentTabletPool::open(fs, &store_dir, clock, TabletPoolConfig::default()).unwrap();
         let slots = SlotRange::new(0, 63).unwrap();
         pool.register_tablet(TabletRegistration::standard(
             ScopeGroupId::SHARED,
