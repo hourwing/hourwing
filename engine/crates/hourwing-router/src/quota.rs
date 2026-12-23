@@ -652,9 +652,7 @@ impl CardinalityRatePreview {
             let wait_ms = if deficit_units == 0 {
                 0
             } else {
-                let ceil = deficit_units
-                    .saturating_add(rate.saturating_sub(1))
-                    / rate;
+                let ceil = deficit_units.saturating_add(rate.saturating_sub(1)) / rate;
                 u64::try_from(ceil).unwrap_or(u64::MAX)
             };
             (Some(wait_ms), RateRecoveryReason::Refillable)
@@ -693,9 +691,7 @@ impl CardinalityRatePreview {
             let wait_ms = if deficit_units == 0 {
                 0
             } else {
-                let ceil = deficit_units
-                    .saturating_add(rate.saturating_sub(1))
-                    / rate;
+                let ceil = deficit_units.saturating_add(rate.saturating_sub(1)) / rate;
                 u64::try_from(ceil).unwrap_or(u64::MAX)
             };
             (Some(wait_ms), RateRecoveryReason::Refillable)
@@ -746,9 +742,7 @@ impl CardinalityRatePreview {
             let wait_ms = if deficit_units == 0 {
                 0
             } else {
-                let ceil = deficit_units
-                    .saturating_add(rate.saturating_sub(1))
-                    / rate;
+                let ceil = deficit_units.saturating_add(rate.saturating_sub(1)) / rate;
                 u64::try_from(ceil).unwrap_or(u64::MAX)
             };
             (Some(wait_ms), RateRecoveryReason::Refillable)
@@ -1575,7 +1569,10 @@ mod tests {
         assert_eq!(alloc.values().map(|s| s.max_active_series).sum::<u64>(), 50);
         assert_eq!(alloc.values().map(|s| s.new_series_burst).sum::<u64>(), 40);
         assert_eq!(
-            alloc.values().map(|s| s.max_new_series_per_hour).sum::<u64>(),
+            alloc
+                .values()
+                .map(|s| s.max_new_series_per_hour)
+                .sum::<u64>(),
             10
         );
 
@@ -1589,7 +1586,10 @@ mod tests {
         let four = [(1u64, 128u64), (2, 128), (3, 128), (4, 128)];
         let tiny_alloc = allocate_cluster_shard_budgets(tiny, &four);
         assert_eq!(
-            tiny_alloc.values().map(|s| s.max_active_series).sum::<u64>(),
+            tiny_alloc
+                .values()
+                .map(|s| s.max_active_series)
+                .sum::<u64>(),
             2
         );
         assert_eq!(

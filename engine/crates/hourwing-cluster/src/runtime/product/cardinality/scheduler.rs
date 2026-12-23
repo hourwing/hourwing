@@ -134,6 +134,7 @@ pub(crate) struct AsyncBorrowQueue {
 }
 
 impl AsyncBorrowQueue {
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.demands.is_empty()
@@ -164,7 +165,10 @@ impl AsyncBorrowQueue {
     }
 
     /// Drains up to `max_items` coalesced borrow demands for off-lock RPC 38 dispatch.
-    pub(crate) fn drain_batch(&mut self, max_items: usize) -> Vec<(BudgetKey, ShardTarget, CpQuotaAmounts)> {
+    pub(crate) fn drain_batch(
+        &mut self,
+        max_items: usize,
+    ) -> Vec<(BudgetKey, ShardTarget, CpQuotaAmounts)> {
         let mut out = Vec::with_capacity(max_items.min(self.demands.len()));
         while out.len() < max_items {
             let Some(((key, target), want)) = self.demands.pop_first() else {
@@ -337,9 +341,9 @@ pub(crate) fn select_borrow_plan(
             continue;
         }
         let score = offer.active.saturating_add(offer.burst);
-        let better = best.as_ref().is_none_or(|(_, _, prev)| {
-            score > prev.active.saturating_add(prev.burst)
-        });
+        let better = best
+            .as_ref()
+            .is_none_or(|(_, _, prev)| score > prev.active.saturating_add(prev.burst));
         if better {
             best = Some((alloc.shard, alloc.generation, offer));
         }
@@ -356,11 +360,7 @@ impl PrimaryCardinality {
     /// Called on primary tablet promotion (`repair.rs::install_primaries`): resets promoted shard
     /// token buckets to EMPTY at `now` (never granting a free takeover burst) and triggers a
     /// linearizable A1 ledger read on the next maintenance step.
-    pub(crate) fn on_tablets_promoted(
-        &mut self,
-        promoted: &BTreeSet<TabletId>,
-        now: MonoMillis,
-    ) {
+    pub(crate) fn on_tablets_promoted(&mut self, promoted: &BTreeSet<TabletId>, now: MonoMillis) {
         if promoted.is_empty() {
             return;
         }
@@ -662,6 +662,7 @@ impl PrimaryCardinality {
 
 /// Leader-side helper validating and executing an `AllocateFromIdle` or `BeginTransfer` command
 /// for an incoming `QuotaScheduleRequest::RequestBorrow`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_borrow_command(
     cluster_version: u16,
     ledger: Option<&CpQuotaLedger>,
@@ -987,7 +988,9 @@ mod tests {
             "pending transfer (25) must stay frozen on restart until Raft commits or aborts"
         );
         assert_eq!(
-            restarted_e1.bucket.preview_refilled_units(MonoMillis(3_000)),
+            restarted_e1
+                .bucket
+                .preview_refilled_units(MonoMillis(3_000)),
             0,
             "restart must NEVER grant a free burst"
         );

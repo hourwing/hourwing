@@ -186,7 +186,10 @@ impl OpenRaftVoterHandle {
     ) -> Result<(u16, Option<quota_ledger::CpQuotaLedger>), ControlPlaneError> {
         self.require_leader_with_quorum(self.clock.now())?;
         let state = self.store.inner.read();
-        Ok((state.catalog.cluster_version, state.catalog.quota_ledger.clone()))
+        Ok((
+            state.catalog.cluster_version,
+            state.catalog.quota_ledger.clone(),
+        ))
     }
 
     /// Atomically proposes an A1 [`quota_ledger::QuotaLedgerCommand`] on the Raft leader.
@@ -909,9 +912,6 @@ mod tests {
         ));
         let (ver, ledger) = leader.read_quota_ledger_linearizable().unwrap();
         assert_eq!(ver, A1_QUOTA_CLUSTER_VERSION);
-        assert_eq!(
-            ledger.and_then(|l| l.min_effective_minute),
-            Some(123_456)
-        );
+        assert_eq!(ledger.and_then(|l| l.min_effective_minute), Some(123_456));
     }
 }

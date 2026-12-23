@@ -835,10 +835,7 @@ impl RoutingTableSnapshot {
                     let seg_range = SlotRange::new(seg_start, seg_end)?;
                     for tablet in group.tablets_overlapping(seg_range) {
                         let lo = tablet.slot_range.start.max(seg_range.start);
-                        let hi = tablet
-                            .slot_range
-                            .end_inclusive
-                            .min(seg_range.end_inclusive);
+                        let hi = tablet.slot_range.end_inclusive.min(seg_range.end_inclusive);
                         if hi >= lo {
                             let overlap = u64::from(hi - lo) + 1;
                             *weights
@@ -849,18 +846,17 @@ impl RoutingTableSnapshot {
                 }
                 Ok(())
             };
-        let add_dedicated_group =
-            |weights: &mut BTreeMap<(ScopeGroupId, TabletId), u64>,
-             group_id: ScopeGroupId|
-             -> Result<()> {
-                let group = self.group_topology(group_id)?;
-                for tablet in group.tablets() {
-                    let slots =
-                        u64::from(tablet.slot_range.end_inclusive - tablet.slot_range.start) + 1;
-                    *weights.entry((group_id, tablet.tablet_id)).or_default() += slots;
-                }
-                Ok(())
-            };
+        let add_dedicated_group = |weights: &mut BTreeMap<(ScopeGroupId, TabletId), u64>,
+                                   group_id: ScopeGroupId|
+         -> Result<()> {
+            let group = self.group_topology(group_id)?;
+            for tablet in group.tablets() {
+                let slots =
+                    u64::from(tablet.slot_range.end_inclusive - tablet.slot_range.start) + 1;
+                *weights.entry((group_id, tablet.tablet_id)).or_default() += slots;
+            }
+            Ok(())
+        };
 
         match entry.placement {
             ScopePlacement::Shared { .. } => {

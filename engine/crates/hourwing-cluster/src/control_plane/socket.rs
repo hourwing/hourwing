@@ -1071,6 +1071,7 @@ impl SocketControlPlane {
     }
 
     /// Returns whether the A1 dynamic quota ledger is active at the current cluster version.
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn is_a1_quota_active(&self) -> bool {
         self.voter.is_a1_quota_active()

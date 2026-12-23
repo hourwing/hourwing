@@ -1127,11 +1127,11 @@ impl ClusterRuntime {
             }
             return;
         };
-        let still_valid = pool
-            .primary_resolve_snapshot(tablet)
-            .is_ok_and(|(fence, _, _, cur_gen)| {
-                fence.installed_epoch == snap_epoch && cur_gen == snap_dir_gen
-            });
+        let still_valid =
+            pool.primary_resolve_snapshot(tablet)
+                .is_ok_and(|(fence, _, _, cur_gen)| {
+                    fence.installed_epoch == snap_epoch && cur_gen == snap_dir_gen
+                });
         if !still_valid {
             return;
         }

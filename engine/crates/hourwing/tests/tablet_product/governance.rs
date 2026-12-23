@@ -503,7 +503,10 @@ fn w8_s7_cardinality_status_route_header_isolation_relaxed_and_strict() {
         .unwrap();
         assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
         let text = String::from_utf8_lossy(&body);
-        assert!(!text.contains("acme") && !text.contains("beta:search"), "{text}");
+        assert!(
+            !text.contains("acme") && !text.contains("beta:search"),
+            "{text}"
+        );
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["data"]["totals"]["active_series"], 0);
 
@@ -576,7 +579,12 @@ fn w8_s7_cardinality_status_route_header_isolation_relaxed_and_strict() {
             })
             .collect();
         eventually("strict acme write", || {
-            match push_labeled_with_token(&nodes[0], "/r/acme:payments", &acme_rows, Some("test-acme")) {
+            match push_labeled_with_token(
+                &nodes[0],
+                "/r/acme:payments",
+                &acme_rows,
+                Some("test-acme"),
+            ) {
                 Ok((503, _)) | Err(_) => None,
                 Ok((204, _)) => Some(()),
                 Ok((code, body)) => panic!("unexpected {code}: {}", String::from_utf8_lossy(&body)),
@@ -596,7 +604,12 @@ fn w8_s7_cardinality_status_route_header_isolation_relaxed_and_strict() {
             })
             .collect();
         eventually("strict beta write", || {
-            match push_labeled_with_token(&nodes[1], "/r/beta:search", &beta_rows, Some("test-beta")) {
+            match push_labeled_with_token(
+                &nodes[1],
+                "/r/beta:search",
+                &beta_rows,
+                Some("test-beta"),
+            ) {
                 Ok((503, _)) | Err(_) => None,
                 Ok((204, _)) => Some(()),
                 Ok((code, body)) => panic!("unexpected {code}: {}", String::from_utf8_lossy(&body)),
@@ -801,19 +814,23 @@ fn w8_s5_tenant_view_hides_global_internals_and_node_failure_classifies_partial(
         .unwrap();
     assert_eq!(st, 200, "{}", String::from_utf8_lossy(&global_body));
     let global_json: Value = serde_json::from_slice(&global_body).unwrap();
-    assert!(global_json["data"]["totals"].get("tracked_schemas").is_some());
+    assert!(global_json["data"]["totals"]
+        .get("tracked_schemas")
+        .is_some());
     assert!(global_json["data"]["totals"].get("sketch_bytes").is_some());
 
     // Tenant-scoped view (both URL prefix and header) MUST hide global tracked_schemas & sketch_bytes.
     for (path, hdrs) in [
-        ("/r/beta:search/api/v1/status/cardinality?window=15m", vec![]),
+        (
+            "/r/beta:search/api/v1/status/cardinality?window=15m",
+            vec![],
+        ),
         (
             "/api/v1/status/cardinality?window=15m",
             vec![("X-Scope-OrgID", "beta:search")],
         ),
     ] {
-        let (st, scoped_body) =
-            request_with_headers(&nodes[0], "GET", path, &hdrs, &[]).unwrap();
+        let (st, scoped_body) = request_with_headers(&nodes[0], "GET", path, &hdrs, &[]).unwrap();
         assert_eq!(st, 200, "{}", String::from_utf8_lossy(&scoped_body));
         let scoped_json: Value = serde_json::from_slice(&scoped_body).unwrap();
         let totals = &scoped_json["data"]["totals"];

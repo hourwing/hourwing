@@ -361,7 +361,10 @@ fn fill_sample(labels: Labels, value: f64) -> InstantSample {
 
 #[cfg(test)]
 mod s8_delayed_name_removal_tests {
-    use crate::{eval::Evaluator, parser::parse_query, InstantSample, MemorySource, Sample, SampleValue, Series};
+    use crate::{
+        eval::Evaluator, parser::parse_query, InstantSample, MemorySource, Sample, SampleValue,
+        Series,
+    };
 
     fn eval_vec(source: &MemorySource, query: &str, ts_ms: i64) -> Vec<InstantSample> {
         let parsed = parse_query(query).expect("parse query");
@@ -419,10 +422,7 @@ mod s8_delayed_name_removal_tests {
                     &[("__name__", "lhs"), ("job", "web"), ("pod", "p2")],
                     &[(120_000, 20.0)],
                 ),
-                series_f64(
-                    &[("__name__", "rhs"), ("job", "web")],
-                    &[(120_000, 5.0)],
-                ),
+                series_f64(&[("__name__", "rhs"), ("job", "web")], &[(120_000, 5.0)]),
             ],
         };
 
@@ -481,8 +481,12 @@ mod s8_delayed_name_removal_tests {
         assert!(gr
             .iter()
             .all(|s| s.labels.get("__name__").map(String::as_str) == Some("lhs")));
-        assert!(gr.iter().any(|s| s.labels.get("pod").map(String::as_str) == Some("p1")));
-        assert!(gr.iter().any(|s| s.labels.get("pod").map(String::as_str) == Some("p2")));
+        assert!(gr
+            .iter()
+            .any(|s| s.labels.get("pod").map(String::as_str) == Some("p1")));
+        assert!(gr
+            .iter()
+            .any(|s| s.labels.get("pod").map(String::as_str) == Some("p2")));
 
         // 5. `label_replace` over delayed-dropped `abs(a)` preserves the replaced `__name__`.
         let lr = eval_vec(

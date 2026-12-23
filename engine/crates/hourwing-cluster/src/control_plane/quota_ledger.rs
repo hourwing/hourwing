@@ -207,14 +207,9 @@ pub enum QuotaLedgerCommand {
         actual_amount: CpQuotaAmounts,
     },
     /// Explicit abort: removes `tx_id` from `pending_transfers` so the source may safely unfreeze.
-    AbortTransfer {
-        tx_id: u64,
-        reason: String,
-    },
+    AbortTransfer { tx_id: u64, reason: String },
     /// Strictly advances the cluster-wide monotonic minute lower bound for quota capacity release.
-    AdvanceMinEffectiveMinute {
-        minute: i64,
-    },
+    AdvanceMinEffectiveMinute { minute: i64 },
 }
 
 /// Deterministic reply from applying a [`QuotaLedgerCommand`].
@@ -262,7 +257,11 @@ impl CpQuotaLedger {
     }
 
     #[inline]
-    pub fn allocation_for(&self, key: &CpBudgetKey, shard: CpShardId) -> Option<&CpShardAllocation> {
+    pub fn allocation_for(
+        &self,
+        key: &CpBudgetKey,
+        shard: CpShardId,
+    ) -> Option<&CpShardAllocation> {
         self.allocations
             .iter()
             .find(|a| &a.key == key && a.shard == shard)
@@ -483,20 +482,15 @@ fn apply_to_ledger(
             if amount.is_zero() {
                 return Err("AllocateFromIdle requires non-zero amount".into());
             }
-            let idle = ledger.idle_for(&key);
-            if !amount.le_all(idle) {
-                return Err(format!(
-                    "insufficient cluster idle quota for {key:?}: requested={amount:?} > idle={idle:?}"
-                ));
-            }
-            if let Some(alloc) = ledger
-                .allocations
-                .iter_mut()
-                .find(|a| a.key == key && a.shard == to)
-            {
-                if let Some(ref bid) = boot_id {
+            // Check idempotent replay of the exact same initial seed grant BEFORE idle capacity check,
+            // so a retried initial grant still succeeds even when remaining idle is smaller than `amount`.
+            if let Some(ref bid) = boot_id {
+                if let Some(alloc) = ledger
+                    .allocations
+                    .iter()
+                    .find(|a| a.key == key && a.shard == to)
+                {
                     if alloc.initial_grant_boot_id.as_deref() == Some(bid.as_str()) {
-                        // Idempotent replay of the exact same initial seed grant: never double-grant!
                         return Ok(QuotaLedgerReply::AllocationUpdated {
                             shard: to,
                             issued: alloc.issued,
@@ -511,12 +505,26 @@ fn apply_to_ledger(
                         ));
                     }
                 }
+            }
+            let idle = ledger.idle_for(&key);
+            if !amount.le_all(idle) {
+                return Err(format!(
+                    "insufficient cluster idle quota for {key:?}: requested={amount:?} > idle={idle:?}"
+                ));
+            }
+            if let Some(alloc) = ledger
+                .allocations
+                .iter_mut()
+                .find(|a| a.key == key && a.shard == to)
+            {
                 let next_issued = alloc
                     .issued
                     .checked_add(amount)
                     .ok_or_else(|| "shard allocation overflow".to_owned())?;
                 if !next_issued.rate_requires_burst_ok() {
-                    return Err("resulting shard allocation has burst=0 with rate_per_hour>0".into());
+                    return Err(
+                        "resulting shard allocation has burst=0 with rate_per_hour>0".into(),
+                    );
                 }
                 alloc.issued = next_issued;
                 alloc.generation = alloc.generation.saturating_add(1);
@@ -533,7 +541,9 @@ fn apply_to_ledger(
                 })
             } else {
                 if !amount.rate_requires_burst_ok() {
-                    return Err("resulting shard allocation has burst=0 with rate_per_hour>0".into());
+                    return Err(
+                        "resulting shard allocation has burst=0 with rate_per_hour>0".into(),
+                    );
                 }
                 let alloc = CpShardAllocation {
                     key,
@@ -697,10 +707,12 @@ fn apply_to_ledger(
             expected_source_generation,
             actual_amount,
         } => {
-            let Some(pos) = ledger.pending_transfers.iter().position(|t| t.tx_id == tx_id) else {
-                return Err(format!(
-                    "unknown or already-settled transfer tx_id {tx_id}"
-                ));
+            let Some(pos) = ledger
+                .pending_transfers
+                .iter()
+                .position(|t| t.tx_id == tx_id)
+            else {
+                return Err(format!("unknown or already-settled transfer tx_id {tx_id}"));
             };
             let tx = ledger.pending_transfers[pos].clone();
             if policy_version != tx.policy_version || policy_version != ledger.policy_version {
@@ -740,9 +752,7 @@ fn apply_to_ledger(
                     .checked_sub(actual_amount)
                     .ok_or_else(|| "commit exceeds source issued allocation".to_owned())?;
                 if !remaining.rate_requires_burst_ok() {
-                    return Err(
-                        "commit leaves source with burst=0 and rate_per_hour>0".into(),
-                    );
+                    return Err("commit leaves source with burst=0 and rate_per_hour>0".into());
                 }
                 src_alloc.issued = remaining;
                 src_alloc.generation = src_alloc.generation.saturating_add(1);
@@ -757,18 +767,14 @@ fn apply_to_ledger(
                     .checked_add(actual_amount)
                     .ok_or_else(|| "target allocation overflow".to_owned())?;
                 if !next.rate_requires_burst_ok() {
-                    return Err(
-                        "commit leaves target with burst=0 and rate_per_hour>0".into(),
-                    );
+                    return Err("commit leaves target with burst=0 and rate_per_hour>0".into());
                 }
                 dst_alloc.issued = next;
                 dst_alloc.generation = dst_alloc.generation.saturating_add(1);
                 (dst_alloc.issued, dst_alloc.generation)
             } else {
                 if !actual_amount.rate_requires_burst_ok() {
-                    return Err(
-                        "commit leaves target with burst=0 and rate_per_hour>0".into(),
-                    );
+                    return Err("commit leaves target with burst=0 and rate_per_hour>0".into());
                 }
                 ledger.allocations.push(CpShardAllocation {
                     key: tx.key.clone(),
@@ -793,10 +799,12 @@ fn apply_to_ledger(
             })
         }
         QuotaLedgerCommand::AbortTransfer { tx_id, reason: _ } => {
-            let Some(pos) = ledger.pending_transfers.iter().position(|t| t.tx_id == tx_id) else {
-                return Err(format!(
-                    "unknown or already-settled transfer tx_id {tx_id}"
-                ));
+            let Some(pos) = ledger
+                .pending_transfers
+                .iter()
+                .position(|t| t.tx_id == tx_id)
+            else {
+                return Err(format!("unknown or already-settled transfer tx_id {tx_id}"));
             };
             ledger.pending_transfers.remove(pos);
             ledger.quota_epoch = ledger.quota_epoch.saturating_add(1);
@@ -870,7 +878,10 @@ mod tests {
             &members,
             &voters,
         );
-        assert!(matches!(raised, CpResponse::CatalogVersion(_)), "{raised:?}");
+        assert!(
+            matches!(raised, CpResponse::CatalogVersion(_)),
+            "{raised:?}"
+        );
         catalog
     }
 

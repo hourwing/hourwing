@@ -4,7 +4,8 @@ use super::*;
 use hashbrown::hash_map::Entry as FastEntry;
 use hashbrown::{HashMap as FastHashMap, HashSet as FastHashSet};
 use hourwing_router::{
-    allocate_cluster_shard_budgets, CardinalityCost, HeldTokenBucket, ShardBudgetSlice,
+    allocate_cluster_shard_budgets, CardinalityCost, HeldTokenBucket, QuotaDimension,
+    ShardBudgetSlice,
 };
 use hourwing_tablet_contract::MonoMillis;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,6 +42,7 @@ pub(crate) struct ShardLedgerEntry {
     pub pending_new: u64,
     pub bucket: HeldTokenBucket,
     pub generation: u64,
+    #[allow(dead_code)]
     pub owner_epoch: u64,
 }
 
@@ -89,11 +91,8 @@ impl ShardLedgerEntry {
         {
             self.issued_burst = slice.new_series_burst;
             self.issued_rate_per_hour = slice.max_new_series_per_hour;
-            self.bucket.reconfigure(
-                slice.max_new_series_per_hour,
-                slice.new_series_burst,
-                now,
-            );
+            self.bucket
+                .reconfigure(slice.max_new_series_per_hour, slice.new_series_burst, now);
         }
     }
 }
@@ -117,6 +116,7 @@ impl PendingSchemaBlocks {
         self.len == 0
     }
 
+    #[cfg(test)]
     #[inline]
     fn len(&self) -> usize {
         self.len
@@ -380,6 +380,7 @@ impl PrimaryCardinality {
         self.last_mono_now
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn held_expiry_for_scope(&self, scope: ScopeId) -> u64 {
         self.held_expiry_by_scope.get(&scope).copied().unwrap_or(0)
@@ -469,7 +470,8 @@ impl PrimaryCardinality {
                     let mut held = 0u64;
                     for &s in snapshot.scopes_in_namespace(ns) {
                         if seen.insert(s) {
-                            active = active.saturating_add(shard.scopes.get(&s).copied().unwrap_or(0));
+                            active =
+                                active.saturating_add(shard.scopes.get(&s).copied().unwrap_or(0));
                             held = held.saturating_add(
                                 shard.held_expiry_by_scope.get(&s).copied().unwrap_or(0),
                             );
@@ -477,7 +479,8 @@ impl PrimaryCardinality {
                     }
                     for (&s, mapped_ns) in &self.scope_to_namespace {
                         if mapped_ns.as_ref() == ns.as_ref() && seen.insert(s) {
-                            active = active.saturating_add(shard.scopes.get(&s).copied().unwrap_or(0));
+                            active =
+                                active.saturating_add(shard.scopes.get(&s).copied().unwrap_or(0));
                             held = held.saturating_add(
                                 shard.held_expiry_by_scope.get(&s).copied().unwrap_or(0),
                             );
@@ -575,7 +578,10 @@ impl PrimaryCardinality {
         self.recover_selected_with_threshold(pool, include, MAX_INMEM_RECOVERY_DIR_SERIES);
     }
 
-    pub(super) fn recover_selected_with_threshold<F: hourwing_faultfs::Fs, C: hourwing_tablet_contract::Clock>(
+    pub(super) fn recover_selected_with_threshold<
+        F: hourwing_faultfs::Fs,
+        C: hourwing_tablet_contract::Clock,
+    >(
         &mut self,
         pool: &PersistentTabletPool<F, C>,
         include: impl FnMut(TabletId) -> bool,
@@ -773,7 +779,8 @@ impl PrimaryCardinality {
         for id in tablets {
             let next_gen = self.tablet_generations.entry(*id).or_default();
             *next_gen = next_gen.wrapping_add(1);
-            self.shard_ledger.retain(|(_, target), _| target.tablet_id != *id);
+            self.shard_ledger
+                .retain(|(_, target), _| target.tablet_id != *id);
             if let Some(tablet) = self.tablets.remove(id) {
                 changed = true;
                 self.total -= tablet.identities.len() as u64;
@@ -1029,7 +1036,9 @@ impl PrimaryCardinality {
         let (key, update) = shard.identities.mark(id, scope, expiry, schema_id);
         match update {
             Update::Unchanged => return,
-            Update::Added { schema_id: stored_sid } => {
+            Update::Added {
+                schema_id: stored_sid,
+            } => {
                 let mut released_held: i64 = 0;
                 if let Some(held_scope) = shard.held_expiry.remove(&id) {
                     subtract(&mut shard.held_expiry_by_scope, held_scope, 1);
@@ -1399,10 +1408,10 @@ impl CardinalityGroup {
                 .governance
                 .registry
                 .register_scope_tenant(scope, tenant_ns);
-            if !state
+            if state
                 .scope_to_namespace
                 .get(&scope)
-                .is_some_and(|cur| cur.as_ref() == tenant_ns)
+                .is_none_or(|cur| cur.as_ref() != tenant_ns)
             {
                 state.scope_to_namespace.insert(scope, tenant_ns.into());
             }
@@ -1437,8 +1446,8 @@ impl CardinalityGroup {
 
         if delta.new > 0 || delta.active > 0 {
             let group_topo = snapshot.group_topology(scope_group).ok();
-            let tablet_in_snapshot = group_topo
-                .is_some_and(|g| g.tablets().iter().any(|t| t.tablet_id == tablet));
+            let tablet_in_snapshot =
+                group_topo.is_some_and(|g| g.tablets().iter().any(|t| t.tablet_id == tablet));
             let legacy_unrouted_test_tablet =
                 !tablet_in_snapshot && group_topo.is_some_and(|g| g.tablets().len() == 1);
 
@@ -1469,48 +1478,50 @@ impl CardinalityGroup {
                     (tenant_ns, t_limits, ns_bkey, ns_slice, ns_reachable)
                 });
 
-                let build_429 = |state: &mut PrimaryCardinality,
-                                 tenant_ns: Option<&str>,
-                                 dimension: QuotaDimension,
-                                 limit: u64,
-                                 observed: u64,
-                                 cluster_limits: QuotaLimits,
-                                 slice: ShardBudgetSlice,
-                                 rate_estimate: Option<hourwing_router::CardinalityRateEstimate>|
-                 -> ClusterHttpError {
-                    let batch_labels: Vec<&[u8]> = changes
-                        .iter()
-                        .filter_map(|c| {
-                            let (start, len) = c.label_span?;
-                            label_arena.get(start as usize..start as usize + len as usize)
-                        })
-                        .collect();
-                    let shard_ctx = governance::ShardQuotaExplanation {
-                        shard_limit: slice.max_active_series,
-                        cluster_limit: cluster_limits.max_active_series,
-                        shard_burst: slice.new_series_burst,
-                        cluster_burst: cluster_limits.new_series_burst,
-                        shard_refill_per_hour: slice.max_new_series_per_hour,
-                        cluster_refill_per_hour: cluster_limits.max_new_series_per_hour,
+                let build_429 =
+                    |state: &mut PrimaryCardinality,
+                     tenant_ns: Option<&str>,
+                     dimension: QuotaDimension,
+                     limit: u64,
+                     observed: u64,
+                     cluster_limits: QuotaLimits,
+                     slice: ShardBudgetSlice,
+                     rate_estimate: Option<hourwing_router::CardinalityRateEstimate>|
+                     -> ClusterHttpError {
+                        let batch_labels: Vec<&[u8]> = changes
+                            .iter()
+                            .filter_map(|c| {
+                                let (start, len) = c.label_span?;
+                                label_arena.get(start as usize..start as usize + len as usize)
+                            })
+                            .collect();
+                        let shard_ctx = governance::ShardQuotaExplanation {
+                            shard_limit: slice.max_active_series,
+                            cluster_limit: cluster_limits.max_active_series,
+                            shard_burst: slice.new_series_burst,
+                            cluster_burst: cluster_limits.new_series_burst,
+                            shard_refill_per_hour: slice.max_new_series_per_hour,
+                            cluster_refill_per_hour: cluster_limits.max_new_series_per_hour,
+                        };
+                        let wall_ms = state.current_wall_ms();
+                        let explained = state.governance.explain_quota_exceeded_with_shard(
+                            scope,
+                            scope_key.unwrap_or("default"),
+                            tenant_ns,
+                            dimension,
+                            limit,
+                            observed,
+                            cluster_limits,
+                            rate_estimate,
+                            Some(shard_ctx),
+                            &batch_labels,
+                            wall_ms,
+                        );
+                        ClusterHttpError::new(429, "quota_exceeded", explained, true)
                     };
-                    let wall_ms = state.current_wall_ms();
-                    let explained = state.governance.explain_quota_exceeded_with_shard(
-                        scope,
-                        scope_key.unwrap_or("default"),
-                        tenant_ns,
-                        dimension,
-                        limit,
-                        observed,
-                        cluster_limits,
-                        rate_estimate,
-                        Some(shard_ctx),
-                        &batch_labels,
-                        wall_ms,
-                    );
-                    ClusterHttpError::new(429, "quota_exceeded", explained, true)
-                };
 
                 // Phase 1: Preview BOTH product shard and namespace shard BEFORE mutating either!
+                #[allow(clippy::type_complexity)]
                 let mut rejected: Option<(
                     Option<&str>,
                     QuotaDimension,
@@ -1540,12 +1551,15 @@ impl CardinalityGroup {
                         && !scope_entry.bucket.can_consume(delta.new, now)
                     {
                         let held_new = scope_entry.bucket.held_tokens();
-                        let est = scope_entry.bucket.preview(now).estimate_with_held_for_shard(
-                            delta.new,
-                            held_new,
-                            scope_limits.new_series_burst,
-                            scope_limits.max_new_series_per_hour,
-                        );
+                        let est = scope_entry
+                            .bucket
+                            .preview(now)
+                            .estimate_with_held_for_shard(
+                                delta.new,
+                                held_new,
+                                scope_limits.new_series_burst,
+                                scope_limits.max_new_series_per_hour,
+                            );
                         rejected = Some((
                             None,
                             QuotaDimension::NewSeriesRate,
@@ -1629,7 +1643,10 @@ impl CardinalityGroup {
                             Some(ns) => BudgetKey::Namespace(ns.into()),
                             None => BudgetKey::Scope(scope),
                         };
-                        state.a1_state.borrow_queue.enqueue(demand_key, target, want);
+                        state
+                            .a1_state
+                            .borrow_queue
+                            .enqueue(demand_key, target, want);
                     }
                     return Err(build_429(
                         state,
@@ -1644,8 +1661,8 @@ impl CardinalityGroup {
                 }
 
                 // Phase 2: Commit BOTH product shard and namespace shard atomically.
-                let mirrored_enforcer = scope_reachable == 1
-                    && ns_info.as_ref().is_none_or(|(_, _, _, _, r)| *r <= 1);
+                let mirrored_enforcer =
+                    scope_reachable == 1 && ns_info.as_ref().is_none_or(|(_, _, _, _, r)| *r <= 1);
                 if let Some(scope_entry) = state.shard_ledger.get_mut(&(scope_bkey, target)) {
                     scope_entry.pending_active =
                         scope_entry.pending_active.saturating_add(delta.active);
@@ -1839,6 +1856,7 @@ impl CardinalityGroup {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) fn release_reservations(&mut self, state: &mut PrimaryCardinality) {
         let now = state.last_mono_now;
         self.release_reservations_at(state, now);
@@ -1982,10 +2000,10 @@ impl CardinalityGroup {
     ) {
         let now = state.note_mono_now(now);
         // Merge duplicate IDs within the sub-batch to their maximum expiry and preserve label spans.
+        type MergedChange = (Identity, bool, Option<i64>, Option<(u32, u32)>);
         let mut merged_index: FastHashMap<Identity, usize> =
             FastHashMap::with_capacity(changes.len());
-        let mut merged: Vec<(Identity, bool, Option<i64>, Option<(u32, u32)>)> =
-            Vec::with_capacity(changes.len());
+        let mut merged: Vec<MergedChange> = Vec::with_capacity(changes.len());
         for change in changes {
             if let Some(&idx) = merged_index.get(&change.id) {
                 let entry = &mut merged[idx];
@@ -1999,7 +2017,12 @@ impl CardinalityGroup {
             } else {
                 let idx = merged.len();
                 merged_index.insert(change.id, idx);
-                merged.push((change.id, change.new, change.active_until, change.label_span));
+                merged.push((
+                    change.id,
+                    change.new,
+                    change.active_until,
+                    change.label_span,
+                ));
             }
         }
 
@@ -2022,10 +2045,10 @@ impl CardinalityGroup {
                 .governance
                 .registry
                 .register_scope_tenant(scope, tenant_ns);
-            if !state
+            if state
                 .scope_to_namespace
                 .get(&scope)
-                .is_some_and(|cur| cur.as_ref() == tenant_ns)
+                .is_none_or(|cur| cur.as_ref() != tenant_ns)
             {
                 state.scope_to_namespace.insert(scope, tenant_ns.into());
             }
@@ -2596,7 +2619,9 @@ mod tests {
 
             let mut g2 = CardinalityGroup::default();
             let c2 = make_changes(&state, 100, 10, ts);
-            let err = g2.reserve(&mut state, &snapshot, scope, &c2, now).unwrap_err();
+            let err = g2
+                .reserve(&mut state, &snapshot, scope, &c2, now)
+                .unwrap_err();
             assert_eq!(err.status_code, 429);
             assert!(err.message.contains("requested=10"), "{}", err.message);
             assert!(err.message.contains("available=5"), "{}", err.message);
@@ -2633,7 +2658,9 @@ mod tests {
             let t1 = MonoMillis(1_500);
             let mut g2 = CardinalityGroup::default();
             let c2 = make_changes(&state, 100, 10, ts);
-            let err = g2.reserve(&mut state, &snapshot, scope, &c2, t1).unwrap_err();
+            let err = g2
+                .reserve(&mut state, &snapshot, scope, &c2, t1)
+                .unwrap_err();
             assert_eq!(err.status_code, 429);
             assert!(err.message.contains("requested=10"), "{}", err.message);
             assert!(err.message.contains("available=5"), "{}", err.message);
@@ -2695,7 +2722,9 @@ mod tests {
 
             let mut g2 = CardinalityGroup::default();
             let c2 = make_changes(&state, 100, 10, ts);
-            let err = g2.reserve(&mut state, &snapshot, scope, &c2, now).unwrap_err();
+            let err = g2
+                .reserve(&mut state, &snapshot, scope, &c2, now)
+                .unwrap_err();
             assert_eq!(err.status_code, 429);
             assert!(err.message.contains("requested=10"), "{}", err.message);
             assert!(err.message.contains("available=5"), "{}", err.message);
@@ -2825,7 +2854,8 @@ mod tests {
     fn w8_s6_backfill_never_resurrects_expired_ids_preserves_ttl_and_separates_real_overflow() {
         assert_eq!(MAX_INMEM_RECOVERY_DIR_SERIES, 200_000);
         let mut card = PrimaryCardinality::new(QuotaLimits::default(), Default::default(), None);
-        card.wall_ms = 10_000_000;
+        // Anchor fake clock ahead of real SystemTime so `current_wall_ms()` stays deterministic.
+        card.wall_ms = card.current_wall_ms() + 10 * ACTIVE_WINDOW_MS;
         let t1 = TabletId(1);
         let t2 = TabletId(2);
         let scope = ScopeId(7);
@@ -2959,8 +2989,9 @@ mod tests {
 
         // Dual-layer 64 KiB page budget enforcement: tiny 1-page product / 2-page node ceiling
         // must reject excess blocks and mark ONLY the overflowed scope incomplete until pruned.
-        let mut tiny_log =
-            governance::MinuteDeltaLog::with_budget(governance::GovernancePageBudget::with_limits(2, 1));
+        let mut tiny_log = governance::MinuteDeltaLog::with_budget(
+            governance::GovernancePageBudget::with_limits(2, 1),
+        );
         let s_heavy = ScopeId(10);
         let s_quiet = ScopeId(11);
         // 1 page = 65536 B / 48 B ~= 1365 blocks; inserting 2000 distinct blocks overflows s_heavy.
@@ -3043,16 +3074,23 @@ mod tests {
 
         // G1 reserves a renewal of already-active A extending expiry by +1 minute.
         let ts2 = ts1 + EXPIRY_BUCKET_MS;
-        let c_renew = vec![state.for_tablet(TabletId(1)).change(id_a, false, ts2).unwrap()];
+        let c_renew = vec![state
+            .for_tablet(TabletId(1))
+            .change(id_a, false, ts2)
+            .unwrap()];
         let mut g1 = CardinalityGroup::default();
-        g1.reserve(&mut state, &snapshot, scope, &c_renew, now).unwrap();
+        g1.reserve(&mut state, &snapshot, scope, &c_renew, now)
+            .unwrap();
 
         // While G1 flushes WAL off-lock, wall clock reaches exp1 and maintenance runs expire().
         state.wall_ms = exp1;
         state.expire();
 
         // Concurrent G2 tries to claim the L=1 slot for brand-new B while G1's renewal is in-flight.
-        let c_b = vec![state.for_tablet(TabletId(1)).change(id_b, true, ts2).unwrap()];
+        let c_b = vec![state
+            .for_tablet(TabletId(1))
+            .change(id_b, true, ts2)
+            .unwrap()];
         let mut g2 = CardinalityGroup::default();
         let res_b = g2.reserve(&mut state, &snapshot, scope, &c_b, now);
         assert!(
@@ -3308,7 +3346,10 @@ mod tests {
         for (idx, state) in primaries.iter_mut().enumerate() {
             let tid = TabletId((idx + 1) as u64);
             for sid in 1..=40u64 {
-                let c = vec![state.for_tablet(tid).change(SeriesId(sid), true, ts).unwrap()];
+                let c = vec![state
+                    .for_tablet(tid)
+                    .change(SeriesId(sid), true, ts)
+                    .unwrap()];
                 let mut g = CardinalityGroup::default();
                 if g.reserve_with_labels(
                     state,
@@ -3341,7 +3382,10 @@ mod tests {
             admitted_product <= 40,
             "cluster-wide product burst B=40 must never be exceeded across 3 primaries: admitted={admitted_product}"
         );
-        let total_active: u64 = primaries.iter().map(PrimaryCardinality::active_series_total).sum();
+        let total_active: u64 = primaries
+            .iter()
+            .map(PrimaryCardinality::active_series_total)
+            .sum();
         assert!(
             total_active <= 50,
             "cluster-wide product active L=50 must never be exceeded across 3 primaries: active={total_active}"
@@ -3352,7 +3396,10 @@ mod tests {
         for (idx, state) in primaries.iter_mut().enumerate() {
             let tid = TabletId((idx + 1) as u64);
             for sid in 101..=140u64 {
-                let c = vec![state.for_tablet(tid).change(SeriesId(sid), true, ts).unwrap()];
+                let c = vec![state
+                    .for_tablet(tid)
+                    .change(SeriesId(sid), true, ts)
+                    .unwrap()];
                 let mut g = CardinalityGroup::default();
                 if g.reserve_with_labels(
                     state,
@@ -3383,9 +3430,7 @@ mod tests {
         }
         assert!(
             admitted_product + admitted_orders <= 40,
-            "cluster-wide namespace burst B=40 must bind payments + orders combined: {} + {}",
-            admitted_product,
-            admitted_orders
+            "cluster-wide namespace burst B=40 must bind payments + orders combined: {admitted_product} + {admitted_orders}",
         );
     }
 
@@ -3478,7 +3523,10 @@ mod tests {
         let ts2 = ts1 + EXPIRY_BUCKET_MS;
 
         // Tablet 2 has B=0, R=0 while cluster has B=1, R=3600 -> 429 reports waiting_for_cluster_budget.
-        let c_t2 = vec![state.for_tablet(TabletId(2)).change(SeriesId(1), true, ts1).unwrap()];
+        let c_t2 = vec![state
+            .for_tablet(TabletId(2))
+            .change(SeriesId(1), true, ts1)
+            .unwrap()];
         let mut g_t2 = CardinalityGroup::default();
         let err = g_t2
             .reserve_with_labels(
@@ -3517,7 +3565,10 @@ mod tests {
             );
         }
         // Positive increment (21st series) must be rejected with shard_limit=13 vs cluster_limit=50.
-        let c_over = vec![state.for_tablet(TabletId(1)).change(SeriesId(21), true, ts1).unwrap()];
+        let c_over = vec![state
+            .for_tablet(TabletId(1))
+            .change(SeriesId(21), true, ts1)
+            .unwrap()];
         let mut g_over = CardinalityGroup::default();
         let err_over = g_over
             .reserve_with_labels(
@@ -3533,13 +3584,18 @@ mod tests {
             .unwrap_err();
         assert_eq!(err_over.status_code, 429);
         assert!(
-            err_over.message.contains("shard_limit 13 (cluster_limit=50)"),
+            err_over
+                .message
+                .contains("shard_limit 13 (cluster_limit=50)"),
             "{}",
             err_over.message
         );
 
         // Renewing an ALREADY-ACTIVE series (SeriesId(1)) must STILL SUCCEED despite active=20 > 13!
-        let c_renew = vec![state.for_tablet(TabletId(1)).change(SeriesId(1), false, ts2).unwrap()];
+        let c_renew = vec![state
+            .for_tablet(TabletId(1))
+            .change(SeriesId(1), false, ts2)
+            .unwrap()];
         let mut g_renew = CardinalityGroup::default();
         g_renew
             .reserve_with_labels(

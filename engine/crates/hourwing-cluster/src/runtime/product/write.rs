@@ -4036,10 +4036,19 @@ mod tests {
         let slot = SlotId(spec.slot_range.start);
         let scope = ScopeId::DEFAULT;
 
-        // Allocate 8 series directly in the primary directory (simulating post-restart disk directory).
+        // Allocate and register 8 durable series in the primary directory (simulating post-restart disk directory).
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
         let mut sids = Vec::new();
         {
             let mut pool = primary.product_node().unwrap().1.pool.write();
+            let mut defs = Vec::new();
+            let mut samples = Vec::new();
             for i in 0..8usize {
                 let (def, _) = pool
                     .allocate_series(
@@ -4055,17 +4064,26 @@ mod tests {
                     )
                     .unwrap();
                 sids.push(def.series_id);
+                samples.push((def.series_id, now_ms, SampleValue::Float(1.0)));
+                defs.push(def);
             }
+            let batch = NodeWriteBatch {
+                sub_batches: vec![TabletWriteSubBatch {
+                    tablet_id: tablet,
+                    epoch: spec.epoch,
+                    scope_id: scope,
+                    sub_batch_id: SubBatchId(9_001),
+                    payload_sha256: [7u8; 32],
+                    series_defs: defs,
+                    samples,
+                    exemplars: Vec::new(),
+                }],
+            };
+            let out = pool.submit_node_write_batch(batch);
+            assert!(out.results[0].is_ok(), "{:?}", out.results[0]);
         }
 
         // Mark those 8 series active with schema_id=None (exact state produced by >200k recovery).
-        let now_ms = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis(),
-        )
-        .unwrap();
         let snap = write_test_snapshot();
         {
             let product = primary.product().unwrap();
@@ -4076,7 +4094,13 @@ mod tests {
                 .map(|&sid| view.change(sid, false, now_ms).unwrap())
                 .collect();
             let mut group = cardinality::CardinalityGroup::default();
-            group.settle(&mut card, &snap, scope, changes, MonoMillis(1));
+            group.settle(
+                &mut card,
+                &snap,
+                scope,
+                changes,
+                hourwing_tablet_contract::MonoMillis(1),
+            );
             let before = card.governance_snapshot(900_000, None);
             assert_eq!(before.active_by_scope_total.get(&scope.0), Some(&8));
             assert_eq!(before.overflow_active_by_scope.get(&scope.0), Some(&8));

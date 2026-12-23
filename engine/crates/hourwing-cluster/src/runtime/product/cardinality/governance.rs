@@ -39,7 +39,10 @@ const UNKNOWN_METRIC: &str = "__unknown__";
 /// Inline-first bounded label buffer: zero heap allocations for <= 64 labels,
 /// spills cleanly up to the contract ceiling (`MAX_CONTRACT_LABELS = 512`) without truncating.
 enum LabelScratch<T: Copy> {
-    Inline { buf: [T; MAX_STACK_LABELS], len: usize },
+    Inline {
+        buf: [T; MAX_STACK_LABELS],
+        len: usize,
+    },
     Heap(Vec<T>),
 }
 
@@ -948,7 +951,10 @@ impl ChurnWindowTracker {
             scope_bucket.overflow_new_series += 1;
             MetricKey::Overflow
         };
-        let metric_entry = scope_bucket.by_metric.entry(metric_key.clone()).or_default();
+        let metric_entry = scope_bucket
+            .by_metric
+            .entry(metric_key.clone())
+            .or_default();
         metric_entry.new_series += 1;
         // Overflow metrics are never attributed together as one fake metric.
         if matches!(metric_key, MetricKey::Named(_)) {
@@ -1094,10 +1100,7 @@ impl GovernancePageBudget {
 
     pub(crate) fn record_overflow(&mut self, scope: ScopeId, minute: i64) {
         self.overflow_events = self.overflow_events.saturating_add(1);
-        let entry = self
-            .overflow_minute_by_scope
-            .entry(scope)
-            .or_insert(minute);
+        let entry = self.overflow_minute_by_scope.entry(scope).or_insert(minute);
         if minute > *entry {
             *entry = minute;
         }
@@ -1114,16 +1117,19 @@ impl GovernancePageBudget {
             .retain(|_, &mut m| m >= min_keep_minute);
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn reserved_bytes(&self) -> usize {
         self.reserved_pages_total * GOVERNANCE_PAGE_BYTES
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn peak_bytes(&self) -> usize {
         self.peak_pages_total * GOVERNANCE_PAGE_BYTES
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn overflow_events(&self) -> u64 {
         self.overflow_events
@@ -1328,15 +1334,11 @@ impl MinuteDeltaLog {
                     scopes_seen.insert(scope);
                     for entry in sb.blocks.values() {
                         if entry.delta != 0 {
-                            let m = baseline_masks
-                                .entry((tid, scope, entry.block))
-                                .or_default();
+                            let m = baseline_masks.entry((tid, scope, entry.block)).or_default();
                             *m ^= entry.delta;
                         }
                         if minute <= t_min && entry.created != 0 {
-                            let c = created_masks
-                                .entry((tid, scope, entry.block))
-                                .or_default();
+                            let c = created_masks.entry((tid, scope, entry.block)).or_default();
                             *c |= entry.created;
                         }
                     }
@@ -1402,6 +1404,7 @@ pub(crate) struct SeriesLabelTuple {
 }
 
 impl SeriesLabelTuple {
+    #[allow(dead_code)]
     pub(crate) fn from_packed(scope_id: u32, packed: &[u8]) -> Self {
         let mut metric = UNKNOWN_METRIC.to_owned();
         let mut labels = Vec::new();
@@ -1622,7 +1625,10 @@ pub(crate) fn attribute_metric_exact(
             }
         }
         for &req_lbl in &required_labels {
-            let present = series.labels.binary_search_by(|(k, _)| k.as_str().cmp(req_lbl)).is_ok();
+            let present = series
+                .labels
+                .binary_search_by(|(k, _)| k.as_str().cmp(req_lbl))
+                .is_ok();
             if !present {
                 changing.push(req_lbl.to_owned());
                 absent_changed_labels.insert(req_lbl.to_owned());
@@ -1635,9 +1641,7 @@ pub(crate) fn attribute_metric_exact(
         } else {
             if changing.len() >= 2 {
                 for l in &changing {
-                    *out.co_change_series_by_label
-                        .entry(l.clone())
-                        .or_default() += 1;
+                    *out.co_change_series_by_label.entry(l.clone()).or_default() += 1;
                 }
             }
             *combo_counts.entry(changing).or_default() += 1;
@@ -1695,14 +1699,13 @@ impl GovernanceState {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn with_memory_target(enabled: bool, memory_target_bytes: usize) -> Self {
         Self {
             enabled,
             registry: SchemaRegistry::default(),
             churn: ChurnWindowTracker::default(),
-            minute_log: MinuteDeltaLog::with_budget(GovernancePageBudget::new(
-                memory_target_bytes,
-            )),
+            minute_log: MinuteDeltaLog::with_budget(GovernancePageBudget::new(memory_target_bytes)),
             quota_rejections: 0,
         }
     }
@@ -1840,6 +1843,7 @@ impl GovernanceState {
             overflow_active_by_scope,
             active_schemas,
             churn_scopes,
+            ..NodeGovernanceSnapshot::default()
         }
     }
 
@@ -2187,7 +2191,6 @@ pub(crate) fn evaluate_baseline_queries(
 }
 
 struct CachedGovernanceSnapshot {
-    snapshot_id: u64,
     scope_filter_hash: u64,
     window_ms: i64,
     cut_ms: i64,
@@ -2225,6 +2228,7 @@ impl GovernanceSnapshotCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert(
         &mut self,
         snapshot_id: u64,
@@ -2258,7 +2262,6 @@ impl GovernanceSnapshotCache {
         self.entries.insert(
             snapshot_id,
             CachedGovernanceSnapshot {
-                snapshot_id,
                 scope_filter_hash,
                 window_ms,
                 cut_ms,
@@ -2420,9 +2423,11 @@ pub(crate) fn slice_governance_v2_pages(
     base_summary.exact_incomplete_scopes =
         (!incomplete_scopes.is_empty()).then_some(incomplete_scopes);
 
+    let base_enabled = base_summary.enabled;
+    let base_wall_ms = base_summary.wall_ms;
     let make_continuation = || NodeGovernanceSnapshot {
-        enabled: base_summary.enabled,
-        wall_ms: base_summary.wall_ms,
+        enabled: base_enabled,
+        wall_ms: base_wall_ms,
         accepted_version: Some(GOVERNANCE_RPC_PROTOCOL_V2),
         cut_ms: Some(cut_ms),
         continuous_since_ms: Some(continuous_since_ms),
@@ -2485,11 +2490,7 @@ pub(crate) fn slice_governance_v2_pages(
                 .as_mut()
                 .and_then(Vec::pop)
                 .expect("pushed baseline");
-            if cur
-                .exact_baseline_page
-                .as_ref()
-                .is_some_and(Vec::is_empty)
-            {
+            if cur.exact_baseline_page.as_ref().is_some_and(Vec::is_empty) {
                 cur.exact_baseline_page = None;
             }
             let mut next = make_continuation();
@@ -2555,15 +2556,12 @@ pub(crate) fn build_cluster_exact_attribution_and_coverage(
             .iter()
             .all(|s| s.accepted_version == Some(GOVERNANCE_RPC_PROTOCOL_V2));
     let any_missing_node = report.failed_nodes > 0 || report.active_only_nodes > 0;
-    let continuous_since_ms = snapshots
-        .iter()
-        .filter_map(|s| s.continuous_since_ms)
-        .max();
+    let continuous_since_ms = snapshots.iter().filter_map(|s| s.continuous_since_ms).max();
 
-    let effective_start_ms = match continuous_since_ms {
-        Some(c) if !any_missing_node => bucket_start_ms.max(c),
-        _ if any_missing_node => cut_ms,
-        None => cut_ms,
+    let effective_start_ms = if any_missing_node {
+        cut_ms
+    } else {
+        continuous_since_ms.map_or(cut_ms, |c| bucket_start_ms.max(c))
     };
     let covered_seconds = if any_missing_node || effective_start_ms >= cut_ms {
         0
@@ -2572,9 +2570,8 @@ pub(crate) fn build_cluster_exact_attribution_and_coverage(
             .min(window_secs as i64)
             .max(0) as u64
     };
-    let coverage_ratio = round3(
-        (covered_seconds as f64 / window_secs.max(1) as f64).clamp(0.0, 1.0),
-    );
+    let coverage_ratio =
+        round3((covered_seconds as f64 / window_secs.max(1) as f64).clamp(0.0, 1.0));
 
     let mut budget_incomplete_scopes: BTreeSet<u32> = BTreeSet::new();
     let mut merged_baselines: BTreeMap<(u32, String), MetricBaselineSummary> = BTreeMap::new();
@@ -2946,6 +2943,7 @@ pub(crate) fn filter_snapshot_scopes(
 
 /// Aggregates primary governance snapshots across all storage nodes into the public
 /// `/api/v1/status/cardinality` JSON response.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn aggregate_cluster_governance(
     snapshots: &[NodeGovernanceSnapshot],
@@ -2969,6 +2967,7 @@ pub(crate) fn aggregate_cluster_governance(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn aggregate_cluster_governance_with_report(
     snapshots: &[NodeGovernanceSnapshot],
@@ -3321,10 +3320,7 @@ pub(crate) fn aggregate_cluster_governance_exact(
                             .get(lname)
                             .copied()
                             .unwrap_or(0);
-                        let dist = metric_attr
-                            .distinct_new_values_by_label
-                            .get(lname)
-                            .copied();
+                        let dist = metric_attr.distinct_new_values_by_label.get(lname).copied();
                         let la = by_label_attr.entry(lname.clone()).or_default();
                         la.attributed += attributed;
                         la.pure_churn += attributed;
@@ -3355,10 +3351,7 @@ pub(crate) fn aggregate_cluster_governance_exact(
                             continue;
                         }
                         total_attributed += share;
-                        let dist = metric_attr
-                            .distinct_new_values_by_label
-                            .get(lname)
-                            .copied();
+                        let dist = metric_attr.distinct_new_values_by_label.get(lname).copied();
                         let la = by_label_attr.entry(lname.clone()).or_default();
                         la.attributed += share;
                         la.initial_dist += share;
@@ -3395,7 +3388,8 @@ pub(crate) fn aggregate_cluster_governance_exact(
             }
             let weights: Vec<(String, u64)> = lmap
                 .iter()
-                .filter_map(|(lname, sk)| (sk.estimate() > 1).then(|| (lname.clone(), 1u64)))
+                .filter(|(_, sk)| sk.estimate() > 1)
+                .map(|(lname, _)| (lname.clone(), 1u64))
                 .collect();
             if weights.is_empty() {
                 total_initial_new += *m_new;
@@ -3581,10 +3575,19 @@ pub(crate) fn aggregate_cluster_governance_exact(
         "pure_churn_attributed_new_series".to_owned(),
         json!(total_pure_churn_attributed),
     );
-    totals.insert("recombination_new_series".to_owned(), json!(total_recombination));
+    totals.insert(
+        "recombination_new_series".to_owned(),
+        json!(total_recombination),
+    );
     totals.insert("initial_new_series".to_owned(), json!(total_initial_new));
-    totals.insert("no_baseline_new_series".to_owned(), json!(total_initial_new));
-    totals.insert("incomplete_new_series".to_owned(), json!(total_incomplete_new));
+    totals.insert(
+        "no_baseline_new_series".to_owned(),
+        json!(total_initial_new),
+    );
+    totals.insert(
+        "incomplete_new_series".to_owned(),
+        json!(total_incomplete_new),
+    );
     totals.insert(
         "overflow_active_series".to_owned(),
         json!(overflow_active_total),
@@ -3600,10 +3603,10 @@ pub(crate) fn aggregate_cluster_governance_exact(
         let window_ms = (window_secs as i64).saturating_mul(1000);
         let bucket_start_ms = governance_window_start_ms(as_of_ms, window_ms);
         let continuous_since_ms = snapshots.iter().filter_map(|s| s.continuous_since_ms).max();
-        let effective_start_ms = match continuous_since_ms {
-            Some(c) if !partial => bucket_start_ms.max(c),
-            _ if partial => as_of_ms,
-            None => bucket_start_ms,
+        let effective_start_ms = if partial {
+            as_of_ms
+        } else {
+            continuous_since_ms.map_or(bucket_start_ms, |c| bucket_start_ms.max(c))
         };
         let covered_seconds = if partial || effective_start_ms >= as_of_ms {
             0
@@ -3612,9 +3615,8 @@ pub(crate) fn aggregate_cluster_governance_exact(
                 .min(window_secs as i64)
                 .max(0) as u64
         };
-        let coverage_ratio = round3(
-            (covered_seconds as f64 / window_secs.max(1) as f64).clamp(0.0, 1.0),
-        );
+        let coverage_ratio =
+            round3((covered_seconds as f64 / window_secs.max(1) as f64).clamp(0.0, 1.0));
         let window_complete =
             !partial && effective_start_ms <= bucket_start_ms && covered_seconds >= window_secs;
         let baseline_complete = !partial
@@ -3884,10 +3886,7 @@ mod tests {
             PeerGovernanceFailureKind::Disconnected
         );
         assert_eq!(
-            classify_peer_governance_error(&io::Error::new(
-                io::ErrorKind::InvalidData,
-                "bad json"
-            )),
+            classify_peer_governance_error(&io::Error::new(io::ErrorKind::InvalidData, "bad json")),
             PeerGovernanceFailureKind::DecodeError
         );
         assert_eq!(
@@ -3933,11 +3932,15 @@ mod tests {
         assert!(mixed.is_enabled());
         assert!(mixed.partial);
         assert_eq!(
-            mixed.failure_counts.get(&PeerGovernanceFailureKind::Disabled),
+            mixed
+                .failure_counts
+                .get(&PeerGovernanceFailureKind::Disabled),
             Some(&1)
         );
         assert_eq!(
-            mixed.failure_counts.get(&PeerGovernanceFailureKind::Timeout),
+            mixed
+                .failure_counts
+                .get(&PeerGovernanceFailureKind::Timeout),
             Some(&1)
         );
         assert_eq!(
@@ -4018,7 +4021,12 @@ mod tests {
             );
             gov.registry.add_active(tenant_b, sid_b, 1);
             let active = FastHashMap::from([(tenant_b, 1u64)]);
-            let snap = gov.snapshot(1_766_168_000_000, 900_000, &active, Some(&BTreeSet::from([tenant_b])));
+            let snap = gov.snapshot(
+                1_766_168_000_000,
+                900_000,
+                &active,
+                Some(&BTreeSet::from([tenant_b])),
+            );
             assert_eq!(snap.active_schemas.len(), 1);
             assert_eq!(snap.active_schemas[0].labels, vec!["b_pod".to_owned()]);
         }
@@ -4127,7 +4135,8 @@ mod tests {
 
         // 1. 70 labels on one metric, changing at indices 25, 30, and 68 (0-indexed among non-name labels).
         for run in 0..10usize {
-            let mut pairs: Vec<(String, String)> = vec![("__name__".to_owned(), "wide_metric".to_owned())];
+            let mut pairs: Vec<(String, String)> =
+                vec![("__name__".to_owned(), "wide_metric".to_owned())];
             for l in 0..70usize {
                 let key = format!("k_{l:03}");
                 let val = if l == 25 || l == 30 || l == 68 {
@@ -4189,7 +4198,12 @@ mod tests {
             gov.churn
                 .record_new_series_packed(&mut gov.registry, now_ms, scope2, &p);
         }
-        let snap2 = gov.snapshot(now_ms, 900_000, &FastHashMap::new(), Some(&BTreeSet::from([scope2])));
+        let snap2 = gov.snapshot(
+            now_ms,
+            900_000,
+            &FastHashMap::new(),
+            Some(&BTreeSet::from([scope2])),
+        );
         let sc2 = snap2
             .churn_scopes
             .iter()
@@ -4287,7 +4301,16 @@ mod tests {
             let le = format!("0.{l:02}");
             for p in 0..5 {
                 let path = format!("/p{p}");
-                let s = mk(2, "http_dur", &[("env", "prod"), ("le", &le), ("path", &path), ("pod", "pod-old")]);
+                let s = mk(
+                    2,
+                    "http_dur",
+                    &[
+                        ("env", "prod"),
+                        ("le", &le),
+                        ("path", &path),
+                        ("pod", "pod-old"),
+                    ],
+                );
                 base.add_series_labels(&s.labels);
             }
         }
@@ -4296,7 +4319,16 @@ mod tests {
             let le = format!("0.{l:02}");
             for p in 0..5 {
                 let path = format!("/p{p}");
-                new_1pod.push(mk(2, "http_dur", &[("env", "prod"), ("le", &le), ("path", &path), ("pod", "pod-new-1")]));
+                new_1pod.push(mk(
+                    2,
+                    "http_dur",
+                    &[
+                        ("env", "prod"),
+                        ("le", &le),
+                        ("path", &path),
+                        ("pod", "pod-new-1"),
+                    ],
+                ));
             }
         }
         let attr1 = attribute_metric_exact(Some(&base), true, &new_1pod);
@@ -4316,7 +4348,11 @@ mod tests {
                 let le = format!("0.{l:02}");
                 for p in 0..5 {
                     let path = format!("/p{p}");
-                    new_3pods.push(mk(2, "http_dur", &[("env", "prod"), ("le", &le), ("path", &path), ("pod", &pod)]));
+                    new_3pods.push(mk(
+                        2,
+                        "http_dur",
+                        &[("env", "prod"), ("le", &le), ("path", &path), ("pod", &pod)],
+                    ));
                 }
             }
         }
@@ -4331,7 +4367,11 @@ mod tests {
             let pod = format!("pod-batch-{k:03}");
             for l in 0..12 {
                 let le = format!("0.{l:02}");
-                new_100pods.push(mk(2, "http_dur", &[("env", "prod"), ("le", &le), ("path", "/p0"), ("pod", &pod)]));
+                new_100pods.push(mk(
+                    2,
+                    "http_dur",
+                    &[("env", "prod"), ("le", &le), ("path", "/p0"), ("pod", &pod)],
+                ));
             }
         }
         let attr100 = attribute_metric_exact(Some(&base), true, &new_100pods);
@@ -4346,7 +4386,16 @@ mod tests {
                 let cpu = c.to_string();
                 for m in 0..8 {
                     let mode = format!("m{m}");
-                    let s = mk(2, "node_cpu", &[("cpu", &cpu), ("env", "prod"), ("instance", &inst), ("mode", &mode)]);
+                    let s = mk(
+                        2,
+                        "node_cpu",
+                        &[
+                            ("cpu", &cpu),
+                            ("env", "prod"),
+                            ("instance", &inst),
+                            ("mode", &mode),
+                        ],
+                    );
                     cpu_base.add_series_labels(&s.labels);
                 }
             }
@@ -4358,7 +4407,16 @@ mod tests {
                 let cpu = c.to_string();
                 for m in 0..8 {
                     let mode = format!("m{m}");
-                    cpu_new.push(mk(2, "node_cpu", &[("cpu", &cpu), ("env", "prod"), ("instance", &inst), ("mode", &mode)]));
+                    cpu_new.push(mk(
+                        2,
+                        "node_cpu",
+                        &[
+                            ("cpu", &cpu),
+                            ("env", "prod"),
+                            ("instance", &inst),
+                            ("mode", &mode),
+                        ],
+                    ));
                 }
             }
         }
@@ -4410,7 +4468,16 @@ mod tests {
             let le = format!("0.{l:02}");
             for p in 0..5 {
                 let path = format!("/p{p}");
-                let s = mk(2, "http_dur", &[("env", "prod"), ("le", &le), ("path", &path), ("pod", "pod-on-primary-a")]);
+                let s = mk(
+                    2,
+                    "http_dur",
+                    &[
+                        ("env", "prod"),
+                        ("le", &le),
+                        ("path", &path),
+                        ("pod", "pod-on-primary-a"),
+                    ],
+                );
                 primary_a_base.add_series_labels(&s.labels);
             }
         }
@@ -4442,26 +4509,40 @@ mod tests {
 
         // 7. Co-changing two labels (600 series) -> 300 each + co_change_series=600.
         let mut co_base = MetricBaselineSummary::default();
-        co_base.add_series_labels(&mk(2, "co", &[("env", "prod"), ("instance", "i0"), ("pod", "p0")]).labels);
+        co_base.add_series_labels(
+            &mk(
+                2,
+                "co",
+                &[("env", "prod"), ("instance", "i0"), ("pod", "p0")],
+            )
+            .labels,
+        );
         let co_new: Vec<_> = (0..600)
             .map(|i| {
                 let p = format!("p-new-{i}");
                 let inst = format!("i-new-{i}");
-                mk(2, "co", &[("env", "prod"), ("instance", &inst), ("pod", &p)])
+                mk(
+                    2,
+                    "co",
+                    &[("env", "prod"), ("instance", &inst), ("pod", &p)],
+                )
             })
             .collect();
         let attr_co = attribute_metric_exact(Some(&co_base), true, &co_new);
         assert_eq!(attr_co.by_label_churn.get("pod"), Some(&300));
         assert_eq!(attr_co.by_label_churn.get("instance"), Some(&300));
         assert_eq!(attr_co.co_change_series_by_label.get("pod"), Some(&600));
-        assert_eq!(attr_co.co_change_series_by_label.get("instance"), Some(&600));
+        assert_eq!(
+            attr_co.co_change_series_by_label.get("instance"),
+            Some(&600)
+        );
         assert_eq!(attr_co.by_label_churn.get("env"), None);
 
         // 8. Label deletion (ABSENT) vs explicit empty string "" + exact byte comparison.
         let mut abs_base = MetricBaselineSummary::default();
         abs_base.add_series_labels(&mk(2, "del", &[("env", "prod"), ("pod", "p0")]).labels);
         let del_new = vec![
-            mk(2, "del", &[("env", "prod")]),          // pod omitted (ABSENT)
+            mk(2, "del", &[("env", "prod")]), // pod omitted (ABSENT)
             mk(2, "del", &[("env", "prod"), ("pod", "")]), // explicit empty value ""
         ];
         let attr_abs = attribute_metric_exact(Some(&abs_base), true, &del_new);
@@ -4480,7 +4561,7 @@ mod tests {
 
     #[test]
     fn w8_s4_aggregate_emits_coverage_metadata_and_clamps_ratio() {
-        let now_ms = 1_766_168_002_000i64; // 2 seconds into a minute bucket
+        let now_ms = 1_766_167_982_000i64; // exactly 2 seconds into minute bucket 1_766_167_980_000
         let snap = NodeGovernanceSnapshot {
             enabled: true,
             wall_ms: now_ms,
