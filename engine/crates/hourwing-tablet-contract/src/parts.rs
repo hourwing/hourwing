@@ -11,7 +11,10 @@ use std::mem::size_of;
 use std::sync::{Arc, Weak};
 
 mod bounds;
-pub use bounds::{SeriesTimeBatch, SeriesTimeIndex, SeriesTimeView, SlotLocalBounds};
+pub use bounds::{
+    BoundsPageBacking, BoundsSealCounts, SeriesTimeBatch, SeriesTimeIndex, SeriesTimeRepackBatch,
+    SeriesTimeSharedPack, SeriesTimeView, SlotLocalBounds,
+};
 
 /// Automatic hysteresis tier for a `ScopeId` based on 7-day 2h-window p95 active series (Spec §5.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

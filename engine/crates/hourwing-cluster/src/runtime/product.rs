@@ -1313,9 +1313,11 @@ impl ClusterRuntime {
                 }
             }
             let mut definitions = 0u64;
+            let mut demoted_label_indexes = 0u64;
             let mut index = hourwing_tablet_contract::LabelIndexStats::default();
             for directory in &directories {
                 definitions += directory.len() as u64;
+                demoted_label_indexes += u64::from(directory.label_index_demoted());
                 index += directory.label_index_stats();
             }
             let _ = writeln!(out, "# TYPE hourwing_series_directory_entries gauge\nhourwing_series_directory_entries {definitions}");
@@ -1324,12 +1326,171 @@ impl ClusterRuntime {
                 ("postings", index.postings),
                 ("entries", index.entries),
                 ("heap_bytes", index.heap_bytes),
+                ("active_heap_bytes", index.active_heap_bytes),
+                ("sealed_heap_bytes", index.sealed_heap_bytes),
+                ("meta_heap_bytes", index.meta_heap_bytes),
+                ("sealed_generations", index.sealed_generations),
+                ("max_sealed_wait_ms", index.max_sealed_wait_ms),
+                ("demoted", demoted_label_indexes),
                 ("paged_series", index.paged_series),
                 ("page_bytes", index.page_bytes),
                 ("paged_images", index.paged_images),
             ] {
                 let _ = writeln!(out, "# TYPE hourwing_label_index_{name} gauge");
                 let _ = writeln!(out, "hourwing_label_index_{name} {value}");
+            }
+            let lb_stats = hourwing_tablet_contract::label_page_build_stats();
+            for (name, kind, value) in [
+                ("active", "gauge", lb_stats.active_builders),
+                ("peak", "gauge", lb_stats.peak_builders),
+                ("started_total", "counter", lb_stats.builds_started),
+                ("published_total", "counter", lb_stats.builds_published),
+                ("stale_total", "counter", lb_stats.builds_stale),
+                ("failed_total", "counter", lb_stats.builds_failed),
+                ("source_rows_total", "counter", lb_stats.source_rows_total),
+                (
+                    "merged_old_rows_total",
+                    "counter",
+                    lb_stats.merged_old_rows_total,
+                ),
+                (
+                    "total_input_rows_total",
+                    "counter",
+                    lb_stats.total_input_rows_total,
+                ),
+                (
+                    "max_single_input_rows",
+                    "gauge",
+                    lb_stats.max_single_input_rows,
+                ),
+                (
+                    "scratch_charge_bytes_total",
+                    "counter",
+                    lb_stats.scratch_charge_bytes_total,
+                ),
+                (
+                    "peak_scratch_charge_bytes",
+                    "gauge",
+                    lb_stats.peak_scratch_charge_bytes,
+                ),
+                (
+                    "image_charge_bytes_total",
+                    "counter",
+                    lb_stats.image_charge_bytes_total,
+                ),
+                (
+                    "output_page_bytes_total",
+                    "counter",
+                    lb_stats.output_page_bytes_total,
+                ),
+                ("merged_runs_total", "counter", lb_stats.merged_runs_total),
+                ("wait_age_ms_sum", "counter", lb_stats.wait_age_ms_sum),
+                ("wait_age_ms_max", "gauge", lb_stats.wait_age_ms_max),
+            ] {
+                let _ = writeln!(out, "# TYPE hourwing_label_page_build_{name} {kind}");
+                let _ = writeln!(out, "hourwing_label_page_build_{name} {value}");
+            }
+            let pf_stats = hourwing_faultfs::PageFile::metrics_snapshot();
+            let _ = writeln!(out, "# TYPE hourwing_pagefile_live_fds gauge");
+            let _ = writeln!(out, "hourwing_pagefile_live_fds {}", pf_stats.live_fds);
+            let _ = writeln!(out, "# TYPE hourwing_pagefile_fd_limit gauge");
+            let _ = writeln!(out, "hourwing_pagefile_fd_limit {}", pf_stats.fd_limit);
+            type PageKindMetricSpec = (
+                &'static str,
+                &'static str,
+                fn(&hourwing_faultfs::PageKindMetrics) -> u64,
+            );
+            let pf_specs: &[PageKindMetricSpec] = &[
+                ("mappings", "gauge", |m| m.live_mappings),
+                ("peak_mappings", "gauge", |m| m.peak_mappings),
+                ("mapped_bytes", "gauge", |m| m.mapped_bytes),
+                ("peak_mapped_bytes", "gauge", |m| m.peak_mapped_bytes),
+                ("touched_bytes", "gauge", |m| m.touched_bytes),
+                ("peak_touched_bytes", "gauge", |m| m.peak_touched_bytes),
+                ("released_bytes_total", "counter", |m| m.released_bytes),
+                ("captured_fds", "gauge", |m| m.captured_fds),
+                ("peak_captured_fds", "gauge", |m| m.peak_captured_fds),
+                ("uncaptured_total", "counter", |m| m.uncaptured_total),
+                ("copy_at_ok_total", "counter", |m| m.copy_at_ok_total),
+                ("copy_at_short_read_total", "counter", |m| {
+                    m.copy_at_short_read_total
+                }),
+                ("copy_at_no_fd_fallback_total", "counter", |m| {
+                    m.copy_at_no_fd_fallback_total
+                }),
+                ("pin_as_ref_total", "counter", |m| m.pin_from_as_ref_total),
+                ("pin_copy_fallback_total", "counter", |m| {
+                    m.pin_from_copy_fallback_total
+                }),
+                ("pin_retouch_total", "counter", |m| m.pin_retouch_total),
+                ("pin_since_retire_ms_sum", "counter", |m| {
+                    m.pin_since_retire_ms_sum
+                }),
+                ("pin_since_retire_ms_min", "gauge", |m| {
+                    m.pin_since_retire_ms_min
+                }),
+                ("pin_since_retire_ms_max", "gauge", |m| {
+                    m.pin_since_retire_ms_max
+                }),
+                ("retire_not_last_reader_total", "counter", |m| {
+                    m.retire_not_last_reader_total
+                }),
+                ("retire_remap_ok_total", "counter", |m| {
+                    m.retire_remap_ok_total
+                }),
+                ("retire_remap_err_total", "counter", |m| {
+                    m.retire_remap_err_total
+                }),
+                ("retire_hint_ok_total", "counter", |m| {
+                    m.retire_hint_ok_total
+                }),
+                ("retire_hint_err_total", "counter", |m| {
+                    m.retire_hint_err_total
+                }),
+                ("drop_total", "counter", |m| m.drop_total),
+                ("drop_while_touched_total", "counter", |m| {
+                    m.drop_while_touched_total
+                }),
+                ("drop_touched_bytes_total", "counter", |m| {
+                    m.drop_touched_bytes_total
+                }),
+            ];
+            for &(metric, kind_type, extract) in pf_specs {
+                let _ = writeln!(out, "# TYPE hourwing_pagefile_{metric} {kind_type}");
+                for pk in hourwing_faultfs::PageKind::ALL {
+                    let val = extract(&pf_stats.by_kind[pk.index()]);
+                    let _ = writeln!(
+                        out,
+                        "hourwing_pagefile_{metric}{{kind=\"{}\"}} {val}",
+                        pk.as_str()
+                    );
+                }
+            }
+            let trim_stats = hourwing_tablet_store::store_pool::page_trim_stats();
+            for (name, value) in [
+                ("calls_total", trim_stats.calls),
+                (
+                    "stopped_exclusive_waiting_total",
+                    trim_stats.stopped_exclusive_waiting,
+                ),
+                ("lock_busy_total", trim_stats.lock_busy),
+                ("skipped_maintenance_total", trim_stats.skipped_maintenance),
+                ("tablets_visited_total", trim_stats.tablets_visited),
+                (
+                    "shared_directory_skipped_total",
+                    trim_stats.shared_directory_skipped,
+                ),
+                (
+                    "shared_allocator_skipped_total",
+                    trim_stats.shared_allocator_skipped,
+                ),
+                ("candidates_total", trim_stats.candidates_collected),
+                ("unpin_attempted_total", trim_stats.unpin_attempted),
+                ("unpin_succeeded_total", trim_stats.unpin_succeeded),
+                ("early_exit_total", trim_stats.early_exit_below_target),
+            ] {
+                let _ = writeln!(out, "# TYPE hourwing_page_trim_{name} counter");
+                let _ = writeln!(out, "hourwing_page_trim_{name} {value}");
             }
             let lp_stats = hourwing_tablet_contract::label_page_query_stats();
             let qw_stats = hourwing_tablet_store::query_work_stats();

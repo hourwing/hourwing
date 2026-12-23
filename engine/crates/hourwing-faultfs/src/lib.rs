@@ -7,7 +7,10 @@ mod crash;
 mod fault;
 pub mod latency;
 mod pages;
-pub use pages::{PageFile, PageWriter};
+pub use pages::{
+    DescriptorLimitGuard, PageFile, PageFileMetricsSnapshot, PageKind, PageKindMetrics, PageWriter,
+    SharedPageBatch,
+};
 pub mod protocol;
 mod real;
 

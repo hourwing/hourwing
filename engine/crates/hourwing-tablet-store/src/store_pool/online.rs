@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::compaction::{
-    execute_l1_compaction_with_writer, plan_compaction_with_windows, plan_l1_merge_with_windows,
-    resolve_merge_budget, split_l0_parts_to_l1_with_writer, MergeTurn,
+    derive_base_window_w_iter, execute_l1_compaction_with_writer, is_base_window_part,
+    plan_compaction_with_windows, plan_l1_merge_with_windows, resolve_merge_budget,
+    split_l0_parts_to_l1_with_writer, MergeTurn, BASE_WINDOW_MS, MAX_TABLET_SCOPE_WINDOWS,
 };
 use crate::l0_part::MAX_L0_SECTIONS;
 use crate::manifest::{
@@ -17,6 +18,9 @@ use std::ops::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod activity;
+mod label_sched;
+#[cfg(test)]
+mod w1b_repro_tests;
 
 /// Exclusive lock adapter so [`OnlineMaintenance::step`] works cleanly on both
 /// `parking_lot::Mutex` and `parking_lot::RwLock` pool handles.
@@ -108,27 +112,25 @@ const SMALL_MERGE_ROWS: u64 = (CHECKPOINT_ROWS_PER_TABLET / 16) as u64;
 const L0_FAST_ZSTD_LEVEL: i32 = -3;
 const L1_MERGE_MIN_ZSTD_LEVEL: i32 = 3;
 const WAL_RECLAIMS_PER_STEP: usize = 32;
-// Base window for per-(tablet, scope) active series cardinality `W` (matching
-// `activity::PERIOD`). Parts within one base window measure steady series count
-// without snowballing across cross-window merges.
-const BASE_WINDOW_MS: i64 = 15 * 60 * 1000;
 // Base window for `ScopeTierClassifier` p95 history (Spec §5.2: 2 hours).
 const TIER_WINDOW_MS: i64 = 2 * 3_600_000;
-const MAX_TABLET_SCOPE_WINDOWS: usize = 8;
 const MAX_TRACKED_TABLET_SCOPES: usize = 4096;
 
-#[derive(Default)]
 struct TabletScopeWindows {
     buckets: BTreeMap<i64, u64>,
+    last_used: u64,
 }
 
 impl TabletScopeWindows {
+    fn new(last_used: u64) -> Self {
+        Self {
+            buckets: BTreeMap::new(),
+            last_used,
+        }
+    }
+
     fn observe(&mut self, meta: &SingleScopePartMeta) {
-        let span = meta
-            .time_window
-            .max_ts
-            .saturating_sub(meta.time_window.min_ts);
-        if span >= BASE_WINDOW_MS {
+        if !is_base_window_part(meta) {
             return;
         }
         let series = meta.series_bitmap.len().max(1);
@@ -156,6 +158,110 @@ impl TabletScopeWindows {
         }
         let sum: u128 = self.buckets.values().map(|&v| u128::from(v)).sum();
         Some(sum.div_ceil(self.buckets.len() as u128).max(1) as u64)
+    }
+}
+
+#[derive(Default)]
+struct ScopeWindowTracker {
+    entries: BTreeMap<(TabletId, ScopeId), TabletScopeWindows>,
+    lru: BTreeMap<u64, (TabletId, ScopeId)>,
+    next_tick: u64,
+    max_entries: Option<usize>,
+}
+
+impl ScopeWindowTracker {
+    fn limit(&self) -> usize {
+        self.max_entries.unwrap_or(MAX_TRACKED_TABLET_SCOPES)
+    }
+
+    #[cfg(test)]
+    fn set_limit(&mut self, limit: usize) {
+        self.max_entries = Some(limit);
+        while self.entries.len() > limit {
+            let Some((_, oldest_key)) = self.lru.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn observe(&mut self, tablet: TabletId, meta: &SingleScopePartMeta) {
+        if !is_base_window_part(meta) {
+            return;
+        }
+        let limit = self.limit();
+        if limit == 0 {
+            return;
+        }
+        let key = (tablet, meta.scope_id);
+        let tick = self.next_tick;
+        self.next_tick = self.next_tick.wrapping_add(1);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            self.lru.remove(&entry.last_used);
+            entry.last_used = tick;
+            entry.observe(meta);
+            self.lru.insert(tick, key);
+            return;
+        }
+        while self.entries.len() >= limit {
+            let Some((_, oldest_key)) = self.lru.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+        let mut entry = TabletScopeWindows::new(tick);
+        entry.observe(meta);
+        self.entries.insert(key, entry);
+        self.lru.insert(tick, key);
+    }
+
+    fn mean(&self, tablet: TabletId, scope: ScopeId) -> Option<u64> {
+        self.entries
+            .get(&(tablet, scope))
+            .and_then(TabletScopeWindows::mean)
+    }
+
+    fn retain_tablets(&mut self, tablets: &BTreeMap<TabletId, DiskTabletState>) {
+        self.entries.retain(|&(id, _), entry| {
+            let keep = tablets.contains_key(&id);
+            if !keep {
+                self.lru.remove(&entry.last_used);
+            }
+            keep
+        });
+    }
+
+    fn prune_absent_scopes(&mut self, tablet: TabletId, l0: &L0Catalog, l1: &L1Catalog) {
+        let start = (tablet, ScopeId(0));
+        let end = (tablet, ScopeId(u32::MAX));
+        let tracked: Vec<ScopeId> = self
+            .entries
+            .range(start..=end)
+            .map(|(&(_, scope), _)| scope)
+            .collect();
+        if tracked.is_empty() {
+            return;
+        }
+        let mut live = BTreeSet::new();
+        for part in l1.values() {
+            live.insert(part.scope_id);
+        }
+        for part in l0.values() {
+            for sec in &part.sections {
+                live.insert(sec.scope_id);
+            }
+        }
+        for scope in tracked {
+            if !live.contains(&scope) {
+                if let Some(removed) = self.entries.remove(&(tablet, scope)) {
+                    self.lru.remove(&removed.last_used);
+                }
+            }
+        }
     }
 }
 
@@ -245,6 +351,51 @@ pub struct OnlineMaintenanceStep {
     pub max_pool_lock_time: Duration,
 }
 
+/// Process-wide counters for `OnlineMaintenance::trim_clean_pages*`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageTrimStats {
+    pub calls: u64,
+    pub stopped_exclusive_waiting: u64,
+    pub lock_busy: u64,
+    pub skipped_maintenance: u64,
+    pub tablets_visited: u64,
+    pub shared_directory_skipped: u64,
+    pub shared_allocator_skipped: u64,
+    pub candidates_collected: u64,
+    pub unpin_attempted: u64,
+    pub unpin_succeeded: u64,
+    pub early_exit_below_target: u64,
+}
+
+static TRIM_CALLS: AtomicU64 = AtomicU64::new(0);
+static TRIM_STOPPED_EXCLUSIVE: AtomicU64 = AtomicU64::new(0);
+static TRIM_LOCK_BUSY: AtomicU64 = AtomicU64::new(0);
+static TRIM_SKIPPED_MAINT: AtomicU64 = AtomicU64::new(0);
+static TRIM_TABLETS_VISITED: AtomicU64 = AtomicU64::new(0);
+static TRIM_SHARED_DIR_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static TRIM_SHARED_ALLOC_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static TRIM_CANDIDATES: AtomicU64 = AtomicU64::new(0);
+static TRIM_UNPIN_ATTEMPTED: AtomicU64 = AtomicU64::new(0);
+static TRIM_UNPIN_SUCCEEDED: AtomicU64 = AtomicU64::new(0);
+static TRIM_EARLY_EXIT: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of process-wide page-trim scheduling and unpin counters.
+pub fn page_trim_stats() -> PageTrimStats {
+    PageTrimStats {
+        calls: TRIM_CALLS.load(Ordering::Relaxed),
+        stopped_exclusive_waiting: TRIM_STOPPED_EXCLUSIVE.load(Ordering::Relaxed),
+        lock_busy: TRIM_LOCK_BUSY.load(Ordering::Relaxed),
+        skipped_maintenance: TRIM_SKIPPED_MAINT.load(Ordering::Relaxed),
+        tablets_visited: TRIM_TABLETS_VISITED.load(Ordering::Relaxed),
+        shared_directory_skipped: TRIM_SHARED_DIR_SKIPPED.load(Ordering::Relaxed),
+        shared_allocator_skipped: TRIM_SHARED_ALLOC_SKIPPED.load(Ordering::Relaxed),
+        candidates_collected: TRIM_CANDIDATES.load(Ordering::Relaxed),
+        unpin_attempted: TRIM_UNPIN_ATTEMPTED.load(Ordering::Relaxed),
+        unpin_succeeded: TRIM_UNPIN_SUCCEEDED.load(Ordering::Relaxed),
+        early_exit_below_target: TRIM_EARLY_EXIT.load(Ordering::Relaxed),
+    }
+}
+
 /// Round-robin state for one maintenance worker per node.
 #[derive(Default)]
 pub struct OnlineMaintenance {
@@ -262,7 +413,7 @@ pub struct OnlineMaintenance {
     last_wal_scan: Option<u64>,
     clean_catalogs: BTreeMap<TabletId, CatalogVersion>,
     merge_turns: BTreeMap<TabletId, MergeTurns>,
-    scope_windows: BTreeMap<(TabletId, ScopeId), TabletScopeWindows>,
+    scope_windows: ScopeWindowTracker,
     seeded_tablets: BTreeSet<TabletId>,
     scope_tiers: ScopeTierTracker,
 }
@@ -530,20 +681,17 @@ impl OnlineMaintenance {
         }
     }
 
+    #[cfg(test)]
+    fn set_max_tracked_tablet_scopes(&mut self, limit: usize) {
+        self.scope_windows.set_limit(limit);
+    }
+
     fn record_scope_window(&mut self, tablet: TabletId, meta: &SingleScopePartMeta) {
-        let key = (tablet, meta.scope_id);
-        if !self.scope_windows.contains_key(&key)
-            && self.scope_windows.len() >= MAX_TRACKED_TABLET_SCOPES
-        {
-            return;
-        }
-        self.scope_windows.entry(key).or_default().observe(meta);
+        self.scope_windows.observe(tablet, meta);
     }
 
     fn tablet_window_w(&self, tablet: TabletId, scope: ScopeId) -> Option<u64> {
-        self.scope_windows
-            .get(&(tablet, scope))
-            .and_then(TabletScopeWindows::mean)
+        self.scope_windows.mean(tablet, scope)
     }
 
     fn set_resident_limit(&mut self, active: u64) {
@@ -630,6 +778,11 @@ impl OnlineMaintenance {
         self.trim_clean_pages_while(shared_pool, || true);
     }
 
+    /// Snapshot of process-wide page-trim scheduling and unpin counters.
+    pub fn page_trim_stats() -> PageTrimStats {
+        page_trim_stats()
+    }
+
     /// Check for higher-priority work outside the lock before each small batch.
     pub fn trim_clean_pages_while<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(
         &mut self,
@@ -638,12 +791,19 @@ impl OnlineMaintenance {
     ) {
         use hourwing_faultfs::PageFile;
 
+        TRIM_CALLS.fetch_add(1, Ordering::Relaxed);
         let mut remaining = MAX_TRIM_BATCHES * TRIM_TABLETS_PER_LOCK;
-        while remaining > 0 && allowed() {
+        while remaining > 0 {
+            if !allowed() {
+                TRIM_STOPPED_EXCLUSIVE.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             let Some(mut pool) = shared_pool.try_lock_exclusive() else {
+                TRIM_LOCK_BUSY.fetch_add(1, Ordering::Relaxed);
                 return;
             };
             if pool.online_maintenance || pool.is_poisoned() {
+                TRIM_SKIPPED_MAINT.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             let Some(bytes) = pool.config.label_cache_bytes else {
@@ -658,14 +818,23 @@ impl OnlineMaintenance {
                 return;
             }
             let take = remaining.min(TRIM_TABLETS_PER_LOCK);
-            let candidates = pool.trim_identity_pages(&mut self.trim_cursor, take);
+            let (candidates, counts) =
+                pool.trim_identity_pages_observed(&mut self.trim_cursor, take);
             drop(pool);
+            TRIM_TABLETS_VISITED.fetch_add(counts.tablets_visited, Ordering::Relaxed);
+            TRIM_SHARED_DIR_SKIPPED.fetch_add(counts.shared_directory_skipped, Ordering::Relaxed);
+            TRIM_SHARED_ALLOC_SKIPPED.fetch_add(counts.shared_allocator_skipped, Ordering::Relaxed);
+            TRIM_CANDIDATES.fetch_add(candidates.len() as u64, Ordering::Relaxed);
             remaining -= take;
             for mut image in candidates {
                 if PageFile::touched_bytes() <= target - target / 4 {
+                    TRIM_EARLY_EXIT.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                image.unpin();
+                TRIM_UNPIN_ATTEMPTED.fetch_add(1, Ordering::Relaxed);
+                if image.unpin() {
+                    TRIM_UNPIN_SUCCEEDED.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -726,13 +895,16 @@ impl OnlineMaintenance {
             root,
             part_pins,
             mut config,
+            residency,
             classifier,
             mut next_part_id,
-            work,
+            visited_ids,
+            mut work,
             pages,
-            mut label_pages,
+            label_pages,
             retry_pages,
             mut scan,
+            deferred_work_snapshot,
         ) = {
             let Some(mut pool) = shared_pool.try_lock_exclusive() else {
                 stats.busy = true;
@@ -746,42 +918,22 @@ impl OnlineMaintenance {
             }
             let (probes, visits) = self.visits(&pool.tablets);
             stats.tablet_probes = probes;
-            let work: Vec<_> = visits
-                .map(|(id, state)| Work {
-                    id,
-                    cut: state.fence.checkpoint_cut_seq,
-                    durable: state.fence.durable_seq,
-                    watermark: ReadWatermark::new(
-                        state.fence.installed_epoch,
-                        state.fence.committed_seq,
-                    ),
-                    // Rejoin can replace staging wholesale and clear the flag.
-                    replay_frames: state
-                        .replay_frames
-                        .clone()
-                        .filter(|_| state.staging_has_mismatched_seq),
-                    staging: state.staging_samples.clone(),
-                    staging_exemplars: Arc::clone(&state.staging_exemplars),
-                    l0: state.l0_parts.clone(),
-                    l1: state.l1_parts.clone(),
-                })
-                .collect();
-            stats.tablets_examined = work.len();
+            let visited_ids: Vec<TabletId> = visits.map(|(id, _)| id).collect();
+            stats.tablets_examined = visited_ids.len();
             // Reuse the bounded round-robin visit even when no checkpoint is due.
             // Leave unpublished WAL stages and uncommitted RF tails alone.
             let now = pool.clock.now_millis();
-            for tablet in &work {
-                if tablet.durable != tablet.watermark.committed_seq
-                    || pool.pending_tablets.contains_key(&tablet.id)
-                {
+            for &id in &visited_ids {
+                if pool.pending_tablets.contains_key(&id) {
                     continue;
                 }
-                if let Some(ledger) = pool
-                    .tablets
-                    .get_mut(&tablet.id)
-                    .and_then(|state| Arc::get_mut(&mut state.retry_ledger))
-                {
-                    ledger.trim_expired_if_unique(now, RETRY_TRIM_PER_TABLET);
+                if let Some(state) = pool.tablets.get_mut(&id) {
+                    if state.fence.durable_seq != state.fence.committed_seq {
+                        continue;
+                    }
+                    if let Some(ledger) = Arc::get_mut(&mut state.retry_ledger) {
+                        ledger.trim_expired_if_unique(now, RETRY_TRIM_PER_TABLET);
+                    }
                 }
             }
             let fs = pool.fs.clone();
@@ -790,10 +942,9 @@ impl OnlineMaintenance {
             let config = pool.config;
             self.scope_tiers
                 .flush(now_unix_ms, pool.tier_classifier_mut());
-            if self.scope_windows.len() >= MAX_TRACKED_TABLET_SCOPES {
+            if self.scope_windows.len() >= self.scope_windows.limit() {
+                self.scope_windows.retain_tablets(&pool.tablets);
                 let tablets = &pool.tablets;
-                self.scope_windows
-                    .retain(|(id, _), _| tablets.contains_key(id));
                 self.seeded_tablets.retain(|id| tablets.contains_key(id));
             }
             let classifier = pool.tier_classifier.clone();
@@ -823,19 +974,20 @@ impl OnlineMaintenance {
                 let label_share = residency
                     .label_cache_bytes
                     .map(|bytes| bytes / pool.tablets.len().max(1));
-                let next = work
+                let next = visited_ids
                     .iter()
-                    .filter(|t| t.id > after)
-                    .chain(work.iter().filter(|t| t.id <= after));
-                for tablet in next {
-                    let directory = &pool.tablets[&tablet.id].directory;
+                    .copied()
+                    .filter(|&id| id > after)
+                    .chain(visited_ids.iter().copied().filter(|&id| id <= after));
+                for id in next {
+                    let directory = &pool.tablets[&id].directory;
                     if self.resident_index_limit.is_some() {
                         if let Some(share) = label_share {
-                            directory.tune_label_generation(share);
+                            directory.tune_label_generation_for_tablet(share, id);
                         }
                     }
                     if let Some(plan) = directory.label_page_plan() {
-                        label_pages.push_back((tablet.id, plan));
+                        label_pages.push_back((id, plan));
                     }
                 }
             }
@@ -877,7 +1029,41 @@ impl OnlineMaintenance {
             }
             // Only the paged catalog can grow beyond V1's inline part limits.
             split_windows = pool.catalog_v2_enabled;
-            let scan = self.bounds.snapshot(&residency, &pool.tablets);
+            // Separate staging/catalog snapshot lifetimes from paging I/O: if
+            // any identity/label/retry paging will run this step, defer cloning
+            // staging & catalog Arcs until paging finishes so foreground writes
+            // avoid CoW duplication during off-lock page builds.
+            let deferred_work_snapshot =
+                !pages.is_empty() || !label_pages.is_empty() || !retry_pages.is_empty();
+            let (work, scan) = if deferred_work_snapshot {
+                (Vec::new(), None)
+            } else {
+                let work = visited_ids
+                    .iter()
+                    .filter_map(|&id| {
+                        let state = pool.tablets.get(&id)?;
+                        Some(Work {
+                            id,
+                            cut: state.fence.checkpoint_cut_seq,
+                            durable: state.fence.durable_seq,
+                            watermark: ReadWatermark::new(
+                                state.fence.installed_epoch,
+                                state.fence.committed_seq,
+                            ),
+                            replay_frames: state
+                                .replay_frames
+                                .clone()
+                                .filter(|_| state.staging_has_mismatched_seq),
+                            staging: state.staging_samples.clone(),
+                            staging_exemplars: Arc::clone(&state.staging_exemplars),
+                            l0: state.l0_parts.clone(),
+                            l1: state.l1_parts.clone(),
+                        })
+                    })
+                    .collect();
+                let scan = self.bounds.snapshot(&residency, &pool.tablets);
+                (work, scan)
+            };
             pool.online_maintenance = true;
             drop(pool);
             stats.max_pool_lock_time = locked_at.elapsed();
@@ -892,13 +1078,16 @@ impl OnlineMaintenance {
                 root,
                 part_pins,
                 config,
+                residency,
                 classifier,
                 next_part_id,
+                visited_ids,
                 work,
                 pages,
                 label_pages,
                 retry_pages,
                 scan,
+                deferred_work_snapshot,
             )
         };
         if !pages.is_empty() {
@@ -916,33 +1105,15 @@ impl OnlineMaintenance {
             stats.max_pool_lock_time = stats.max_pool_lock_time.max(locked_at.elapsed());
         }
         drop(ready);
-        let mut rows_left = LABEL_ROWS_PER_STEP;
-        for _ in 0..LABEL_FILES_PER_STEP {
-            let Some((id, plan)) = label_pages.pop_front() else {
-                break;
-            };
-            // Leave a larger source first in line for the next visit.
-            if plan.series_count() > rows_left {
-                break;
-            }
-            rows_left -= plan.series_count();
-            self.label_after = Some(id);
-            before_sync();
-            // Failed label paging leaves the complete in-memory index.
-            // Keep its retry backoff independent of identity admission.
-            match fs.page_writer(&root).and_then(|writer| match writer {
-                Some(file) => plan.publish_and_next(file),
-                None => Ok(None),
-            }) {
-                Ok(Some(next)) => label_pages.push_back((id, next)),
-                Ok(None) => {}
-                Err(_) => {
-                    self.label_failure = Some(Instant::now());
-                    break;
-                }
-            }
-        }
-        drop(label_pages);
+        label_sched::run_label_paging_step(
+            fs.as_ref(),
+            &root,
+            label_pages,
+            label_sched::transient_byte_budget(residency.label_cache_bytes),
+            &mut self.label_after,
+            &mut self.label_failure,
+            before_sync,
+        );
         if !retry_pages.is_empty() {
             before_sync();
             match fs.page_writer(&root).and_then(|writer| match writer {
@@ -972,6 +1143,40 @@ impl OnlineMaintenance {
                     self.retry_failure = Some(Instant::now());
                 }
             }
+        }
+        if deferred_work_snapshot {
+            let pool = shared_pool.lock_exclusive();
+            let locked_at = Instant::now();
+            next_part_id = pool.next_part_id;
+            work = visited_ids
+                .iter()
+                .filter_map(|&id| {
+                    let state = pool.tablets.get(&id)?;
+                    let fence = &state.fence;
+                    if !matches!(fence.role, TabletRole::Primary | TabletRole::Secondary)
+                        || fence.fenced_epoch != fence.installed_epoch
+                    {
+                        return None;
+                    }
+                    Some(Work {
+                        id,
+                        cut: fence.checkpoint_cut_seq,
+                        durable: fence.durable_seq,
+                        watermark: ReadWatermark::new(fence.installed_epoch, fence.committed_seq),
+                        replay_frames: state
+                            .replay_frames
+                            .clone()
+                            .filter(|_| state.staging_has_mismatched_seq),
+                        staging: state.staging_samples.clone(),
+                        staging_exemplars: Arc::clone(&state.staging_exemplars),
+                        l0: state.l0_parts.clone(),
+                        l1: state.l1_parts.clone(),
+                    })
+                })
+                .collect();
+            scan = self.bounds.snapshot(&residency, &pool.tablets);
+            drop(pool);
+            stats.max_pool_lock_time = stats.max_pool_lock_time.max(locked_at.elapsed());
         }
         config.planner_config.max_l0_batch =
             config.planner_config.max_l0_batch.min(L0_INPUTS_PER_TABLET);
@@ -1034,6 +1239,8 @@ impl OnlineMaintenance {
                     self.clean_catalogs.remove(&work.id);
                     work.l0 = update.l0.clone();
                     work.l1 = update.l1.clone();
+                    self.scope_windows
+                        .prune_absent_scopes(work.id, &work.l0, &work.l1);
                 }
             }
             self.seed_scope_windows(work.id, &work.l1);
@@ -1089,7 +1296,13 @@ impl OnlineMaintenance {
                 update.staged_exemplars = exemplar_count;
                 let checkpoint_span = (by_scope.len() == 1)
                     .then(|| *by_scope.keys().next().expect("one scope"))
-                    .filter(|&scope| self.tablet_window_w(work.id, scope).is_some())
+                    .filter(|&scope| {
+                        self.tablet_window_w(work.id, scope).is_some()
+                            || derive_base_window_w_iter(
+                                update.l1.values().filter(|part| part.scope_id == scope),
+                            )
+                            .is_some()
+                    })
                     .map(|_| max_part_span_ms.map_or(BASE_WINDOW_MS, |cap| cap.min(BASE_WINDOW_MS)))
                     .or(max_part_span_ms);
                 if fold_l0
@@ -1356,11 +1569,7 @@ impl OnlineMaintenance {
         };
         let scope_windows = &self.scope_windows;
         let tablet_id = work.id;
-        let tablet_w = |scope: ScopeId| {
-            scope_windows
-                .get(&(tablet_id, scope))
-                .and_then(TabletScopeWindows::mean)
-        };
+        let tablet_w = |scope: ScopeId| scope_windows.mean(tablet_id, scope);
         let merge = if regular || extra {
             if regular {
                 turns.new_files = turns.new_files.saturating_sub(L1_FILES_PER_TURN);
@@ -1451,13 +1660,20 @@ impl OnlineMaintenance {
 
         let (old_l1, new_parts, kind) = match task {
             CompactionTask::SplitL0ToL1 { l0_part_ids } => {
+                let effective_w = |scope: ScopeId| {
+                    tablet_w(scope).or_else(|| {
+                        derive_base_window_w_iter(
+                            l1.iter().copied().filter(|part| part.scope_id == scope),
+                        )
+                    })
+                };
                 // Only fill the last slot after the ordinary planner has
                 // declined higher-priority work. Count a fold as one split.
                 if split_windows && batching && l0.len() == work.l0.len() {
                     if l0.len() + 1 == config.planner_config.max_l0_batch
                         && work.can_fold_small_l0(&l0, |scope| {
                             let mut policy = policy_for(scope);
-                            if tablet_w(scope).is_some() {
+                            if effective_w(scope).is_some() {
                                 policy.t_max_ms = policy.t_max_ms.min(BASE_WINDOW_MS);
                             }
                             policy
@@ -1484,7 +1700,7 @@ impl OnlineMaintenance {
                     |scope| {
                         split_windows.then(|| {
                             let span = policy_for(scope).t_max_ms;
-                            let multi_wave = tablet_w(scope).is_some_and(|w| {
+                            let multi_wave = effective_w(scope).is_some_and(|w| {
                                 l0_part_ids.len() > 1
                                     || l0.iter().any(|part| {
                                         l0_part_ids.contains(&part.part_id)
@@ -4243,20 +4459,41 @@ mod tests {
         ts: i64,
         define: bool,
     ) {
+        write_wave_with_defs(
+            pool,
+            scope,
+            seq,
+            base_series,
+            count,
+            ts,
+            define.then_some(base_series),
+        );
+    }
+
+    fn write_wave_with_defs(
+        pool: &Mutex<PersistentTabletPool<CrashFs, SimClock>>,
+        scope: ScopeId,
+        seq: u64,
+        base_series: u64,
+        count: u64,
+        ts: i64,
+        define_from: Option<u64>,
+    ) {
         let tablet_seq = TabletSeq(seq);
         let mut defs = Vec::new();
         let mut samples = Vec::new();
         for i in 0..count {
-            let sid = SeriesId::encode(SlotId(0), base_series + i).unwrap();
+            let local = base_series + i;
+            let sid = SeriesId::encode(SlotId((scope.0 % 64) as u16), local).unwrap();
             let origin = OriginSeq::new(EPOCH, tablet_seq, i as u32);
-            if define {
+            if define_from.is_some_and(|from| local >= from) {
                 defs.push(
                     SeriesDef::new(
                         scope,
                         sid,
                         vec![
                             CanonicalLabel::new("__name__", "m").unwrap(),
-                            CanonicalLabel::new("id", format!("{}", base_series + i)).unwrap(),
+                            CanonicalLabel::new("id", format!("{local}")).unwrap(),
                         ],
                         origin,
                     )
@@ -4287,6 +4524,30 @@ mod tests {
             frames: vec![frame],
         });
         assert!(res.results[0].is_ok());
+    }
+
+    fn f2_crash_fs() -> CrashFs {
+        CrashFs::with_limits(hourwing_faultfs::CrashLimits {
+            max_file_bytes: 4 << 20,
+            max_total_bytes: 64 << 20,
+            max_nodes: 4096,
+        })
+    }
+
+    fn open_v2_single_tablet_pool(fs: CrashFs) -> Mutex<PersistentTabletPool<CrashFs, SimClock>> {
+        let mut raw = open_pool(fs);
+        raw.enable_catalog_v2();
+        let slots = SlotRange::new(0, 63).unwrap();
+        raw.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            TABLET,
+            slots,
+            EPOCH,
+            TabletRole::Secondary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, EPOCH),
+        ))
+        .unwrap();
+        Mutex::new(raw)
     }
 
     fn drain_online(
@@ -4412,5 +4673,268 @@ mod tests {
         assert_eq!(clf.tier_of(scope), ScopeTier::Medium);
         tracker.flush(4 * TIER_WINDOW_MS + 1_000, &mut clf);
         assert_eq!(clf.tier_of(scope), ScopeTier::Small);
+    }
+
+    #[test]
+    fn untracked_scope_with_minor_churn_keeps_bounded_l1_parts() {
+        let pool = open_v2_single_tablet_pool(f2_crash_fs());
+        let mut worker = OnlineMaintenance::default();
+        worker.set_max_tracked_tablet_scopes(1);
+        let scope_a = ScopeId(101);
+        let scope_b = ScopeId(102);
+        let series_per_round = 100u64;
+        let rounds = 40u64;
+        let mut seq = 0u64;
+        for r in 0..rounds {
+            let ts = (r as i64) * BASE_WINDOW_MS + 1_000;
+            // Shift 1 out of 100 series (1% churn) every round.
+            let base = 1 + r;
+            let define_from = Some(if r == 0 {
+                base
+            } else {
+                base + series_per_round - 1
+            });
+            seq += 1;
+            write_wave_with_defs(&pool, scope_a, seq, base, series_per_round, ts, define_from);
+            drain_online(&mut worker, &pool);
+            seq += 1;
+            write_wave_with_defs(&pool, scope_b, seq, base, series_per_round, ts, define_from);
+            drain_online(&mut worker, &pool);
+        }
+        let parts = pool.lock().l1_parts(TABLET).unwrap();
+        let count_a = parts.iter().filter(|p| p.scope_id == scope_a).count();
+        let count_b = parts.iter().filter(|p| p.scope_id == scope_b).count();
+        let max_parts = CompactionPlannerConfig::default().max_parts_per_scope;
+        assert!(
+            count_a <= max_parts,
+            "first scope should stay bounded within {max_parts}, got {count_a} L1 parts"
+        );
+        assert!(
+            count_b <= max_parts,
+            "second scope past tracking cap must not grow linearly with rounds, got {count_b} L1 parts across {rounds} rounds"
+        );
+    }
+
+    #[test]
+    fn untracked_scope_with_fixed_series_still_merges_without_window_slot() {
+        let pool = open_v2_single_tablet_pool(f2_crash_fs());
+        let mut worker = OnlineMaintenance::default();
+        worker.set_max_tracked_tablet_scopes(1);
+        let scope_a = ScopeId(103);
+        let scope_b = ScopeId(104);
+        let series_per_round = 100u64;
+        let rounds = 40u64;
+        let mut seq = 0u64;
+        for r in 0..rounds {
+            let ts = (r as i64) * BASE_WINDOW_MS + 1_000;
+            let define_from = (r == 0).then_some(1);
+            seq += 1;
+            write_wave_with_defs(&pool, scope_a, seq, 1, series_per_round, ts, define_from);
+            drain_online(&mut worker, &pool);
+            seq += 1;
+            write_wave_with_defs(&pool, scope_b, seq, 1, series_per_round, ts, define_from);
+            drain_online(&mut worker, &pool);
+        }
+        let parts = pool.lock().l1_parts(TABLET).unwrap();
+        let count_a = parts.iter().filter(|p| p.scope_id == scope_a).count();
+        let count_b = parts.iter().filter(|p| p.scope_id == scope_b).count();
+        let max_parts = CompactionPlannerConfig::default().max_parts_per_scope;
+        assert!(
+            count_a <= max_parts,
+            "tracked fixed-series scope should merge, got {count_a} L1 parts"
+        );
+        assert!(
+            count_b <= max_parts,
+            "untracked fixed-series scope should still merge at 1.0x, got {count_b} L1 parts"
+        );
+    }
+
+    #[test]
+    fn simultaneous_multi_scope_flushes_stay_bounded_even_when_lru_evicts_before_merge() {
+        // Both scopes flush in the same L0->L1 split with cap=1, so scope_b evicts
+        // scope_a from the LRU cache before scope_a's L1 merge runs; stateless
+        // base-window derivation still bounds both scopes.
+        let pool = open_v2_single_tablet_pool(f2_crash_fs());
+        let mut worker = OnlineMaintenance::default();
+        worker.set_max_tracked_tablet_scopes(1);
+        let scope_a = ScopeId(105);
+        let scope_b = ScopeId(106);
+        let series_per_round = 100u64;
+        let rounds = 40u64;
+        let mut seq = 0u64;
+        for r in 0..rounds {
+            let ts = (r as i64) * BASE_WINDOW_MS + 1_000;
+            let base = 1 + r;
+            let define_from = Some(if r == 0 {
+                base
+            } else {
+                base + series_per_round - 1
+            });
+            seq += 1;
+            write_wave_with_defs(&pool, scope_a, seq, base, series_per_round, ts, define_from);
+            seq += 1;
+            write_wave_with_defs(&pool, scope_b, seq, base, series_per_round, ts, define_from);
+            drain_online(&mut worker, &pool);
+            assert!(worker.scope_windows.len() <= 1);
+            assert_eq!(
+                worker.scope_windows.entries.len(),
+                worker.scope_windows.lru.len()
+            );
+        }
+        let parts = pool.lock().l1_parts(TABLET).unwrap();
+        let count_a = parts.iter().filter(|p| p.scope_id == scope_a).count();
+        let count_b = parts.iter().filter(|p| p.scope_id == scope_b).count();
+        let max_parts = CompactionPlannerConfig::default().max_parts_per_scope;
+        assert!(
+            count_a <= max_parts,
+            "evicted scope_a must still stay bounded via stateless fallback, got {count_a}"
+        );
+        assert!(
+            count_b <= max_parts,
+            "scope_b must stay bounded, got {count_b}"
+        );
+    }
+
+    #[test]
+    fn zero_tracked_scope_slots_bounds_minor_churn_and_blocks_full_churn_snowball() {
+        let fs = f2_crash_fs();
+        let pool = open_v2_single_tablet_pool(fs.clone());
+        let mut worker = OnlineMaintenance::default();
+        worker.set_max_tracked_tablet_scopes(0);
+        let scope_minor = ScopeId(107);
+        let scope_full = ScopeId(108);
+        let mut seq = 0u64;
+
+        // 40 rounds of 1% churn with zero tracking slots.
+        for r in 0..40u64 {
+            let ts = (r as i64) * BASE_WINDOW_MS + 1_000;
+            let base = 1 + r;
+            let define_from = Some(if r == 0 { base } else { base + 99 });
+            seq += 1;
+            write_wave_with_defs(&pool, scope_minor, seq, base, 100, ts, define_from);
+            drain_online(&mut worker, &pool);
+        }
+        // 10 rounds of 100% disjoint churn with zero tracking slots.
+        let wave_size = 20u64;
+        for w in 0..10u64 {
+            let ts = (w as i64) * BASE_WINDOW_MS + 1_000;
+            seq += 1;
+            write_wave(
+                &pool,
+                scope_full,
+                seq,
+                1 + w * wave_size,
+                wave_size,
+                ts,
+                true,
+            );
+            drain_online(&mut worker, &pool);
+        }
+        assert_eq!(worker.scope_windows.len(), 0);
+        let parts = pool.lock().l1_parts(TABLET).unwrap();
+        let minor_count = parts.iter().filter(|p| p.scope_id == scope_minor).count();
+        let full_parts: Vec<_> = parts.iter().filter(|p| p.scope_id == scope_full).collect();
+        let max_parts = CompactionPlannerConfig::default().max_parts_per_scope;
+        assert!(
+            minor_count <= max_parts,
+            "minor-churn scope with 0 slots got {minor_count} L1 parts"
+        );
+        assert!(
+            full_parts.len() >= 4,
+            "full-churn scope should stay split, got {}",
+            full_parts.len()
+        );
+        let max_full_series = full_parts
+            .iter()
+            .map(|p| p.series_bitmap.len())
+            .max()
+            .unwrap();
+        assert!(
+            max_full_series <= wave_size * 3,
+            "full-churn scope snowballed with 0 slots: max_series={max_full_series}"
+        );
+        let full_count_before = full_parts.len();
+        drop(pool);
+
+        // Restart with 0 slots must not re-merge disjoint churn parts.
+        let mut reopened = open_pool(fs.crash_image().recover());
+        reopened.enable_catalog_v2();
+        let reopened = Mutex::new(reopened);
+        let mut fresh = OnlineMaintenance::default();
+        fresh.set_max_tracked_tablet_scopes(0);
+        drain_online(&mut fresh, &reopened);
+        let full_count_after = reopened
+            .lock()
+            .l1_parts(TABLET)
+            .unwrap()
+            .iter()
+            .filter(|p| p.scope_id == scope_full)
+            .count();
+        assert_eq!(full_count_after, full_count_before);
+    }
+
+    #[test]
+    fn stopped_scope_yields_tracking_slot_and_prunes_on_retention_expiry() {
+        // Part A: LRU reclaims a stopped scope's slot as soon as an active scope needs it.
+        let pool = open_v2_single_tablet_pool(f2_crash_fs());
+        let mut worker = OnlineMaintenance::default();
+        worker.set_max_tracked_tablet_scopes(1);
+        let scope_stopped = ScopeId(109);
+        let scope_active = ScopeId(110);
+        write_wave(&pool, scope_stopped, 1, 1, 50, 1_000, true);
+        drain_online(&mut worker, &pool);
+        assert_eq!(worker.tablet_window_w(TABLET, scope_stopped), Some(50));
+
+        write_wave(&pool, scope_active, 2, 1, 75, BASE_WINDOW_MS + 1_000, true);
+        drain_online(&mut worker, &pool);
+        assert_eq!(worker.tablet_window_w(TABLET, scope_stopped), None);
+        assert_eq!(worker.tablet_window_w(TABLET, scope_active), Some(75));
+        assert_eq!(worker.scope_windows.len(), 1);
+        assert_eq!(
+            worker.scope_windows.entries.len(),
+            worker.scope_windows.lru.len()
+        );
+
+        // Part B: Retention expiry removes an inactive scope's tracking slot even below cap.
+        let mut raw = PersistentTabletPool::open(
+            CrashFs::new(),
+            ROOT,
+            Arc::new(SimClock::default()),
+            TabletPoolConfig {
+                retention_period_ms: Some((2 * BASE_WINDOW_MS) as u64),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        raw.enable_catalog_v2();
+        let slots = SlotRange::new(0, 63).unwrap();
+        raw.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            TABLET,
+            slots,
+            EPOCH,
+            TabletRole::Secondary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, EPOCH),
+        ))
+        .unwrap();
+        let ret_pool = Mutex::new(raw);
+        let mut ret_worker = OnlineMaintenance::default();
+        let scope_expiring = ScopeId(111);
+        write_wave(&ret_pool, scope_expiring, 1, 1, 20, 1_000, true);
+        for _ in 0..16 {
+            let step = ret_worker.step_at_wall_ms(&ret_pool, 1_000).unwrap();
+            if step.checkpoint_parts == 0 && step.compactions == 0 {
+                break;
+            }
+        }
+        assert_eq!(ret_worker.tablet_window_w(TABLET, scope_expiring), Some(20));
+
+        let expired = ret_worker
+            .step_at_wall_ms(&ret_pool, 1_000 + 3 * BASE_WINDOW_MS)
+            .unwrap();
+        assert_eq!(expired.expired_l1_parts, 1);
+        assert_eq!(ret_worker.tablet_window_w(TABLET, scope_expiring), None);
+        assert_eq!(ret_worker.scope_windows.len(), 0);
+        assert_eq!(ret_worker.scope_windows.lru.len(), 0);
     }
 }

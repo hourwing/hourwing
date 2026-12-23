@@ -31,7 +31,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, TryLockError};
 
 mod pages;
-pub use pages::{label_page_query_stats, LabelPagePlan, LabelPageQueryStats, MAX_LABEL_RUNS};
+pub use pages::{
+    label_page_build_stats, label_page_query_stats, LabelPageBuildStats, LabelPagePlan,
+    LabelPageQueryStats, LabelPlanCost, PreparedLabelPage, MAX_LABEL_RUNS,
+};
+#[cfg(test)]
+mod w1b_s52_tests;
 
 /// Queued inserts beyond this count wait for the readers instead of growing the queue.
 const MAX_QUEUED: usize = 1 << 16;
@@ -83,8 +88,18 @@ pub struct LabelIndexStats {
     pub postings: u64,
     /// `(series, label)` entries.
     pub entries: u64,
-    /// Estimated heap footprint.
+    /// Estimated heap footprint (`active_heap_bytes + sealed_heap_bytes + meta_heap_bytes`).
     pub heap_bytes: u64,
+    /// Heap bytes owned by the mutable active generation.
+    pub active_heap_bytes: u64,
+    /// Heap bytes owned by immutable sealed generations waiting to be paged.
+    pub sealed_heap_bytes: u64,
+    /// Heap bytes owned by paged image metadata/filters/columns and sealed header vec.
+    pub meta_heap_bytes: u64,
+    /// Number of sealed in-memory generations queued for paging.
+    pub sealed_generations: u64,
+    /// Age in milliseconds of the oldest queued sealed generation.
+    pub max_sealed_wait_ms: u64,
     /// Subset of series served from immutable scratch pages.
     pub paged_series: u64,
     /// Logical file lengths, independent of OS page residency.
@@ -99,6 +114,11 @@ impl std::ops::AddAssign for LabelIndexStats {
         self.postings += other.postings;
         self.entries += other.entries;
         self.heap_bytes += other.heap_bytes;
+        self.active_heap_bytes += other.active_heap_bytes;
+        self.sealed_heap_bytes += other.sealed_heap_bytes;
+        self.meta_heap_bytes += other.meta_heap_bytes;
+        self.sealed_generations += other.sealed_generations;
+        self.max_sealed_wait_ms = self.max_sealed_wait_ms.max(other.max_sealed_wait_ms);
         self.paged_series += other.paged_series;
         self.page_bytes += other.page_bytes;
         self.paged_images += other.paged_images;
@@ -314,6 +334,11 @@ struct Generations {
     /// A sealed dictionary may have been built before shared pressure rose.
     next_compaction: usize,
     rollover_rows: Option<usize>,
+    /// Deterministic per-tablet phase (0..8) used once on generation 2 so
+    /// equal-rate replicas do not hit the 6->1 merge boundary synchronously.
+    stagger_phase: Option<u8>,
+    /// Count of generations sealed since this index was created.
+    generations_sealed: u64,
 }
 
 impl Generations {
@@ -322,6 +347,21 @@ impl Generations {
             .iter()
             .map(Arc::as_ref)
             .chain(std::iter::once(&self.active))
+    }
+
+    #[inline]
+    fn effective_rollover_rows(&self) -> usize {
+        let base = self.rollover_rows.unwrap_or(GENERATION_ROWS);
+        // Keep generation 0 at full width (8,192+) so 1x small corpora never
+        // fragment prematurely; stagger generation 1 once by stable tablet hash,
+        // then resume full width on generation 2+.
+        if self.generations_sealed == 1 && base >= 8192 {
+            if let Some(phase) = self.stagger_phase {
+                let weight = 8 + usize::from(phase % 8);
+                return (base * weight / 16).max(base / 2);
+            }
+        }
+        base
     }
 
     fn seal(&mut self) -> Option<()> {
@@ -355,7 +395,9 @@ impl Generations {
             }
         }
         let hasher = self.active.hasher;
+        self.active.sealed_at = Some(std::time::Instant::now());
         self.sealed.push(Arc::new(std::mem::take(&mut self.active)));
+        self.generations_sealed = self.generations_sealed.saturating_add(1);
         self.active.charge = next;
         self.active.hasher = hasher;
         Some(())
@@ -367,7 +409,7 @@ impl Generations {
         series: SeriesId,
         labels: &[CanonicalLabel],
     ) -> bool {
-        let rows = self.rollover_rows.unwrap_or(GENERATION_ROWS);
+        let rows = self.effective_rollover_rows();
         if self.active.series.len() >= rows && self.seal().is_none() {
             self.active.demote();
         }
@@ -401,13 +443,27 @@ impl Generations {
 
     fn stats(&self) -> LabelIndexStats {
         let mut stats = self.active.stats();
-        stats.heap_bytes += (self.sealed.capacity() * size_of::<Arc<IndexState>>()) as u64;
+        stats.active_heap_bytes = stats.heap_bytes;
+        let vec_header_bytes = (self.sealed.capacity() * size_of::<Arc<IndexState>>()) as u64;
+        stats.heap_bytes += vec_header_bytes;
+        stats.meta_heap_bytes += vec_header_bytes;
         if let Some(pages) = &self.pages {
             stats += pages.stats();
         }
+        let mut sealed_heap = 0u64;
+        let mut max_wait_ms = 0u64;
         for generation in &self.sealed {
-            stats += generation.stats();
+            let g_stats = generation.stats();
+            sealed_heap += g_stats.heap_bytes;
+            if let Some(at) = generation.sealed_at {
+                let wait_ms = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                max_wait_ms = max_wait_ms.max(wait_ms);
+            }
+            stats += g_stats;
         }
+        stats.sealed_heap_bytes = sealed_heap;
+        stats.sealed_generations = self.sealed.len() as u64;
+        stats.max_sealed_wait_ms = max_wait_ms;
         stats
     }
 }
@@ -427,6 +483,8 @@ struct IndexState {
     hasher: foldhash::fast::RandomState,
     postings: u64,
     entries: u64,
+    /// Monotonic timestamp set when this generation seals for paging.
+    sealed_at: Option<std::time::Instant>,
     /// An ordinal, offset or allocation exceeded its limit. Lookups no longer restrict.
     overflowed: bool,
 }
@@ -1454,6 +1512,16 @@ impl LabelIndex {
         state.rollover_rows = Some(rows);
     }
 
+    #[cfg(test)]
+    pub(crate) fn paged_image_shapes(&self) -> Vec<(usize, u8)> {
+        self.state
+            .read()
+            .unwrap()
+            .pages
+            .as_ref()
+            .map_or_else(Vec::new, |pages| pages.image_shapes())
+    }
+
     /// A cold tablet should not hold a nearly full dictionary just
     /// because other tablets use little memory. Retain at least 8K rows
     /// to bound page fan-out. Never block on concurrent readers here.
@@ -1464,6 +1532,20 @@ impl LabelIndex {
                 // sealed one. Actual allocations still use the shared cache.
                 let rows = (share / (2 * 128)).clamp(8192, GENERATION_ROWS);
                 state.rollover_rows = Some(1usize << rows.ilog2());
+            }
+        }
+    }
+
+    /// Same as [`Self::tune_generation`] plus a stable per-tablet phase that
+    /// staggers generation 2 across `[base/2, base*15/16]` while leaving
+    /// generation 1 full-sized and resuming full-sized generations from gen 3+.
+    pub(crate) fn tune_generation_for_tablet(&self, share: usize, tablet_id: u64) {
+        if self.cache.is_some() {
+            if let Ok(mut state) = self.state.try_write() {
+                let rows = (share / (2 * 128)).clamp(8192, GENERATION_ROWS);
+                state.rollover_rows = Some(1usize << rows.ilog2());
+                let phase = (tablet_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) as u8;
+                state.stagger_phase = Some(phase);
             }
         }
     }
@@ -1741,6 +1823,11 @@ impl LabelIndex {
             stats.series += queued.len() as u64;
         }
         stats
+    }
+
+    /// Returns true if this index has been permanently demoted to full scan.
+    pub fn is_demoted(&self) -> bool {
+        self.demoted.load(Ordering::Relaxed)
     }
 }
 
@@ -3603,44 +3690,145 @@ mod tests {
 
     #[test]
     fn merged_label_pages_widen_ordinals_past_u16_boundary() {
-        // 18 generations x 4,096 rows = 73,728 series (> 65,536 u16 boundary),
-        // forcing LSM merge into a u32-ordinal multi-generation Image.
+        // Previously this test inserted 18 x 4,096 rows, which `plan_kept_runs`
+        // compacted into three u16 runs (28,672 / 24,576 / 20,480) and never
+        // reached `ordinal_width == 4`. Here we:
+        //   1. Write 7 generations of 11,000 rows -> single 77,000-row u32 page.
+        //   2. Write 6 more generations of 11,000 rows -> second 66,000-row u32 page.
+        //   3. Retune to 16,384 rows/gen and write 5 generations -> merges BOTH
+        //      u32 pages (base_ordinal 0 and 77,000) + four u16 pages + source
+        //      into a single 224,920-row u32 page.
+        //   4. Exhaustively verify every series and multi-label intersections.
         let cache = Arc::new(LabelCache::new(64 << 20));
         let index = Arc::new(LabelIndex::with_cache(Some(cache.clone())));
-        index.set_generation_rows(4096);
+        const PHASE1_GEN_ROWS: u64 = 11_000;
+        const PHASE2_GEN_ROWS: u64 = 16_384;
+        const FIRST_U32_ROWS: u64 = 7 * PHASE1_GEN_ROWS; // 77,000
+        const SECOND_U32_END: u64 = 13 * PHASE1_GEN_ROWS; // 143,000
+        const TOTAL_PAGED: u64 = SECOND_U32_END + 5 * PHASE2_GEN_ROWS; // 224,920
+
+        index.set_generation_rows(PHASE1_GEN_ROWS as usize);
         let scope = ScopeId(1);
-        let total = 18 * 4096u64;
-        for n in 0..total {
+        let insert_series = |n: u64| {
             let sid = id((n % 4) as u16, n / 4 + 1);
             let bucket = format!("b{}", n % 1024);
-            let row = labels(&[("__name__", "wide_metric"), ("bucket", &bucket)]);
+            let cohort = format!("c{}", n % 7);
+            let stage = if n < FIRST_U32_ROWS {
+                "u32_a"
+            } else if n < SECOND_U32_END {
+                "u32_b"
+            } else {
+                "u16_tail"
+            };
+            let row = labels(&[
+                ("__name__", "wide_metric"),
+                ("bucket", &bucket),
+                ("cohort", &cohort),
+                ("stage", stage),
+            ]);
             index.insert(scope, sid, &row);
-            if (n + 1) % 4096 == 0 {
-                while let Some(plan) = index.page_plan() {
-                    assert!(plan.publish(page_writer()).unwrap());
-                    assert!(index.stats().paged_images <= MAX_LABEL_RUNS as u64);
+        };
+        let publish_all = || {
+            while let Some(plan) = index.page_plan() {
+                assert!(plan.publish(page_writer()).unwrap());
+                assert!(index.stats().paged_images <= MAX_LABEL_RUNS as u64);
+            }
+        };
+
+        // Phase 1a + 1b: 13 generations of 11,000 rows, plus row 143,000 to seal gen 13.
+        for n in 0..=SECOND_U32_END {
+            insert_series(n);
+            if n > 0 && n % PHASE1_GEN_ROWS == 0 {
+                publish_all();
+                if n == FIRST_U32_ROWS {
+                    assert_eq!(
+                        index.paged_image_shapes(),
+                        vec![(FIRST_U32_ROWS as usize, 4)],
+                        "7 x 11,000 rows must widen into a single u32 page"
+                    );
+                    for probe in [0u64, 65_535, 65_536, FIRST_U32_ROWS - 1] {
+                        let expected_sid = id((probe % 4) as u16, probe / 4 + 1);
+                        let bucket = format!("b{}", probe % 1024);
+                        let cohort = format!("c{}", probe % 7);
+                        let got = index
+                            .candidates(
+                                scope,
+                                &[vec![
+                                    exact("__name__", "wide_metric"),
+                                    exact("bucket", &bucket),
+                                    exact("cohort", &cohort),
+                                    exact("stage", "u32_a"),
+                                ]],
+                            )
+                            .unwrap();
+                        assert!(
+                            got.binary_search(&expected_sid).is_ok(),
+                            "missing series at first u32 page ordinal {probe}"
+                        );
+                    }
                 }
             }
         }
-        // Flush the final sealed generation by inserting one sentinel row.
-        let sentinel = id(0, total + 10);
+        assert_eq!(
+            index.paged_image_shapes(),
+            vec![
+                (FIRST_U32_ROWS as usize, 4),
+                ((6 * PHASE1_GEN_ROWS) as usize, 4),
+            ],
+            "expected two u32 pages before re-merging them as inputs"
+        );
+
+        // Phase 2: row `SECOND_U32_END` is already row 0 of generation 14.
+        // Retune to 16,384 rows/gen so 4 generations fill MAX_LABEL_RUNS and the 5th
+        // (5 * 16,384 = 81,920 >= 77,000) folds both u32 inputs + four u16 inputs.
+        index.tune_generation((PHASE2_GEN_ROWS as usize) * 256);
+        for n in (SECOND_U32_END + 1)..TOTAL_PAGED {
+            insert_series(n);
+            if (n - SECOND_U32_END) % PHASE2_GEN_ROWS == 0 {
+                publish_all();
+            }
+        }
+        assert_eq!(
+            index.paged_image_shapes(),
+            vec![
+                (FIRST_U32_ROWS as usize, 4),
+                ((6 * PHASE1_GEN_ROWS) as usize, 4),
+                (PHASE2_GEN_ROWS as usize, 2),
+                (PHASE2_GEN_ROWS as usize, 2),
+                (PHASE2_GEN_ROWS as usize, 2),
+                (PHASE2_GEN_ROWS as usize, 2),
+            ],
+            "expected 2 u32 + 4 u16 runs right before the final fold"
+        );
+
+        // Seal the final 16,384-row generation with a sentinel row to trigger the u32 re-merge.
+        let sentinel = id(0, TOTAL_PAGED + 10);
         index.insert(
             scope,
             sentinel,
-            &labels(&[("__name__", "wide_metric"), ("bucket", "sentinel")]),
+            &labels(&[
+                ("__name__", "wide_metric"),
+                ("bucket", "sentinel"),
+                ("cohort", "c0"),
+                ("stage", "sentinel"),
+            ]),
         );
-        while let Some(plan) = index.page_plan() {
-            assert!(plan.publish(page_writer()).unwrap());
-        }
+        publish_all();
+
+        assert_eq!(
+            index.paged_image_shapes(),
+            vec![(TOTAL_PAGED as usize, 4)],
+            "final merge must fold both u32 inputs and four u16 inputs into one u32 page"
+        );
         let st = index.stats();
-        assert!(st.paged_images <= MAX_LABEL_RUNS as u64);
-        assert_eq!(st.paged_series, total);
+        assert_eq!(st.paged_images, 1);
+        assert_eq!(st.paged_series, TOTAL_PAGED);
+        assert_eq!(st.series, TOTAL_PAGED + 1);
         assert_eq!(cache.measured_bytes(), st.heap_bytes as usize);
 
-        // Verify ordinal 0, 65_535, 65_536, and 73_727 all resolve identically.
-        for probe in [0u64, 65_535, 65_536, total - 1] {
-            let expected_sid = id((probe % 4) as u16, probe / 4 + 1);
-            let bucket = format!("b{}", probe % 1024);
+        // Exhaustively verify every single series (0..TOTAL_PAGED) across all 1,024 buckets.
+        for b in 0..1024u64 {
+            let bucket = format!("b{b}");
             let got = index
                 .candidates(
                     scope,
@@ -3650,12 +3838,122 @@ mod tests {
                     ]],
                 )
                 .unwrap();
-            assert!(
-                got.binary_search(&expected_sid).is_ok(),
-                "missing series at ordinal {probe}"
-            );
-            assert_eq!(got.len(), (total / 1024) as usize);
+            let mut expected: Vec<SeriesId> = (b..TOTAL_PAGED)
+                .step_by(1024)
+                .map(|n| id((n % 4) as u16, n / 4 + 1))
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(got, expected, "bucket mismatch for {bucket}");
         }
+
+        // Verify multi-label exact intersections across u16/u32 and input-run boundaries.
+        for probe in [
+            0u64,
+            65_535,
+            65_536,
+            FIRST_U32_ROWS - 1,
+            FIRST_U32_ROWS,
+            SECOND_U32_END - 1,
+            SECOND_U32_END,
+            TOTAL_PAGED - 1,
+        ] {
+            let bucket_val = probe % 1024;
+            let cohort_val = probe % 7;
+            let (stage, range) = if probe < FIRST_U32_ROWS {
+                ("u32_a", 0..FIRST_U32_ROWS)
+            } else if probe < SECOND_U32_END {
+                ("u32_b", FIRST_U32_ROWS..SECOND_U32_END)
+            } else {
+                ("u16_tail", SECOND_U32_END..TOTAL_PAGED)
+            };
+            let bucket = format!("b{bucket_val}");
+            let cohort = format!("c{cohort_val}");
+            let got = index
+                .candidates(
+                    scope,
+                    &[vec![
+                        exact("__name__", "wide_metric"),
+                        exact("bucket", &bucket),
+                        exact("cohort", &cohort),
+                        exact("stage", stage),
+                    ]],
+                )
+                .unwrap();
+            let mut expected: Vec<SeriesId> = range
+                .filter(|&n| n % 1024 == bucket_val && n % 7 == cohort_val)
+                .map(|n| id((n % 4) as u16, n / 4 + 1))
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(
+                got, expected,
+                "multi-label intersection mismatch at probe {probe}"
+            );
+            let probe_sid = id((probe % 4) as u16, probe / 4 + 1);
+            assert!(got.binary_search(&probe_sid).is_ok());
+        }
+
+        // Verify cross-stage multi-label intersection, SlotLocalBounds pruning, and sentinel lookup.
+        let got_cross = index
+            .candidates(
+                scope,
+                &[vec![
+                    exact("__name__", "wide_metric"),
+                    exact("bucket", "b42"),
+                    exact("cohort", "c3"),
+                ]],
+            )
+            .unwrap();
+        let mut expected_cross: Vec<SeriesId> = (0..TOTAL_PAGED)
+            .filter(|&n| n % 1024 == 42 && n % 7 == 3)
+            .map(|n| id((n % 4) as u16, n / 4 + 1))
+            .collect();
+        expected_cross.sort_unstable();
+        assert_eq!(got_cross, expected_cross);
+
+        let mut bounds = crate::parts::SlotLocalBounds::new();
+        let sid_for = |n: u64| id((n % 4) as u16, n / 4 + 1);
+        let p_a = sid_for(65_536);
+        let p_b = sid_for(SECOND_U32_END);
+        bounds.record(p_a);
+        bounds.record(p_b);
+        let bounded = index
+            .candidates_if_bounds(
+                scope,
+                &[vec![
+                    exact("__name__", "wide_metric"),
+                    exact("bucket", "b0"),
+                ]],
+                Some(&bounds),
+                |_| true,
+            )
+            .unwrap();
+        assert!(bounded.binary_search(&p_a).is_ok());
+        assert!(bounded.binary_search(&sid_for(0)).is_err());
+        assert!(bounded.binary_search(&sid_for(224_256)).is_err());
+        assert!(bounded.iter().all(|&sid| bounds.may_contain(sid)));
+
+        assert_eq!(
+            index.candidates(
+                scope,
+                &[vec![
+                    exact("__name__", "wide_metric"),
+                    exact("bucket", "sentinel"),
+                ]],
+            ),
+            Some(vec![sentinel])
+        );
+        assert_eq!(
+            index.candidates(
+                scope,
+                &[vec![
+                    exact("__name__", "wide_metric"),
+                    exact("bucket", "b0"),
+                    exact("stage", "nonexistent"),
+                ]],
+            ),
+            Some(Vec::new())
+        );
+
         drop(index);
         assert_eq!((cache.stats().eager_bytes, cache.measured_bytes()), (0, 0));
     }

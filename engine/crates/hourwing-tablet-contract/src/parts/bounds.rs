@@ -2,11 +2,12 @@
 //! Immutable time indexes. This encoding is private to RAM and rebuildable scratch.
 //! Part and manifest codecs still validate and encode the original logical entries.
 use super::{SeriesId, SeriesTimeBounds, TimeRange};
-use hourwing_faultfs::{PageFile, PageWriter};
+use hourwing_faultfs::{PageFile, PageKind, PageWriter, SharedPageBatch};
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 // At most 192 KiB of deltas per block even for full-width IDs and times.
 const ROWS: usize = 8192;
@@ -15,6 +16,59 @@ const ROWS: usize = 8192;
 // On scratch the ID base (also in the fences) gives way to the payload offset.
 // Both representations charge exactly the same number of packed bytes.
 const RECORD: usize = 3 * 8 + 3;
+// Cold positional reads fetch 16 KiB chunks (one Apple Silicon host page) so
+// scans and ascending lookups amortize pread syscalls without pinning mmaps.
+const COLD_SCAN_CHUNK_BYTES: usize = 16 << 10;
+// Stack-allocated window for single-point cold `contains_id` probes (0 heap allocs).
+const COLD_POINT_WINDOW_BYTES: usize = 4 << 10;
+
+#[inline]
+fn use_cold_copy_at(file: &PageFile) -> bool {
+    file.has_backing_fd() && !file.is_mapping_touched()
+}
+
+#[inline]
+fn cold_copy_at(file: &PageFile, offset: usize, out: &mut [u8]) {
+    #[cfg(test)]
+    tests::PAGE_READS.set(tests::PAGE_READS.get() + 1);
+    file.copy_at(offset, out);
+}
+
+/// Summary of one scratch [`PageFile`] backing referenced by a [`SeriesTimeIndex`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundsPageBacking {
+    /// Stable process-local identity for deduplicating references to the same
+    /// underlying FD (`backing_id` when FD-backed, or mapping pointer when uncaptured).
+    pub group_key: u64,
+    /// Stable process-local identity for one [`PageFile`] mapping subrange.
+    pub mapping_key: usize,
+    /// Logical mapped bytes of this subrange mapping (`PageFile::len()`).
+    pub mapped_bytes: usize,
+    /// Whether this mapping currently retains a private backing descriptor.
+    pub has_backing_fd: bool,
+    /// Live logical subranges sharing this backing FD (`0` if uncaptured).
+    pub live_subranges: usize,
+    /// Total logical subranges originally sealed into this backing FD (`0` if uncaptured).
+    pub total_subranges: usize,
+}
+
+impl BoundsPageBacking {
+    fn from_page_file(file: &Arc<PageFile>) -> Self {
+        let mapping_key = Arc::as_ptr(file) as usize;
+        let group_key = match file.backing_id() {
+            Some(id) => (id << 1) | 1,
+            None => (mapping_key as u64) << 1,
+        };
+        Self {
+            group_key,
+            mapping_key,
+            mapped_bytes: file.len(),
+            has_backing_fd: file.has_backing_fd(),
+            live_subranges: file.backing_live_subranges(),
+            total_subranges: file.backing_total_subranges(),
+        }
+    }
+}
 
 /// Per-slot `[min_local, max_local]` zone map over [`SeriesId`]s, sorted by slot.
 ///
@@ -387,6 +441,24 @@ impl Header {
         self.base[0] + u64::from_le_bytes(raw)
     }
 
+    fn raw_id_cold(&self, file: &PageFile, body_offset: usize, row: usize) -> u64 {
+        let width = self.width[0] as usize;
+        if width == 0 {
+            return self.base[0];
+        }
+        let pos = body_offset + row * self.stride();
+        let mut raw = [0u8; 8];
+        cold_copy_at(file, pos, &mut raw[..width]);
+        self.base[0] + u64::from_le_bytes(raw)
+    }
+
+    fn constant_time_range(&self) -> TimeRange {
+        TimeRange {
+            min_ts: (self.base[1] ^ (1 << 63)) as i64,
+            max_ts: (self.base[2] ^ (1 << 63)) as i64,
+        }
+    }
+
     fn find_id(&self, bytes: &[u8], count: usize, id: SeriesId) -> Option<usize> {
         let (mut lo, mut hi) = (0, count);
         while lo < hi {
@@ -594,8 +666,35 @@ impl SeriesTimeIndex {
             .packed()
             .expect("nonconstant bounds")
             .with_storage(block, |storage, delta| (storage.pin(), delta));
-        let (header, offset) = self.resolve(block, &pin, delta);
         let count = (self.len - i * ROWS).min(ROWS);
+        if let Pin::Paged(file, start) = &pin {
+            if use_cold_copy_at(file) {
+                let (header, body_offset) = self.resolve_cold(block, file, *start, delta);
+                let stride = header.stride();
+                if stride == 0 {
+                    return id.0 == header.base[0];
+                }
+                let rows_per_window = (COLD_POINT_WINDOW_BYTES / stride).max(1);
+                let (mut lo, mut hi) = (0usize, count);
+                while hi - lo > rows_per_window {
+                    let mid = lo + (hi - lo) / 2;
+                    match header.raw_id_cold(file, body_offset, mid).cmp(&id.0) {
+                        std::cmp::Ordering::Less => lo = mid + 1,
+                        std::cmp::Ordering::Greater => hi = mid,
+                        std::cmp::Ordering::Equal => return true,
+                    }
+                }
+                if lo >= hi {
+                    return false;
+                }
+                let span_rows = hi - lo;
+                let byte_len = span_rows * stride;
+                let mut buf = [0u8; COLD_POINT_WINDOW_BYTES];
+                cold_copy_at(file, body_offset + lo * stride, &mut buf[..byte_len]);
+                return header.find_id(&buf[..byte_len], span_rows, id).is_some();
+            }
+        }
+        let (header, offset) = self.resolve(block, &pin, delta);
         header.find_id(&pin.bytes()[offset..], count, id).is_some()
     }
 
@@ -671,6 +770,47 @@ impl SeriesTimeIndex {
             .map_or(0, |packed| packed.heap_bytes.load(Ordering::Relaxed))
     }
 
+    /// Visit each distinct [`PageFile`] currently backing this index without faulting pages.
+    /// Returns `false` if prefix blocks are still in `Sources::Pending`.
+    pub fn visit_paged_backings(&self, mut f: impl FnMut(BoundsPageBacking)) -> bool {
+        let Some(packed) = self.packed() else {
+            return true;
+        };
+        let mut seen = [0usize; 8];
+        let mut seen_len = 0usize;
+        let mut emit = |file: &Arc<PageFile>| {
+            let mapping_key = Arc::as_ptr(file) as usize;
+            if seen[..seen_len].contains(&mapping_key) {
+                return;
+            }
+            if seen_len < seen.len() {
+                seen[seen_len] = mapping_key;
+                seen_len += 1;
+            }
+            f(BoundsPageBacking::from_page_file(file));
+        };
+        if let Some(prefix) = &packed.prefix {
+            let sources = prefix.sources.read().expect("bounds lock poisoned");
+            match &*sources {
+                Sources::Pending(_) => return false,
+                Sources::Contiguous(Storage::Paged(file, _)) => emit(file),
+                Sources::Contiguous(_) => {}
+                Sources::Split(runs) => {
+                    for run in runs.iter() {
+                        if let Storage::Paged(file, _) = &run.source {
+                            emit(file);
+                        }
+                    }
+                }
+            }
+        }
+        let tail = packed.tail.storage.read().expect("bounds lock poisoned");
+        if let Storage::Paged(file, _) = &*tail {
+            emit(file);
+        }
+        true
+    }
+
     /// Capture once per part cursor. No storage lock is held during the scan.
     pub fn view(&self) -> SeriesTimeView<'_> {
         let mut pins = Vec::new();
@@ -717,13 +857,35 @@ impl SeriesTimeIndex {
                     .pin(),
             });
         }
-        SeriesTimeView { index: self, pins }
+        SeriesTimeView {
+            index: self,
+            pins,
+            cold_lookup: Mutex::new(None),
+        }
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = SeriesTimeBounds> + '_ {
         let view = self.view();
         let mut cursor = None;
         (0..self.len).map(move |i| view.at(i, &mut cursor))
+    }
+
+    fn resolve_cold(
+        &self,
+        block: Option<usize>,
+        file: &PageFile,
+        start: usize,
+        delta: usize,
+    ) -> (Header, usize) {
+        let Some(i) = block else {
+            return (self.tail(), start);
+        };
+        let mut record = [0u8; RECORD];
+        cold_copy_at(file, start + delta * RECORD, &mut record);
+        (
+            Header::from_record(&record, self.prefix().fences.at(i)),
+            word(&record) as usize,
+        )
     }
 
     // Resolve once per block in a scan. The file handle in the catalog never
@@ -788,24 +950,44 @@ impl Drop for Pin {
     fn drop(&mut self) {
         // The catalog's handle never calls as_ref(). Only the last reader can
         // release the mapping, and a later view can fault the same bytes back in.
+        // Cold positional copy_at readers leave the mapping untouched and skip unpin.
         if let Self::Paged(file, _) = self {
-            file.unpin();
+            if file.is_mapping_touched() {
+                file.unpin();
+            }
         }
     }
+}
+
+struct ColdLookupWindow {
+    block: usize,
+    header: Header,
+    body_offset: usize,
+    start_row: usize,
+    end_row: usize,
+    first_id: u64,
+    last_id: u64,
+    buf: Vec<u8>,
 }
 
 /// A read pin for repeated lookups or a full scan, including across a storage swap.
 pub struct SeriesTimeView<'a> {
     index: &'a SeriesTimeIndex,
     pins: Vec<Run<Pin>>,
+    cold_lookup: Mutex<Option<ColdLookupWindow>>,
 }
 
-// A scan needs just one decoded record, independent of the index size.
+// A scan needs just one decoded record and at most one 16 KiB cold chunk buffer,
+// independent of the index size.
 struct Cursor {
     block: usize,
     run: usize,
     header: Header,
     offset: usize,
+    cold_paged: bool,
+    chunk_start: usize,
+    chunk_end: usize,
+    cold_buf: Vec<u8>,
 }
 
 impl<'a> SeriesTimeView<'a> {
@@ -817,17 +999,41 @@ impl<'a> SeriesTimeView<'a> {
         self.index.is_empty()
     }
 
-    fn locate(&self, block: usize) -> Cursor {
+    fn locate(&self, block: usize, cold_buf: Vec<u8>) -> Cursor {
         if self.pins.is_empty() {
             return Cursor {
                 block,
                 run: 0,
                 header: self.index.tail(),
                 offset: 0,
+                cold_paged: false,
+                chunk_start: 0,
+                chunk_end: 0,
+                cold_buf,
             };
         }
         let run = run_for(&self.pins, block);
         let pin = &self.pins[run];
+        if let Pin::Paged(file, start) = &pin.source {
+            if use_cold_copy_at(file) {
+                let (header, offset) = self.index.resolve_cold(
+                    self.index.prefix_block(block),
+                    file,
+                    *start,
+                    block - pin.first,
+                );
+                return Cursor {
+                    block,
+                    run,
+                    header,
+                    offset,
+                    cold_paged: true,
+                    chunk_start: 0,
+                    chunk_end: 0,
+                    cold_buf,
+                };
+            }
+        }
         let (header, offset) = self.index.resolve(
             self.index.prefix_block(block),
             &pin.source,
@@ -838,32 +1044,68 @@ impl<'a> SeriesTimeView<'a> {
             run,
             header,
             offset,
+            cold_paged: false,
+            chunk_start: 0,
+            chunk_end: 0,
+            cold_buf,
         }
     }
 
-    fn frame<'c>(&self, i: usize, cursor: &'c mut Option<Cursor>) -> (&'c Header, &[u8]) {
+    fn frame_row<'s, 'c>(
+        &'s self,
+        i: usize,
+        cursor: &'c mut Option<Cursor>,
+    ) -> (&'c Header, &'c [u8], usize)
+    where
+        's: 'c,
+    {
         let block = i / ROWS;
         if cursor.as_ref().is_none_or(|c| c.block != block) {
-            *cursor = Some(self.locate(block));
+            let reused = cursor.take().map_or_else(Vec::new, |c| c.cold_buf);
+            *cursor = Some(self.locate(block, reused));
         }
-        let c = cursor.as_ref().expect("bounds cursor");
+        let c = cursor.as_mut().expect("bounds cursor");
+        let local_row = i % ROWS;
+        if c.cold_paged {
+            let stride = c.header.stride();
+            if stride == 0 {
+                return (&c.header, &[], 0);
+            }
+            if local_row < c.chunk_start || local_row >= c.chunk_end {
+                let block_rows = (self.len() - block * ROWS).min(ROWS);
+                let rows_per_chunk = (COLD_SCAN_CHUNK_BYTES / stride).max(1);
+                let start = local_row;
+                let end = (start + rows_per_chunk).min(block_rows);
+                let byte_len = (end - start) * stride;
+                c.cold_buf.resize(byte_len, 0);
+                let Pin::Paged(file, _) = &self.pins[c.run].source else {
+                    unreachable!("cold_paged cursor must reference a paged pin");
+                };
+                cold_copy_at(file, c.offset + start * stride, &mut c.cold_buf[..byte_len]);
+                c.chunk_start = start;
+                c.chunk_end = end;
+            }
+            let rel = local_row - c.chunk_start;
+            let byte_len = (c.chunk_end - c.chunk_start) * stride;
+            return (&c.header, &c.cold_buf[..byte_len], rel);
+        }
         let bytes = self
             .pins
             .get(c.run)
             .map_or(&[][..], |pin| &pin.source.bytes()[c.offset..]);
-        (&c.header, bytes)
+        (&c.header, bytes, local_row)
     }
 
     fn at(&self, i: usize, cursor: &mut Option<Cursor>) -> SeriesTimeBounds {
-        let (header, bytes) = self.frame(i, cursor);
-        header.read(bytes, i % ROWS)
+        let (header, bytes, row) = self.frame_row(i, cursor);
+        header.read(bytes, row)
     }
 
     pub(super) fn into_ids(self) -> impl Iterator<Item = u64> + 'a {
         let mut cursor = None;
         (0..self.len()).map(move |i| {
-            let (header, bytes) = self.frame(i, &mut cursor);
-            header.raw_id(bytes, i % ROWS)
+            let (header, bytes, row) = self.frame_row(i, &mut cursor);
+            header.raw_id(bytes, row)
         })
     }
 
@@ -872,12 +1114,147 @@ impl<'a> SeriesTimeView<'a> {
         (0..self.len()).map(move |i| self.at(i, &mut cursor))
     }
 
+    fn lookup_cold(
+        &self,
+        block: usize,
+        file: &PageFile,
+        start: usize,
+        delta: usize,
+        id: SeriesId,
+    ) -> Option<TimeRange> {
+        let block_rows = (self.len() - block * ROWS).min(ROWS);
+        let mut guard = self
+            .cold_lookup
+            .lock()
+            .expect("bounds lookup cache poisoned");
+        let (header, body_offset, mut lo, mut hi, mut buf) = match guard.take() {
+            Some(win) if win.block == block => {
+                let stride = win.header.stride();
+                if stride == 0 {
+                    let res =
+                        (id.0 == win.header.base[0]).then(|| win.header.constant_time_range());
+                    *guard = Some(win);
+                    return res;
+                }
+                if win.start_row < win.end_row {
+                    if id.0 >= win.first_id && id.0 <= win.last_id {
+                        let count = win.end_row - win.start_row;
+                        let bytes = &win.buf[..count * stride];
+                        let res = win
+                            .header
+                            .find_id(bytes, count, id)
+                            .map(|rel| win.header.read(bytes, rel).time_range);
+                        *guard = Some(win);
+                        return res;
+                    }
+                    if (id.0 > win.last_id && win.end_row == block_rows)
+                        || (id.0 < win.first_id && win.start_row == 0)
+                    {
+                        *guard = Some(win);
+                        return None;
+                    }
+                    let (lo, hi) = if id.0 > win.last_id {
+                        (win.end_row, block_rows)
+                    } else {
+                        (0, win.start_row)
+                    };
+                    (win.header, win.body_offset, lo, hi, win.buf)
+                } else {
+                    (win.header, win.body_offset, 0, block_rows, win.buf)
+                }
+            }
+            other => {
+                let buf = other.map_or_else(Vec::new, |win| win.buf);
+                let (header, body_offset) =
+                    self.index
+                        .resolve_cold(self.index.prefix_block(block), file, start, delta);
+                (header, body_offset, 0, block_rows, buf)
+            }
+        };
+        let stride = header.stride();
+        if stride == 0 {
+            let res = (id.0 == header.base[0]).then(|| header.constant_time_range());
+            *guard = Some(ColdLookupWindow {
+                block,
+                header,
+                body_offset,
+                start_row: 0,
+                end_row: 0,
+                first_id: header.base[0],
+                last_id: header.max_id,
+                buf,
+            });
+            return res;
+        }
+        let rows_per_window = (COLD_SCAN_CHUNK_BYTES / stride).max(1);
+        while hi - lo > rows_per_window {
+            let mid = lo + (hi - lo) / 2;
+            match header.raw_id_cold(file, body_offset, mid).cmp(&id.0) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    lo = mid;
+                    hi = (mid + rows_per_window).min(block_rows);
+                    break;
+                }
+            }
+        }
+        if lo >= hi {
+            *guard = Some(ColdLookupWindow {
+                block,
+                header,
+                body_offset,
+                start_row: 0,
+                end_row: 0,
+                first_id: 0,
+                last_id: 0,
+                buf,
+            });
+            return None;
+        }
+        let span_rows = hi - lo;
+        let byte_len = span_rows * stride;
+        buf.resize(byte_len, 0);
+        cold_copy_at(file, body_offset + lo * stride, &mut buf[..byte_len]);
+        let bytes = &buf[..byte_len];
+        let first_id = header.raw_id(bytes, 0);
+        let last_id = header.raw_id(bytes, span_rows - 1);
+        let res = header
+            .find_id(bytes, span_rows, id)
+            .map(|rel| header.read(bytes, rel).time_range);
+        *guard = Some(ColdLookupWindow {
+            block,
+            header,
+            body_offset,
+            start_row: lo,
+            end_row: hi,
+            first_id,
+            last_id,
+            buf,
+        });
+        res
+    }
+
     pub fn lookup(&self, id: SeriesId) -> Option<TimeRange> {
         let (i, _) = self.index.block_for(id)?;
-        let mut cursor = None;
-        let (header, bytes) = self.frame(i * ROWS, &mut cursor);
-        let row = header.find_id(bytes, (self.len() - i * ROWS).min(ROWS), id)?;
-        Some(header.read(bytes, row).time_range)
+        if !self.pins.is_empty() {
+            let run = run_for(&self.pins, i);
+            let pin = &self.pins[run];
+            if let Pin::Paged(file, start) = &pin.source {
+                if use_cold_copy_at(file) {
+                    return self.lookup_cold(i, file, *start, i - pin.first, id);
+                }
+            }
+        }
+        let c = self.locate(i, Vec::new());
+        let bytes = self
+            .pins
+            .get(c.run)
+            .map_or(&[][..], |pin| &pin.source.bytes()[c.offset..]);
+        let row = c
+            .header
+            .find_id(bytes, (self.len() - i * ROWS).min(ROWS), id)?;
+        Some(c.header.read(bytes, row).time_range)
     }
 }
 
@@ -1058,7 +1435,7 @@ impl SeriesTimeBatch {
             writer.append(entry.payload())?;
         }
         debug_assert_eq!(writer.position(), record + self.bytes);
-        let file = Arc::new(writer.seal()?);
+        let file = Arc::new(writer.seal_for_reads_with_kind(PageKind::Bounds)?);
 
         let mut moved = (0, 0);
         body = start;
@@ -1078,6 +1455,601 @@ impl SeriesTimeBatch {
             }
         }
         Ok(moved)
+    }
+
+    fn write_into_subrange(mut self, shared: &mut SharedPageBatch) -> io::Result<PendingHeapGroup> {
+        let subrange_idx = shared.len();
+        let start = shared.begin_subrange()?;
+        let records = self.entries.iter().filter(|e| e.block.is_some()).count();
+        if records > 1 {
+            self.group_records();
+        }
+        let body_start = records * RECORD;
+        let mut body = body_start;
+        for entry in &self.entries {
+            if entry.block.is_some() {
+                let mut header = [0u8; RECORD];
+                header[..8].copy_from_slice(&(body as u64).to_le_bytes());
+                header[8..].copy_from_slice(&entry.bytes[8..RECORD]);
+                shared.writer_mut().append(&header)?;
+            }
+            body += entry.payload().len();
+        }
+        for entry in &self.entries {
+            shared.writer_mut().append(entry.payload())?;
+        }
+        let written = shared.finish_subrange(start)?;
+        debug_assert_eq!(written, self.bytes);
+        Ok(PendingHeapGroup {
+            subrange_idx,
+            entries: self.entries,
+            body_start,
+        })
+    }
+}
+
+struct PendingHeapGroup {
+    subrange_idx: usize,
+    entries: Vec<Entry>,
+    body_start: usize,
+}
+
+impl PendingHeapGroup {
+    fn install(self, file: &Arc<PageFile>) -> (usize, usize) {
+        let mut record = 0usize;
+        let mut body = self.body_start;
+        let mut moved = (0, 0);
+        for entry in self.entries {
+            let offset = if entry.block.is_some() {
+                let offset = record;
+                record += RECORD;
+                offset
+            } else {
+                body
+            };
+            body += entry.payload().len();
+            if entry.install(file, offset) {
+                moved.0 += 1;
+                moved.1 += entry.bytes.len();
+            }
+        }
+        moved
+    }
+}
+
+enum PrefixCapture {
+    None,
+    Contiguous {
+        file: Arc<PageFile>,
+        start: usize,
+        block_count: usize,
+    },
+    Split {
+        runs: Arc<[Run<Storage>]>,
+        block_count: usize,
+    },
+}
+
+struct TailCapture {
+    file: Arc<PageFile>,
+    offset: usize,
+    len: usize,
+}
+
+struct RepackEntry {
+    owner: Arc<IndexData>,
+    prefix: PrefixCapture,
+    tail: Option<TailCapture>,
+    bytes: usize,
+}
+
+struct PendingRepackEntry {
+    owner: Arc<IndexData>,
+    prefix: PrefixCapture,
+    new_prefix_record_start: usize,
+    tail: Option<TailCapture>,
+    new_tail_offset: usize,
+    bytes: usize,
+}
+
+struct PendingRepackGroup {
+    subrange_idx: usize,
+    entries: Vec<PendingRepackEntry>,
+}
+
+fn stream_copy_at(
+    src: &PageFile,
+    src_off: usize,
+    len: usize,
+    dst: &mut PageWriter,
+    chunk: &mut [u8],
+) -> io::Result<()> {
+    let mut copied = 0usize;
+    while copied < len {
+        let take = (len - copied).min(chunk.len());
+        src.copy_at(src_off + copied, &mut chunk[..take]);
+        dst.append(&chunk[..take])?;
+        copied += take;
+    }
+    Ok(())
+}
+
+impl PendingRepackEntry {
+    fn install(self, file: &Arc<PageFile>) -> (usize, usize) {
+        let Contents::Packed(packed) = &self.owner.0 else {
+            unreachable!("singleton has no packed bytes");
+        };
+        let mut installed_any = false;
+        match self.prefix {
+            PrefixCapture::None => {}
+            PrefixCapture::Contiguous {
+                file: old_file,
+                start: old_start,
+                ..
+            } => {
+                let prefix = packed.prefix.as_ref().expect("bounds prefix");
+                let old = {
+                    let mut sources = prefix.sources.write().expect("bounds lock poisoned");
+                    let matches = matches!(
+                        &*sources,
+                        Sources::Contiguous(Storage::Paged(cur_file, cur_start))
+                            if Arc::ptr_eq(cur_file, &old_file) && *cur_start == old_start
+                    );
+                    if matches {
+                        installed_any = true;
+                        prefix.source_bytes.store(0, Ordering::Relaxed);
+                        Some(std::mem::replace(
+                            &mut *sources,
+                            Sources::Contiguous(Storage::Paged(
+                                file.clone(),
+                                self.new_prefix_record_start,
+                            )),
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                drop(old);
+            }
+            PrefixCapture::Split {
+                runs: old_runs,
+                block_count,
+            } => {
+                let prefix = packed.prefix.as_ref().expect("bounds prefix");
+                let mut new_runs: Vec<Run<Storage>> = Vec::new();
+                let mut rec_off = self.new_prefix_record_start;
+                for b in 0..block_count {
+                    let old_run = &old_runs[run_for(&old_runs, b)];
+                    match &old_run.source {
+                        Storage::Constant(times) => {
+                            new_runs.push(Run {
+                                first: b,
+                                source: Storage::Constant(*times),
+                            });
+                        }
+                        Storage::Paged(_, _) => {
+                            let can_extend = matches!(
+                                new_runs.last(),
+                                Some(prev)
+                                    if matches!(
+                                        &prev.source,
+                                        Storage::Paged(prev_file, prev_start)
+                                            if Arc::ptr_eq(prev_file, file)
+                                                && rec_off == *prev_start + (b - prev.first) * RECORD
+                                    )
+                            );
+                            if !can_extend {
+                                new_runs.push(Run {
+                                    first: b,
+                                    source: Storage::Paged(file.clone(), rec_off),
+                                });
+                            }
+                            rec_off += RECORD;
+                        }
+                        Storage::Heap(_) => {
+                            unreachable!("repack only captures fully paged splits");
+                        }
+                    }
+                }
+                let (replacement, new_bytes) = if new_runs.len() == 1 {
+                    (
+                        Sources::Contiguous(new_runs.pop().expect("one run").source),
+                        0,
+                    )
+                } else {
+                    let bytes = size_of_val(new_runs.as_slice());
+                    (Sources::Split(new_runs.into()), bytes)
+                };
+                let old = {
+                    let mut sources = prefix.sources.write().expect("bounds lock poisoned");
+                    let matches = matches!(
+                        &*sources,
+                        Sources::Split(cur_runs) if Arc::ptr_eq(cur_runs, &old_runs)
+                    );
+                    if matches {
+                        installed_any = true;
+                        prefix.source_bytes.store(new_bytes, Ordering::Relaxed);
+                        Some(std::mem::replace(&mut *sources, replacement))
+                    } else {
+                        None
+                    }
+                };
+                drop(old);
+            }
+        }
+        if let Some(old_tail) = self.tail {
+            let old = {
+                let mut storage = packed.tail.storage.write().expect("bounds lock poisoned");
+                let matches = matches!(
+                    &*storage,
+                    Storage::Paged(cur_file, cur_off)
+                        if Arc::ptr_eq(cur_file, &old_tail.file) && *cur_off == old_tail.offset
+                );
+                if matches {
+                    installed_any = true;
+                    Some(std::mem::replace(
+                        &mut *storage,
+                        Storage::Paged(file.clone(), self.new_tail_offset),
+                    ))
+                } else {
+                    None
+                }
+            };
+            drop(old);
+        }
+        if installed_any {
+            (1, self.bytes)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+impl PendingRepackGroup {
+    fn install(self, file: &Arc<PageFile>) -> (usize, usize) {
+        let mut repacked = (0, 0);
+        for entry in self.entries {
+            let (count, bytes) = entry.install(file);
+            repacked.0 += count;
+            repacked.1 += bytes;
+        }
+        repacked
+    }
+}
+
+/// Off-lock repack staging for already-paged [`SeriesTimeIndex`]es whose
+/// underlying backing FDs are small, fragmented, or uncaptured.
+#[derive(Default)]
+pub struct SeriesTimeRepackBatch {
+    entries: Vec<RepackEntry>,
+    seen: HashSet<usize>,
+    bytes: usize,
+}
+
+impl SeriesTimeRepackBatch {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn index_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Capture a fully-paged index for off-lock repacking without faulting pages.
+    /// Returns `true` if the index was added to the batch.
+    pub fn push(&mut self, index: &SeriesTimeIndex) -> bool {
+        let Some(owner) = &index.data else {
+            return false;
+        };
+        let key = Arc::as_ptr(owner) as usize;
+        if self.seen.contains(&key) {
+            return false;
+        }
+        let Contents::Packed(packed) = &owner.0 else {
+            return false;
+        };
+        if packed.heap_bytes.load(Ordering::Relaxed) != 0 {
+            return false;
+        }
+        let prefix = if let Some(prefix_state) = &packed.prefix {
+            let block_count = index.block_count() - 1;
+            let sources = prefix_state
+                .sources
+                .read()
+                .expect("bounds lock poisoned")
+                .clone();
+            match sources {
+                Sources::Pending(_) => return false,
+                Sources::Contiguous(Storage::Paged(file, start)) => PrefixCapture::Contiguous {
+                    file,
+                    start,
+                    block_count,
+                },
+                Sources::Contiguous(Storage::Constant(_)) => PrefixCapture::None,
+                Sources::Contiguous(Storage::Heap(_)) => return false,
+                Sources::Split(runs) => {
+                    let mut has_paged = false;
+                    for run in runs.iter() {
+                        match &run.source {
+                            Storage::Heap(_) => return false,
+                            Storage::Paged(_, _) => has_paged = true,
+                            Storage::Constant(_) => {}
+                        }
+                    }
+                    if has_paged {
+                        PrefixCapture::Split { runs, block_count }
+                    } else {
+                        PrefixCapture::None
+                    }
+                }
+            }
+        } else {
+            PrefixCapture::None
+        };
+        let tail = {
+            let storage = packed.tail.storage.read().expect("bounds lock poisoned");
+            match &*storage {
+                Storage::Paged(file, offset) => {
+                    let tail_rows = (index.len - 1) % ROWS + 1;
+                    let len = packed.tail.header.stride() * tail_rows;
+                    if len == 0 {
+                        None
+                    } else {
+                        Some(TailCapture {
+                            file: file.clone(),
+                            offset: *offset,
+                            len,
+                        })
+                    }
+                }
+                Storage::Constant(_) => None,
+                Storage::Heap(_) => return false,
+            }
+        };
+        if matches!(prefix, PrefixCapture::None) && tail.is_none() {
+            return false;
+        }
+        let prefix_bytes = match prefix {
+            PrefixCapture::None => 0,
+            _ => packed.prefix.as_ref().map_or(0, |p| p.packed_bytes),
+        };
+        let tail_bytes = tail.as_ref().map_or(0, |t| t.len);
+        let entry_bytes = prefix_bytes + tail_bytes;
+        if entry_bytes == 0 {
+            return false;
+        }
+        self.seen.insert(key);
+        self.bytes += entry_bytes;
+        self.entries.push(RepackEntry {
+            owner: owner.clone(),
+            prefix,
+            tail,
+            bytes: entry_bytes,
+        });
+        true
+    }
+
+    fn write_into_subrange(self, shared: &mut SharedPageBatch) -> io::Result<PendingRepackGroup> {
+        let subrange_idx = shared.len();
+        let start = shared.begin_subrange()?;
+        let mut rel_pos = 0usize;
+        let mut chunk = vec![0u8; 64 << 10];
+        let mut pending = Vec::with_capacity(self.entries.len());
+
+        for entry in self.entries {
+            let index_record_start = rel_pos;
+            let n_paged_prefix = match &entry.prefix {
+                PrefixCapture::None => 0,
+                PrefixCapture::Contiguous { block_count, .. } => *block_count,
+                PrefixCapture::Split { runs, block_count } => (0..*block_count)
+                    .filter(|&b| matches!(runs[run_for(runs, b)].source, Storage::Paged(_, _)))
+                    .count(),
+            };
+            let mut body_cursor = index_record_start + n_paged_prefix * RECORD;
+            let mut prefix_bodies: Vec<(Arc<PageFile>, usize, usize)> =
+                Vec::with_capacity(n_paged_prefix);
+
+            match &entry.prefix {
+                PrefixCapture::None => {}
+                PrefixCapture::Contiguous {
+                    file,
+                    start: old_start,
+                    block_count,
+                } => {
+                    for b in 0..*block_count {
+                        let mut old_rec = [0u8; RECORD];
+                        file.copy_at(*old_start + b * RECORD, &mut old_rec);
+                        let old_body_off = word(&old_rec[..8]) as usize;
+                        let stride = (old_rec[24] as usize)
+                            + (old_rec[25] as usize)
+                            + (old_rec[26] as usize);
+                        let payload_len = stride * ROWS;
+                        let mut new_rec = [0u8; RECORD];
+                        new_rec[..8].copy_from_slice(&(body_cursor as u64).to_le_bytes());
+                        new_rec[8..].copy_from_slice(&old_rec[8..]);
+                        shared.writer_mut().append(&new_rec)?;
+                        rel_pos += RECORD;
+                        body_cursor += payload_len;
+                        prefix_bodies.push((file.clone(), old_body_off, payload_len));
+                    }
+                }
+                PrefixCapture::Split { runs, block_count } => {
+                    for b in 0..*block_count {
+                        let run = &runs[run_for(runs, b)];
+                        if let Storage::Paged(file, old_start) = &run.source {
+                            let delta = b - run.first;
+                            let mut old_rec = [0u8; RECORD];
+                            file.copy_at(*old_start + delta * RECORD, &mut old_rec);
+                            let old_body_off = word(&old_rec[..8]) as usize;
+                            let stride = (old_rec[24] as usize)
+                                + (old_rec[25] as usize)
+                                + (old_rec[26] as usize);
+                            let payload_len = stride * ROWS;
+                            let mut new_rec = [0u8; RECORD];
+                            new_rec[..8].copy_from_slice(&(body_cursor as u64).to_le_bytes());
+                            new_rec[8..].copy_from_slice(&old_rec[8..]);
+                            shared.writer_mut().append(&new_rec)?;
+                            rel_pos += RECORD;
+                            body_cursor += payload_len;
+                            prefix_bodies.push((file.clone(), old_body_off, payload_len));
+                        }
+                    }
+                }
+            }
+
+            for (src_file, src_off, payload_len) in prefix_bodies {
+                stream_copy_at(
+                    &src_file,
+                    src_off,
+                    payload_len,
+                    shared.writer_mut(),
+                    &mut chunk,
+                )?;
+                rel_pos += payload_len;
+            }
+
+            let new_tail_offset = rel_pos;
+            if let Some(tail) = &entry.tail {
+                stream_copy_at(
+                    &tail.file,
+                    tail.offset,
+                    tail.len,
+                    shared.writer_mut(),
+                    &mut chunk,
+                )?;
+                rel_pos += tail.len;
+            }
+            debug_assert_eq!(rel_pos - index_record_start, entry.bytes);
+            pending.push(PendingRepackEntry {
+                owner: entry.owner,
+                prefix: entry.prefix,
+                new_prefix_record_start: index_record_start,
+                tail: entry.tail,
+                new_tail_offset,
+                bytes: entry.bytes,
+            });
+        }
+
+        let written = shared.finish_subrange(start)?;
+        debug_assert_eq!(written, self.bytes);
+        Ok(PendingRepackGroup {
+            subrange_idx,
+            entries: pending,
+        })
+    }
+}
+
+/// Counts returned by [`SeriesTimeSharedPack::seal_with_counts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BoundsSealCounts {
+    pub heap_blocks: usize,
+    pub heap_bytes: usize,
+    pub repacked_indexes: usize,
+    pub repacked_bytes: usize,
+}
+
+/// Coalesces new L0/L1 heap spills and repacked small/fragmented/uncaptured
+/// paged [`SeriesTimeIndex`]es into one [`SharedPageBatch`] (`PageKind::Bounds`,
+/// one backing FD), keeping L0 and L1 subranges independently droppable.
+#[derive(Default)]
+pub struct SeriesTimeSharedPack {
+    l0_heap: SeriesTimeBatch,
+    l1_heap: SeriesTimeBatch,
+    l0_repack: SeriesTimeRepackBatch,
+    l1_repack: SeriesTimeRepackBatch,
+}
+
+impl SeriesTimeSharedPack {
+    pub fn is_empty(&self) -> bool {
+        self.total_bytes() == 0
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.l0_heap.bytes() + self.l1_heap.bytes()
+    }
+
+    pub fn repack_bytes(&self) -> usize {
+        self.l0_repack.bytes() + self.l1_repack.bytes()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.heap_bytes() + self.repack_bytes()
+    }
+
+    pub fn push_heap(&mut self, l1: bool, index: &SeriesTimeIndex, block: usize) {
+        if l1 {
+            self.l1_heap.push(index, block);
+        } else {
+            self.l0_heap.push(index, block);
+        }
+    }
+
+    pub fn push_repack(&mut self, l1: bool, index: &SeriesTimeIndex) -> bool {
+        if l1 {
+            self.l1_repack.push(index)
+        } else {
+            self.l0_repack.push(index)
+        }
+    }
+
+    pub fn seal_with_counts(self, writer: PageWriter) -> io::Result<BoundsSealCounts> {
+        if self.is_empty() {
+            return Ok(BoundsSealCounts::default());
+        }
+        let mut shared = writer.into_shared_batch(PageKind::Bounds)?;
+        let ps = shared.page_size();
+        let mut expected_total = 0usize;
+        for group_bytes in [
+            self.l0_heap.bytes(),
+            self.l1_heap.bytes(),
+            self.l0_repack.bytes(),
+            self.l1_repack.bytes(),
+        ] {
+            if group_bytes == 0 {
+                continue;
+            }
+            expected_total = expected_total
+                .checked_add(ps - 1)
+                .map(|v| v / ps * ps)
+                .and_then(|v| v.checked_add(group_bytes))
+                .ok_or_else(|| io::Error::other("bounds shared batch size overflow"))?;
+        }
+        shared.preflight_batch(expected_total)?;
+
+        let mut heap_groups = Vec::with_capacity(2);
+        let mut repack_groups = Vec::with_capacity(2);
+        if self.l0_heap.bytes() > 0 {
+            heap_groups.push(self.l0_heap.write_into_subrange(&mut shared)?);
+        }
+        if self.l1_heap.bytes() > 0 {
+            heap_groups.push(self.l1_heap.write_into_subrange(&mut shared)?);
+        }
+        if self.l0_repack.bytes() > 0 {
+            repack_groups.push(self.l0_repack.write_into_subrange(&mut shared)?);
+        }
+        if self.l1_repack.bytes() > 0 {
+            repack_groups.push(self.l1_repack.write_into_subrange(&mut shared)?);
+        }
+
+        let files: Vec<Arc<PageFile>> = shared.seal()?.into_iter().map(Arc::new).collect();
+        let mut counts = BoundsSealCounts::default();
+        for group in heap_groups {
+            let file = &files[group.subrange_idx];
+            let (blocks, bytes) = group.install(file);
+            counts.heap_blocks += blocks;
+            counts.heap_bytes += bytes;
+        }
+        for group in repack_groups {
+            let file = &files[group.subrange_idx];
+            let (indexes, bytes) = group.install(file);
+            counts.repacked_indexes += indexes;
+            counts.repacked_bytes += bytes;
+        }
+        Ok(counts)
     }
 }
 
@@ -1516,5 +2488,86 @@ mod tests {
         assert!(PAGE_READS.get() > before);
         assert!(!ids.contains(SeriesId(3)));
         assert_eq!(view.lookup(SeriesId(last - 1)), None);
+    }
+
+    #[test]
+    fn shared_pack_repacks_split_constant_and_heap_indexes_into_one_fd() {
+        // 1) Split-paged index across two separate initial files.
+        let split_rows = rows(3 * ROWS + 17);
+        let split_index = SeriesTimeIndex::from(split_rows.clone());
+        batch(&split_index, [0, 2]).seal(writer()).unwrap();
+        batch(&split_index, [1, 3]).seal(writer()).unwrap();
+        assert_eq!(split_index.heap_bytes(), 0);
+        assert!(matches!(
+            &*split_index.prefix().sources.read().unwrap(),
+            Sources::Split(_)
+        ));
+        let pre_repack_view = split_index.view();
+
+        // 2) Mixed Constant + Paged prefix + Constant tail index.
+        let invalid = SeriesTimeBounds {
+            series_id: SeriesId(u64::MAX),
+            time_range: TimeRange {
+                min_ts: 1,
+                max_ts: -1,
+            },
+        };
+        let mut const_rows = vec![invalid; 2 * ROWS + 1];
+        const_rows[ROWS + 1].series_id = SeriesId(0);
+        let const_index = SeriesTimeIndex::from(const_rows.clone());
+        batch(&const_index, 0..3).seal(writer()).unwrap();
+        assert_eq!(const_index.heap_bytes(), 0);
+
+        // 3) Fresh heap index sealed together in the same SharedPageBatch.
+        let fresh_rows = rows(ROWS + 9);
+        let fresh_index = SeriesTimeIndex::from(fresh_rows.clone());
+
+        let mut pack = SeriesTimeSharedPack::default();
+        assert!(pack.push_repack(true, &split_index));
+        assert!(!pack.push_repack(true, &split_index)); // dedup
+        assert!(pack.push_repack(true, &const_index));
+        for block in 0..fresh_index.block_count() {
+            pack.push_heap(false, &fresh_index, block);
+        }
+        let counts = pack.seal_with_counts(writer()).unwrap();
+        assert_eq!(counts.heap_blocks, fresh_index.block_count());
+        assert_eq!(counts.heap_bytes, fresh_index.packed_bytes());
+        assert_eq!(counts.repacked_indexes, 2);
+        assert_eq!(
+            counts.repacked_bytes,
+            split_index.packed_bytes() + const_index.packed_bytes()
+        );
+
+        // Split prefix collapsed cleanly back into Contiguous after repack.
+        assert!(matches!(
+            &*split_index.prefix().sources.read().unwrap(),
+            Sources::Contiguous(Storage::Paged(_, _))
+        ));
+        assert_eq!(split_index.header_bytes(), FIXED);
+
+        // All three indexes share one single underlying backing FD (group_key).
+        let mut keys = Vec::new();
+        for idx in [&split_index, &const_index, &fresh_index] {
+            assert!(idx.visit_paged_backings(|b| {
+                assert!(b.has_backing_fd);
+                keys.push(b.group_key);
+            }));
+        }
+        assert!(keys.len() >= 3);
+        assert!(keys.iter().all(|&k| k == keys[0]));
+
+        // Pre-repack view and post-repack reads agree identically.
+        assert!(pre_repack_view.iter().eq(split_rows.iter().copied()));
+        assert!(split_index.iter().eq(split_rows.iter().copied()));
+        for i in [0, 1, ROWS - 1, ROWS, 2 * ROWS + 5, split_rows.len() - 1] {
+            let row = split_rows[i];
+            assert_eq!(
+                split_index.view().lookup(row.series_id),
+                Some(row.time_range)
+            );
+            assert!(split_index.contains_id(row.series_id));
+        }
+        assert!(const_index.iter().eq(const_rows));
+        assert!(fresh_index.iter().eq(fresh_rows));
     }
 }

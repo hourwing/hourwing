@@ -373,6 +373,13 @@ impl DiskTabletState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TrimScanCounts {
+    pub(super) tablets_visited: u64,
+    pub(super) shared_directory_skipped: u64,
+    pub(super) shared_allocator_skipped: u64,
+}
+
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     pub(super) fn repair_allowance(&self) -> RecoveryLimit {
         RecoveryLimit::new(&self.config).after(self.identity_unpaged_bytes())
@@ -389,12 +396,23 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     }
 
     /// Detach only uniquely owned views. Retire the images after releasing the pool lock.
+    #[cfg(test)]
     pub(super) fn trim_identity_pages(
         &mut self,
         after: &mut Option<TabletId>,
         limit: usize,
     ) -> Vec<hourwing_faultfs::PageFile> {
+        self.trim_identity_pages_observed(after, limit).0
+    }
+
+    /// Same as [`Self::trim_identity_pages`] with lock-free scan counts for observability.
+    pub(super) fn trim_identity_pages_observed(
+        &mut self,
+        after: &mut Option<TabletId>,
+        limit: usize,
+    ) -> (Vec<hourwing_faultfs::PageFile>, TrimScanCounts) {
         let mut candidates = Vec::new();
+        let mut counts = TrimScanCounts::default();
         let start = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
         let ids: Vec<_> = self
             .tablets
@@ -412,15 +430,22 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             let Some(state) = self.tablets.get_mut(&id) else {
                 continue;
             };
+            counts.tablets_visited += 1;
             candidates.extend(state.directory.label_page_to_trim());
             if let Some(directory) = Arc::get_mut(&mut state.directory) {
                 candidates.extend(directory.unpin_identity_pages());
+            } else {
+                counts.shared_directory_skipped += 1;
             }
-            if let Some(primary) = state.allocator.as_mut().and_then(Arc::get_mut) {
-                candidates.extend(primary.unpin_identity_pages());
+            if let Some(primary) = state.allocator.as_mut() {
+                if let Some(unique) = Arc::get_mut(primary) {
+                    candidates.extend(unique.unpin_identity_pages());
+                } else {
+                    counts.shared_allocator_skipped += 1;
+                }
             }
         }
-        candidates
+        (candidates, counts)
     }
 
     /// Filter bitmaps in the current generation, and the subset shared by
@@ -692,8 +717,56 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
 pub(super) fn prepare<F: Fs>(fs: &F, root: &Path, plans: Plans) -> (Ready, u64) {
     let mut ready = Vec::new();
-    let mut errors = 0;
+    let mut errors = 0u64;
+    let mut seals: Vec<(TabletId, IdentityPagePlan)> = Vec::new();
+    let mut folds: Vec<(TabletId, Plan)> = Vec::new();
+
     for (id, plan) in plans {
+        match plan {
+            Plan::Seal(seal_plan) => seals.push((id, seal_plan)),
+            other => folds.push((id, other)),
+        }
+    }
+
+    // Coalesce >= 2 same-pass identity seals (Directory + Allocator) into one
+    // shared immutable anonymous backing (1 FD per pass instead of N FDs),
+    // preserving exact per-subrange PageKind accounting and directory-before-allocator order.
+    if seals.len() >= 2 {
+        let primary_kind = seals[0].1.page_kind();
+        let ids: Vec<TabletId> = seals.iter().map(|(id, _)| *id).collect();
+        let raw_plans: Vec<IdentityPagePlan> = seals.into_iter().map(|(_, p)| p).collect();
+        match fs.page_writer(root) {
+            Ok(Some(writer)) => {
+                match IdentityPagePlan::prepare_batch(raw_plans, writer, primary_kind) {
+                    Ok(prepared) => {
+                        for (id, pages) in ids.into_iter().zip(prepared) {
+                            ready.push((id, Prepared::Seal(pages)));
+                        }
+                    }
+                    Err(_) => {
+                        errors = errors.saturating_add(ids.len() as u64);
+                    }
+                }
+            }
+            Ok(None) => return (ready, errors),
+            Err(_) => {
+                errors = errors.saturating_add(ids.len() as u64);
+            }
+        }
+    } else {
+        for (id, plan) in seals {
+            match fs
+                .page_writer(root)
+                .and_then(|writer| writer.map(|file| plan.prepare(file)).transpose())
+            {
+                Ok(Some(pages)) => ready.push((id, Prepared::Seal(pages))),
+                Ok(None) => return (ready, errors),
+                Err(_) => errors = errors.saturating_add(1),
+            }
+        }
+    }
+
+    for (id, plan) in folds {
         let result = match plan {
             Plan::Seal(plan) => fs
                 .page_writer(root)
@@ -717,22 +790,34 @@ pub(super) fn prepare<F: Fs>(fs: &F, root: &Path, plans: Plans) -> (Ready, u64) 
             .map(|fold| Some(Prepared::FoldAllocator(fold))),
         };
         match result {
-            Ok(Some(mut pages)) => {
-                // Plans visit a tablet's directory before its allocator.
-                // Compare bitmaps here, outside the storage lock.
-                if let (Some((previous, Prepared::Seal(directory))), Prepared::Seal(allocator)) =
-                    (ready.last(), &mut pages)
-                {
-                    if *previous == id {
-                        allocator.reuse_directory_filter(directory);
-                    }
-                }
-                ready.push((id, pages));
-            }
+            Ok(Some(pages)) => ready.push((id, pages)),
             Ok(None) => break,
-            Err(_) => errors += 1,
+            Err(_) => errors = errors.saturating_add(1),
         }
     }
+
+    // Reuse identical directory Bloom bitmaps on matching allocator seals
+    // outside the storage lock, even when directory and allocator batches ran
+    // in separate shared anonymous backings.
+    let dir_indices: Vec<(TabletId, usize)> = ready
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (id, item))| matches!(item, Prepared::Seal(_)).then_some((*id, idx)))
+        .collect();
+    for i in 0..ready.len() {
+        let tid = ready[i].0;
+        let Some(&(_, dir_idx)) = dir_indices.iter().find(|&&(id, idx)| id == tid && idx < i)
+        else {
+            continue;
+        };
+        let (left, right) = ready.split_at_mut(i);
+        if let (Prepared::Seal(directory), Prepared::Seal(allocator)) =
+            (&left[dir_idx].1, &mut right[0].1)
+        {
+            allocator.reuse_directory_filter(directory);
+        }
+    }
+
     (ready, errors)
 }
 

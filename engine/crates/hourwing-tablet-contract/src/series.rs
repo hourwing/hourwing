@@ -1495,6 +1495,16 @@ impl PackedArena {
         if len as usize != packed.len() {
             return false;
         }
+        if !self.slabs.is_slab_hot(slab_idx as usize) {
+            return self.slabs.matches_packed_cold(
+                slab_idx as usize,
+                offset,
+                len,
+                Self::SHARED,
+                Self::HEADER,
+                packed,
+            );
+        }
         let [prefix, middle, suffix] = self.parts(slab_idx, offset, len);
         packed
             .strip_prefix(prefix)
@@ -1512,14 +1522,14 @@ impl PackedArena {
         on_match: impl FnOnce(&[u8]),
     ) -> bool {
         // A shared row is three byte slices, possibly split inside a code point.
-        // Reuse the contiguous probe only after comparing every slice.
+        // Cold slabs also use bounded positional reads so probes never pin an entire image.
         let checked = |packed: &[u8], matches: bool| {
             if matches {
                 on_match(packed);
             }
             matches
         };
-        if offset & Self::SHARED != 0 {
+        if offset & Self::SHARED != 0 || !self.slabs.is_slab_hot(slab_idx as usize) {
             return with_packed_canonical_labels(labels, |packed| {
                 checked(packed, self.matches(slab_idx, offset, len, packed))
             });
@@ -3505,6 +3515,10 @@ impl ReplicaSeriesDirectory {
         self.label_index.stats()
     }
 
+    pub fn label_index_demoted(&self) -> bool {
+        self.label_index.is_demoted()
+    }
+
     /// Pin a sealed generation without blocking a writer. Build its optional
     /// acceleration page outside all storage locks.
     pub fn label_page_plan(&self) -> Option<crate::label_index::LabelPagePlan> {
@@ -3514,6 +3528,13 @@ impl ReplicaSeriesDirectory {
     /// Adjust only the next rollover. Never change an assigned ordinal.
     pub fn tune_label_generation(&self, tablet_share: usize) {
         self.label_index.tune_generation(tablet_share);
+    }
+
+    /// Adjust the next rollover and assign a deterministic per-tablet stagger
+    /// phase applied once on generation 2 (leaving generation 1 full-sized).
+    pub fn tune_label_generation_for_tablet(&self, tablet_share: usize, tablet_id: TabletId) {
+        self.label_index
+            .tune_generation_for_tablet(tablet_share, tablet_id.0);
     }
 
     /// Candidate for the pool's existing out-of-lock scratch page trimming.
@@ -4904,7 +4925,9 @@ mod tests {
         assert!(!live.has_definition_after(TabletSeq(32)));
         assert!(live.unpin_identity_pages().is_none());
         assert!(live.has_definition_after(TabletSeq(31)));
-        assert!(live.unpin_identity_pages().is_some());
+        // §4A cold short-read path reads 32 B slots via positional copy_at
+        // without pinning the entire directory mapping.
+        assert!(live.unpin_identity_pages().is_none());
 
         let pinned = directory.clone();
         let mut corrected = cold_definition(32, 2, "h32");
