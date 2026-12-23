@@ -37,7 +37,8 @@ pub const fn status_for_contract_error(err: &ContractError) -> u16 {
         | ContractError::SlotOutOfRange { .. }
         | ContractError::InvalidSeriesId(_)
         | ContractError::PayloadDigestMismatch(_)
-        | ContractError::CorruptFormat(_) => STATUS_BAD_REQUEST,
+        | ContractError::CorruptFormat(_)
+        | ContractError::UnsupportedFormat { .. } => STATUS_BAD_REQUEST,
         ContractError::StaleEpoch { .. }
         | ContractError::RoleMismatch { .. }
         | ContractError::NonContiguousTabletSeq { .. }

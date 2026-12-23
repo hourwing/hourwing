@@ -102,10 +102,22 @@ fn an_unknown_checksummed_segment_version_is_never_unlinked() {
     fs.sync_dir(Path::new(ROOT)).unwrap();
     drop(file);
     let cold = fs.crash_image().recover();
-    assert!(matches!(
-        open(cold.clone()),
-        Err(ContractError::CorruptFormat(_))
-    ));
+    let expected_version = TabletWalSegmentHeader::CURRENT_VERSION + 1;
+    let err = match open(cold.clone()) {
+        Ok(_) => panic!("expected UnsupportedFormat on unknown WAL segment version"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            ContractError::UnsupportedFormat { found, .. } if found == expected_version
+        ),
+        "expected UnsupportedFormat({expected_version}), got {err:?}"
+    );
+    assert!(
+        err.to_string().contains(&expected_version.to_string()),
+        "error message must include version {expected_version}: {err}"
+    );
     assert_eq!(
         cold.metadata(&wal(2)).unwrap().len,
         header.encode().len() as u64
@@ -154,10 +166,25 @@ fn unsupported_record(unsupported_header: bool) {
     file.sync_all().unwrap();
     drop(file);
     let cold = fs.crash_image().recover();
-    assert!(matches!(
-        open(cold.clone()),
-        Err(ContractError::CorruptFormat(_))
-    ));
+    let err = match open(cold.clone()) {
+        Ok(_) => panic!("expected fail-closed open on unsupported record"),
+        Err(err) => err,
+    };
+    if unsupported_header {
+        assert!(
+            matches!(err, ContractError::UnsupportedFormat { found: 0xff, .. }),
+            "expected UnsupportedFormat(255), got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("255"),
+            "error message must include unknown kind 255: {err}"
+        );
+    } else {
+        assert!(
+            matches!(err, ContractError::CorruptFormat(_)),
+            "expected CorruptFormat, got {err:?}"
+        );
+    }
     let file = cold.open(&wal(1), Open::READ).unwrap();
     assert_eq!(file.metadata().unwrap().len, offset + frames.len() as u64);
     let mut retained = vec![0; frames.len()];

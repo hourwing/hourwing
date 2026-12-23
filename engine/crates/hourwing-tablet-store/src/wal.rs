@@ -19,9 +19,9 @@ use hourwing_tablet_contract::engine::{TimedExemplar, TimedSample};
 use hourwing_tablet_contract::error::{ContractError, Result};
 use hourwing_tablet_contract::fence::{NodeWalCheckpointTracker, WalSegmentSpan};
 use hourwing_tablet_contract::format::{
-    TabletWalHeader, TabletWalSegmentHeader, WalFrameKind, TABLET_WAL_HEADER_LEN,
-    WAL_FLAG_COMPACT_FLOATS, WAL_FLAG_HAS_EXEMPLARS, WAL_FLAG_HAS_INLINE_SERIES_DEFS,
-    WAL_SEGMENT_HEADER_LEN,
+    TabletWalHeader, TabletWalSegmentHeader, WalFrameKind, MAX_WAL_FRAME_PAYLOAD_BYTES,
+    TABLET_WAL_HEADER_LEN, WAL_DEFINED_FLAGS_MASK, WAL_FLAG_COMPACT_FLOATS, WAL_FLAG_HAS_EXEMPLARS,
+    WAL_FLAG_HAS_INLINE_SERIES_DEFS, WAL_SEGMENT_HEADER_LEN,
 };
 use hourwing_tablet_contract::ids::{
     Epoch, OriginSeq, ReadWatermark, ScopeId, SeriesId, SubBatchId, TabletId, TabletSeq,
@@ -911,6 +911,55 @@ fn intact_header(bytes: &[u8]) -> bool {
     crc32c::crc32c(body).to_le_bytes() == checksum
 }
 
+/// Checks whether `tail` (strictly past the first failing byte offset) contains at least one
+/// intact, CRC-verified WAL frame whose embedded `node_lsn` is strictly greater than
+/// `expected_lsn` and decodes as a valid WAL record. Runs only off the normal replay path when
+/// frame decoding failed, distinguishing mid-segment corruption from a genuine torn tail.
+fn has_valid_successor_frame(tail: &[u8], expected_lsn: u64) -> bool {
+    if tail.len() < TABLET_WAL_HEADER_LEN {
+        return false;
+    }
+    let last_start = tail.len() - TABLET_WAL_HEADER_LEN;
+    let mut scratch = Vec::new();
+    for off in 0..=last_start {
+        let cand = &tail[off..];
+        let kind = cand[28];
+        let flags = cand[29];
+        if !(1..=6).contains(&kind)
+            || (flags & !WAL_DEFINED_FLAGS_MASK) != 0
+            || cand[30] != 0
+            || cand[31] != 0
+        {
+            continue;
+        }
+        let payload_len = u32::from_le_bytes([cand[36], cand[37], cand[38], cand[39]]) as usize;
+        if payload_len < 8 || payload_len > MAX_WAL_FRAME_PAYLOAD_BYTES as usize {
+            continue;
+        }
+        let Some(frame_len) = TABLET_WAL_HEADER_LEN.checked_add(payload_len) else {
+            continue;
+        };
+        if frame_len > cand.len() {
+            continue;
+        }
+        let Ok((hdr, payload, _)) = TabletWalHeader::decode_frame(cand) else {
+            continue;
+        };
+        let rec_lsn = u64::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+            payload[7],
+        ]);
+        if rec_lsn <= expected_lsn {
+            continue;
+        }
+        scratch.clear();
+        if WalRecordPayload::decode_records_with_lsn(hdr, payload, rec_lsn, &mut scratch).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Scans `path` and decodes CRC-verified WAL frames, enforcing contiguous `node_lsn` starting at
 /// `seg_header.first_node_lsn`.
 pub fn scan_wal_segment<F: Fs>(fs: &F, path: &Path) -> Result<SegmentScanOutcome> {
@@ -964,12 +1013,26 @@ pub fn scan_wal_segment<F: Fs>(fs: &F, path: &Path) -> Result<SegmentScanOutcome
                     .ok_or(ContractError::CorruptFormat("WAL node_lsn overflow"))?;
                 cursor += consumed;
             }
-            Err(_) => {
-                // A valid header checksum with unknown flags or kind is a
-                // format error. A recognized header can still have a torn body.
-                if let Some(header) = bytes[cursor..].first_chunk::<TABLET_WAL_HEADER_LEN>() {
+            Err(frame_err) => {
+                let remaining = &bytes[cursor..];
+                // A valid header checksum with unknown flags or kind is a format error.
+                // A recognized header with a full-length corrupted payload that is followed
+                // by trailing bytes, or any broken header followed by a valid successor
+                // frame, is mid-segment corruption rather than a torn tail: fail closed
+                // without truncating any subsequent confirmed frames.
+                if let Some(header) = remaining.first_chunk::<TABLET_WAL_HEADER_LEN>() {
                     if intact_header(header) {
-                        TabletWalHeader::decode(header)?;
+                        let hdr = TabletWalHeader::decode(header)?;
+                        let frame_len = TABLET_WAL_HEADER_LEN
+                            .checked_add(hdr.payload_len as usize)
+                            .ok_or(ContractError::CorruptFormat("WAL frame length overflow"))?;
+                        if remaining.len() > frame_len {
+                            return Err(frame_err);
+                        }
+                    } else if remaining.len() > TABLET_WAL_HEADER_LEN
+                        && has_valid_successor_frame(&remaining[1..], expected_lsn)
+                    {
+                        return Err(frame_err);
                     }
                 }
                 had_torn_tail = true;
