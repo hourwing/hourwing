@@ -312,6 +312,11 @@ fn encode_root(root: &CatalogRoot) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+pub(crate) fn validate_v2_manifest_snapshot(snapshot: &NodeManifestSnapshot) -> Result<()> {
+    metadata::validate_snapshot(snapshot)?;
+    Ok(())
+}
+
 /// Prepare and commit one exact node generation. New packs are synced as they
 /// seal. No reclaim receipt exists until the root's post-rename fsync succeeds.
 pub(crate) fn publish_manifest_v2<'a, 'p, F: Fs + 'p>(
@@ -343,7 +348,7 @@ fn publish_with_limits<'a, 'p, F: Fs + 'p>(
     zstd_level: i32,
     limits: repack::Limits,
 ) -> Result<CatalogPublication> {
-    let slots = metadata::tablet_slots(snapshot)?;
+    let slots = metadata::validate_snapshot(snapshot)?;
     let generation = snapshot.manifest_seq;
     let node_lsn = snapshot.manifest_node_lsn;
     if prior.is_some_and(|prior| {
@@ -519,3 +524,7 @@ fn retire_tree<F: Fs>(
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "bounds_tests.rs"]
+mod bounds_tests;

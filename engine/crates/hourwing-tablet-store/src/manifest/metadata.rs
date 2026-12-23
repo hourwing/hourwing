@@ -140,6 +140,56 @@ pub(super) fn tablet_slots(
     Ok(tablets)
 }
 
+pub(super) fn validate_snapshot(
+    snapshot: &NodeManifestSnapshot,
+) -> Result<BTreeMap<TabletId, SlotRange>> {
+    let tablets = tablet_slots(snapshot)?;
+    let mut previous_segment = 0;
+    for segment in &snapshot.closed_wal_segments {
+        let seq = segment.span.segment_seq;
+        if seq <= previous_segment
+            || seq >= snapshot.active_wal_segment_seq
+            || segment.span.per_tablet_max_seq.len() > MAX_WAL_TABLETS
+        {
+            return Err(ContractError::InvalidArgument(
+                "invalid closed WAL span for V2",
+            ));
+        }
+        previous_segment = seq;
+    }
+    for tablet in &snapshot.tablets {
+        let tid = tablet.fence.tablet_id;
+        validate_fence_state_bounds(&tablet.fence)?;
+        validate_coverage_manifest_bounds(&tablet.coverage)?;
+        let header_raw_len = uvarint_len(u64::from(tablet.scope_group.0))
+            .saturating_add(encoded_fence_state_len(&tablet.fence))
+            .saturating_add(encoded_coverage_manifest_len(&tablet.coverage))
+            .saturating_add(uvarint_len(tablet.retry_ledger_entries.len() as u64))
+            .saturating_add(uvarint_len(tablet.l0_parts.len() as u64))
+            .saturating_add(uvarint_len(tablet.l1_parts.len() as u64));
+        if header_raw_len > MAX_DECOMPRESSED_META_BYTES {
+            return Err(ContractError::InvalidArgument(
+                "V2 tablet metadata frame exceeds 64 MiB limit",
+            ));
+        }
+        let mut previous = 0;
+        for part in &tablet.l0_parts {
+            check_part_id(part.part_id, &mut previous, snapshot.next_part_id)?;
+            if part.tablet_id != tid {
+                return Err(corrupt("V2 L0 part belongs to a different tablet"));
+            }
+        }
+        previous = 0;
+        for part in &tablet.l1_parts {
+            check_part_id(part.part_id, &mut previous, snapshot.next_part_id)?;
+            if part.tablet_id != tid {
+                return Err(corrupt("V2 L1 part belongs to a different tablet"));
+            }
+        }
+    }
+    Ok(tablets)
+}
+
 pub(super) fn write<F: Fs>(
     files: &mut OutputFiles<'_, F>,
     snapshot: &NodeManifestSnapshot,
@@ -178,6 +228,8 @@ pub(super) fn write<F: Fs>(
 
     for tablet in &snapshot.tablets {
         let tid = tablet.fence.tablet_id;
+        validate_fence_state_bounds(&tablet.fence)?;
+        validate_coverage_manifest_bounds(&tablet.coverage)?;
         let mut raw = Vec::new();
         put_uvarint(&mut raw, u64::from(tablet.scope_group.0));
         encode_fence_state(&mut raw, &tablet.fence);
@@ -185,6 +237,11 @@ pub(super) fn write<F: Fs>(
         put_uvarint(&mut raw, tablet.retry_ledger_entries.len() as u64);
         put_uvarint(&mut raw, tablet.l0_parts.len() as u64);
         put_uvarint(&mut raw, tablet.l1_parts.len() as u64);
+        if raw.len() > MAX_DECOMPRESSED_META_BYTES {
+            return Err(ContractError::InvalidArgument(
+                "V2 tablet metadata frame exceeds 64 MiB limit",
+            ));
+        }
         output.frame(&raw)?;
         drop(raw);
         write_records(&mut output, &tablet.retry_ledger_entries, encode_retry)?;

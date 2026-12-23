@@ -8,7 +8,7 @@ use crate::codec::{
     encode_series_time_bounds_iter, MAX_DECOMPRESSED_META_BYTES,
 };
 use crate::wal::ClosedWalSegmentMeta;
-use hourwing_encoding::varint::{put_uvarint, put_varint, Reader};
+use hourwing_encoding::varint::{put_uvarint, put_varint, uvarint_len, varint_len, Reader};
 use hourwing_faultfs::protocol::{atomic_replace, stabilize_manifest};
 use hourwing_faultfs::{read_exact_at, File, Fs, Open};
 use hourwing_tablet_contract::coverage::{
@@ -40,6 +40,19 @@ pub const MANIFEST_TEMP_FILENAME: &str = "MANIFEST.tmp";
 const MANIFEST_FORMAT_VERSION: u32 = 2;
 const MANIFEST_FORMAT_VERSION_V1: u32 = 1;
 
+const MAX_V1_CLOSED_WAL_SEGMENTS: usize = 1 << 16;
+const MAX_V1_CLOSED_WAL_TABLETS: usize = 1 << 16;
+const MAX_V1_TABLETS: usize = 1 << 16;
+const MAX_V1_SERIES_DEFS: usize = 1 << 22;
+const MAX_V1_RETRY_LEDGER_ENTRIES: usize = 1 << 20;
+const MAX_V1_L0_PARTS: usize = 1 << 16;
+const MAX_V1_L0_SECTIONS: usize = 1 << 16;
+const MAX_V1_L1_PARTS: usize = 1 << 18;
+const MAX_FENCE_SLOTS: usize = 4096;
+const MAX_LINEAGE_SPANS: usize = LineageHistory::MAX_SPANS;
+const MAX_SEQ_RANGES: usize = CoverageManifest::MAX_SEQ_RANGES;
+const MAX_PENDING_TIME_RANGES: usize = CoverageManifest::MAX_PENDING_TIME_RANGES;
+
 mod parts;
 pub(crate) use parts::{PartOutputs, SyncedParts};
 
@@ -49,8 +62,8 @@ mod v2;
 #[cfg(test)]
 pub(crate) use v2::read_manifest_generation;
 pub(crate) use v2::{
-    is_catalog_file_name, publish_manifest_v2, read_manifest_with_bounds, CatalogEdit,
-    CatalogPublication, CatalogRoot,
+    is_catalog_file_name, publish_manifest_v2, read_manifest_with_bounds,
+    validate_v2_manifest_snapshot, CatalogEdit, CatalogPublication, CatalogRoot,
 };
 
 /// Dual-clock retry ledger snapshot entry preserving both local `recorded_at` and portable `age_ms`.
@@ -154,6 +167,27 @@ impl NodeManifestSnapshot {
         zstd_level: i32,
         encode_tablets: impl FnOnce(&mut Vec<u8>) -> Result<()>,
     ) -> Result<Vec<u8>> {
+        if self.next_part_id == 0 {
+            return Err(ContractError::InvalidArgument(
+                "HWTBMAN1 next_part_id must be >= 1",
+            ));
+        }
+        if self.active_wal_segment_seq == 0 {
+            return Err(ContractError::InvalidArgument(
+                "HWTBMAN1 active_wal_segment_seq must be >= 1",
+            ));
+        }
+        if self.closed_wal_segments.len() > MAX_V1_CLOSED_WAL_SEGMENTS {
+            return Err(ContractError::InvalidArgument(
+                "HWTBMAN1 closed_wal_segments count exceeds decoder limit",
+            ));
+        }
+        if tablet_count > MAX_V1_TABLETS {
+            return Err(ContractError::InvalidArgument(
+                "HWTBMAN1 tablet_count exceeds decoder limit",
+            ));
+        }
+
         let mut raw = Vec::new();
         put_uvarint(&mut raw, self.manifest_node_lsn);
         put_uvarint(&mut raw, self.next_part_id);
@@ -162,6 +196,11 @@ impl NodeManifestSnapshot {
 
         put_uvarint(&mut raw, self.closed_wal_segments.len() as u64);
         for seg in &self.closed_wal_segments {
+            if seg.span.per_tablet_max_seq.len() > MAX_V1_CLOSED_WAL_TABLETS {
+                return Err(ContractError::InvalidArgument(
+                    "HWTBMAN1 closed WAL per_tablet_max_seq count exceeds decoder limit",
+                ));
+            }
             put_uvarint(&mut raw, seg.span.segment_seq);
             put_uvarint(&mut raw, seg.max_node_lsn);
             put_uvarint(&mut raw, seg.span.per_tablet_max_seq.len() as u64);
@@ -265,7 +304,7 @@ impl NodeManifestSnapshot {
                 .map_err(|_| ContractError::CorruptFormat("closed_wal_segments count"))?,
         )
         .map_err(|_| ContractError::CorruptFormat("closed_wal_segments count overflow"))?;
-        if closed_count > (1 << 16) {
+        if closed_count > MAX_V1_CLOSED_WAL_SEGMENTS {
             return Err(ContractError::CorruptFormat(
                 "closed_wal_segments count out of bounds",
             ));
@@ -283,7 +322,7 @@ impl NodeManifestSnapshot {
                     .map_err(|_| ContractError::CorruptFormat("closed map_len"))?,
             )
             .map_err(|_| ContractError::CorruptFormat("closed map_len overflow"))?;
-            if map_len > (1 << 16) {
+            if map_len > MAX_V1_CLOSED_WAL_TABLETS {
                 return Err(ContractError::CorruptFormat("closed map_len out of bounds"));
             }
             let mut per_tablet_max_seq = BTreeMap::new();
@@ -312,7 +351,7 @@ impl NodeManifestSnapshot {
                 .map_err(|_| ContractError::CorruptFormat("tablet_count"))?,
         )
         .map_err(|_| ContractError::CorruptFormat("tablet_count overflow"))?;
-        if tablet_count > (1 << 16) {
+        if tablet_count > MAX_V1_TABLETS {
             return Err(ContractError::CorruptFormat("tablet_count out of bounds"));
         }
         let mut tablets = Vec::with_capacity(tablet_count.min(256));
@@ -438,6 +477,72 @@ fn decode_role(raw: u8) -> Result<TabletRole> {
     }
 }
 
+pub(crate) fn validate_fence_state_bounds(f: &TabletFenceState) -> Result<()> {
+    if !f.tablet_id.is_valid() {
+        return Err(ContractError::InvalidArgument(
+            "manifest fence tablet_id must be >= 1",
+        ));
+    }
+    if !f.fenced_epoch.is_nonzero() || !f.installed_epoch.is_nonzero() {
+        return Err(ContractError::InvalidArgument(
+            "manifest fence epoch must be >= 1",
+        ));
+    }
+    if f.committed_seq > f.durable_seq || f.checkpoint_cut_seq > f.durable_seq {
+        return Err(ContractError::InvalidArgument(
+            "manifest fence committed_seq or checkpoint_cut_seq exceeds durable_seq",
+        ));
+    }
+    if f.max_local_by_slot.len() > MAX_FENCE_SLOTS {
+        return Err(ContractError::InvalidArgument(
+            "manifest fence max_local_by_slot exceeds decoder limit",
+        ));
+    }
+    for &slot in f.max_local_by_slot.keys() {
+        if !f.slot_range.contains(slot) {
+            return Err(ContractError::SlotOutOfRange {
+                slot,
+                expected: f.slot_range,
+            });
+        }
+    }
+    if f.lineage.spans().len() > MAX_LINEAGE_SPANS {
+        return Err(ContractError::InvalidArgument(
+            "manifest fence lineage span_count exceeds decoder limit",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn encoded_fence_state_len(f: &TabletFenceState) -> usize {
+    let mut len = uvarint_len(f.tablet_id.0)
+        + 4
+        + uvarint_len(f.fenced_epoch.0)
+        + uvarint_len(f.installed_epoch.0)
+        + 1
+        + uvarint_len(f.durable_seq.0)
+        + uvarint_len(f.committed_seq.0)
+        + uvarint_len(f.checkpoint_cut_seq.0);
+    len += match f.donor_clamp {
+        None => 1,
+        Some(wm) => 1 + uvarint_len(wm.epoch.0) + uvarint_len(wm.committed_seq.0),
+    };
+    len += uvarint_len(f.max_local_by_slot.len() as u64);
+    for &max_local in f.max_local_by_slot.values() {
+        len += 2 + uvarint_len(max_local);
+    }
+    len += uvarint_len(f.lineage.base_seq().0);
+    len += uvarint_len(f.lineage.spans().len() as u64);
+    for sp in f.lineage.spans() {
+        len += uvarint_len(sp.epoch.0) + uvarint_len(sp.start_seq.0) + uvarint_len(sp.end_seq.0);
+    }
+    len += match f.lineage.prefix_digest {
+        None => 1,
+        Some(_) => 33,
+    };
+    len
+}
+
 pub(crate) fn encode_fence_state(out: &mut Vec<u8>, f: &TabletFenceState) {
     put_uvarint(out, f.tablet_id.0);
     out.extend_from_slice(&f.slot_range.start.to_le_bytes());
@@ -559,7 +664,7 @@ pub(crate) fn decode_fence_state(r: &mut Reader<'_>) -> Result<TabletFenceState>
             .map_err(|_| ContractError::CorruptFormat("max_local_by_slot count"))?,
     )
     .map_err(|_| ContractError::CorruptFormat("max_local_by_slot count overflow"))?;
-    if slot_count > 4096 {
+    if slot_count > MAX_FENCE_SLOTS {
         return Err(ContractError::CorruptFormat(
             "max_local_by_slot count > 4096",
         ));
@@ -591,7 +696,7 @@ pub(crate) fn decode_fence_state(r: &mut Reader<'_>) -> Result<TabletFenceState>
             .map_err(|_| ContractError::CorruptFormat("lineage span_count"))?,
     )
     .map_err(|_| ContractError::CorruptFormat("lineage span_count overflow"))?;
-    if span_count > (1 << 20) {
+    if span_count > MAX_LINEAGE_SPANS {
         return Err(ContractError::CorruptFormat(
             "lineage span_count out of bounds",
         ));
@@ -658,7 +763,7 @@ fn decode_seq_ranges(r: &mut Reader<'_>) -> Result<Vec<SeqRange>> {
             .map_err(|_| ContractError::CorruptFormat("SeqRange count"))?,
     )
     .map_err(|_| ContractError::CorruptFormat("SeqRange count overflow"))?;
-    if n > (1 << 20) {
+    if n > MAX_SEQ_RANGES {
         return Err(ContractError::CorruptFormat("SeqRange count out of bounds"));
     }
     let mut out = Vec::with_capacity(n.min(256));
@@ -708,7 +813,7 @@ fn decode_time_range(r: &mut Reader<'_>) -> Result<TimeRange> {
 
 fn decode_pending_times(r: &mut Reader<'_>) -> Result<Vec<TimeRange>> {
     let n = time_range_count(r)?;
-    if n > (1 << 20) {
+    if n > MAX_PENDING_TIME_RANGES {
         return Err(ContractError::CorruptFormat(
             "TimeRange count out of bounds",
         ));
@@ -739,6 +844,76 @@ fn decode_covered_times(r: &mut Reader<'_>, count: usize) -> Result<Vec<TimeRang
         hints.push(next);
     }
     Ok(hints)
+}
+
+fn encoded_seq_ranges_len(ranges: &[SeqRange]) -> usize {
+    let mut len = uvarint_len(ranges.len() as u64);
+    for r in ranges {
+        len += uvarint_len(r.start.0) + uvarint_len(r.end_inclusive.0);
+    }
+    len
+}
+
+fn encoded_time_ranges_len(ranges: &[TimeRange]) -> usize {
+    let mut len = uvarint_len(ranges.len() as u64);
+    for r in ranges {
+        len += varint_len(r.min_ts) + varint_len(r.max_ts);
+    }
+    len
+}
+
+pub(crate) fn validate_coverage_manifest_bounds(cm: &CoverageManifest) -> Result<()> {
+    if cm.covered_seqs().len() > MAX_SEQ_RANGES {
+        return Err(ContractError::InvalidArgument(
+            "manifest coverage covered_seqs count exceeds decoder limit",
+        ));
+    }
+    if cm.pending_seq_ranges().len() > MAX_SEQ_RANGES {
+        return Err(ContractError::InvalidArgument(
+            "manifest coverage pending_seq_ranges count exceeds decoder limit",
+        ));
+    }
+    if cm.pending_time_ranges().len() > MAX_PENDING_TIME_RANGES {
+        return Err(ContractError::InvalidArgument(
+            "manifest coverage pending_time_ranges count exceeds decoder limit",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn encoded_coverage_manifest_len(cm: &CoverageManifest) -> usize {
+    let mut len = uvarint_len(u64::from(cm.scope_group.0))
+        + uvarint_len(cm.tablet_id.0)
+        + 4
+        + uvarint_len(cm.epoch.0)
+        + uvarint_len(cm.committed_seq.0)
+        + encoded_seq_ranges_len(cm.covered_seqs())
+        + encoded_time_ranges_len(cm.covered_time_ranges())
+        + encoded_seq_ranges_len(cm.pending_seq_ranges())
+        + encoded_time_ranges_len(cm.pending_time_ranges())
+        + 1;
+    if let Some(cursor) = cm.backfill_cursor() {
+        let (scope, series, timestamp, epoch, seq) = cursor.after;
+        len += varint_len(cursor.window.min_ts)
+            + varint_len(cursor.window.max_ts)
+            + uvarint_len(u64::from(scope.0))
+            + uvarint_len(series.0)
+            + varint_len(timestamp)
+            + uvarint_len(epoch)
+            + uvarint_len(seq);
+    }
+    len += match cm.backfill_source() {
+        BackfillSourceState::NoneNeeded => 1,
+        BackfillSourceState::PeerHealthy { source_node }
+        | BackfillSourceState::PeerTemporarilyOffline { source_node } => {
+            1 + uvarint_len(source_node.0)
+        }
+        BackfillSourceState::PermanentDataLossConfirmed {
+            source_node,
+            lost_epoch,
+        } => 1 + uvarint_len(source_node.0) + uvarint_len(lost_epoch.0),
+    };
+    len
 }
 
 pub fn encode_coverage_manifest(out: &mut Vec<u8>, cm: &CoverageManifest) {
@@ -1073,6 +1248,11 @@ fn encode_v1_index(
 
 fn encode_l0_part_meta(out: &mut Vec<u8>, m: &L0PartMeta) -> Result<()> {
     m.validate()?;
+    if m.sections.len() > MAX_V1_L0_SECTIONS {
+        return Err(ContractError::InvalidArgument(
+            "HWTBMAN1 L0 section count exceeds decoder limit",
+        ));
+    }
     put_uvarint(out, m.part_id);
     put_uvarint(out, m.tablet_id.0);
     put_uvarint(out, m.sections.len() as u64);
@@ -1113,7 +1293,7 @@ fn decode_l0_part_meta(r: &mut Reader<'_>, version: u32) -> Result<L0PartMeta> {
             .map_err(|_| ContractError::CorruptFormat("manifest L0 sec_count"))?,
     )
     .map_err(|_| ContractError::CorruptFormat("manifest L0 sec_count overflow"))?;
-    if sec_count == 0 || sec_count > (1 << 16) {
+    if sec_count == 0 || sec_count > MAX_V1_L0_SECTIONS {
         return Err(ContractError::CorruptFormat(
             "manifest L0 sec_count out of bounds",
         ));
@@ -1309,6 +1489,74 @@ fn encode_tablet_entry(out: &mut Vec<u8>, t: &TabletManifestEntry) -> Result<()>
     )
 }
 
+pub(crate) fn validate_v1_manifest_snapshot(snapshot: &NodeManifestSnapshot) -> Result<()> {
+    if snapshot.next_part_id == 0 {
+        return Err(ContractError::InvalidArgument(
+            "HWTBMAN1 next_part_id must be >= 1",
+        ));
+    }
+    if snapshot.active_wal_segment_seq == 0 {
+        return Err(ContractError::InvalidArgument(
+            "HWTBMAN1 active_wal_segment_seq must be >= 1",
+        ));
+    }
+    if snapshot.closed_wal_segments.len() > MAX_V1_CLOSED_WAL_SEGMENTS {
+        return Err(ContractError::InvalidArgument(
+            "HWTBMAN1 closed_wal_segments count exceeds decoder limit",
+        ));
+    }
+    for seg in &snapshot.closed_wal_segments {
+        if seg.span.per_tablet_max_seq.len() > MAX_V1_CLOSED_WAL_TABLETS {
+            return Err(ContractError::InvalidArgument(
+                "HWTBMAN1 closed WAL per_tablet_max_seq count exceeds decoder limit",
+            ));
+        }
+    }
+    if snapshot.tablets.len() > MAX_V1_TABLETS {
+        return Err(ContractError::InvalidArgument(
+            "HWTBMAN1 tablet_count exceeds decoder limit",
+        ));
+    }
+    let mut min_raw_bytes = 0usize;
+    for t in &snapshot.tablets {
+        validate_fence_state_bounds(&t.fence)?;
+        validate_coverage_manifest_bounds(&t.coverage)?;
+        if t.series_defs.len() > MAX_V1_SERIES_DEFS {
+            return Err(ContractError::InvalidArgument(
+                "HWTBMAN1 series_defs count exceeds decoder limit",
+            ));
+        }
+        if t.retry_ledger_entries.len() > MAX_V1_RETRY_LEDGER_ENTRIES {
+            return Err(ContractError::InvalidArgument(
+                "HWTBMAN1 retry_ledger_entries count exceeds decoder limit",
+            ));
+        }
+        if t.l0_parts.len() > MAX_V1_L0_PARTS {
+            return Err(ContractError::InvalidArgument(
+                "HWTBMAN1 l0_parts count exceeds decoder limit",
+            ));
+        }
+        for l0 in &t.l0_parts {
+            if l0.sections.len() > MAX_V1_L0_SECTIONS {
+                return Err(ContractError::InvalidArgument(
+                    "HWTBMAN1 L0 section count exceeds decoder limit",
+                ));
+            }
+        }
+        if t.l1_parts.len() > MAX_V1_L1_PARTS {
+            return Err(ContractError::InvalidArgument(
+                "HWTBMAN1 l1_parts count exceeds decoder limit",
+            ));
+        }
+        min_raw_bytes = min_raw_bytes
+            .saturating_add(uvarint_len(u64::from(t.scope_group.0)))
+            .saturating_add(encoded_fence_state_len(&t.fence))
+            .saturating_add(encoded_coverage_manifest_len(&t.coverage));
+        check_manifest_v1_size(min_raw_bytes)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn encode_tablet_fields<'a, D>(
     out: &mut Vec<u8>,
     (scope_group, fence, coverage): (ScopeGroupId, &TabletFenceState, &CoverageManifest),
@@ -1320,6 +1568,35 @@ pub(crate) fn encode_tablet_fields<'a, D>(
 where
     D: std::borrow::Borrow<SeriesDef>,
 {
+    validate_fence_state_bounds(fence)?;
+    validate_coverage_manifest_bounds(coverage)?;
+    if def_count > MAX_V1_SERIES_DEFS {
+        return Err(ContractError::InvalidArgument(
+            "HWTBMAN1 series_defs count exceeds decoder limit",
+        ));
+    }
+    if retry_ledger_entries.len() > MAX_V1_RETRY_LEDGER_ENTRIES {
+        return Err(ContractError::InvalidArgument(
+            "HWTBMAN1 retry_ledger_entries count exceeds decoder limit",
+        ));
+    }
+    if l0_parts.len() > MAX_V1_L0_PARTS {
+        return Err(ContractError::InvalidArgument(
+            "HWTBMAN1 l0_parts count exceeds decoder limit",
+        ));
+    }
+    if l1_parts.len() > MAX_V1_L1_PARTS {
+        return Err(ContractError::InvalidArgument(
+            "HWTBMAN1 l1_parts count exceeds decoder limit",
+        ));
+    }
+    let header_len = out
+        .len()
+        .saturating_add(uvarint_len(u64::from(scope_group.0)))
+        .saturating_add(encoded_fence_state_len(fence))
+        .saturating_add(encoded_coverage_manifest_len(coverage));
+    check_manifest_v1_size(header_len)?;
+
     put_uvarint(out, u64::from(scope_group.0));
     encode_fence_state(out, fence);
     encode_coverage_manifest(out, coverage);
@@ -1340,6 +1617,7 @@ where
         put_uvarint(out, e.receipt.tablet_seq.0);
         put_uvarint(out, e.recorded_at.0);
         put_uvarint(out, e.age_ms);
+        check_manifest_v1_size(out.len())?;
     }
 
     put_uvarint(out, l0_parts.len() as u64);
@@ -1376,7 +1654,7 @@ fn decode_tablet_entry(
             .map_err(|_| ContractError::CorruptFormat("series_defs count"))?,
     )
     .map_err(|_| ContractError::CorruptFormat("series_defs count overflow"))?;
-    if def_count > (1 << 22) {
+    if def_count > MAX_V1_SERIES_DEFS {
         return Err(ContractError::CorruptFormat(
             "series_defs count out of bounds",
         ));
@@ -1391,7 +1669,7 @@ fn decode_tablet_entry(
             .map_err(|_| ContractError::CorruptFormat("retry_ledger count"))?,
     )
     .map_err(|_| ContractError::CorruptFormat("retry_ledger count overflow"))?;
-    if ledger_count > (1 << 20) {
+    if ledger_count > MAX_V1_RETRY_LEDGER_ENTRIES {
         return Err(ContractError::CorruptFormat(
             "retry_ledger count out of bounds",
         ));
@@ -1444,7 +1722,7 @@ fn decode_tablet_entry(
             .map_err(|_| ContractError::CorruptFormat("l0_parts count"))?,
     )
     .map_err(|_| ContractError::CorruptFormat("l0_parts count overflow"))?;
-    if l0_count > (1 << 16) {
+    if l0_count > MAX_V1_L0_PARTS {
         return Err(ContractError::CorruptFormat("l0_parts count out of bounds"));
     }
     let mut l0_parts = Vec::with_capacity(l0_count.min(256));
@@ -1461,7 +1739,7 @@ fn decode_tablet_entry(
             .map_err(|_| ContractError::CorruptFormat("l1_parts count"))?,
     )
     .map_err(|_| ContractError::CorruptFormat("l1_parts count overflow"))?;
-    if l1_count > (1 << 18) {
+    if l1_count > MAX_V1_L1_PARTS {
         return Err(ContractError::CorruptFormat("l1_parts count out of bounds"));
     }
     let mut l1_parts = Vec::with_capacity(l1_count.min(256));

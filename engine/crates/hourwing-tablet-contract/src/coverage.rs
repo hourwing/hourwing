@@ -138,6 +138,36 @@ fn insert_coalesced_time_range(ranges: &mut Vec<TimeRange>, tr: TimeRange) {
     }
 }
 
+fn time_range_subtract_len(set: &[TimeRange], cut: TimeRange) -> usize {
+    let Some(&last) = set.last() else {
+        return 0;
+    };
+    if cut.min_ts > last.max_ts {
+        return set.len();
+    }
+    if last.min_ts < cut.min_ts && cut.max_ts < last.max_ts {
+        return set.len() + 1;
+    }
+    let cut_min = i128::from(cut.min_ts);
+    let cut_max = i128::from(cut.max_ts);
+    let start = set.partition_point(|r| i128::from(r.max_ts) < cut_min);
+    let mut end = start;
+    let mut removed = 0usize;
+    let mut added = 0usize;
+    while end < set.len() && i128::from(set[end].min_ts) <= cut_max {
+        let cur = set[end];
+        removed += 1;
+        if i128::from(cur.min_ts) < cut_min {
+            added += 1;
+        }
+        if i128::from(cur.max_ts) > cut_max {
+            added += 1;
+        }
+        end += 1;
+    }
+    set.len() - removed + added
+}
+
 fn subtract_time_range(set: &mut Vec<TimeRange>, cut: TimeRange) {
     let Some(last) = set.last_mut() else {
         return;
@@ -186,6 +216,28 @@ fn intersect_time_set(set: &[TimeRange], query: TimeRange) -> Vec<TimeRange> {
     set.iter().filter_map(|r| r.intersect(query)).collect()
 }
 
+fn seq_range_insert_len(ranges: &[SeqRange], sr: SeqRange) -> usize {
+    let Some(&last) = ranges.last() else {
+        return 1;
+    };
+    let sr_start = u128::from(sr.start.0);
+    let last_end = u128::from(last.end_inclusive.0);
+    if sr_start > last_end + 1 {
+        return ranges.len() + 1;
+    }
+    if sr.start >= last.start {
+        return ranges.len();
+    }
+    let start_idx = ranges.partition_point(|r| u128::from(r.end_inclusive.0) + 1 < sr_start);
+    let mut merged_end = u128::from(sr.end_inclusive.0);
+    let mut end_idx = start_idx;
+    while end_idx < ranges.len() && u128::from(ranges[end_idx].start.0) <= merged_end + 1 {
+        merged_end = merged_end.max(u128::from(ranges[end_idx].end_inclusive.0));
+        end_idx += 1;
+    }
+    ranges.len() - (end_idx - start_idx) + 1
+}
+
 fn insert_coalesced_seq_range(ranges: &mut Vec<SeqRange>, sr: SeqRange) {
     if let Some(last) = ranges.last_mut() {
         let sr_start = u128::from(sr.start.0);
@@ -228,6 +280,34 @@ fn insert_coalesced_seq_range(ranges: &mut Vec<SeqRange>, sr: SeqRange) {
             ranges.drain(start_idx + 1..end_idx);
         }
     }
+}
+
+fn seq_range_subtract_len(set: &[SeqRange], cut: SeqRange) -> usize {
+    let Some(&last) = set.last() else {
+        return 0;
+    };
+    if cut.start > last.end_inclusive {
+        return set.len();
+    }
+    if last.start < cut.start && cut.end_inclusive < last.end_inclusive {
+        return set.len() + 1;
+    }
+    let start = set.partition_point(|r| r.end_inclusive < cut.start);
+    let mut end = start;
+    let mut removed = 0usize;
+    let mut added = 0usize;
+    while end < set.len() && set[end].start <= cut.end_inclusive {
+        let cur = set[end];
+        removed += 1;
+        if cur.start < cut.start {
+            added += 1;
+        }
+        if cur.end_inclusive > cut.end_inclusive {
+            added += 1;
+        }
+        end += 1;
+    }
+    set.len() - removed + added
 }
 
 fn subtract_seq_range(set: &mut Vec<SeqRange>, cut: SeqRange) {
@@ -376,6 +456,10 @@ impl CoverageManifest {
     /// Keep a few disjoint hints for diagnostics without tracking every scrape forever.
     /// Completion is proved by sequence coverage and the independent, exact pending sets.
     pub const MAX_COVERED_TIME_RANGES: usize = 16;
+    /// Maximum exact `pending_time_ranges` intervals accepted by the manifest decoder.
+    pub const MAX_PENDING_TIME_RANGES: usize = 1 << 20;
+    /// Maximum `covered_seqs` or `pending_seq_ranges` intervals accepted by the manifest decoder.
+    pub const MAX_SEQ_RANGES: usize = 1 << 20;
 
     /// Creates an empty/complete manifest for a fresh replica with no missing historical slices.
     pub fn new_full(
@@ -480,6 +564,13 @@ impl CoverageManifest {
         seq_range: SeqRange,
         sample_time_range: Option<TimeRange>,
     ) -> Result<()> {
+        if seq_range_subtract_len(&self.pending_seq_ranges, seq_range) > Self::MAX_SEQ_RANGES
+            || seq_range_insert_len(&self.covered_seqs, seq_range) > Self::MAX_SEQ_RANGES
+        {
+            return Err(ContractError::InvalidArgument(
+                "CoverageManifest SeqRange count exceeds manifest limit",
+            ));
+        }
         if seq_range.end_inclusive > self.committed_seq {
             self.committed_seq = seq_range.end_inclusive;
         }
@@ -543,7 +634,8 @@ impl CoverageManifest {
         seq_range: Option<SeqRange>,
         time_range: TimeRange,
     ) -> Result<CoverageMilestone> {
-        self.apply_backfill_slice(seq_range, time_range);
+        TimeRange::inclusive(time_range.min_ts, time_range.max_ts)?;
+        self.apply_backfill_slice(seq_range, time_range)?;
         Ok(self.milestone())
     }
 
@@ -551,11 +643,51 @@ impl CoverageManifest {
     /// without copying the entire pending set into a milestone during replay.
     pub fn install_backfill_window(&mut self, window: TimeRange) -> Result<()> {
         TimeRange::inclusive(window.min_ts, window.max_ts)?;
-        self.apply_backfill_slice(None, window);
-        Ok(())
+        self.apply_backfill_slice(None, window)
     }
 
-    fn apply_backfill_slice(&mut self, seq_range: Option<SeqRange>, time_range: TimeRange) {
+    fn apply_backfill_slice(
+        &mut self,
+        seq_range: Option<SeqRange>,
+        time_range: TimeRange,
+    ) -> Result<()> {
+        let next_pending_seqs =
+            seq_range.map(|sr| seq_range_subtract_len(&self.pending_seq_ranges, sr));
+        let completes_all_pending_seqs = next_pending_seqs == Some(0);
+        let next_pending_times = if completes_all_pending_seqs {
+            0
+        } else {
+            time_range_subtract_len(&self.pending_time_ranges, time_range)
+        };
+        if next_pending_times > Self::MAX_PENDING_TIME_RANGES {
+            return Err(ContractError::InvalidArgument(
+                "CoverageManifest pending_time_ranges count exceeds manifest limit",
+            ));
+        }
+        if let Some(sr) = seq_range {
+            if next_pending_seqs.is_some_and(|n| n > Self::MAX_SEQ_RANGES)
+                || seq_range_insert_len(&self.covered_seqs, sr) > Self::MAX_SEQ_RANGES
+            {
+                return Err(ContractError::InvalidArgument(
+                    "CoverageManifest SeqRange count exceeds manifest limit",
+                ));
+            }
+        } else if !self.unknown_time_bounds_pending
+            && next_pending_times == 0
+            && !self.pending_seq_ranges.is_empty()
+            && self.covered_seqs.len() + self.pending_seq_ranges.len() > Self::MAX_SEQ_RANGES
+        {
+            let mut merged = self.covered_seqs.clone();
+            for &completed in &self.pending_seq_ranges {
+                insert_coalesced_seq_range(&mut merged, completed);
+            }
+            if merged.len() > Self::MAX_SEQ_RANGES {
+                return Err(ContractError::InvalidArgument(
+                    "CoverageManifest SeqRange count exceeds manifest limit",
+                ));
+            }
+        }
+
         self.cursor = None;
         subtract_time_range(&mut self.pending_time_ranges, time_range);
         self.record_committed_time_range(time_range);
@@ -579,6 +711,7 @@ impl CoverageManifest {
         if self.is_fully_caught_up() {
             self.backfill_source = BackfillSourceState::NoneNeeded;
         }
+        Ok(())
     }
 
     fn milestone(&self) -> CoverageMilestone {
@@ -632,6 +765,14 @@ impl CoverageManifest {
             insert_coalesced_seq_range(&mut next.pending_seq_ranges, missing);
             next.pending_time_ranges = vec![Self::ALL_TIME];
             next.unknown_time_bounds_pending = false;
+        }
+        if next.covered_seqs.len() > Self::MAX_SEQ_RANGES
+            || next.pending_seq_ranges.len() > Self::MAX_SEQ_RANGES
+            || next.pending_time_ranges.len() > Self::MAX_PENDING_TIME_RANGES
+        {
+            return Err(ContractError::InvalidArgument(
+                "CoverageManifest interval count exceeds manifest limit",
+            ));
         }
         next.backfill_source = if next.is_fully_caught_up() {
             BackfillSourceState::NoneNeeded

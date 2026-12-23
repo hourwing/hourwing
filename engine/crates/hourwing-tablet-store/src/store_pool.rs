@@ -5102,6 +5102,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             closed_wal_segments: remaining_closed.clone(),
             tablets: Self::manifest_tablet_entries(&staged_tablets, now, !self.catalog_v2_enabled),
         };
+        if self.catalog_v2_enabled {
+            crate::manifest::validate_v2_manifest_snapshot(&snapshot)?;
+        } else {
+            crate::manifest::validate_v1_manifest_snapshot(&snapshot)?;
+        }
         let publish = if self.catalog_v2_enabled {
             let cut =
                 catalog::CatalogCut::capture(self.catalog_root.clone(), &staged_tablets, changed);
@@ -8731,6 +8736,55 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
         }
 
+        // Apply and validate coverage bounds BEFORE writing any L1/L0 part files
+        // or advancing fence watermarks, so over-fragmented slices fail cleanly
+        // without coarsening pending gaps, modifying committed_seq, or poisoning.
+        let milestone = {
+            let coverage = Arc::make_mut(&mut state.coverage);
+            let milestone = if more_pages {
+                let chunk = chunks
+                    .last()
+                    .ok_or(ContractError::InvalidArgument("empty backfill page"))?;
+                let last_key = [
+                    chunk
+                        .samples
+                        .last()
+                        .map(|s| repair::page_key(chunk.scope_id, s)),
+                    chunk
+                        .exemplars
+                        .last()
+                        .map(|e| repair::exemplar_page_key(chunk.scope_id, e)),
+                ]
+                .into_iter()
+                .flatten()
+                .max()
+                .ok_or(ContractError::InvalidArgument("empty backfill chunk"))?;
+                coverage.record_backfill_page(BackfillCursor {
+                    window,
+                    after: last_key,
+                })?
+            } else if !covers_pending {
+                // A full-time sequence subset fills only those sequences. Keep
+                // the shared time gaps intact for the remaining history.
+                coverage.record_committed_write(header.selector.seq_range, None)?;
+                CoverageMilestone {
+                    scope_group: coverage.scope_group,
+                    tablet_id: tid,
+                    epoch: coverage.epoch,
+                    committed_seq: coverage.committed_seq,
+                    remaining_pending_time_ranges: coverage.pending_time_ranges().to_vec(),
+                    fully_caught_up: coverage.is_fully_caught_up(),
+                }
+            } else {
+                coverage.install_backfill_slice(
+                    (window == CoverageManifest::ALL_TIME).then_some(header.selector.seq_range),
+                    window,
+                )?
+            };
+            crate::manifest::validate_coverage_manifest_bounds(coverage)?;
+            milestone
+        };
+
         let mut staged_next_part_id = self.next_part_id;
         let mut new_part_paths = Vec::new();
         for chunk in chunks {
@@ -8812,48 +8866,6 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             staged_tracker.upsert_tablet_cut(tid, state.fence.checkpoint_cut_seq)?;
         }
         state.uncommitted_seq_bounds.retain_gt(end);
-
-        let coverage = Arc::make_mut(&mut state.coverage);
-        let milestone = if more_pages {
-            let chunk = chunks
-                .last()
-                .ok_or(ContractError::InvalidArgument("empty backfill page"))?;
-            let last_key = [
-                chunk
-                    .samples
-                    .last()
-                    .map(|s| repair::page_key(chunk.scope_id, s)),
-                chunk
-                    .exemplars
-                    .last()
-                    .map(|e| repair::exemplar_page_key(chunk.scope_id, e)),
-            ]
-            .into_iter()
-            .flatten()
-            .max()
-            .ok_or(ContractError::InvalidArgument("empty backfill chunk"))?;
-            coverage.record_backfill_page(BackfillCursor {
-                window,
-                after: last_key,
-            })?
-        } else if !covers_pending {
-            // A full-time sequence subset fills only those sequences. Keep
-            // the shared time gaps intact for the remaining history.
-            coverage.record_committed_write(header.selector.seq_range, None)?;
-            CoverageMilestone {
-                scope_group: coverage.scope_group,
-                tablet_id: tid,
-                epoch: coverage.epoch,
-                committed_seq: coverage.committed_seq,
-                remaining_pending_time_ranges: coverage.pending_time_ranges().to_vec(),
-                fully_caught_up: coverage.is_fully_caught_up(),
-            }
-        } else {
-            coverage.install_backfill_slice(
-                (window == CoverageManifest::ALL_TIME).then_some(header.selector.seq_range),
-                window,
-            )?
-        };
 
         // Reserved IDs predate this publication. Keep cleanup armed through
         // all validation, then hand ownership to the publication barrier:
