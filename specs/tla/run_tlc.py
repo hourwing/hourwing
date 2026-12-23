@@ -611,7 +611,9 @@ STATES_RE = re.compile(
 DEPTH_RE = re.compile(r"The depth of the complete state graph search is\s+(\d+)\.")
 FINISHED_RE = re.compile(r"Finished in\s+(.+?)\s+at\s+\(")
 INV_VIOLATED_RE = re.compile(r"Error:\s+Invariant\s+([A-Za-z0-9_]+)\s+is violated\.")
-PROP_VIOLATED_RE = re.compile(r"Error:\s+Temporal properties were violated\.")
+PROP_VIOLATED_RE = re.compile(
+    r"Error:\s+Temporal propert(?:ies were|y\s+\S+\s+was)\s+violated\."
+)
 STATE_TRACE_RE = re.compile(r"^State\s+(\d+):", re.MULTILINE)
 COVERAGE_ACT_RE = re.compile(
     r"^<([A-Z][A-Za-z0-9_]+)\s+line\s+\d+[^>]*>:\s*(\d+):(\d+)", re.MULTILINE
