@@ -971,7 +971,8 @@ fn tablet_product_cardinality_quotas_follow_the_primary() {
                     "limited-a": {"max_active_series": 1},
                     "limited-rate": {"max_active_series": 20, "new_series_burst": 1, "max_new_series_per_hour": 0}
                 },
-                "tenants": {"limited-tenant": {"max_active_series": 1}}
+                // 32 tablets in SHARED => cluster ceiling 32 gives exactly 1 active series per shard.
+                "tenants": {"limited-tenant": {"max_active_series": 32}}
             }
         }),
     );
@@ -1000,6 +1001,16 @@ fn tablet_product_cardinality_quotas_follow_the_primary() {
         wait_for_query_readiness(&nodes[0], route, metric, &[]);
     }
 
+    // Under cluster-wide conservative shard budgeting (W8 Step 9), with 32 tablets (128 slots each,
+    // 1 macro-segment per tablet), a limit of 1 is assigned to the lowest-ID reachable tablet.
+    let funded_tablet = |scope: ScopeId| -> u64 {
+        select_shared_macro_subset(scope, 32, 4)
+            .unwrap()
+            .into_iter()
+            .map(|m| u64::from(m) + 1)
+            .min()
+            .unwrap()
+    };
     let labels = |scope| {
         let mut by_tablet = BTreeMap::new();
         for i in 0..256 {
@@ -1012,18 +1023,21 @@ fn tablet_product_cardinality_quotas_follow_the_primary() {
     };
     let a_labels = labels(2);
     let b_labels = labels(3);
-    let primary = (1..=3)
-        .find(|&id| {
-            a_labels.keys().filter(|&&tid| pair(tid).0 == id).count() >= 2
-                && b_labels.keys().any(|&tid| pair(tid).0 == id)
-        })
-        .expect("fixture must span two A tablets and a B tablet on one primary");
-    let mut choices = a_labels.iter().filter(|&(&tid, _)| pair(tid).0 == primary);
-    let (&a1_tablet, a1) = choices.next().unwrap();
-    let (&a2_tablet, a2) = choices.next().unwrap();
+    let a_funded_tablet = funded_tablet(ScopeId(2));
+    let mut a_funded_labels = (0..)
+        .map(|i| i.to_string())
+        .filter(|label| tablet(ScopeId(2), metric, label) == a_funded_tablet);
+    let a1 = a_funded_labels.next().unwrap();
+    let a2 = a_funded_labels.next().unwrap();
+    let (&a_other_tablet, a_other) = a_labels
+        .iter()
+        .find(|&(&tid, _)| tid != a_funded_tablet)
+        .expect("limited-a spans multiple reachable tablets");
+    let primary = pair(a_funded_tablet).0;
     let (_, b_label) = b_labels
         .iter()
         .find(|&(&tid, _)| pair(tid).0 == primary)
+        .or_else(|| b_labels.iter().next())
         .unwrap();
     let p = (primary - 1) as usize;
     let alternate = (p + 1) % 3;
@@ -1036,10 +1050,11 @@ fn tablet_product_cardinality_quotas_follow_the_primary() {
     .unwrap();
     let one = [(metric, a1.as_str(), now, 1.0)];
     let two = [(metric, a2.as_str(), now, 2.0)];
+    let other_shard = [(metric, a_other.as_str(), now, 4.0)];
     let serving = [(metric, b_label.as_str(), now, 7.0)];
     let barrier = std::sync::Barrier::new(3);
 
-    // Race two cold writes on different tablets of the same primary. B also uses that primary.
+    // Race two cold writes on limited-a's funded tablet. B writes concurrently.
     let (first, second) = thread::scope(|scope| {
         let first = scope.spawn(|| {
             barrier.wait();
@@ -1060,10 +1075,10 @@ fn tablet_product_cardinality_quotas_follow_the_primary() {
         (first.join().unwrap(), second.join().unwrap())
     });
     let (winner, winner_tablet, loser, rejection) = if first.0 == 204 {
-        (one, a1_tablet, two, second)
+        (one, a_funded_tablet, two, second)
     } else {
         assert_eq!(second.0, 204, "{}", String::from_utf8_lossy(&second.1));
-        (two, a2_tablet, one, first)
+        (two, a_funded_tablet, one, first)
     };
     let assert_quota = |(status, body): (u16, Vec<u8>), dimension| {
         let message = String::from_utf8_lossy(&body);
@@ -1071,6 +1086,12 @@ fn tablet_product_cardinality_quotas_follow_the_primary() {
         assert!(message.contains(dimension), "{message}");
     };
     assert_quota(rejection, "active_series");
+    // Unfunded sibling tablet must also reject so cluster-wide active count never exceeds 1.
+    assert_ne!(a_other_tablet, a_funded_tablet);
+    assert_quota(
+        push(&nodes[alternate], a, &other_shard).unwrap(),
+        "active_series",
+    );
     for node in [&nodes[p], &nodes[alternate]] {
         assert_quota(push(node, a, &loser).unwrap(), "active_series");
         assert_eq!(push(node, a, &winner).unwrap().0, 204, "exact retry at cap");
@@ -1087,7 +1108,7 @@ fn tablet_product_cardinality_quotas_follow_the_primary() {
         ["7"]
     );
 
-    let rate_tablet = *labels(4).keys().next().unwrap();
+    let rate_tablet = funded_tablet(ScopeId(4));
     let mut rate_labels = (256..)
         .map(|i| i.to_string())
         .filter(|label| tablet(ScopeId(4), metric, label) == rate_tablet);
@@ -1127,19 +1148,43 @@ fn tablet_product_cardinality_quotas_follow_the_primary() {
     );
 
     let tenant_a = labels(5);
-    let tenant_b = labels(6);
+    let mut tenant_second_route = tenant_two.to_string();
+    let mut tenant_b = labels(6);
+    if !tenant_a.keys().any(|tid| tenant_b.contains_key(tid)) {
+        // If ScopeId(5) and ScopeId(6) have disjoint 4-macro subsets, register one more subkey
+        // under `limited-tenant` that shares a tablet with `limited-tenant:one`.
+        for extra in 7u32..32 {
+            let route = format!("/r/limited-tenant:sub{extra}");
+            eventually("extra tenant RouteKey registration", || {
+                match push(&nodes[0], &route, &[]) {
+                    Ok((503, _)) | Err(_) => None,
+                    Ok((status, body)) => {
+                        assert_eq!(status, 204, "{route}: {}", String::from_utf8_lossy(&body));
+                        Some(())
+                    }
+                }
+            });
+            let candidate = labels(extra);
+            if tenant_a.keys().any(|tid| candidate.contains_key(tid)) {
+                wait_for_query_readiness(&nodes[0], &route, metric, &[]);
+                tenant_second_route = route;
+                tenant_b = candidate;
+                break;
+            }
+        }
+    }
     let (tenant_primary, left, right) = tenant_a
         .iter()
-        .find_map(|(&tablet, left)| {
-            let primary = pair(tablet).0;
+        .find_map(|(&tid, left)| {
             tenant_b
-                .iter()
-                .find(|&(&tid, _)| pair(tid).0 == primary)
-                .map(|(_, right)| (primary, left, right))
+                .get(&tid)
+                .map(|right| (pair(tid).0, left.as_str(), right.as_str()))
         })
-        .expect("fixture subkeys must share one primary");
+        .expect(
+            "limited-tenant subkeys must share a tablet to exercise per-shard namespace ceiling",
+        );
     assert_eq!(
-        push(&nodes[0], tenant_one, &[(metric, left.as_str(), now, 1.0)])
+        push(&nodes[0], tenant_one, &[(metric, left, now, 1.0)])
             .unwrap()
             .0,
         204
@@ -1147,8 +1192,8 @@ fn tablet_product_cardinality_quotas_follow_the_primary() {
     assert_quota(
         push(
             &nodes[tenant_primary as usize % 3],
-            tenant_two,
-            &[(metric, right.as_str(), now, 1.0)],
+            &tenant_second_route,
+            &[(metric, right, now, 1.0)],
         )
         .unwrap(),
         "active_series",

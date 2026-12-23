@@ -2821,18 +2821,25 @@ impl ClusterRuntime {
         &self,
         headers: &hyper::HeaderMap,
     ) -> Result<(), ClusterHttpError> {
+        let pairs: Vec<(&[u8], &[u8])> = headers
+            .iter()
+            .map(|(k, v)| (k.as_str().as_bytes(), v.as_bytes()))
+            .collect();
+        self.authorize_diagnostics_headers(&pairs)
+    }
+
+    pub(crate) fn authorize_diagnostics_headers(
+        &self,
+        headers: &[(&[u8], &[u8])],
+    ) -> Result<(), ClusterHttpError> {
         if !self.config.auth_policy.require_route_key {
             return Ok(());
         }
         let viewer = ViewerPrivilege::Tenant {
             authorized_scopes: &[],
         };
-        let token = extract_bearer_token(
-            headers
-                .iter()
-                .map(|(k, v)| (k.as_str().as_bytes(), v.as_bytes())),
-        )
-        .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(viewer)))?;
+        let token = extract_bearer_token(headers.iter().copied())
+            .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(viewer)))?;
         self.config
             .auth_policy
             .authorize_diagnostics(token.as_deref())
@@ -3332,7 +3339,6 @@ impl ClusterRuntime {
                         product,
                         snapshot,
                         product::cardinality::CardinalityGroup::default(),
-                        self.clock.now_millis(),
                     )
                 });
 
@@ -3792,10 +3798,13 @@ impl ClusterRuntime {
             } else {
                 cardinality_group
                     .as_mut()
-                    .map(|(product, snapshot, group, now)| {
+                    .map(|(product, snapshot, group)| {
                         let mut state = product.cardinality.write();
                         state.expire();
-                        (state, *snapshot, group, *now)
+                        // Sample monotonic clock strictly inside `cardinality.write()` so
+                        // concurrent groups never pre-sample stale timestamps off-lock.
+                        let now = self.clock.now_millis();
+                        (state, *snapshot, group, now)
                     })
             };
             let mut prepare = |pool: &mut PersistentTabletPool<RealFs, SystemMonoClock>,
@@ -4158,13 +4167,15 @@ impl ClusterRuntime {
                 }
                 if let Some((state, snapshot, group, now)) = &mut cardinality_guard {
                     // With no changes reserve() has zero projected cost and returns
-                    // before touching the enforcer. Active-window extensions still count.
+                    // before touching the enforcer. Active-window extensions still pin renewals.
                     if !changes.is_empty() {
                         group
                             .reserve_with_labels(
                                 state,
                                 snapshot,
                                 sub.scope_id,
+                                sub.scope_group,
+                                sub.tablet_id,
                                 &changes,
                                 &label_arena,
                                 *now,
@@ -4266,10 +4277,11 @@ impl ClusterRuntime {
         // A same-group retry may have seen a tentative receipt in the failed
         // WAL group. No receipt can escape a poisoned pool.
         if self.product.is_some() && poisoned {
-            if let Some((product, _, mut group, _)) = cardinality_group {
+            if let Some((product, _, mut group)) = cardinality_group {
                 if !group.is_empty() {
                     let mut state = product.cardinality.write();
-                    group.release_reservations(&mut state);
+                    let release_now = self.clock.now_millis();
+                    group.release_reservations_at(&mut state, release_now);
                 }
             }
             return Err(ClusterHttpError::unavailable(
@@ -4279,7 +4291,7 @@ impl ClusterRuntime {
         if let Some(product) = &self.product {
             product.writes.record_wal_group(outcome.wal_sync_ops);
         }
-        if let Some((product, snapshot, mut group, now)) = cardinality_group {
+        if let Some((product, snapshot, mut group)) = cardinality_group {
             let needs_settle = !group.is_empty()
                 || sub_metas.iter().any(|meta| {
                     meta.as_ref()
@@ -4287,6 +4299,7 @@ impl ClusterRuntime {
                 });
             if needs_settle {
                 let mut state = product.cardinality.write();
+                let settle_now = self.clock.now_millis();
                 let accepted = sub_metas.iter_mut().filter_map(|meta| meta.as_mut().ok());
                 for ((sub, _, _, changes, settled_arena), ack) in accepted.zip(&outcome.results) {
                     // An empty settlement neither marks identities nor charges new series.
@@ -4304,13 +4317,15 @@ impl ClusterRuntime {
                             &mut state,
                             snapshot,
                             sub.scope_id,
+                            sub.scope_group,
+                            sub.tablet_id,
                             std::mem::take(changes),
                             &arena,
-                            now,
+                            settle_now,
                         );
                     }
                 }
-                group.release_reservations(&mut state);
+                group.release_reservations_at(&mut state, settle_now);
                 product
                     .maintenance_backlog
                     .update_active_series(state.active_series_total());
@@ -5701,26 +5716,33 @@ impl ClusterRuntime {
         ))
     }
 
-    /// Executes `GET /api/v1/status/cardinality` (global diagnostic or tenant-scoped under `/r/<route_key>/...`).
+    /// Executes `GET /api/v1/status/cardinality` (global diagnostic when unrouted, or tenant-scoped
+    /// whenever a `RouteKey` is supplied via `/r/<route_key>/...`, `X-Scope-OrgID`, or `X-Hourwing-Route-Key`).
     pub fn execute_cardinality_status(
         &self,
         raw_uri: &str,
         headers: &[(&[u8], &[u8])],
         params: &[(String, String)],
-        is_scoped: bool,
     ) -> Result<Vec<u8>, ClusterHttpError> {
         use product::cardinality::governance::{
-            aggregate_cluster_governance, DEFAULT_GOVERNANCE_WINDOW_SECS, MAX_GOVERNANCE_LIMIT,
-            MAX_GOVERNANCE_WINDOW_SECS, MIN_GOVERNANCE_WINDOW_SECS,
+            aggregate_cluster_governance_exact, DEFAULT_GOVERNANCE_WINDOW_SECS,
+            MAX_GOVERNANCE_LIMIT, MAX_GOVERNANCE_WINDOW_SECS, MIN_GOVERNANCE_WINDOW_SECS,
         };
-        let (scope_filter, snapshot) = if is_scoped {
+        let anon_viewer = ViewerPrivilege::Tenant {
+            authorized_scopes: &[],
+        };
+        let extracted = extract_http_route(raw_uri, headers.iter().copied())
+            .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(anon_viewer)))?;
+        let (scope_filter, snapshot) = if extracted.route_key.is_some() {
             let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
             let filter: BTreeSet<ScopeId> = auth.authorized_scopes.into_iter().collect();
             (Some(filter), snapshot)
         } else {
+            self.authorize_diagnostics_headers(headers)?;
             let snapshot = self.refresh_snapshot()?;
             (None, snapshot)
         };
+        let is_scoped = scope_filter.is_some();
 
         let limit = match first_param(params, "limit") {
             None => 10usize,
@@ -5773,23 +5795,31 @@ impl ClusterRuntime {
         }
 
         let value = if let Some(product) = &self.product {
-            let (snapshots, partial) =
-                self.collect_cardinality_governance(product, window_ms, scope_filter.as_ref());
+            let (snapshots, report, exact_attr, coverage) = self.collect_cardinality_governance(
+                product,
+                window_ms,
+                window_secs,
+                scope_filter.as_ref(),
+            );
             let (quota_cfg, defaults) = {
                 let card = product.cardinality.read();
                 (card.config().clone(), card.defaults())
             };
-            aggregate_cluster_governance(
+            aggregate_cluster_governance_exact(
                 &snapshots,
                 &scope_names,
                 &quota_cfg,
                 defaults,
                 limit,
                 window_secs,
-                partial,
+                report.partial,
+                is_scoped,
+                Some(&report),
+                exact_attr.as_ref(),
+                Some(&coverage),
             )
         } else {
-            aggregate_cluster_governance(
+            aggregate_cluster_governance_exact(
                 &[],
                 &scope_names,
                 &product::cardinality::CardinalityConfig::default(),
@@ -5797,6 +5827,10 @@ impl ClusterRuntime {
                 limit,
                 window_secs,
                 false,
+                is_scoped,
+                None,
+                None,
+                None,
             )
         };
         serde_json::to_vec(&value)

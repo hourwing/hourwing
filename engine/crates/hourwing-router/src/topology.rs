@@ -799,6 +799,136 @@ impl RoutingTableSnapshot {
         self.groups.keys().copied().collect()
     }
 
+    /// Enumerates all actual reachable `(scope_group, tablet_id, reachable_slot_count)` tuples for
+    /// `scope_id` in deterministic ascending `(scope_group, tablet_id)` order.
+    ///
+    /// Tablets in `ScopeGroupId::SHARED` that do not overlap `scope_id`'s deterministic `k`-of-32
+    /// shuffle-sharding macro-segment subset are excluded (weight 0).
+    pub fn reachable_tablets_for_scope(
+        &self,
+        scope_id: ScopeId,
+    ) -> Result<Vec<(ScopeGroupId, TabletId, u64)>> {
+        self.reachable_tablets_for_scope_with_promoted(scope_id, true)
+    }
+
+    /// Same as [`Self::reachable_tablets_for_scope`], with explicit control over whether a
+    /// `Promoted` scope includes its `new_group` tablets (static A0 freezes promotion expansion
+    /// until old-group allocations are released; A1 tracks both groups).
+    pub fn reachable_tablets_for_scope_with_promoted(
+        &self,
+        scope_id: ScopeId,
+        include_promoted_new_group: bool,
+    ) -> Result<Vec<(ScopeGroupId, TabletId, u64)>> {
+        let entry = self
+            .scopes
+            .get(&scope_id)
+            .ok_or(RouterError::UnknownScopeId(scope_id))?;
+        let mut weights: BTreeMap<(ScopeGroupId, TabletId), u64> = BTreeMap::new();
+        let add_shared_subset =
+            |weights: &mut BTreeMap<(ScopeGroupId, TabletId), u64>, subset: &[u16]| -> Result<()> {
+                let group = self.group_topology(ScopeGroupId::SHARED)?;
+                for &macro_seg in subset {
+                    let seg_start = macro_seg.saturating_mul(SLOTS_PER_MACRO_SEGMENT);
+                    let seg_end = seg_start
+                        .saturating_add(SLOTS_PER_MACRO_SEGMENT)
+                        .saturating_sub(1);
+                    let seg_range = SlotRange::new(seg_start, seg_end)?;
+                    for tablet in group.tablets_overlapping(seg_range) {
+                        let lo = tablet.slot_range.start.max(seg_range.start);
+                        let hi = tablet.slot_range.end_inclusive.min(seg_range.end_inclusive);
+                        if hi >= lo {
+                            let overlap = u64::from(hi - lo) + 1;
+                            *weights
+                                .entry((ScopeGroupId::SHARED, tablet.tablet_id))
+                                .or_default() += overlap;
+                        }
+                    }
+                }
+                Ok(())
+            };
+        let add_dedicated_group = |weights: &mut BTreeMap<(ScopeGroupId, TabletId), u64>,
+                                   group_id: ScopeGroupId|
+         -> Result<()> {
+            let group = self.group_topology(group_id)?;
+            for tablet in group.tablets() {
+                let slots =
+                    u64::from(tablet.slot_range.end_inclusive - tablet.slot_range.start) + 1;
+                *weights.entry((group_id, tablet.tablet_id)).or_default() += slots;
+            }
+            Ok(())
+        };
+
+        match entry.placement {
+            ScopePlacement::Shared { .. } => {
+                if let Some(subset) = entry.shared_macro_subset.as_deref() {
+                    add_shared_subset(&mut weights, subset)?;
+                }
+            }
+            ScopePlacement::Dedicated { group_id } => {
+                add_dedicated_group(&mut weights, group_id)?;
+            }
+            ScopePlacement::Promoted(p) => {
+                if let Some(subset) = entry.shared_macro_subset.as_deref() {
+                    add_shared_subset(&mut weights, subset)?;
+                }
+                if include_promoted_new_group {
+                    add_dedicated_group(&mut weights, p.new_group)?;
+                }
+            }
+        }
+        Ok(weights
+            .into_iter()
+            .filter(|(_, w)| *w > 0)
+            .map(|((g, t), w)| (g, t, w))
+            .collect())
+    }
+
+    /// Enumerates all logical `(scope_group, tablet_id, slot_count)` shards potentially reachable
+    /// by tenant `namespace`, independent of how many shared products are registered under it.
+    ///
+    /// Includes all tablets of `ScopeGroupId::SHARED` (when present) plus any dedicated groups
+    /// owned by scopes in `namespace`, sorted deterministically by `(scope_group, tablet_id)`.
+    pub fn reachable_tablets_for_namespace(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<(ScopeGroupId, TabletId, u64)>> {
+        let mut group_ids: std::collections::BTreeSet<ScopeGroupId> =
+            std::collections::BTreeSet::new();
+        if self.groups.contains_key(&ScopeGroupId::SHARED) {
+            group_ids.insert(ScopeGroupId::SHARED);
+        }
+        for &sid in self.scopes_in_namespace(namespace) {
+            if let Some(entry) = self.scopes.get(&sid) {
+                match entry.placement {
+                    ScopePlacement::Shared { .. } => {
+                        group_ids.insert(ScopeGroupId::SHARED);
+                    }
+                    ScopePlacement::Dedicated { group_id } => {
+                        group_ids.insert(group_id);
+                    }
+                    ScopePlacement::Promoted(p) => {
+                        group_ids.insert(ScopeGroupId::SHARED);
+                        group_ids.insert(p.new_group);
+                    }
+                }
+            }
+        }
+        let mut weights: BTreeMap<(ScopeGroupId, TabletId), u64> = BTreeMap::new();
+        for gid in group_ids {
+            let group = self.group_topology(gid)?;
+            for tablet in group.tablets() {
+                let slots =
+                    u64::from(tablet.slot_range.end_inclusive - tablet.slot_range.start) + 1;
+                *weights.entry((gid, tablet.tablet_id)).or_default() += slots;
+            }
+        }
+        Ok(weights
+            .into_iter()
+            .filter(|(_, w)| *w > 0)
+            .map(|((g, t), w)| (g, t, w))
+            .collect())
+    }
+
     /// Produces a new snapshot version with `old_key` renamed to `new_key` in O(1) without
     /// mutating `ScopeId`, `ScopePlacement`, macro subsets, or `ScopeGroupTopology` (`Arc`-shared zero-copy).
     pub fn rename_route_key(
@@ -1316,5 +1446,58 @@ mod tests {
         assert_eq!(macro0.len(), 2);
         assert_eq!(macro0[0].tablet_id, TabletId(900));
         assert_eq!(macro0[1].tablet_id, TabletId(901));
+    }
+
+    #[test]
+    fn reachable_tablets_respect_shuffle_subset_and_keep_namespace_weights_stable() {
+        let mut builder = RoutingTableBuilder::new(1);
+        builder.add_scope_group(
+            ScopeGroupTopology::uniform(
+                ScopeGroupId::SHARED,
+                16,
+                1,
+                &[NodeId(1), NodeId(2), NodeId(3)],
+                Epoch(1),
+                TabletSeq::ZERO,
+            )
+            .expect("uniform 16"),
+        );
+        let s1 = ScopeId(2);
+        builder
+            .register_scope(
+                RouteKey::parse("acme:payments").expect("rk1"),
+                s1,
+                ScopePlacement::Shared { k: 2 },
+            )
+            .expect("reg1");
+        let snap1 = builder.clone().build().expect("snap1");
+
+        // Scope s1 has k=2 macro-segments -> 256 total reachable slots across at most 2 tablets.
+        let s1_reachable = snap1.reachable_tablets_for_scope(s1).expect("s1 reachable");
+        assert!(!s1_reachable.is_empty());
+        assert!(s1_reachable.len() <= 2);
+        let total_slots: u64 = s1_reachable.iter().map(|(_, _, w)| *w).sum();
+        assert_eq!(total_slots, 256);
+
+        // Namespace "acme" enumerates all 16 tablets of SHARED (4096 slots).
+        let ns_before = snap1
+            .reachable_tablets_for_namespace("acme")
+            .expect("ns before");
+        assert_eq!(ns_before.len(), 16);
+        assert_eq!(ns_before.iter().map(|(_, _, w)| *w).sum::<u64>(), 4096);
+
+        // Registering another shared product in "acme" must NOT alter namespace tablet weights!
+        builder
+            .register_scope(
+                RouteKey::parse("acme:orders").expect("rk2"),
+                ScopeId(3),
+                ScopePlacement::Shared { k: 4 },
+            )
+            .expect("reg2");
+        let snap2 = builder.build().expect("snap2");
+        let ns_after = snap2
+            .reachable_tablets_for_namespace("acme")
+            .expect("ns after");
+        assert_eq!(ns_before, ns_after);
     }
 }

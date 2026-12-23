@@ -1148,6 +1148,16 @@ impl ClusterRuntime {
                 .maintenance_backlog
                 .update(pool.maintenance_backlog(), pool.compact_staging_rows());
         }
+        // S6: Bounded background schema backfill for large (>200k) recovered tablets.
+        // Yields immediately to exclusive writers, tablet moves, hot flushes, and page pressure.
+        if node.exclusive_waiting.load(Ordering::Acquire) == 0
+            && !moving
+            && hot_flushes.is_none()
+            && !self.product_page_pressure()
+        {
+            self.product_schema_backfill_step(product, node);
+            self.product_quota_reconcile_step(product, node);
+        }
         let step = match result {
             Ok(step) => step,
             Err(error) => {
@@ -1176,6 +1186,341 @@ impl ClusterRuntime {
             .max(step.max_pool_lock_time.as_micros());
         status.max_manifest_us = status.max_manifest_us.max(step.manifest_time.as_micros());
         status.max_step_us = status.max_step_us.max(started.elapsed().as_micros());
+    }
+
+    fn product_schema_backfill_step(&self, product: &ProductRuntime, node: &StorageNode) {
+        const MAX_BACKFILL_BATCH: usize = 512;
+        const MAX_BACKFILL_BUDGET: Duration = Duration::from_millis(1);
+        let has_pending = product
+            .cardinality
+            .try_read()
+            .is_some_and(|card| card.has_pending_schema_backfill());
+        if !has_pending {
+            return;
+        }
+        let batch = {
+            let Some(mut card) = product.cardinality.try_write() else {
+                return;
+            };
+            card.take_schema_backfill_batch(MAX_BACKFILL_BATCH)
+        };
+        let Some((tablet, entries)) = batch else {
+            return;
+        };
+        // Short non-blocking pool read to grab an immutable directory snapshot & epoch/dir_gen.
+        let snapshot = {
+            let Some(pool) = node.pool.try_read() else {
+                if let Some(mut card) = product.cardinality.try_write() {
+                    card.requeue_schema_backfill(tablet, &entries);
+                }
+                return;
+            };
+            match pool.primary_resolve_snapshot(tablet) {
+                Ok((fence, _alloc, dir, dir_gen)) => Some((fence.installed_epoch, dir, dir_gen)),
+                Err(_) => None,
+            }
+        };
+        let Some((snap_epoch, dir, snap_dir_gen)) = snapshot else {
+            // Tablet is no longer primary (demoted/handed off); leave pending bits cleared.
+            return;
+        };
+
+        // Decode metric + label names completely off-lock, bounded by <= 512 IDs or 1 ms.
+        let started = Instant::now();
+        let mut resolved = Vec::with_capacity(entries.len());
+        let mut processed = 0usize;
+        for (idx, &(series_id, scope)) in entries.iter().enumerate() {
+            if idx > 0
+                && idx % 64 == 0
+                && (started.elapsed() >= MAX_BACKFILL_BUDGET
+                    || node.exclusive_waiting.load(Ordering::Acquire) > 0)
+            {
+                break;
+            }
+            let mut metric: Option<Box<str>> = None;
+            let mut label_names: Vec<Box<str>> = Vec::new();
+            let found = dir.visit_labels(series_id, |k, v| {
+                if k == "__name__" {
+                    metric = Some(v.into());
+                } else {
+                    label_names.push(k.into());
+                }
+                true
+            });
+            processed = idx + 1;
+            if found {
+                resolved.push(cardinality::ResolvedSchemaBackfill {
+                    series_id,
+                    scope,
+                    metric: metric.unwrap_or_else(|| "__unknown__".into()),
+                    label_names,
+                });
+            }
+        }
+        // Release directory Arc before re-acquiring storage locks so compaction/cleanup is never pinned.
+        drop(dir);
+
+        // Re-validate epoch and directory generation in strict `pool -> cardinality` lock order.
+        let Some(pool) = node.pool.try_read() else {
+            if let Some(mut card) = product.cardinality.try_write() {
+                card.requeue_schema_backfill(tablet, &entries);
+            }
+            return;
+        };
+        let still_valid =
+            pool.primary_resolve_snapshot(tablet)
+                .is_ok_and(|(fence, _, _, cur_gen)| {
+                    fence.installed_epoch == snap_epoch && cur_gen == snap_dir_gen
+                });
+        if !still_valid {
+            return;
+        }
+        if let Some(mut card) = product.cardinality.try_write() {
+            card.apply_resolved_schema_backfill(tablet, &resolved);
+            if processed < entries.len() {
+                card.requeue_schema_backfill(tablet, &entries[processed..]);
+            }
+        }
+    }
+
+    /// Handles storage-node-only RPC 38 (`peer_rpc::QUOTA_SCHEDULE`) without holding `pool` or
+    /// `cardinality` locks across network I/O (W8 Step 11).
+    pub(crate) fn handle_quota_schedule_rpc(
+        &self,
+        control: &crate::control_plane::socket::SocketControlPlane,
+        _peer: u64,
+        body: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        use cardinality::scheduler::{
+            build_borrow_command, reply_to_schedule_response, QuotaScheduleRequest,
+            QuotaScheduleResponse,
+        };
+        let req: QuotaScheduleRequest = crate::control_plane::socket::parse(body)?;
+        let resp: QuotaScheduleResponse = match req {
+            QuotaScheduleRequest::ReadLedger => match control.read_quota_ledger_linearizable() {
+                Ok((cluster_version, ledger)) => QuotaScheduleResponse::LedgerSnapshot {
+                    cluster_version,
+                    ledger,
+                },
+                Err(err) => QuotaScheduleResponse::Rejected {
+                    reason: err.to_string(),
+                },
+            },
+            QuotaScheduleRequest::RequestBorrow {
+                policy_version,
+                key,
+                to,
+                owner_epoch,
+                requested,
+                boot_id,
+            } => match control.read_quota_ledger_linearizable() {
+                Ok((cluster_version, ledger)) => {
+                    let reachable_donors: BTreeSet<crate::control_plane::quota_ledger::CpShardId> =
+                        ledger
+                            .as_ref()
+                            .map(|l| l.allocations.iter().map(|a| a.shard).collect())
+                            .unwrap_or_default();
+                    match build_borrow_command(
+                        cluster_version,
+                        ledger.as_ref(),
+                        policy_version,
+                        key,
+                        to,
+                        owner_epoch,
+                        requested,
+                        boot_id,
+                        &reachable_donors,
+                    ) {
+                        Ok(cmd) => match control.propose_quota_ledger(cmd) {
+                            Ok(reply) => reply_to_schedule_response(reply),
+                            Err(err) => QuotaScheduleResponse::Rejected {
+                                reason: err.to_string(),
+                            },
+                        },
+                        Err(reason) => QuotaScheduleResponse::Rejected { reason },
+                    }
+                }
+                Err(err) => QuotaScheduleResponse::Rejected {
+                    reason: err.to_string(),
+                },
+            },
+            QuotaScheduleRequest::FreezeSource {
+                tx_id,
+                policy_version,
+                key,
+                shard,
+                owner_epoch: _,
+                expected_generation,
+                requested,
+            } => {
+                let Ok(product) = self.product() else {
+                    return peer_rpc::reply(Ok(QuotaScheduleResponse::Rejected {
+                        reason: "product runtime unavailable".into(),
+                    }))
+                    .map_err(|e| e.to_string());
+                };
+                let mut card = product.cardinality.write();
+                let now = self.clock.now_millis();
+                card.handle_local_freeze_source(
+                    tx_id,
+                    policy_version,
+                    &key,
+                    shard,
+                    expected_generation,
+                    requested,
+                    now,
+                )
+            }
+            QuotaScheduleRequest::UnfreezeSource { tx_id, .. } => {
+                let Ok(product) = self.product() else {
+                    return peer_rpc::reply(Ok(QuotaScheduleResponse::Rejected {
+                        reason: "product runtime unavailable".into(),
+                    }))
+                    .map_err(|e| e.to_string());
+                };
+                let mut card = product.cardinality.write();
+                let now = self.clock.now_millis();
+                card.handle_local_unfreeze_after_abort(tx_id, now)
+            }
+            QuotaScheduleRequest::ReturnIdle {
+                policy_version,
+                key,
+                from,
+                expected_generation,
+                amount,
+            } => {
+                let cmd = crate::control_plane::quota_ledger::QuotaLedgerCommand::ReturnToIdle {
+                    policy_version,
+                    key,
+                    from,
+                    expected_generation,
+                    amount,
+                };
+                match control.propose_quota_ledger(cmd) {
+                    Ok(
+                        crate::control_plane::quota_ledger::QuotaLedgerReply::AllocationUpdated {
+                            shard,
+                            issued,
+                            generation,
+                            quota_epoch,
+                        },
+                    ) => QuotaScheduleResponse::Returned {
+                        shard,
+                        issued,
+                        generation,
+                        quota_epoch,
+                    },
+                    Ok(other) => QuotaScheduleResponse::Rejected {
+                        reason: format!("unexpected ReturnToIdle reply: {other:?}"),
+                    },
+                    Err(err) => QuotaScheduleResponse::Rejected {
+                        reason: err.to_string(),
+                    },
+                }
+            }
+        };
+        peer_rpc::reply(Ok(resp)).map_err(|e| e.to_string())
+    }
+
+    /// Bounded off-lock background A1 quota ledger reconciliation and coalesced borrow dispatch.
+    /// Never holds `pool` or `cardinality` locks while performing RPC 38 I/O.
+    fn product_quota_reconcile_step(&self, product: &ProductRuntime, node: &StorageNode) {
+        use cardinality::scheduler::{
+            to_cp_budget_key, to_cp_shard, QuotaScheduleRequest, QuotaScheduleResponse,
+        };
+        const MAX_BORROWS_PER_STEP: usize = 8;
+        const QUOTA_RPC_TIMEOUT: Duration = Duration::from_millis(250);
+
+        let (needs_reconcile, policy_version, boot_id, demands) = {
+            let Some(mut card) = product.cardinality.try_write() else {
+                return;
+            };
+            let needs = card.a1_state.needs_ledger_reconcile;
+            let pver = card.a1_state.policy_version;
+            let bid = card.a1_state.local_boot_id.clone();
+            let batch = if card.a1_state.is_active() {
+                card.a1_state.borrow_queue.drain_batch(MAX_BORROWS_PER_STEP)
+            } else {
+                Vec::new()
+            };
+            (needs, pver, bid, batch)
+        };
+        if !needs_reconcile && demands.is_empty() {
+            return;
+        }
+        let Some(leader_id) = product
+            .raft_status
+            .as_ref()
+            .and_then(|f| f().get("leader").and_then(serde_json::Value::as_u64))
+        else {
+            return;
+        };
+        if needs_reconcile {
+            if let Ok(QuotaScheduleResponse::LedgerSnapshot {
+                cluster_version,
+                ledger,
+            }) = product.rpc.call_with_timeout::<_, QuotaScheduleResponse>(
+                leader_id,
+                peer_rpc::QUOTA_SCHEDULE,
+                &QuotaScheduleRequest::ReadLedger,
+                QUOTA_RPC_TIMEOUT,
+            ) {
+                let local_primaries: BTreeSet<TabletId> = node
+                    .fences
+                    .watermarks()
+                    .into_iter()
+                    .filter_map(|(_, tid, _)| {
+                        node.fences
+                            .get(tid)
+                            .filter(|f| f.role == TabletRole::Primary)
+                            .map(|_| tid)
+                    })
+                    .collect();
+                let mut card = product.cardinality.write();
+                let now = self.clock.now_millis();
+                card.reconcile_from_a1_ledger(
+                    cluster_version,
+                    ledger.as_ref(),
+                    &local_primaries,
+                    now,
+                );
+            }
+        }
+        for (bkey, target, want) in demands {
+            let owner_epoch = node
+                .fences
+                .get(target.tablet_id)
+                .filter(|f| f.role == TabletRole::Primary)
+                .map_or(0, |f| f.installed_epoch.0);
+            if owner_epoch == 0 {
+                continue;
+            }
+            let req = QuotaScheduleRequest::RequestBorrow {
+                policy_version,
+                key: to_cp_budget_key(&bkey),
+                to: to_cp_shard(target),
+                owner_epoch,
+                requested: want,
+                boot_id: Some(boot_id.clone()),
+            };
+            if let Ok(QuotaScheduleResponse::BorrowGranted { issued, .. }) =
+                product.rpc.call_with_timeout::<_, QuotaScheduleResponse>(
+                    leader_id,
+                    peer_rpc::QUOTA_SCHEDULE,
+                    &req,
+                    QUOTA_RPC_TIMEOUT,
+                )
+            {
+                let mut card = product.cardinality.write();
+                let now = self.clock.now_millis();
+                card.apply_a1_shard_budget(
+                    bkey,
+                    target,
+                    cardinality::scheduler::amounts_to_slice(issued),
+                    now,
+                );
+            }
+        }
     }
 
     pub(crate) fn product_maintenance_failed(&self) -> bool {
@@ -1729,108 +2074,460 @@ impl ClusterRuntime {
         &self,
         req: cardinality::governance::CardinalityStatusRpcRequest,
     ) -> Result<cardinality::governance::NodeGovernanceSnapshot, String> {
+        use cardinality::governance::{
+            compute_scope_filter_hash, governance_window_start_ms, slice_governance_v2_pages,
+            GovernanceProjection, MetricBaselineSummary, NodeGovernanceSnapshot, SeriesLabelTuple,
+            GOVERNANCE_RPC_MAX_REQUEST_BYTES, GOVERNANCE_RPC_PROTOCOL_V2,
+            GOVERNANCE_SNAPSHOT_TTL_MS,
+        };
+        let req_bytes = serde_json::to_vec(&req)
+            .map_err(|e| format!("encode governance request: {e}"))?
+            .len();
+        if req_bytes > GOVERNANCE_RPC_MAX_REQUEST_BYTES {
+            return Err("peer request exceeds frame limit".to_owned());
+        }
         let product = self.product().map_err(|e| e.message)?;
-        let filter: Option<BTreeSet<ScopeId>> =
-            req.scopes.map(|ids| ids.into_iter().map(ScopeId).collect());
-        let mut card = product.cardinality.write();
-        Ok(card.governance_snapshot(req.window_ms, filter.as_ref()))
+        let filter: Option<BTreeSet<ScopeId>> = req
+            .scopes
+            .as_ref()
+            .map(|ids| ids.iter().copied().map(ScopeId).collect());
+
+        // Legacy v1 request: return classic unpaginated summary without v2 fields.
+        if req.protocol_version != Some(GOVERNANCE_RPC_PROTOCOL_V2) {
+            let mut card = product.cardinality.write();
+            return Ok(card.governance_snapshot(req.window_ms, filter.as_ref()));
+        }
+
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(0);
+        let scope_hash = compute_scope_filter_hash(req.scopes.as_deref());
+
+        // Fast lock-free continuation page lookup (holds only read lock + cache mutex, NEVER pool lock!).
+        if let Some(cursor) = &req.cursor {
+            let card = product.cardinality.read();
+            let mut cache = card.snapshot_cache.lock();
+            return cache.get_page(cursor, scope_hash, req.window_ms, req.cut_ms, now_ms);
+        }
+
+        // Batch cross-primary baseline existence lookup (off-lock against cached snapshot).
+        if req.projection == Some(GovernanceProjection::BaselineLookup) {
+            if let Some(queries) = &req.baseline_queries {
+                let card = product.cardinality.read();
+                let mut cache = card.snapshot_cache.lock();
+                if let Some(snap_id) = req.snapshot_id {
+                    if let Some(hits) = cache.lookup_baselines(snap_id, scope_hash, queries, now_ms)
+                    {
+                        return Ok(NodeGovernanceSnapshot {
+                            enabled: true,
+                            wall_ms: now_ms,
+                            accepted_version: Some(GOVERNANCE_RPC_PROTOCOL_V2),
+                            baseline_query_hits: Some(hits),
+                            ..NodeGovernanceSnapshot::default()
+                        });
+                    }
+                }
+            }
+        }
+
+        let cut_ms = req.cut_ms.unwrap_or_else(|| (now_ms / 1000) * 1000);
+        let window_start_ms = governance_window_start_ms(cut_ms, req.window_ms);
+        let window_end_ms = (cut_ms.div_euclid(60_000) + 1).saturating_mul(60_000);
+
+        // Phase 1: short cardinality lock to capture summary + reconstructed baseline/created IDs.
+        let (summary, id_sets, continuous_since_ms, snapshot_id) = {
+            let mut card = product.cardinality.write();
+            let summary = card.governance_snapshot(req.window_ms, filter.as_ref());
+            let (sets, cont_since) = if summary.enabled
+                && req.projection != Some(GovernanceProjection::Summary)
+            {
+                card.reconstruct_window_identities(window_start_ms, window_end_ms, filter.as_ref())
+            } else {
+                (
+                    cardinality::governance::WindowIdentitySets::default(),
+                    now_ms,
+                )
+            };
+            let snap_id = card.snapshot_cache.lock().next_snapshot_id();
+            (summary, sets, cont_since, snap_id)
+        };
+
+        // Phase 2: short pool read lock to clone Arc<ReplicaSeriesDirectory> per referenced tablet.
+        let mut needed_tablets: BTreeSet<TabletId> = BTreeSet::new();
+        for &(tid, _) in id_sets.baseline_ids.keys() {
+            needed_tablets.insert(tid);
+        }
+        for &(tid, _) in id_sets.created_ids.keys() {
+            needed_tablets.insert(tid);
+        }
+        let mut tablet_dirs: BTreeMap<
+            TabletId,
+            Arc<hourwing_tablet_contract::series::ReplicaSeriesDirectory>,
+        > = BTreeMap::new();
+        if !needed_tablets.is_empty() {
+            if let Ok((_, node)) = self.product_node() {
+                let pool = node.pool.read();
+                for tid in needed_tablets {
+                    if let Ok((_, _, dir, _)) = pool.primary_resolve_snapshot(tid) {
+                        tablet_dirs.insert(tid, dir);
+                    }
+                }
+            }
+        }
+
+        // Phase 3: completely off-lock label decoding via `visit_labels`, then drop all directory Arcs.
+        let mut baselines: BTreeMap<(u32, String), MetricBaselineSummary> = BTreeMap::new();
+        let mut incomplete_scopes: BTreeSet<u32> = id_sets
+            .budget_incomplete_scopes
+            .iter()
+            .map(|s| s.0)
+            .collect();
+        for ((tid, scope), sids) in &id_sets.baseline_ids {
+            let Some(dir) = tablet_dirs.get(tid) else {
+                incomplete_scopes.insert(scope.0);
+                continue;
+            };
+            for &sid in sids {
+                if let Some(tuple) = SeriesLabelTuple::from_directory(scope.0, dir, sid) {
+                    baselines
+                        .entry((tuple.scope_id, tuple.metric))
+                        .or_default()
+                        .add_series_labels(&tuple.labels);
+                } else {
+                    incomplete_scopes.insert(scope.0);
+                }
+            }
+        }
+        let mut created_tuples: Vec<SeriesLabelTuple> = Vec::new();
+        for ((tid, scope), sids) in &id_sets.created_ids {
+            let Some(dir) = tablet_dirs.get(tid) else {
+                incomplete_scopes.insert(scope.0);
+                continue;
+            };
+            for &sid in sids {
+                if let Some(tuple) = SeriesLabelTuple::from_directory(scope.0, dir, sid) {
+                    created_tuples.push(tuple);
+                } else {
+                    incomplete_scopes.insert(scope.0);
+                }
+            }
+        }
+        drop(tablet_dirs);
+
+        let expires_at_ms = now_ms.saturating_add(GOVERNANCE_SNAPSHOT_TTL_MS);
+        let pages = slice_governance_v2_pages(
+            summary,
+            baselines.clone(),
+            created_tuples,
+            incomplete_scopes.into_iter().collect(),
+            cut_ms,
+            continuous_since_ms,
+            snapshot_id,
+            scope_hash,
+            req.window_ms,
+            expires_at_ms,
+            req.byte_budget,
+        )?;
+        let first_page = pages
+            .first()
+            .cloned()
+            .ok_or_else(|| "empty governance page slice".to_owned())?;
+        if pages.len() > 1 {
+            let card = product.cardinality.read();
+            let mut cache = card.snapshot_cache.lock();
+            cache.insert(
+                snapshot_id,
+                scope_hash,
+                req.window_ms,
+                cut_ms,
+                expires_at_ms,
+                pages,
+                baselines,
+                now_ms,
+            );
+        }
+        Ok(first_page)
     }
 
     pub(super) fn collect_cardinality_governance(
         &self,
         product: &ProductRuntime,
         window_ms: i64,
+        window_secs: u64,
         scope_filter: Option<&BTreeSet<ScopeId>>,
-    ) -> (Vec<cardinality::governance::NodeGovernanceSnapshot>, bool) {
+    ) -> (
+        Vec<cardinality::governance::NodeGovernanceSnapshot>,
+        cardinality::governance::GovernanceCollectionReport,
+        Option<cardinality::governance::ExactClusterAttribution>,
+        cardinality::governance::GovernanceCoverage,
+    ) {
+        use cardinality::governance::{
+            build_cluster_exact_attribution_and_coverage, classify_peer_governance_error,
+            filter_snapshot_scopes, CardinalityStatusRpcRequest, GovernanceCollectionReport,
+            GovernanceProjection, NodeGovernanceSnapshot, PeerGovernanceFailureKind,
+            PeerGovernanceOutcome, GOVERNANCE_RPC_MAX_REQUEST_BYTES, GOVERNANCE_RPC_PROTOCOL_V2,
+            GOVERNANCE_RPC_TARGET_PAGE_BYTES,
+        };
+        const MAX_PAGES_PER_NODE: usize = 64;
+
         let peer_ids: Vec<u64> = product.rpc.addresses().into_keys().collect();
         let timeout = Duration::from_millis(2500);
-        let req = cardinality::governance::CardinalityStatusRpcRequest {
+        let deadline = Instant::now() + timeout;
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(0);
+        // Unified whole-second cut point T shared across every storage node in this request.
+        let cut_ms = (now_ms / 1000) * 1000;
+        let req = CardinalityStatusRpcRequest {
             window_ms,
             scopes: scope_filter.map(|set| set.iter().map(|s| s.0).collect()),
+            protocol_version: Some(GOVERNANCE_RPC_PROTOCOL_V2),
+            cut_ms: Some(cut_ms),
+            projection: Some(GovernanceProjection::ExactAttributionPage),
+            cursor: None,
+            byte_budget: Some(GOVERNANCE_RPC_TARGET_PAGE_BYTES),
+            snapshot_id: None,
+            baseline_queries: None,
         };
-        let mut snapshots = Vec::with_capacity(peer_ids.len());
-        let mut partial = false;
+        let req_oversized = serde_json::to_vec(&req)
+            .map_or(true, |bytes| bytes.len() > GOVERNANCE_RPC_MAX_REQUEST_BYTES);
+
+        let merge_page = |dst: &mut NodeGovernanceSnapshot, mut next: NodeGovernanceSnapshot| {
+            dst.active_schemas.extend(next.active_schemas);
+            dst.churn_scopes.extend(next.churn_scopes);
+            if let Some(b) = next.exact_baseline_page.take() {
+                dst.exact_baseline_page
+                    .get_or_insert_with(Vec::new)
+                    .extend(b);
+            }
+            if let Some(c) = next.exact_created_page.take() {
+                dst.exact_created_page
+                    .get_or_insert_with(Vec::new)
+                    .extend(c);
+            }
+            if let Some(inc) = next.exact_incomplete_scopes.take() {
+                dst.exact_incomplete_scopes
+                    .get_or_insert_with(Vec::new)
+                    .extend(inc);
+            }
+            dst.next_cursor = next.next_cursor;
+        };
+
+        let mut outcomes = Vec::with_capacity(peer_ids.len());
         let mut remote_ids = Vec::new();
         for peer_id in peer_ids {
+            if req_oversized {
+                outcomes.push(PeerGovernanceOutcome::Failed {
+                    cause: PeerGovernanceFailureKind::OversizedRequest,
+                });
+                continue;
+            }
             if self.node_role.has_storage() && peer_id == product.rpc.id {
-                let mut card = product.cardinality.write();
-                snapshots.push(card.governance_snapshot(window_ms, scope_filter));
+                match self.local_cardinality_governance(req.clone()) {
+                    Ok(mut acc) => {
+                        if let Some(filter) = scope_filter {
+                            filter_snapshot_scopes(&mut acc, filter);
+                        }
+                        let mut failed_cause = None;
+                        let mut page_count = 1usize;
+                        while acc.accepted_version == Some(GOVERNANCE_RPC_PROTOCOL_V2) {
+                            let Some(cursor) = acc.next_cursor.take() else {
+                                break;
+                            };
+                            if page_count >= MAX_PAGES_PER_NODE {
+                                failed_cause = Some(PeerGovernanceFailureKind::OversizedResponse);
+                                break;
+                            }
+                            let mut next_req = req.clone();
+                            next_req.cursor = Some(cursor);
+                            match self.local_cardinality_governance(next_req) {
+                                Ok(mut page) => {
+                                    if page.accepted_version != Some(GOVERNANCE_RPC_PROTOCOL_V2) {
+                                        failed_cause = Some(PeerGovernanceFailureKind::DecodeError);
+                                        break;
+                                    }
+                                    if let Some(filter) = scope_filter {
+                                        filter_snapshot_scopes(&mut page, filter);
+                                    }
+                                    merge_page(&mut acc, page);
+                                    page_count += 1;
+                                }
+                                Err(_) => {
+                                    failed_cause = Some(PeerGovernanceFailureKind::Unknown);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(cause) = failed_cause {
+                            outcomes.push(PeerGovernanceOutcome::Failed { cause });
+                        } else if acc.enabled {
+                            outcomes.push(PeerGovernanceOutcome::Complete(acc));
+                        } else {
+                            outcomes.push(PeerGovernanceOutcome::Disabled(acc));
+                        }
+                    }
+                    Err(e) => {
+                        let cause = classify_peer_governance_error(&std::io::Error::other(e));
+                        outcomes.push(PeerGovernanceOutcome::Failed { cause });
+                    }
+                }
             } else {
                 remote_ids.push(peer_id);
             }
         }
         if !remote_ids.is_empty() {
-            let fetched: Vec<Option<cardinality::governance::NodeGovernanceSnapshot>> =
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(remote_ids.len());
-                    for peer_id in remote_ids {
-                        let rpc = product.rpc.clone();
-                        let req_clone = req.clone();
-                        let filter_clone = scope_filter.cloned();
-                        handles.push(scope.spawn(move || {
-                            match rpc.call_with_timeout::<
-                                _,
-                                cardinality::governance::NodeGovernanceSnapshot,
-                            >(
-                                peer_id,
-                                peer_rpc::CARDINALITY_STATUS,
-                                &req_clone,
-                                timeout,
-                            ) {
-                                Ok(snap) => Some(snap),
-                                Err(_) => {
-                                    // Mixed-version fallback: read active_series_by_scope from STATUS.
-                                    let status = rpc
-                                        .call_with_timeout::<_, serde_json::Value>(
-                                            peer_id,
-                                            peer_rpc::STATUS,
-                                            &(),
-                                            Duration::from_millis(1500),
-                                        )
-                                        .ok()?;
-                                    let mut active_by_scope_total = BTreeMap::new();
-                                    if let Some(map) = status
-                                        .get("storage")
-                                        .and_then(|s| s.get("active_series_by_scope"))
-                                        .and_then(serde_json::Value::as_object)
-                                    {
-                                        for (sid_str, val) in map {
-                                            if let (Ok(sid), Some(cnt)) =
-                                                (sid_str.parse::<u32>(), val.as_u64())
+            let fetched: Vec<PeerGovernanceOutcome> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(remote_ids.len());
+                for peer_id in remote_ids {
+                    let rpc = product.rpc.clone();
+                    let req_clone = req.clone();
+                    let filter_clone = scope_filter.cloned();
+                    handles.push(scope.spawn(move || {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return PeerGovernanceOutcome::Failed {
+                                cause: PeerGovernanceFailureKind::Timeout,
+                            };
+                        }
+                        match rpc.call_with_timeout::<_, NodeGovernanceSnapshot>(
+                            peer_id,
+                            peer_rpc::CARDINALITY_STATUS,
+                            &req_clone,
+                            remaining,
+                        ) {
+                            Ok(mut acc) => {
+                                if let Some(filter) = filter_clone.as_ref() {
+                                    filter_snapshot_scopes(&mut acc, filter);
+                                }
+                                // Only paginate if the peer explicitly echoed `accepted_version == Some(2)`.
+                                // Legacy v1 peers omit `accepted_version`, preventing infinite v1 pagination loops.
+                                let mut page_count = 1usize;
+                                while acc.accepted_version == Some(GOVERNANCE_RPC_PROTOCOL_V2) {
+                                    let Some(cursor) = acc.next_cursor.take() else {
+                                        break;
+                                    };
+                                    if page_count >= MAX_PAGES_PER_NODE {
+                                        return PeerGovernanceOutcome::Failed {
+                                            cause: PeerGovernanceFailureKind::OversizedResponse,
+                                        };
+                                    }
+                                    let rem = deadline.saturating_duration_since(Instant::now());
+                                    if rem.is_zero() {
+                                        return PeerGovernanceOutcome::Failed {
+                                            cause: PeerGovernanceFailureKind::Timeout,
+                                        };
+                                    }
+                                    let mut page_req = req_clone.clone();
+                                    page_req.cursor = Some(cursor);
+                                    match rpc.call_with_timeout::<_, NodeGovernanceSnapshot>(
+                                        peer_id,
+                                        peer_rpc::CARDINALITY_STATUS,
+                                        &page_req,
+                                        rem,
+                                    ) {
+                                        Ok(mut page) => {
+                                            if page.accepted_version
+                                                != Some(GOVERNANCE_RPC_PROTOCOL_V2)
                                             {
-                                                if filter_clone
-                                                    .as_ref()
-                                                    .is_none_or(|f| f.contains(&ScopeId(sid)))
-                                                {
-                                                    active_by_scope_total.insert(sid, cnt);
-                                                }
+                                                return PeerGovernanceOutcome::Failed {
+                                                    cause: PeerGovernanceFailureKind::DecodeError,
+                                                };
+                                            }
+                                            if let Some(filter) = filter_clone.as_ref() {
+                                                filter_snapshot_scopes(&mut page, filter);
+                                            }
+                                            merge_page(&mut acc, page);
+                                            page_count += 1;
+                                        }
+                                        Err(err) => {
+                                            return PeerGovernanceOutcome::Failed {
+                                                cause: classify_peer_governance_error(&err),
+                                            };
+                                        }
+                                    }
+                                }
+                                if acc.enabled {
+                                    PeerGovernanceOutcome::Complete(acc)
+                                } else {
+                                    PeerGovernanceOutcome::Disabled(acc)
+                                }
+                            }
+                            Err(err) => {
+                                let cause = classify_peer_governance_error(&err);
+                                // Only `unknown peer RPC method` automatically falls back to legacy STATUS.
+                                // Timeouts, oversized responses, busy peers, or disconnects keep their true cause.
+                                if cause != PeerGovernanceFailureKind::Unsupported {
+                                    return PeerGovernanceOutcome::Failed { cause };
+                                }
+                                let fallback_budget = deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .min(Duration::from_millis(1500));
+                                if fallback_budget.is_zero() {
+                                    return PeerGovernanceOutcome::Failed { cause };
+                                }
+                                let Ok(status) = rpc.call_with_timeout::<_, serde_json::Value>(
+                                    peer_id,
+                                    peer_rpc::STATUS,
+                                    &(),
+                                    fallback_budget,
+                                ) else {
+                                    return PeerGovernanceOutcome::Failed { cause };
+                                };
+                                let mut active_by_scope_total = BTreeMap::new();
+                                if let Some(map) = status
+                                    .get("storage")
+                                    .and_then(|s| s.get("active_series_by_scope"))
+                                    .and_then(serde_json::Value::as_object)
+                                {
+                                    for (sid_str, val) in map {
+                                        if let (Ok(sid), Some(cnt)) =
+                                            (sid_str.parse::<u32>(), val.as_u64())
+                                        {
+                                            if filter_clone
+                                                .as_ref()
+                                                .is_none_or(|f| f.contains(&ScopeId(sid)))
+                                            {
+                                                active_by_scope_total.insert(sid, cnt);
                                             }
                                         }
                                     }
-                                    Some(cardinality::governance::NodeGovernanceSnapshot {
+                                }
+                                PeerGovernanceOutcome::FallbackActiveOnly {
+                                    snapshot: NodeGovernanceSnapshot {
                                         enabled: false,
                                         active_by_scope_total,
                                         ..Default::default()
-                                    })
+                                    },
+                                    cause,
                                 }
                             }
-                        }));
-                    }
-                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
-                });
-            for snap in fetched {
-                match snap {
-                    Some(s) => {
-                        if !s.enabled {
-                            partial = true;
                         }
-                        snapshots.push(s);
-                    }
-                    None => partial = true,
+                    }));
                 }
-            }
+                handles
+                    .into_iter()
+                    .map(|h| match h.join() {
+                        Ok(outcome) => outcome,
+                        Err(_) => PeerGovernanceOutcome::Failed {
+                            cause: PeerGovernanceFailureKind::JoinError,
+                        },
+                    })
+                    .collect()
+            });
+            outcomes.extend(fetched);
         }
-        (snapshots, partial)
+        let (snapshots, report) = GovernanceCollectionReport::from_outcomes(outcomes);
+        let (exact_attr, coverage) =
+            build_cluster_exact_attribution_and_coverage(&snapshots, &report, window_secs, cut_ms);
+        (snapshots, report, exact_attr, coverage)
     }
 
     pub(super) fn collect_product_peer_statuses(

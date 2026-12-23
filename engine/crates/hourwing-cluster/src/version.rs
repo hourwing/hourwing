@@ -57,6 +57,16 @@ const CLUSTER_VERSIONS: VersionRange = VersionRange { min: 1, max: 1 };
 /// The cluster version of catalogs written before cluster versions existed.
 pub const FIRST_CLUSTER_VERSION: u16 = 1;
 
+/// Cluster version at which the A1 control-plane dynamic quota ledger activates atomically
+/// once every storage node and Raft member announces support (W8 Step 10).
+pub const A1_QUOTA_CLUSTER_VERSION: u16 = 2;
+
+/// Returns `true` when `cluster_version` has crossed the A1 quota ledger activation barrier.
+#[inline]
+pub const fn supports_a1_quota_ledger(cluster_version: u16) -> bool {
+    cluster_version >= A1_QUOTA_CLUSTER_VERSION
+}
+
 /// Peer protocol versions this process speaks.
 pub fn peer_protocol() -> VersionRange {
     process_versions().0

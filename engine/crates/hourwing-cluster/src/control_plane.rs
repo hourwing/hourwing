@@ -28,6 +28,7 @@ pub(crate) mod disk_watermarks;
 pub(crate) mod election;
 mod expansion;
 pub(crate) mod member_ops;
+pub(crate) mod quota_ledger;
 mod rebalance;
 pub use disk_watermarks::{DiskWatermarkConfig, DiskWatermarkLevel};
 pub use expansion::StorageExpansion;
@@ -506,6 +507,9 @@ pub struct CpReplicatedCatalog {
     pub scope_to_route_key: BTreeMap<u32, String>,
     pub scope_placements: BTreeMap<u32, SerScopePlacement>,
     pub scope_quotas: BTreeMap<u32, SerQuotaLimits>,
+    /// Replicated A1 dynamic quota ledger (cluster_version >= 2; omitted when `None` for v1 compat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_ledger: Option<quota_ledger::CpQuotaLedger>,
     #[serde(with = "serde_tablet_map")]
     pub tablets: BTreeMap<(u32, u64), CpTabletRecord>,
     pub migrations_completed: u64,
@@ -541,6 +545,7 @@ impl Default for CpReplicatedCatalog {
             scope_to_route_key: BTreeMap::new(),
             scope_placements,
             scope_quotas: BTreeMap::new(),
+            quota_ledger: None,
             tablets: BTreeMap::new(),
             migrations_completed: 0,
             failovers_completed: 0,
@@ -662,6 +667,8 @@ pub enum CpRequest {
     RemoveStorageNode {
         node_id: u64,
     },
+    /// Atomic A1 dynamic quota ledger mutation (gated by `cluster_version >= A1_QUOTA_CLUSTER_VERSION`).
+    QuotaLedgerOp(quota_ledger::QuotaLedgerCommand),
 }
 
 impl CpRequest {
@@ -701,6 +708,7 @@ impl std::fmt::Display for CpRequest {
             Self::CancelRebalance { .. } => "CancelRebalance",
             Self::SetNodeDrain { .. } => "SetNodeDrain",
             Self::RemoveStorageNode { .. } => "RemoveStorageNode",
+            Self::QuotaLedgerOp(_) => "QuotaLedgerOp",
         };
         f.write_str(name)
     }
@@ -725,6 +733,8 @@ pub enum CpResponse {
     },
     /// One response per request of a [`CpRequest::Batch`], in order.
     Batch(Vec<CpResponse>),
+    /// Deterministic result of applying [`CpRequest::QuotaLedgerOp`].
+    QuotaLedger(quota_ledger::QuotaLedgerReply),
     Rejected(String),
 }
 
@@ -1007,6 +1017,9 @@ impl CpReplicatedCatalog {
             CpRequest::RaiseClusterVersion { .. } => {
                 CpResponse::Rejected("a cluster version raise must be an entry of its own".into())
             }
+            CpRequest::QuotaLedgerOp(_) => CpResponse::Rejected(
+                "QuotaLedgerOp must be applied as a single atomic top-level entry".into(),
+            ),
             CpRequest::ReconfigureTablets(changes) => {
                 let epochs = changes
                     .into_iter()

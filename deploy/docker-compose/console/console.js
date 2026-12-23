@@ -78,6 +78,9 @@ const I18N = {
     "gov_unavailable": "当前后端未开启或不支持 /api/v1/status/cardinality。",
     "gov_disabled": "已通过配置关闭 Churn 治理统计（governance_enabled=false），仅展示各租户活跃总数。",
     "gov_no_churn": "当前窗口内无新增序列变化。",
+    "gov_unverified_churn": "数据不完整，无法确认是否存在换代。",
+    "gov_partial_prefix": "结果不完整（部分存储节点未返回完整治理数据）",
+    "gov_incomplete_badge": "不完整",
     "docs": "文档",
     "load_title": "各节点活跃序列",
     "memory_title": "各节点内存",
@@ -183,6 +186,9 @@ const I18N = {
     "gov_unavailable": "Cardinality governance endpoint (/api/v1/status/cardinality) is unavailable on this backend.",
     "gov_disabled": "Churn governance tracking is disabled (governance_enabled=false); showing active totals only.",
     "gov_no_churn": "No churning labels detected in the selected window.",
+    "gov_unverified_churn": "Incomplete data — churn cannot be verified.",
+    "gov_partial_prefix": "Partial results (some storage nodes did not return complete governance data)",
+    "gov_incomplete_badge": "partial",
     "docs": "Docs",
     "load_title": "Active series by node",
     "memory_title": "Memory by node",
@@ -498,12 +504,13 @@ function selectGovernanceRows(data, dim) {
       const q = row.quota || {};
       const util = Number.isFinite(q.active_utilization_pct) ? `${q.active_utilization_pct.toFixed(1)}%` : "—";
       const cap = Number.isFinite(q.max_active_series) ? fmtInt(q.max_active_series) : "—";
+      const suffix = data.partial ? ` (${I18N[activeLang].gov_incomplete_badge})` : "";
       return {
         name: row.product || "—",
         active: Number(row.active_series || 0),
         created: Number(row.new_series || 0),
         rate: Number(row.new_series_per_sec || 0),
-        extra: `${util} / ${cap}`,
+        extra: `${util} / ${cap}${suffix}`,
       };
     }
     if (dim === "top_metrics") {
@@ -537,41 +544,131 @@ function renderGovernance(data) {
     $("gov-sources-tbody").replaceChildren();
     return;
   }
-  notice.hidden = data.enabled !== false;
-  if (data.enabled === false) notice.textContent = dict.gov_disabled;
 
   const totals = data.totals || {};
+  const coverage = data.coverage || null;
+  const isPartial = data.partial === true;
+  const coverageIncomplete = Boolean(
+    coverage && (coverage.window_complete === false || coverage.baseline_complete === false)
+  );
+  const overflowActive = Number(totals.overflow_active_series || 0);
+  const incompleteNew = Number(totals.incomplete_new_series || 0);
+  const noBaselineNew = Number(totals.no_baseline_new_series || 0);
+  const recombinationNew = Number(totals.recombination_new_series || 0);
+
+  const notices = [];
+  if (data.enabled === false) {
+    notices.push(dict.gov_disabled);
+  }
+  if (isPartial) {
+    let reasonSummary = "";
+    if (data.failure_reasons && typeof data.failure_reasons === "object") {
+      const parts = Object.entries(data.failure_reasons)
+        .filter(([, cnt]) => Number(cnt) > 0)
+        .map(([k, cnt]) => `${k}: ${cnt}`);
+      if (parts.length > 0) reasonSummary = ` [${parts.join(", ")}]`;
+    }
+    notices.push(`${dict.gov_partial_prefix}${reasonSummary}`);
+  }
+  if (overflowActive > 0) {
+    notices.push(
+      en
+        ? `${fmtInt(overflowActive)} active series exceeded schema table capacity (overflow)`
+        : `${fmtInt(overflowActive)} 条活跃序列超出结构表容量（已溢出）`
+    );
+  }
+  if (coverageIncomplete && coverage) {
+    const covMin = Math.floor(Number(coverage.covered_seconds || 0) / 60);
+    const reqMin = Math.max(1, Math.round(Number(coverage.requested_window_seconds || data.window_seconds || 900) / 60));
+    const ratioPct = Math.round(Math.min(1, Math.max(0, Number(coverage.coverage_ratio || 0))) * 100);
+    const asOf = Number(coverage.as_of_ms || 0) > 0 ? new Date(Number(coverage.as_of_ms)).toLocaleTimeString() : "";
+    notices.push(
+      en
+        ? `Covered ${covMin}/${reqMin} min (${ratioPct}%${asOf ? ` as of ${asOf}` : ""}) — pre-restart or handoff history missing`
+        : `已覆盖 ${covMin}/${reqMin} 分钟（${ratioPct}%${asOf ? `，截止 ${asOf}` : ""}），重启或接管前历史缺失`
+    );
+  }
+  if (incompleteNew > 0 || noBaselineNew > 0) {
+    notices.push(
+      en
+        ? `Attribution gap: ${fmtInt(incompleteNew)} incomplete, ${fmtInt(noBaselineNew)} without baseline`
+        : `归因缺口：${fmtInt(incompleteNew)} 条不完整，${fmtInt(noBaselineNew)} 条无基线`
+    );
+  }
+  notice.hidden = notices.length === 0;
+  notice.textContent = notices.join(" · ");
+
   const attr = data.churn_attribution || {};
+  const pureByLabel = Array.isArray(attr.pure_churn_by_label) ? attr.pure_churn_by_label : [];
+  const initByLabel = Array.isArray(attr.initial_distribution) ? attr.initial_distribution : [];
   const byLabel = Array.isArray(attr.by_label) ? attr.by_label : [];
-  const topDriver = byLabel[0];
+  const topPureDriver = pureByLabel[0] || null;
+  const topInitDriver = !topPureDriver && initByLabel.length > 0 ? initByLabel[0] : null;
+  const topDriver = topPureDriver || (!initByLabel.length ? byLabel[0] : null);
   const kpiGrid = $("gov-kpi-grid");
   kpiGrid.replaceChildren();
   const winLabel = `${Math.round((data.window_seconds || 900) / 60)}m`;
+  const incompleteView = isPartial || coverageIncomplete || incompleteNew > 0;
+  const hasTrackedSchemas = totals.tracked_schemas !== undefined && totals.tracked_schemas !== null;
+  const hasSketchBytes = totals.sketch_bytes !== undefined && totals.sketch_bytes !== null;
+  const activeSubParts = [];
+  if (hasTrackedSchemas) {
+    activeSubParts.push(
+      en
+        ? `${fmtInt(Number(totals.tracked_schemas || 0))} tracked schemas`
+        : `${fmtInt(Number(totals.tracked_schemas || 0))} 个已追踪结构`
+    );
+  }
+  if (overflowActive > 0) {
+    activeSubParts.push(
+      en ? `${fmtInt(overflowActive)} overflow` : `溢出 ${fmtInt(overflowActive)}`
+    );
+  }
+  if (isPartial) {
+    activeSubParts.push(dict.gov_incomplete_badge);
+  }
+  const newSubParts = [en ? `Window ${winLabel}` : `窗口 ${winLabel}`];
+  if (hasSketchBytes) {
+    newSubParts.push(
+      en
+        ? `${fmtBytes(Number(totals.sketch_bytes || 0))} sketches`
+        : `摘要内存 ${fmtBytes(Number(totals.sketch_bytes || 0))}`
+    );
+  }
+  const rateSubParts = [
+    en
+      ? `${fmtInt(Number(totals.attributed_new_series || 0))} attributed`
+      : `已归因 ${fmtInt(Number(totals.attributed_new_series || 0))} 条`,
+  ];
+  if (recombinationNew > 0) {
+    rateSubParts.push(
+      en ? `${fmtInt(recombinationNew)} recomb` : `重组 ${fmtInt(recombinationNew)}`
+    );
+  }
   const kpis = [
     {
       label: dict.kpi_series,
       val: fmtInt(Number(totals.active_series || 0)),
-      sub: en ? `${fmtInt(Number(totals.tracked_schemas || 0))} tracked schemas`
-        : `${fmtInt(Number(totals.tracked_schemas || 0))} 个已追踪结构`,
+      sub: activeSubParts.join(" · ") || (en ? "Scoped view" : "租户视图"),
     },
     {
       label: dict.gov_kpi_new,
       val: fmtInt(Number(totals.new_series_in_window || 0)),
-      sub: en ? `Window ${winLabel} · ${fmtBytes(Number(totals.sketch_bytes || 0))} sketches`
-        : `窗口 ${winLabel} · 摘要内存 ${fmtBytes(Number(totals.sketch_bytes || 0))}`,
+      sub: newSubParts.join(" · "),
     },
     {
       label: dict.gov_kpi_rate,
       val: `${Number(totals.new_series_per_sec || 0).toFixed(2)}/s`,
-      sub: en ? `${fmtInt(Number(totals.attributed_new_series || 0))} attributed`
-        : `已归因 ${fmtInt(Number(totals.attributed_new_series || 0))} 条`,
+      sub: rateSubParts.join(" · "),
     },
     {
       label: dict.gov_kpi_driver,
-      val: topDriver ? topDriver.label : "—",
+      val: topDriver ? topDriver.label : (topInitDriver ? topInitDriver.label : "—"),
       sub: topDriver
-        ? `${Number(topDriver.churn_share_pct || 0).toFixed(1)}% · ${fmtInt(Number(topDriver.distinct_new_values || 0))} ${en ? "vals" : "个值"}`
-        : (en ? "No active churn" : "暂无显著换代"),
+        ? `${Number(topDriver.churn_share_pct || 0).toFixed(1)}% · ${fmtInt(Number(topDriver.distinct_new_values || 0))} ${en ? "vals" : "个值"}${incompleteView ? ` · ${dict.gov_incomplete_badge}` : ""}`
+        : topInitDriver
+          ? `${Number(topInitDriver.share_pct || 0).toFixed(1)}% · ${en ? "Initial load (no baseline)" : "初始写入（无基线）"}`
+          : (incompleteView ? dict.gov_unverified_churn : (en ? "No active churn" : "暂无显著换代")),
     },
   ];
   for (const k of kpis) {
@@ -588,7 +685,7 @@ function renderGovernance(data) {
   churnBody.replaceChildren();
   if (churnRows.length === 0) {
     const tr = el("tr");
-    const td = el("td", "", dict.gov_no_churn);
+    const td = el("td", "", incompleteView ? dict.gov_unverified_churn : dict.gov_no_churn);
     td.colSpan = 5;
     tr.append(td);
     churnBody.append(tr);

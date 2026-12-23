@@ -330,11 +330,13 @@ impl ProductNode {
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_nanos();
-        let cardinality = PrimaryCardinality::new(
+        let boot_generation = format!("{}-{generation}", std::process::id());
+        let mut cardinality = PrimaryCardinality::new(
             cfg.quota_limits,
             cardinality,
             enrolled.then(|| clock.now_millis()),
         );
+        cardinality.set_boot_id(boot_generation.clone());
         let control_for_status = control.clone();
         let control_for_admin = control.clone();
         let control_for_draining = control.clone();
@@ -370,7 +372,7 @@ impl ProductNode {
             ProductRuntime {
                 cluster_name,
                 rpc: rpc.clone(),
-                generation: format!("{}-{generation}", std::process::id()),
+                generation: boot_generation,
                 writes: Default::default(),
                 fanout: Default::default(),
                 scheduler: crate::runtime::product::scheduler::StorageScheduler::new(
@@ -560,6 +562,13 @@ impl ProductNode {
                             .run_backup(move || {
                                 runtime
                                     .handle_backup_snapshot_rpc(peer, &body)
+                                    .map(bytes::Bytes::from)
+                            })
+                            .await?,
+                        peer_rpc::QUOTA_SCHEDULE => scheduler
+                            .run_control(move || {
+                                runtime
+                                    .handle_quota_schedule_rpc(&control, peer, &body)
                                     .map(bytes::Bytes::from)
                             })
                             .await?,

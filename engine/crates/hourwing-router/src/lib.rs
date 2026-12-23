@@ -34,8 +34,10 @@ pub use planner::{
     WriteExecutionPlan, MAX_CANONICAL_LABELS_PER_SERIES,
 };
 pub use quota::{
-    CardinalityCost, QueryAdmissionPermit, QueryMemoryTracker, QuotaEnforcer, QuotaLimits,
-    ScopeFairQueue, WriteQuotaCost,
+    allocate_cluster_shard_budgets, distribute_u128_conservative, CardinalityCost,
+    CardinalityRateEstimate, CardinalityRatePreview, HeldTokenBucket, QueryAdmissionPermit,
+    QueryMemoryTracker, QuotaEnforcer, QuotaLimits, RateRecoveryReason, ScopeFairQueue,
+    ShardBudgetSlice, WriteQuotaCost,
 };
 pub use route_key::{
     extract_http_route, extract_http_route_checked, validate_route_segment, ExtractedHttpRoute,

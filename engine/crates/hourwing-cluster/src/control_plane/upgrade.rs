@@ -14,7 +14,7 @@
 //!   stops, and the process exits; it never skips an entry, which would fork the state machine.
 
 use super::*;
-use crate::version::BuildReport;
+use crate::version::{supports_a1_quota_ledger, BuildReport, A1_QUOTA_CLUSTER_VERSION};
 
 pub(super) fn first_cluster_version() -> u16 {
     FIRST_CLUSTER_VERSION
@@ -41,7 +41,7 @@ pub(super) fn probe_cluster_version(bytes: &[u8]) -> io::Result<u16> {
 impl CpReplicatedCatalog {
     /// Applies one committed entry. `members` are the Raft voters and learners at its position
     /// in the log; `voters` are the active Raft voters at that position.
-    pub(super) fn apply_entry(
+    pub(crate) fn apply_entry(
         &mut self,
         req: CpRequest,
         members: &BTreeSet<u64>,
@@ -62,6 +62,10 @@ impl CpReplicatedCatalog {
             CpRequest::RemoveStorageNode { node_id } => {
                 self.committed_client_mutations = self.committed_client_mutations.saturating_add(1);
                 self.remove_storage_node(node_id, voters)
+            }
+            CpRequest::QuotaLedgerOp(cmd) => {
+                self.committed_client_mutations = self.committed_client_mutations.saturating_add(1);
+                quota_ledger::apply_quota_ledger_command(self, cmd)
             }
             req => self.apply_request(req),
         }
@@ -166,6 +170,52 @@ impl OpenRaftVoterHandle {
     /// The cluster version this voter has applied.
     pub fn cluster_version(&self) -> u16 {
         self.store.inner.read().catalog.cluster_version
+    }
+
+    /// Returns `true` once `cluster_version` has crossed the A1 quota ledger activation barrier.
+    #[inline]
+    pub fn is_a1_quota_active(&self) -> bool {
+        supports_a1_quota_ledger(self.cluster_version())
+    }
+
+    /// Linearizable read of the committed A1 quota ledger on the current Raft leader.
+    /// Used on startup, takeover, and background quota reconciliation so a node always sees
+    /// committed allocations and pending transfers before opening writes.
+    pub fn read_quota_ledger_linearizable(
+        &self,
+    ) -> Result<(u16, Option<quota_ledger::CpQuotaLedger>), ControlPlaneError> {
+        self.require_leader_with_quorum(self.clock.now())?;
+        let state = self.store.inner.read();
+        Ok((
+            state.catalog.cluster_version,
+            state.catalog.quota_ledger.clone(),
+        ))
+    }
+
+    /// Atomically proposes an A1 [`quota_ledger::QuotaLedgerCommand`] on the Raft leader.
+    ///
+    /// Enforces the cluster-version activation barrier BEFORE emitting the new `CpRequest` enum
+    /// into the Raft log so v1 clusters never write unreadable entries. When merged with
+    /// `member-backup-v2-20261222`, `self.propose(...)` acquires `backup_admission` outermost,
+    /// preserving the `backup_admission -> member_ops_gate -> version_gate` lock order.
+    pub fn propose_quota_ledger(
+        &self,
+        cmd: quota_ledger::QuotaLedgerCommand,
+    ) -> Result<quota_ledger::QuotaLedgerReply, ControlPlaneError> {
+        self.require_leader_with_quorum(self.clock.now())?;
+        let version = self.cluster_version();
+        if !supports_a1_quota_ledger(version) {
+            return Err(ControlPlaneError::InvalidMutation(format!(
+                "A1 quota ledger requires cluster version >= {A1_QUOTA_CLUSTER_VERSION} (current {version})"
+            )));
+        }
+        match self.propose(CpRequest::QuotaLedgerOp(cmd))? {
+            CpResponse::QuotaLedger(reply) => Ok(reply),
+            CpResponse::Rejected(reason) => Err(ControlPlaneError::InvalidMutation(reason)),
+            other => Err(ControlPlaneError::Internal(format!(
+                "unexpected QuotaLedgerOp response: {other:?}"
+            ))),
+        }
     }
 
     /// TLA+ `ProposeRaise`: on the leader, raises the cluster version by one once this build and
@@ -955,5 +1005,81 @@ mod tests {
         assert!(error.contains(&expected), "{error}");
         assert!(socket::newer_catalog(&reply(runs.max)).is_none());
         assert!(socket::newer_catalog(br#"{"Ok":{"Err":"x"}}"#).is_none());
+    }
+
+    #[test]
+    fn w8_s10_old_and_v2_catalog_images_honor_serde_default_and_skip_empty_quota_ledger() {
+        let v1_catalog = bootstrapped();
+        let mut val = serde_json::to_value(&v1_catalog).unwrap();
+        val.as_object_mut()
+            .unwrap()
+            .insert("quota_ledger".to_owned(), serde_json::Value::Null);
+        let decoded: CpReplicatedCatalog = serde_json::from_value(val)
+            .expect("catalog must accept serde(default) quota_ledger field");
+        assert_eq!(decoded.cluster_version, FIRST_CLUSTER_VERSION);
+        let reencoded = serde_json::to_value(&decoded).unwrap();
+        assert!(
+            reencoded.get("quota_ledger").is_none(),
+            "inactive v1 catalog must skip serializing empty quota_ledger: {reencoded}"
+        );
+    }
+
+    #[test]
+    fn w8_s10_a1_activation_barrier_requires_all_members_on_v2_before_emitting_quota_ops() {
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let clocks = [1, 2, 3]
+            .into_iter()
+            .map(|id| (NodeId(id), clock.clone() as Arc<dyn Clock>))
+            .collect();
+        let config = OpenRaftClusterConfig {
+            cluster_versions: NEXT,
+            ..OpenRaftClusterConfig::default()
+        };
+        let nodes = [NodeId(1), NodeId(2), NodeId(3)];
+        let specs = crate::runtime::build_uniform_shared_specs(3, 4).unwrap();
+        let cluster =
+            OpenRaftCluster::bootstrap_three_voter(config, clocks, &nodes, 2, &specs).unwrap();
+        let leader = cluster.wait_for_leader(Duration::from_secs(3)).unwrap();
+        leader.record_build(NodeId(1), report(NEXT));
+        leader.record_build(NodeId(2), report(NEXT));
+        leader.record_build(NodeId(3), report(V1));
+
+        // Mixed v1/v2 cluster: activation barrier holds at v1 and refuses proposing QuotaLedgerOp.
+        assert_eq!(leader.raise_cluster_version_if_ready().unwrap(), None);
+        assert!(!leader.is_a1_quota_active());
+        let refused = leader.propose_quota_ledger(
+            quota_ledger::QuotaLedgerCommand::AdvanceMinEffectiveMinute { minute: 100 },
+        );
+        assert!(
+            matches!(refused, Err(ControlPlaneError::InvalidMutation(_))),
+            "v1 cluster must refuse emitting QuotaLedgerOp: {refused:?}"
+        );
+
+        // Once node 3 announces NEXT (1..=2), raise_cluster_version_if_ready atomically activates v2.
+        leader.record_build(NodeId(3), report(NEXT));
+        assert_eq!(
+            leader.raise_cluster_version_if_ready().unwrap(),
+            Some(A1_QUOTA_CLUSTER_VERSION)
+        );
+        cluster
+            .wait_for_log_convergence(Duration::from_secs(3))
+            .unwrap();
+        assert!(leader.is_a1_quota_active());
+
+        let reply = leader
+            .propose_quota_ledger(
+                quota_ledger::QuotaLedgerCommand::AdvanceMinEffectiveMinute { minute: 123_456 },
+            )
+            .expect("v2 cluster must accept QuotaLedgerOp");
+        assert!(matches!(
+            reply,
+            quota_ledger::QuotaLedgerReply::MinEffectiveMinuteAdvanced {
+                min_effective_minute: 123_456,
+                ..
+            }
+        ));
+        let (ver, ledger) = leader.read_quota_ledger_linearizable().unwrap();
+        assert_eq!(ver, A1_QUOTA_CLUSTER_VERSION);
+        assert_eq!(ledger.and_then(|l| l.min_effective_minute), Some(123_456));
     }
 }

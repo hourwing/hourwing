@@ -96,6 +96,8 @@ pub(crate) const NODE_ADMIN: u8 = 36;
 pub(crate) const BACKUP_SNAPSHOT: u8 = 37;
 /// Maximum request body size for `BACKUP_SNAPSHOT` RPC frames (`64 KiB`).
 pub(crate) const BACKUP_SNAPSHOT_MAX_REQUEST_BYTES: usize = 64 << 10;
+/// Storage-node-only A1 internal dynamic quota scheduling & two-phase transfer coordination (W8 Step 11).
+pub(crate) const QUOTA_SCHEDULE: u8 = 38;
 
 /// Sender ID of stateless gateways (`--role=gateway`). Gateways prove the shared gateway
 /// certificate and may call only client-coordinator and status RPCs (never Raft or replication).
@@ -291,6 +293,7 @@ fn is_known_method(method: u8) -> bool {
             | PRE_VOTE
             | NODE_ADMIN
             | BACKUP_SNAPSHOT
+            | QUOTA_SCHEDULE
     )
 }
 
@@ -320,6 +323,7 @@ fn is_control_method(method: u8) -> bool {
             | EXPANSION_PROBE
             | NODE_ADMIN
             | BACKUP_SNAPSHOT
+            | QUOTA_SCHEDULE
     )
 }
 
@@ -2441,7 +2445,7 @@ fn body_limit(method: u8) -> usize {
         // Each lists at most every tablet of the cluster.
         ENROLL | BACKFILL | DEPART | COVERAGE => 1 << 20,
         READ_WINDOW_NODE => 128 << 10,
-        CARDINALITY_STATUS | NODE_ADMIN => 64 << 10,
+        CARDINALITY_STATUS | NODE_ADMIN | QUOTA_SCHEDULE => 64 << 10,
         BACKUP_SNAPSHOT => BACKUP_SNAPSHOT_MAX_REQUEST_BYTES,
         READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
         // A Raft snapshot travels whole, so it shares the largest data limit.
@@ -2454,7 +2458,7 @@ pub(crate) fn reply_limit(method: u8) -> usize {
     match method {
         KNOWN_SERIES => 4096,
         READ_PARTIAL_RATE | READ_WINDOW_NODE | CARDINALITY_STATUS | NODE_ADMIN
-        | BACKUP_SNAPSHOT => MAX_RATE_RPC_BODY,
+        | BACKUP_SNAPSHOT | QUOTA_SCHEDULE => MAX_RATE_RPC_BODY,
         _ => MAX_BODY,
     }
 }
@@ -3241,6 +3245,7 @@ mod tests {
             DEPART,
             COVERAGE,
             PRESENCE,
+            QUOTA_SCHEDULE,
         ] {
             let err = gateway
                 .call_async::<_, u8>(2, forbidden, &(), TIMEOUT)
@@ -3249,6 +3254,24 @@ mod tests {
             assert!(err.to_string().contains("not allowed"), "{err}");
         }
         server_task.abort();
+    }
+
+    #[test]
+    fn w8_s11_rpc38_is_registered_storage_only_control_method() {
+        assert!(
+            is_known_method(38),
+            "RPC 38 (QUOTA_SCHEDULE) must be registered as a known peer RPC method"
+        );
+        assert!(
+            is_control_method(38),
+            "RPC 38 must route on the control lane"
+        );
+        assert!(
+            !is_gateway_method(38),
+            "RPC 38 must be strictly storage-node-only (forbidden for gateways)"
+        );
+        assert_eq!(body_limit(38), 64 << 10);
+        assert_eq!(reply_limit(38), MAX_RATE_RPC_BODY);
     }
 
     /// The version offer and one request on stream 1, as a client sends them.
