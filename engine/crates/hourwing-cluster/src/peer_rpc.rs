@@ -31,7 +31,7 @@
 //! stops answering for eight seconds, every stream of the connection fails at once.
 
 use crate::memory::{QueryMemory, QueryReservation, QUERY_BUSY};
-use crate::peer_addr::PeerAddr;
+use crate::peer_addr::{PeerAddr, PeerAddrAllowlist};
 use crate::peer_tls::{self, PeerIdentity, PeerTls, RevocationWatch};
 use crate::version::{peer_protocol, VersionRange};
 use bytes::Bytes;
@@ -414,6 +414,7 @@ pub(crate) struct PeerRpc {
     /// Immutable genesis set, also the quorum for the separate metadata log.
     pub peers: Arc<BTreeMap<u64, PeerAddr>>,
     directory: PeerDirectory,
+    allowlist: Arc<PeerAddrAllowlist>,
     moving: Arc<Mutex<Option<Instant>>>,
     reconfiguring: Arc<Mutex<Option<Instant>>>,
     tls: Arc<PeerTls>,
@@ -507,10 +508,25 @@ impl PeerRpc {
             .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
     }
 
+    pub(crate) fn allowlist(&self) -> &Arc<PeerAddrAllowlist> {
+        &self.allowlist
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(id: u64, peers: Arc<BTreeMap<u64, PeerAddr>>, tls: Arc<PeerTls>) -> Self {
+        Self::new_with_allowlist(id, peers, tls, Arc::new(PeerAddrAllowlist::default()))
+    }
+
+    pub(crate) fn new_with_allowlist(
+        id: u64,
+        peers: Arc<BTreeMap<u64, PeerAddr>>,
+        tls: Arc<PeerTls>,
+        allowlist: Arc<PeerAddrAllowlist>,
+    ) -> Self {
         Self {
             id,
             directory: Arc::new(RwLock::new((*peers).clone())),
+            allowlist,
             moving: Arc::default(),
             reconfiguring: Arc::default(),
             peers,
@@ -889,6 +905,7 @@ impl PeerRpc {
             addr,
             target,
             Arc::clone(&self.tls),
+            Arc::clone(&self.allowlist),
             self.mux.keepalive,
         );
         state.links.insert((target, lane), Arc::clone(&link));
@@ -1056,6 +1073,7 @@ impl Link {
         addr: PeerAddr,
         target: u64,
         tls: Arc<PeerTls>,
+        allowlist: Arc<PeerAddrAllowlist>,
         keepalive: Keepalive,
     ) -> Arc<Self> {
         let (out, rx) = mpsc::unbounded_channel();
@@ -1072,6 +1090,7 @@ impl Link {
             addr,
             target,
             tls,
+            allowlist,
             keepalive,
             Arc::clone(&shared),
             out.clone(),
@@ -1158,35 +1177,43 @@ impl LinkShared {
 type ClientTls = tokio_rustls::client::TlsStream<BufReader<TcpStream>>;
 type ServerTls = tokio_rustls::server::TlsStream<BufReader<TcpStream>>;
 
+#[allow(clippy::too_many_arguments)]
 async fn run_link(
     addr: PeerAddr,
     target: u64,
     tls: Arc<PeerTls>,
+    allowlist: Arc<PeerAddrAllowlist>,
     keepalive: Keepalive,
     shared: Arc<LinkShared>,
     out: mpsc::UnboundedSender<Out>,
     rx: mpsc::UnboundedReceiver<Out>,
 ) {
-    let error = match drive_link(addr, target, &tls, keepalive, &shared, out, rx).await {
+    let error = match drive_link(addr, target, &tls, &allowlist, keepalive, &shared, out, rx).await
+    {
         Ok(()) => io::Error::new(io::ErrorKind::ConnectionAborted, "peer connection closed"),
         Err(error) => error,
     };
     shared.fail(&error);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_link(
     addr: PeerAddr,
     target: u64,
     tls: &Arc<PeerTls>,
+    allowlist: &PeerAddrAllowlist,
     keepalive: Keepalive,
     shared: &Arc<LinkShared>,
     out: mpsc::UnboundedSender<Out>,
     rx: mpsc::UnboundedReceiver<Out>,
 ) -> io::Result<()> {
-    let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_peer(&addr, target, tls.client()))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer connection timed out"))?
-        .inspect_err(peer_tls::note_handshake_error)?;
+    let stream = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        connect_peer(&addr, target, tls.client(), allowlist),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer connection timed out"))?
+    .inspect_err(peer_tls::note_handshake_error)?;
     let mut revocation = tls.watch(peer_certificate(stream.get_ref().1.peer_certificates())?);
     shared.touch();
     let (rd, wr) = tokio::io::split(stream);
@@ -1246,8 +1273,9 @@ async fn connect_peer(
     addr: &PeerAddr,
     target: u64,
     config: Arc<rustls::ClientConfig>,
+    allowlist: &PeerAddrAllowlist,
 ) -> io::Result<ClientTls> {
-    let socket = addr.connect().await?;
+    let socket = addr.connect_with(allowlist).await?;
     let _ = socket.set_nodelay(true);
     // Batch small TLS record reads from the kernel.
     let socket = BufReader::with_capacity(64 << 10, socket);

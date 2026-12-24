@@ -29,6 +29,7 @@ pub const ALLOCATOR_NAME: &str = if cfg!(all(
 };
 
 pub use hourwing_tablet_store::parse_retention_duration_ms;
+pub use peer_addr::{IpCidr, PeerAddrAllowlist, PEER_ALLOWED_CIDRS_ENV};
 pub use types::{
     NodeRole, SelfMonitoringConfig, DEFAULT_SELF_MONITORING_INTERVAL_MS, SELF_MONITORING_ROUTE_KEY,
 };

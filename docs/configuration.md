@@ -524,8 +524,9 @@ Hourwing persists topology identity in `tablet-identity.json` on first boot to p
 | --- | :---: | --- | :---: | --- |
 | `cluster` | Yes | String | **Immutable** | Non-empty cluster name recorded in disk identity and status APIs. |
 | `tablets` | Yes | Integer (`u16`) | **Immutable** | Power of two in `2..=4096` (e.g. `16`, `32`, `64`). `32` is recommended for 3-node clusters. |
-| `peers` | Yes | Map from ID to `IP:PORT` or `HOST:PORT` | **Immutable** | Three to six consecutive IDs starting at 1 with distinct addresses (`port != 0`): private or loopback IPv4/IPv6 sockets, or DNS host names. A name is resolved for every new connection and only its private or loopback addresses are used, so a node keeps its identity when its IP changes. Above three nodes, provide at least as many tablets as nodes. ID `1` alone selects [single-node mode](#single-node-mode) with one replica. |
+| `peers` | Yes | Map from ID to `IP:PORT` or `HOST:PORT` | **Immutable** | Three to six consecutive IDs starting at 1 with distinct addresses (`port != 0`): private/loopback/RFC 6598 (`100.64.0.0/10`) IPv4/IPv6 sockets (or addresses matching `peer_allowed_cidrs` / `HOURWING_PEER_ALLOWED_CIDRS`), or DNS host names. A name is resolved for every new connection and only allowed addresses are used, so a node keeps its identity when its IP changes. Above three nodes, provide at least as many tablets as nodes. ID `1` alone selects [single-node mode](#single-node-mode) with one replica. |
 | `join_peers` | No | Map from ID to `IP:PORT` or `HOST:PORT` | **Append only, live** | Consecutive IDs after `peers`, distinct addresses under the same rules. Six total storage nodes maximum. Rejected with a single peer. See [online storage expansion](#online-storage-expansion). |
+| `peer_allowed_cidrs` | No | Array of CIDR strings | **Mutable** | Optional list of additional IPv4/IPv6 CIDR prefixes allowed for peer RPC addresses (for example `["21.0.0.0/8"]` in non-RFC-1918 enterprise VPCs). By default Hourwing allows loopback (`127.0.0.0/8`, `::1`), RFC 1918 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), RFC 6598 CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`). Invalid CIDRs or `/0` prefixes fail closed at startup. Can also be appended via `HOURWING_PEER_ALLOWED_CIDRS` (comma-separated). Undeclared public IPs remain refused. |
 | `route_key_shared_k` | No | Map `RouteKey -> u16` | **Immutable** | Number of shared macro-segments (`1..=32`) assigned to a newly created user RouteKey. Default is `4`. Set to `32` to stripe that route across the entire slot space. |
 | `retention_period` | No | Duration string | **Mutable** | Human-readable TTL (`ms`, `s`, `m`, `h`, `d`, `w`; e.g. `"7d"`, `"30d"`, `"15m"`). Omitting disables TTL expiration. Overridden by `--retention-period`. |
 | `self_monitoring` | No | Boolean | **Mutable** | Default `false`. When `true`, nodes periodically emit runtime & storage metrics into `hourwing-internal`. Overridden by `--self-monitoring`. |
@@ -537,7 +538,7 @@ Hourwing persists topology identity in `tablet-identity.json` on first boot to p
 | `auth_tokens_file` | When strict | Path string | **Mutable** | Path to Bearer token credentials JSON (resolved relative to `cluster.json`'s parent directory). Rejected if `require_route_key` is `false`. Never auto-bundled by `tools/backup/online.py`; provision independently on restored clusters. |
 | `cardinality_quotas` | No | Object (`scopes`, `tenants`) | **Mutable** | Per-RouteKey (`scopes`) and per-namespace (`tenants`) cardinality caps enforced on the storage primary. |
 
-> **Security & Network Note**: Peer RPC is encrypted and mutually authenticated with the TLS identities above. Hourwing still requires private or loopback peer addresses; keep peer ports off untrusted networks and keep `ca.key` offline. Certificates are not part of the disk identity, so a cluster can move to a new CA by issuing new identities and restarting every process. Online V2 backup bundles never embed peer TLS private keys, and `tools/backup/online.py restore` requires `--isolation source-stopped|isolated-network` plus a fresh independent CA via `--new-tls-dir` (see [online-backup.md](online-backup.md)).
+> **Security & Network Note**: Peer RPC is encrypted and mutually authenticated with the TLS identities above. Hourwing still requires peer addresses to fall within loopback, RFC 1918 private, RFC 6598 CGNAT (`100.64.0.0/10`), IPv6 ULA (`fc00::/7`), or explicitly configured `peer_allowed_cidrs` / `HOURWING_PEER_ALLOWED_CIDRS`; keep peer ports off untrusted networks and keep `ca.key` offline. Certificates are not part of the disk identity, so a cluster can move to a new CA by issuing new identities and restarting every process. Online V2 backup bundles never embed peer TLS private keys, and `tools/backup/online.py restore` requires `--isolation source-stopped|isolated-network` plus a fresh independent CA via `--new-tls-dir` (see [online-backup.md](online-backup.md)).
 
 ---
 
@@ -659,6 +660,7 @@ The official container entrypoint ([`deploy/docker-compose/entrypoint.sh`](../de
 | `HOURWING_SELF_MONITORING_INTERVAL` | *(unset — uses `cluster.json`)* | `--self-monitoring-interval` |
 | `HOURWING_LOG_FORMAT` | *(unset — `text`)* | Read by `hourwing` itself, as `--log-format` |
 | `HOURWING_LOG` | *(unset — the default filter)* | Read by `hourwing` itself, as `--log-level` |
+| `HOURWING_PEER_ALLOWED_CIDRS` | *(unset)* | Read by `hourwing` itself; comma-separated IPv4/IPv6 CIDRs appended to `peer_allowed_cidrs` (fail-closed on invalid CIDR or `/0`) |
 
 ---
 

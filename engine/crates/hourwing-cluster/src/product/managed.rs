@@ -72,12 +72,13 @@ impl Settings {
         if !settings.listen.ip().is_loopback() || settings.listen.port() == 0 {
             return Err("managed --listen must be a loopback address with a nonzero port".into());
         }
-        if !private(settings.first_peer.ip())
+        let allowlist = PeerAddrAllowlist::from_process_env()?;
+        if !allowlist.allows(settings.first_peer.ip())
             || settings.first_peer.port() == 0
             || settings.first_peer.port() > u16::MAX - (MAX_STORAGE_NODES as u16 - 1)
         {
             return Err(
-                "--peer needs a private or loopback address and room for six consecutive ports"
+                "--peer needs a private, loopback, or allowed CIDR address and room for six consecutive ports"
                     .into(),
             );
         }
@@ -261,10 +262,12 @@ impl Host {
     fn read_manifest(&self) -> Result<Manifest, String> {
         let mut actual: Manifest = load(&self.manifest())?;
         let joins = std::mem::take(&mut actual.join_peers);
+        let peer_allowed_cidrs = std::mem::take(&mut actual.peer_allowed_cidrs);
+        let allowlist = PeerAddrAllowlist::from_manifest_and_process_env(&peer_allowed_cidrs)?;
         if actual != self.settings.genesis()? {
             return Err("managed cluster manifest differs from the original host settings".into());
         }
-        expansion::validate_additions(&actual, &joins)?;
+        expansion::validate_additions(&actual, &joins, &allowlist)?;
         let known = self.dir.join("node-1/tablet-joins.json");
         if known.try_exists().map_err(|e| e.to_string())? {
             let persisted = expansion::load_additions(&known)?;
@@ -275,6 +278,7 @@ impl Host {
             }
         }
         actual.join_peers = joins;
+        actual.peer_allowed_cidrs = peer_allowed_cidrs;
         Ok(actual)
     }
 
@@ -332,7 +336,9 @@ impl Host {
             return Err("cannot readdress an existing node".into());
         }
         config.join_peers.insert(id, address);
-        expansion::validate_additions(&config, &config.join_peers)?;
+        let allowlist =
+            PeerAddrAllowlist::from_manifest_and_process_env(&config.peer_allowed_cidrs)?;
+        expansion::validate_additions(&config, &config.join_peers, &allowlist)?;
         if let Some((address, output)) = external {
             if self.settings.first_peer.ip().is_loopback() && !address.ip().is_loopback() {
                 return Err("loopback genesis peers are unreachable from other hosts. Use a routable private --peer at first start".into());
@@ -443,7 +449,8 @@ pub fn join_node(
     {
         return Err("invalid node invitation".into());
     }
-    expansion::validate_additions(&config, &config.join_peers)?;
+    let allowlist = PeerAddrAllowlist::from_manifest_and_process_env(&config.peer_allowed_cidrs)?;
+    expansion::validate_additions(&config, &config.join_peers, &allowlist)?;
     if !dir.exists() {
         directory(dir)?;
     }

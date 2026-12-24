@@ -6,7 +6,7 @@ use crate::control_plane::socket::{publish, GatewayControlPlane, SocketControlPl
 use crate::http_server::{
     client_listener_addrs, serve_cluster_http, serve_cluster_http_with_handoff,
 };
-use crate::peer_addr::{private, PeerAddr, BIND_PATIENCE};
+use crate::peer_addr::{PeerAddr, PeerAddrAllowlist, BIND_PATIENCE};
 use crate::peer_rpc::{self, PeerRpc};
 use crate::peer_tls::{PeerIdentity, PeerTls};
 use crate::runtime::product::{
@@ -113,6 +113,8 @@ struct Manifest {
     peers: BTreeMap<u64, PeerAddr>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     join_peers: BTreeMap<u64, PeerAddr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    peer_allowed_cidrs: Vec<String>,
     tablets: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cardinality_quotas: Option<CardinalityConfig>,
@@ -215,15 +217,11 @@ impl ProductNode {
                 "ProductNode::open_with_options requires --role=all or --role=storage; use GatewayNode::open for --role=gateway".into(),
             );
         }
-        if let Some(local) = options.peer_listen {
-            if local.port() == 0 || !(local.ip().is_unspecified() || private(local.ip())) {
-                return Err(format!("--peer-listen {local} must be an unspecified, private or loopback address with a port"));
-            }
-        }
         let manifest_path = manifest;
         let ParsedManifest {
             manifest,
             join_peers,
+            peer_allowlist,
             cardinality,
             auth_policy,
             retention_period_ms,
@@ -231,6 +229,13 @@ impl ProductNode {
             dead_node_delay_ns,
             disk_watermarks,
         } = load_and_validate_manifest(manifest, Some(node), &options)?;
+        if let Some(local) = options.peer_listen {
+            if local.port() == 0
+                || !(local.ip().is_unspecified() || peer_allowlist.allows(local.ip()))
+            {
+                return Err(format!("--peer-listen {local} must be an unspecified, private, loopback, or allowed CIDR address with a port"));
+            }
+        }
         if manifest.peers.len() == 1 {
             tracing::warn!("single-node mode keeps one replica of every tablet: a write is acknowledged after one local fdatasync, losing this disk loses acknowledged writes, and this node can never join or become a cluster");
         }
@@ -296,8 +301,18 @@ impl ProductNode {
             return Err("initial tablet enrollment requires --tablet-bootstrap".into());
         }
         let cluster_name = identity.manifest.cluster.clone();
-        let expansion = PeerExpansion::new(manifest_path, &identity.manifest, Some(&dir));
-        let rpc = PeerRpc::new(node, Arc::new(identity.manifest.peers), tls);
+        let expansion = PeerExpansion::new(
+            manifest_path,
+            &identity.manifest,
+            Some(&dir),
+            peer_allowlist.clone(),
+        );
+        let rpc = PeerRpc::new_with_allowlist(
+            node,
+            Arc::new(identity.manifest.peers),
+            tls,
+            peer_allowlist,
+        );
         expansion.install(&rpc, &join_peers)?;
         let specs = product_specs(rpc.peers.len(), identity.manifest.tablets)?;
         let clock = Arc::new(SystemMonoClock::new());
@@ -480,7 +495,7 @@ impl ProductNode {
                 .await
                 .map_err(|e| format!("bind tablet RPC {local}: {e}"))?,
             None => addr
-                .bind(BIND_PATIENCE)
+                .bind_with(BIND_PATIENCE, self.rpc.allowlist())
                 .await
                 .map_err(|e| format!("bind tablet RPC {addr}: {e}"))?,
         };
@@ -876,6 +891,7 @@ impl GatewayNode {
         let ParsedManifest {
             manifest,
             join_peers,
+            peer_allowlist,
             cardinality,
             auth_policy,
             retention_period_ms,
@@ -886,8 +902,13 @@ impl GatewayNode {
         let tls = PeerTls::load(tls_dir, PeerIdentity::Gateway, &peer_ids)?;
         let cluster_name = manifest.cluster.clone();
         let peer_count = manifest.peers.len();
-        let expansion = PeerExpansion::new(manifest_path, &manifest, None);
-        let rpc = PeerRpc::new(peer_rpc::GATEWAY_SENDER_ID, Arc::new(manifest.peers), tls);
+        let expansion = PeerExpansion::new(manifest_path, &manifest, None, peer_allowlist.clone());
+        let rpc = PeerRpc::new_with_allowlist(
+            peer_rpc::GATEWAY_SENDER_ID,
+            Arc::new(manifest.peers),
+            tls,
+            peer_allowlist,
+        );
         expansion.install(&rpc, &join_peers)?;
         let specs = product_specs(peer_count, manifest.tablets)?;
         let clock = Arc::new(SystemMonoClock::new());
@@ -1017,6 +1038,7 @@ pub fn spawn_self_monitoring_if_enabled(
 struct ParsedManifest {
     manifest: Manifest,
     join_peers: BTreeMap<u64, PeerAddr>,
+    peer_allowlist: Arc<PeerAddrAllowlist>,
     cardinality: CardinalityConfig,
     auth_policy: hourwing_router::AuthPolicy,
     retention_period_ms: Option<u64>,
@@ -1085,11 +1107,15 @@ fn load_and_validate_manifest(
             .validate()
             .map_err(|e| format!("invalid route_key_shared_k value for {key}: {e}"))?;
     }
+    let peer_allowed_cidrs = std::mem::take(&mut manifest.peer_allowed_cidrs);
+    let peer_allowlist = Arc::new(PeerAddrAllowlist::from_manifest_and_process_env(
+        &peer_allowed_cidrs,
+    )?);
     let join_peers = std::mem::take(&mut manifest.join_peers);
     if manifest.peers.len() == 1 && !join_peers.is_empty() {
         return Err("a single-node manifest cannot list join_peers: single-node mode keeps one replica, and its data directory cannot grow into a cluster".into());
     }
-    expansion::validate_additions(&manifest, &join_peers)?;
+    expansion::validate_additions(&manifest, &join_peers, &peer_allowlist)?;
     let peers = &manifest.peers;
     let node_ok =
         required_node.is_none_or(|n| peers.contains_key(&n) || join_peers.contains_key(&n));
@@ -1098,17 +1124,20 @@ fn load_and_validate_manifest(
         || peers.keys().copied().ne(1..=peers.len() as u64)
         || !node_ok
         || peers.values().collect::<BTreeSet<_>>().len() != peers.len()
-        || !peers.values().all(PeerAddr::is_allowed)
+        || !peers
+            .values()
+            .all(|addr| addr.is_allowed_with(&peer_allowlist))
         || manifest.tablets < 2
         || (peers.len() > VOTERS.len() && usize::from(manifest.tablets) < peers.len())
         || !manifest.tablets.is_power_of_two()
         || manifest.tablets > 4096
     {
-        return Err(format!("tablet manifest requires a name, one node (single-node mode) or 3..={MAX_STORAGE_NODES} consecutive nodes starting at 1 with distinct private/loopback sockets or host names, and a power-of-two tablet count in 2..=4096 (at least one primary per node above 3 nodes)"));
+        return Err(format!("tablet manifest requires a name, one node (single-node mode) or 3..={MAX_STORAGE_NODES} consecutive nodes starting at 1 with distinct private/loopback/allowed-CIDR sockets or host names, and a power-of-two tablet count in 2..=4096 (at least one primary per node above 3 nodes)"));
     }
     Ok(ParsedManifest {
         manifest,
         join_peers,
+        peer_allowlist,
         cardinality,
         auth_policy,
         retention_period_ms,
@@ -1400,6 +1429,7 @@ mod tests {
             serde_json::to_vec(&Manifest {
                 cluster: "maintenance-lock".into(),
                 join_peers: BTreeMap::new(),
+                peer_allowed_cidrs: Vec::new(),
                 peers,
                 tablets: 2,
                 cardinality_quotas: None,
@@ -1485,6 +1515,7 @@ mod tests {
                 serde_json::to_vec(&Manifest {
                     cluster: "retention-restart".into(),
                     join_peers: BTreeMap::new(),
+                    peer_allowed_cidrs: Vec::new(),
                     peers: peers.clone(),
                     tablets: 2,
                     cardinality_quotas: None,
@@ -1571,6 +1602,7 @@ mod tests {
             serde_json::to_vec(&Manifest {
                 cluster: "genesis-retry".into(),
                 join_peers: BTreeMap::new(),
+                peer_allowed_cidrs: Vec::new(),
                 require_route_key: None,
                 auth_tokens_file: None,
                 peers,

@@ -9,10 +9,180 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
+
+/// Environment variable listing additional comma-separated IPv4/IPv6 CIDR prefixes allowed for
+/// peer RPC addresses alongside the built-in private, loopback, and RFC 6598 ranges.
+pub const PEER_ALLOWED_CIDRS_ENV: &str = "HOURWING_PEER_ALLOWED_CIDRS";
+
+/// An IPv4 or IPv6 CIDR prefix allowed for peer RPC addresses.
+///
+/// Prefix length `0` (`0.0.0.0/0`, `::/0`) is always refused fail-closed so a configuration error
+/// cannot open peer RPC resolution to arbitrary public IP addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IpCidr {
+    V4 {
+        network: u32,
+        mask: u32,
+        prefix_len: u8,
+    },
+    V6 {
+        network: u128,
+        mask: u128,
+        prefix_len: u8,
+    },
+}
+
+impl IpCidr {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (*self, ip) {
+            (Self::V4 { network, mask, .. }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == network,
+            (Self::V6 { network, mask, .. }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == network,
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for IpCidr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::V4 {
+                network,
+                prefix_len,
+                ..
+            } => write!(f, "{}/{prefix_len}", Ipv4Addr::from(network)),
+            Self::V6 {
+                network,
+                prefix_len,
+                ..
+            } => write!(f, "{}/{prefix_len}", Ipv6Addr::from(network)),
+        }
+    }
+}
+
+impl FromStr for IpCidr {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let invalid = |reason: &str| format!("invalid CIDR {text:?}: {reason}");
+        if text.is_empty() || text != text.trim() {
+            return Err(invalid("must not be empty or have surrounding whitespace"));
+        }
+        let (ip_str, prefix_str) = text
+            .split_once('/')
+            .ok_or_else(|| invalid("expected IP/PREFIX notation"))?;
+        if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid("prefix length must be an unsigned decimal integer"));
+        }
+        let ip: IpAddr = ip_str
+            .parse()
+            .map_err(|_| invalid("invalid IPv4 or IPv6 address"))?;
+        let prefix_len: u8 = prefix_str
+            .parse()
+            .map_err(|_| invalid("prefix length out of range"))?;
+        match ip {
+            IpAddr::V4(v4) => {
+                if !(1..=32).contains(&prefix_len) {
+                    return Err(invalid(
+                        "IPv4 prefix length must be in 1..=32 (0.0.0.0/0 is refused)",
+                    ));
+                }
+                let mask = u32::MAX << (32 - prefix_len);
+                Ok(Self::V4 {
+                    network: u32::from(v4) & mask,
+                    mask,
+                    prefix_len,
+                })
+            }
+            IpAddr::V6(v6) => {
+                if !(1..=128).contains(&prefix_len) {
+                    return Err(invalid(
+                        "IPv6 prefix length must be in 1..=128 (::/0 is refused)",
+                    ));
+                }
+                let mask = u128::MAX << (128 - prefix_len);
+                Ok(Self::V6 {
+                    network: u128::from(v6) & mask,
+                    mask,
+                    prefix_len,
+                })
+            }
+        }
+    }
+}
+
+/// Allowed peer IP policy: always accepts Loopback, RFC 1918 private, RFC 6598 CGNAT
+/// (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`), plus any explicitly configured CIDR prefixes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerAddrAllowlist {
+    extra: Vec<IpCidr>,
+}
+
+impl PeerAddrAllowlist {
+    pub fn is_empty(&self) -> bool {
+        self.extra.is_empty()
+    }
+
+    pub fn allows(&self, ip: IpAddr) -> bool {
+        private(ip) || self.extra.iter().any(|cidr| cidr.contains(ip))
+    }
+
+    pub fn from_config_and_env(
+        config_cidrs: &[String],
+        env_spec: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut extra = Vec::with_capacity(config_cidrs.len());
+        for raw in config_cidrs {
+            let cidr: IpCidr = raw
+                .parse()
+                .map_err(|err| format!("invalid peer_allowed_cidrs entry: {err}"))?;
+            if !extra.contains(&cidr) {
+                extra.push(cidr);
+            }
+        }
+        if let Some(raw_env) = env_spec.filter(|s| !s.is_empty()) {
+            for item in raw_env.split(',') {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    return Err(format!(
+                        "invalid {PEER_ALLOWED_CIDRS_ENV} {raw_env:?}: empty CIDR entry"
+                    ));
+                }
+                let cidr: IpCidr = trimmed
+                    .parse()
+                    .map_err(|err| format!("invalid {PEER_ALLOWED_CIDRS_ENV}: {err}"))?;
+                if !extra.contains(&cidr) {
+                    extra.push(cidr);
+                }
+            }
+        }
+        Ok(Self { extra })
+    }
+
+    pub fn from_manifest_and_process_env(config_cidrs: &[String]) -> Result<Self, String> {
+        let env_spec = match std::env::var_os(PEER_ALLOWED_CIDRS_ENV) {
+            None => None,
+            Some(raw) => {
+                let text = raw.into_string().map_err(|_| {
+                    format!("invalid {PEER_ALLOWED_CIDRS_ENV}: value is not valid UTF-8")
+                })?;
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(text)
+                }
+            }
+        };
+        Self::from_config_and_env(config_cidrs, env_spec.as_deref())
+    }
+
+    pub fn from_process_env() -> Result<Self, String> {
+        Self::from_manifest_and_process_env(&[])
+    }
+}
 
 /// How long a starting node waits for its own name to resolve to an address of its host, which
 /// covers the DNS record of a new pod and a cached record of the pod it replaces.
@@ -34,18 +204,28 @@ impl PeerAddr {
         }
     }
 
-    /// A nonzero port and, for an IP, a private or loopback address. A name is checked each time
-    /// it is resolved.
+    /// A nonzero port and, for an IP, an address permitted by the default private/loopback/CGNAT
+    /// policy. A name is checked each time it is resolved.
+    #[cfg(test)]
     pub(crate) fn is_allowed(&self) -> bool {
+        self.is_allowed_with(&PeerAddrAllowlist::default())
+    }
+
+    /// A nonzero port and, for an IP, an address permitted by `allowlist`. A name is checked each
+    /// time it is resolved.
+    pub(crate) fn is_allowed_with(&self, allowlist: &PeerAddrAllowlist) -> bool {
         self.port() != 0
             && match self {
-                Self::Socket(socket) => private(socket.ip()),
+                Self::Socket(socket) => allowlist.allows(socket.ip()),
                 Self::Name(..) => true,
             }
     }
 
-    /// The private and loopback addresses of this peer now, in resolver order.
-    pub(crate) async fn resolve(&self) -> io::Result<Vec<SocketAddr>> {
+    /// The allowed addresses of this peer now, in resolver order.
+    pub(crate) async fn resolve_with(
+        &self,
+        allowlist: &PeerAddrAllowlist,
+    ) -> io::Result<Vec<SocketAddr>> {
         match self {
             Self::Socket(socket) => Ok(vec![*socket]),
             Self::Name(host, port) => {
@@ -54,15 +234,24 @@ impl PeerAddr {
                     .map_err(|error| {
                         io::Error::new(error.kind(), format!("resolve {host}: {error}"))
                     })?;
-                keep_private(host, found)
+                keep_allowed(host, found, allowlist)
             }
         }
     }
 
-    /// Connects to the first address of this peer that accepts.
+    /// Connects to the first address of this peer that accepts under the default allowlist.
+    #[cfg(test)]
     pub(crate) async fn connect(&self) -> io::Result<TcpStream> {
+        self.connect_with(&PeerAddrAllowlist::default()).await
+    }
+
+    /// Connects to the first allowed address of this peer that accepts.
+    pub(crate) async fn connect_with(
+        &self,
+        allowlist: &PeerAddrAllowlist,
+    ) -> io::Result<TcpStream> {
         let mut last = None;
-        for socket in self.resolve().await? {
+        for socket in self.resolve_with(allowlist).await? {
             match TcpStream::connect(socket).await {
                 Ok(stream) => return Ok(stream),
                 Err(error) => last = Some(error),
@@ -71,16 +260,27 @@ impl PeerAddr {
         Err(last.unwrap_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable)))
     }
 
-    /// Listens on this address. A name must resolve to an address of this host; until it does,
-    /// binding is retried for `patience`.
+    /// Listens on this address under the default allowlist.
+    #[cfg(test)]
     pub(crate) async fn bind(&self, patience: Duration) -> io::Result<TcpListener> {
+        self.bind_with(patience, &PeerAddrAllowlist::default())
+            .await
+    }
+
+    /// Listens on this address. A name must resolve to an allowed address of this host; until it
+    /// does, binding is retried for `patience`.
+    pub(crate) async fn bind_with(
+        &self,
+        patience: Duration,
+        allowlist: &PeerAddrAllowlist,
+    ) -> io::Result<TcpListener> {
         if let Self::Socket(socket) = self {
             return TcpListener::bind(socket).await;
         }
         let deadline = Instant::now() + patience;
         let mut reported = false;
         loop {
-            let error = match self.resolve().await {
+            let error = match self.resolve_with(allowlist).await {
                 Ok(sockets) => {
                     let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
                     for socket in sockets {
@@ -105,28 +305,47 @@ impl PeerAddr {
     }
 }
 
+#[cfg(test)]
 fn keep_private(
     host: &str,
     found: impl IntoIterator<Item = SocketAddr>,
+) -> io::Result<Vec<SocketAddr>> {
+    keep_allowed(host, found, &PeerAddrAllowlist::default())
+}
+
+fn keep_allowed(
+    host: &str,
+    found: impl IntoIterator<Item = SocketAddr>,
+    allowlist: &PeerAddrAllowlist,
 ) -> io::Result<Vec<SocketAddr>> {
     let found: Vec<_> = found.into_iter().collect();
     let allowed: Vec<_> = found
         .iter()
         .copied()
-        .filter(|socket| private(socket.ip()))
+        .filter(|socket| allowlist.allows(socket.ip()))
         .collect();
     if allowed.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            format!("{host} resolves to no private or loopback address: {found:?}"),
-        ));
+        let message = if allowlist.is_empty() {
+            format!("{host} resolves to no private or loopback address: {found:?}")
+        } else {
+            format!(
+                "{host} resolves to no private, loopback, or configured CIDR address: {found:?}"
+            )
+        };
+        return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, message));
     }
     Ok(allowed)
 }
 
+/// RFC 6598 Shared Address Space (CGNAT, `100.64.0.0/10`), used by EKS/ACK/TKE/Tailscale pods.
+fn is_rfc6598_cgnat(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 100 && (b & 0b1100_0000) == 64
+}
+
 pub(crate) fn private(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || is_rfc6598_cgnat(ip),
         IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
     }
 }
@@ -311,6 +530,60 @@ mod tests {
             [cgnat]
         );
         assert!(keep_private("vpc21-default", [vpc21]).is_err());
+    }
+
+    #[test]
+    fn custom_allowlist_permits_configured_cidrs_and_refuses_public_and_invalid() {
+        let allowlist = PeerAddrAllowlist::from_config_and_env(
+            &["21.0.0.0/8".to_owned()],
+            Some("2001:db8:abcd::/48, 30.10.0.0/16"),
+        )
+        .unwrap();
+        let vpc21: SocketAddr = "21.196.213.193:9301".parse().unwrap();
+        let vpc30: SocketAddr = "30.10.5.7:9301".parse().unwrap();
+        let v6_ok: SocketAddr = "[2001:db8:abcd::42]:9301".parse().unwrap();
+        let v6_no: SocketAddr = "[2001:db8:ffff::1]:9301".parse().unwrap();
+        let public: SocketAddr = "8.8.8.8:9301".parse().unwrap();
+
+        assert!(PeerAddr::Socket(vpc21).is_allowed_with(&allowlist));
+        assert!(PeerAddr::Socket(vpc30).is_allowed_with(&allowlist));
+        assert!(PeerAddr::Socket(v6_ok).is_allowed_with(&allowlist));
+        assert!(!PeerAddr::Socket(v6_no).is_allowed_with(&allowlist));
+        assert!(!PeerAddr::Socket(public).is_allowed_with(&allowlist));
+        assert_eq!(
+            keep_allowed("tke-pod", [public, v6_no, vpc21, v6_ok], &allowlist).unwrap(),
+            [vpc21, v6_ok]
+        );
+        assert!(keep_allowed("public-only", [public, v6_no], &allowlist).is_err());
+
+        // Single-host /32 and /128 CIDRs match only their exact address.
+        let single =
+            PeerAddrAllowlist::from_config_and_env(&["21.196.213.193/32".to_owned()], None)
+                .unwrap();
+        assert!(single.allows("21.196.213.193".parse().unwrap()));
+        assert!(!single.allows("21.196.213.194".parse().unwrap()));
+
+        // Invalid env entries fail closed.
+        for bad_env in [
+            " ",
+            "21.0.0.0/8,",
+            ",21.0.0.0/8",
+            "21.0.0.0/8,,30.0.0.0/8",
+            "21.0.0.0/0",
+            "21.0.0.0/33",
+            "::/0",
+            "2001:db8::/129",
+            "not-a-cidr",
+        ] {
+            assert!(
+                PeerAddrAllowlist::from_config_and_env(&[], Some(bad_env)).is_err(),
+                "{bad_env:?}"
+            );
+        }
+        // Empty env string is treated as unset.
+        assert!(PeerAddrAllowlist::from_config_and_env(&[], Some(""))
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

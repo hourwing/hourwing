@@ -4,7 +4,11 @@ use super::*;
 
 type Addresses = BTreeMap<u64, PeerAddr>;
 
-pub(super) fn validate_additions(base: &Manifest, additions: &Addresses) -> Result<(), String> {
+pub(super) fn validate_additions(
+    base: &Manifest,
+    additions: &Addresses,
+    allowlist: &PeerAddrAllowlist,
+) -> Result<(), String> {
     if additions.is_empty() {
         return Ok(());
     }
@@ -18,9 +22,9 @@ pub(super) fn validate_additions(base: &Manifest, additions: &Addresses) -> Resu
             .ne((base.peers.len() + 1) as u64..=count as u64)
         || additions
             .values()
-            .any(|addr| !addr.is_allowed() || !sockets.insert(addr))
+            .any(|addr| !addr.is_allowed_with(allowlist) || !sockets.insert(addr))
     {
-        return Err("join_peers must append consecutive, distinct private peers within the tablet and storage node limits".into());
+        return Err("join_peers must append consecutive, distinct allowed private peers within the tablet and storage node limits".into());
     }
     Ok(())
 }
@@ -54,23 +58,30 @@ struct Settings {
     path: PathBuf,
     persisted: Option<PathBuf>,
     base: Manifest,
+    allowlist: Arc<PeerAddrAllowlist>,
     follow_voters: Mutex<bool>,
     stable_since: Mutex<Option<StablePlacement>>,
 }
 
 impl PeerExpansion {
-    pub(super) fn new(path: &Path, base: &Manifest, dir: Option<&Path>) -> Self {
+    pub(super) fn new(
+        path: &Path,
+        base: &Manifest,
+        dir: Option<&Path>,
+        allowlist: Arc<PeerAddrAllowlist>,
+    ) -> Self {
         Self(Arc::new(Settings {
             path: path.to_owned(),
             persisted: dir.map(|dir| dir.join("tablet-joins.json")),
             base: base.clone(),
+            allowlist,
             follow_voters: Mutex::new(false),
             stable_since: Mutex::new(None),
         }))
     }
 
     pub(super) fn install(&self, rpc: &PeerRpc, joins: &Addresses) -> Result<(), String> {
-        validate_additions(&self.0.base, joins)?;
+        validate_additions(&self.0.base, joins, &self.0.allowlist)?;
         let mut existing = rpc.addresses();
         existing.retain(|id, _| !rpc.peers.contains_key(id));
         if let Some(path) = &self.0.persisted {
@@ -148,7 +159,7 @@ impl PeerExpansion {
             &std::fs::read(&self.0.path).map_err(|error| error.to_string())?,
         )
         .map_err(|error| error.to_string())?;
-        validate_additions(&self.0.base, &proposal.additions)?;
+        validate_additions(&self.0.base, &proposal.additions, &self.0.allowlist)?;
         if proposal.cluster != manifest.cluster
             || proposal.tablets != manifest.tablets
             || proposal.genesis != manifest.peers

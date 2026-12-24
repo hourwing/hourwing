@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
-use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -237,18 +237,14 @@ fn initialize(dir: &Path, state: &Path, args: &Args) -> Result<(), String> {
     sync_dir(dir)
 }
 
-fn private(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
-    }
-}
-
 /// The one-peer manifest of a new directory.
 fn genesis(args: &Args) -> Result<Value, String> {
     let peer = args.peer.unwrap_or(([127, 0, 0, 1], 9301).into());
-    if !private(peer.ip()) || peer.port() == 0 {
-        return Err("--peer needs a private or loopback address with a nonzero port".into());
+    let allowlist = hourwing_cluster::PeerAddrAllowlist::from_process_env()?;
+    if !allowlist.allows(peer.ip()) || peer.port() == 0 {
+        return Err(
+            "--peer needs a private, loopback, or allowed CIDR address with a nonzero port".into(),
+        );
     }
     let tablets = args.tablets.unwrap_or(8);
     if !(2..=4096).contains(&tablets) || !tablets.is_power_of_two() {
