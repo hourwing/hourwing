@@ -970,6 +970,177 @@ fn v2_backup_b2_isolated_ca_rejects_source_ca_and_cross_ca_mtls() {
     .expect("restored TLS directory must pass cryptographic B2 isolation verifier");
 }
 
+#[test]
+fn v2_backup_cut_status_and_cleanup_via_gateway() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    let (mut nodes, tls, config) = prepare_storage_cluster_named(
+        root,
+        json!({
+            "cluster": "gw-backup-v2",
+            "route_key_shared_k": {"gw:bak": 4}
+        }),
+        3,
+        8,
+        |peer| json!(peer),
+    );
+    for node in &mut nodes {
+        node.start(&config, true);
+    }
+    wait_for_ready_ingresses(&nodes);
+    let gateway = scale::gateway(root, &config, &tls);
+    wait_for_ready_ingresses(std::slice::from_ref(&gateway));
+
+    // Write a sample through the gateway before taking the cut.
+    eventually("gateway write before V2 cut", || {
+        match push(
+            &gateway,
+            "/r/gw:bak",
+            &[("gw_backup_probe", "s0", TIME_MS, 7.5)],
+        ) {
+            Ok((204, _)) => Some(()),
+            _ => None,
+        }
+    });
+
+    // Legacy V1 endpoints must still be rejected with HTTP 400 on the gateway.
+    for (path, payload) in [
+        (
+            "/api/v1/cluster/backup/cut",
+            br#"{"cut_id":"legacy"}"#.as_slice(),
+        ),
+        (
+            "/api/v1/cluster/backup/cleanup",
+            br#"{"cut_id":"legacy"}"#.as_slice(),
+        ),
+    ] {
+        let (code, body) = post_json_backup(gateway.external, path, payload).unwrap();
+        assert_eq!(
+            code,
+            400,
+            "legacy V1 endpoint {path} on gateway must fail with 400: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    // 1. Trigger V2 cut directly on the stateless gateway HTTP listener.
+    let (cut_code, cut_body) = post_json_backup(
+        gateway.external,
+        "/api/v1/cluster/backup/v2/cut",
+        br#"{"cut_id":"gw-v2-cut-1","wait_ms":10000}"#,
+    )
+    .expect("gateway V2 cut request");
+    assert_eq!(
+        cut_code,
+        200,
+        "gateway V2 cut must forward to Raft leader and succeed: {}",
+        String::from_utf8_lossy(&cut_body)
+    );
+    let cut_json: Value = serde_json::from_slice(&cut_body).unwrap();
+    assert_eq!(cut_json["status"], "success");
+    let attempt = cut_json["data"]["attempt"]
+        .as_str()
+        .expect("attempt in gateway cut reply")
+        .to_owned();
+
+    // 2. Poll V2 status via both GET query and POST JSON through the stateless gateway.
+    let status_path = format!("/api/v1/cluster/backup/v2/status?attempt={attempt}");
+    let receipt = eventually("gateway V2 backup status complete", || {
+        let (code, body) = gateway.http("GET", &status_path, &[]).ok()?;
+        if code != 200 {
+            return None;
+        }
+        let parsed: Value = serde_json::from_slice(&body).ok()?;
+        (parsed["data"]["state"] == "complete").then(|| parsed["data"]["receipt"].clone())
+    });
+    let (post_status_code, post_status_body) = post_json_backup(
+        gateway.external,
+        "/api/v1/cluster/backup/v2/status",
+        serde_json::to_vec(&json!({ "attempt": attempt }))
+            .unwrap()
+            .as_slice(),
+    )
+    .expect("gateway POST V2 status");
+    assert_eq!(
+        post_status_code,
+        200,
+        "gateway POST V2 status must succeed: {}",
+        String::from_utf8_lossy(&post_status_body)
+    );
+    let post_status_json: Value = serde_json::from_slice(&post_status_body).unwrap();
+    assert_eq!(post_status_json["data"]["state"], "complete");
+
+    assert_eq!(receipt["cut_id"], "gw-v2-cut-1");
+    assert_eq!(receipt["check_passed"], true);
+    let receipt_nodes = receipt["nodes"].as_array().expect("receipt nodes");
+    assert_eq!(receipt_nodes.len(), 3);
+    for node in &nodes {
+        assert!(
+            node.dir
+                .join("disk")
+                .join("backups-v2")
+                .join("gw-v2-cut-1")
+                .exists(),
+            "expected V2 snapshot on node {}",
+            node.id
+        );
+    }
+
+    // 3. Clean up per-node snapshots via the stateless gateway using receipt owners.
+    let owners: Vec<Value> = receipt_nodes
+        .iter()
+        .map(|entry| entry["owner"].clone())
+        .collect();
+    let cleanup_payload = serde_json::to_vec(&json!({
+        "cut_id": "gw-v2-cut-1",
+        "attempt": attempt,
+        "nodes": owners,
+    }))
+    .unwrap();
+    let (cleanup_code, cleanup_body) = post_json_backup(
+        gateway.external,
+        "/api/v1/cluster/backup/v2/cleanup",
+        &cleanup_payload,
+    )
+    .expect("gateway V2 cleanup");
+    assert_eq!(
+        cleanup_code,
+        200,
+        "gateway V2 cleanup must succeed: {}",
+        String::from_utf8_lossy(&cleanup_body)
+    );
+    for node in &nodes {
+        assert!(
+            !node
+                .dir
+                .join("disk")
+                .join("backups-v2")
+                .join("gw-v2-cut-1")
+                .exists(),
+            "temporary V2 snapshot on node {} must be cleaned up",
+            node.id
+        );
+    }
+
+    // 4. When all storage nodes are unreachable, gateway V2 cut still fails closed with HTTP 503.
+    for node in &mut nodes {
+        node.kill();
+    }
+    let (down_code, down_body) = post_json_backup(
+        gateway.external,
+        "/api/v1/cluster/backup/v2/cut",
+        br#"{"cut_id":"gw-v2-cut-down","wait_ms":1000}"#,
+    )
+    .expect("gateway V2 cut while storage down");
+    assert_eq!(
+        down_code,
+        503,
+        "gateway V2 cut must return 503 when Raft leader is unavailable: {}",
+        String::from_utf8_lossy(&down_body)
+    );
+}
+
 fn post_raw_backup(addr: SocketAddr, path: &str, body: &[u8]) -> std::io::Result<(u16, Vec<u8>)> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
