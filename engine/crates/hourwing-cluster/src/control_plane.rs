@@ -1549,6 +1549,9 @@ impl CpReplicatedCatalog {
                         );
                         t.secondary_backfill_cut_seq = 0;
                         t.secondary_pending_time_ranges.clear();
+                        if t.secondary_is_verified_through_committed() {
+                            t.backfill_started = false;
+                        }
                     } else {
                         t.secondary_caught_up = false;
                         t.secondary_verified_seq = None;
@@ -3293,7 +3296,7 @@ fn inspect_cp_store_inner_for_backup(
                 "tablet {tablet_id} has uncollected retained_donors during online backup"
             ));
         }
-        if rec.backfill_started {
+        if rec.backfill_started && !rec.secondary_is_verified_through_committed() {
             return Err(format!(
                 "tablet {tablet_id} has an active backfill during online backup"
             ));
