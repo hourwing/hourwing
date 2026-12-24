@@ -5994,4 +5994,211 @@ mod quorum_contact_tests {
         assert!(leader.release_backup_barrier("att-cut-k"));
         cluster.shutdown().unwrap();
     }
+
+    #[test]
+    fn backup_inspection_clears_backfill_flag_after_catchup_and_rejects_inflight_backfill() {
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let clocks = [1, 2, 3]
+            .into_iter()
+            .map(|id| (NodeId(id), clock.clone() as Arc<dyn Clock>))
+            .collect();
+        let nodes = [NodeId(1), NodeId(2), NodeId(3)];
+        let specs = crate::runtime::build_uniform_shared_specs(3, 4).unwrap();
+        let cluster = OpenRaftCluster::bootstrap_three_voter(
+            OpenRaftClusterConfig::default(),
+            clocks,
+            &nodes,
+            2,
+            &specs,
+        )
+        .unwrap();
+        let leader = cluster.wait_for_leader(Duration::from_secs(3)).unwrap();
+        let genesis_peers = BTreeMap::from([
+            (1u64, "127.0.0.1:9001".to_owned()),
+            (2u64, "127.0.0.1:9002".to_owned()),
+            (3u64, "127.0.0.1:9003".to_owned()),
+        ]);
+
+        // Start a real backfill on tablet 1 (primary=1, interim secondary=3, donor=2).
+        let (orig_primary, orig_secondary) = {
+            let state = leader.store().inner.read();
+            let t = &state.catalog.tablets[&(0, 1)];
+            (t.primary, t.secondary.unwrap())
+        };
+        let spare = [1u64, 2, 3]
+            .into_iter()
+            .find(|&id| id != orig_primary && id != orig_secondary)
+            .unwrap();
+        assert!(matches!(
+            leader
+                .propose(CpRequest::FailoverTablet {
+                    scope_group: 0,
+                    tablet_id: 1,
+                    new_epoch: 2,
+                    new_primary: orig_primary,
+                    new_secondary: Some(spare),
+                    backfill_cut_seq: 5,
+                    backfill_time_range: None,
+                    donor_node: Some(orig_primary),
+                    retain_old_donor: Some(CpRetainedDonor {
+                        node_id: orig_secondary,
+                        max_donatable_seq: 5,
+                        covered_time_bounds: None,
+                        is_migration_source: false,
+                        from_seq: 1,
+                    }),
+                })
+                .unwrap(),
+            CpResponse::EpochTransition { epoch: 2, .. }
+        ));
+        assert!(matches!(
+            leader
+                .propose(CpRequest::StartBackfill {
+                    scope_group: 0,
+                    tablet_id: 1,
+                    epoch: 2,
+                })
+                .unwrap(),
+            CpResponse::CatalogVersion(_)
+        ));
+
+        // Security control group: genuine in-flight unverified backfill MUST fail closed (503).
+        {
+            let mut inflight = leader.store().inner.read().clone();
+            let rec = inflight.catalog.tablets.get_mut(&(0, 1)).unwrap();
+            assert!(rec.backfill_started);
+            assert!(!rec.secondary_is_verified_through_committed());
+            // Clear retained_donors to isolate the active backfill check specifically.
+            rec.retained_donors.clear();
+            let err =
+                inspect_cp_store_inner_for_backup(&inflight, "backfill-test", 4, &genesis_peers)
+                    .expect_err("in-flight unverified backfill must reject online backup");
+            assert!(
+                err.contains("active backfill during online backup"),
+                "unexpected error for in-flight backfill: {err}"
+            );
+        }
+
+        // Complete primary & secondary coverage verification and retire donor (rolling-restart /
+        // recovery catch-up).
+        for replica in [orig_primary, spare] {
+            assert!(matches!(
+                leader
+                    .propose(CpRequest::RecordCoverageMilestone(SerCoverageMilestone {
+                        replica_node: Some(replica),
+                        scope_group: 0,
+                        tablet_id: 1,
+                        epoch: 2,
+                        committed_seq: 5,
+                        remaining_pending_time_ranges: Vec::new(),
+                        fully_caught_up: true,
+                    }))
+                    .unwrap(),
+                CpResponse::CatalogVersion(_)
+            ));
+        }
+        assert!(matches!(
+            leader
+                .propose(CpRequest::RetireRetainedDonor {
+                    scope_group: 0,
+                    tablet_id: 1,
+                    donor_node: orig_secondary,
+                })
+                .unwrap(),
+            CpResponse::CatalogVersion(_)
+        ));
+
+        // 1. After secondary catch-up, backfill_started must be cleared and backup must succeed.
+        {
+            let state = leader.store().inner.read();
+            let rec = &state.catalog.tablets[&(0, 1)];
+            assert!(rec.secondary_is_verified_through_committed());
+            assert!(
+                !rec.backfill_started,
+                "backfill_started must clear once secondary is verified through committed_seq"
+            );
+        }
+        leader
+            .local_backup_inspection("backfill-test", 4, &genesis_peers)
+            .expect("online backup inspection must succeed after backfill catch-up");
+
+        // 2. Historical snapshot compatibility: an existing snapshot carrying stale
+        // backfill_started=true on an already verified secondary must still allow online backup.
+        {
+            let mut legacy_dirty = leader.store().inner.read().clone();
+            let rec = legacy_dirty.catalog.tablets.get_mut(&(0, 1)).unwrap();
+            rec.backfill_started = true;
+            assert!(rec.secondary_is_verified_through_committed());
+            inspect_cp_store_inner_for_backup(&legacy_dirty, "backfill-test", 4, &genesis_peers)
+                .expect("stale backfill_started on verified secondary must not block backup");
+        }
+
+        // 3. Expansion backfill: moving a tablet secondary onto joining node 4 sets
+        // backfill_started=true, and RecordCoverageMilestone clears it once node 4 catches up.
+        {
+            let mut catalog = leader.store().inner.read().catalog.clone();
+            let plan = StorageExpansion::placement(&catalog, 4, &BTreeMap::new());
+            let exp_tid = *plan.secondaries.iter().next().unwrap();
+            let (exp_primary, exp_old_sec, exp_epoch) = {
+                let t = &catalog.tablets[&(0, exp_tid)];
+                (t.primary, t.secondary.unwrap(), t.epoch)
+            };
+            assert!(matches!(
+                catalog.apply_request(CpRequest::BeginExpansion {
+                    version: catalog.catalog_version,
+                    plan,
+                }),
+                CpResponse::CatalogVersion(_)
+            ));
+            assert!(matches!(
+                catalog.apply_request(CpRequest::FailoverTablet {
+                    scope_group: 0,
+                    tablet_id: exp_tid,
+                    new_epoch: exp_epoch + 1,
+                    new_primary: exp_primary,
+                    new_secondary: Some(4),
+                    backfill_cut_seq: 9,
+                    backfill_time_range: None,
+                    donor_node: Some(exp_primary),
+                    retain_old_donor: Some(CpRetainedDonor {
+                        node_id: exp_old_sec,
+                        max_donatable_seq: 9,
+                        covered_time_bounds: None,
+                        is_migration_source: false,
+                        from_seq: 1,
+                    }),
+                }),
+                CpResponse::EpochTransition { .. }
+            ));
+            {
+                let t = &catalog.tablets[&(0, exp_tid)];
+                assert!(t.backfill_started);
+                assert!(!t.secondary_is_verified_through_committed());
+            }
+            for replica in [exp_primary, 4] {
+                assert!(matches!(
+                    catalog.apply_request(CpRequest::RecordCoverageMilestone(
+                        SerCoverageMilestone {
+                            replica_node: Some(replica),
+                            scope_group: 0,
+                            tablet_id: exp_tid,
+                            epoch: exp_epoch + 1,
+                            committed_seq: 9,
+                            remaining_pending_time_ranges: Vec::new(),
+                            fully_caught_up: true,
+                        },
+                    )),
+                    CpResponse::CatalogVersion(_)
+                ));
+            }
+            let t = &catalog.tablets[&(0, exp_tid)];
+            assert!(t.secondary_is_verified_through_committed());
+            assert!(
+                !t.backfill_started,
+                "expansion secondary backfill_started must clear after catch-up"
+            );
+        }
+
+        cluster.shutdown().unwrap();
+    }
 }

@@ -1141,6 +1141,172 @@ fn v2_backup_cut_status_and_cleanup_via_gateway() {
     );
 }
 
+#[test]
+fn v2_backup_succeeds_after_rolling_restart_and_expansion() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    let (mut nodes, tls, config) = prepare_storage_cluster_named(
+        root,
+        json!({
+            "cluster": "v2-restart-expand",
+            "route_key_shared_k": {"re:bak": 8}
+        }),
+        3,
+        8,
+        |peer| json!(peer),
+    );
+    for node in &mut nodes {
+        node.start(&config, true);
+    }
+    wait_for_ready_ingresses(&nodes);
+    let gateway = scale::gateway(root, &config, &tls);
+    wait_for_ready_ingresses(std::slice::from_ref(&gateway));
+
+    let write_batch = |ingress: &Node, ts: i64, val: f64| {
+        let samples: Vec<(&str, String, i64, f64)> = (0..16)
+            .map(|i| ("re_backup_metric", format!("s-{i:02}"), ts, val))
+            .collect();
+        let borrowed: Vec<(&str, &str, i64, f64)> = samples
+            .iter()
+            .map(|(m, id, t, v)| (*m, id.as_str(), *t, *v))
+            .collect();
+        eventually("write batch acknowledged", || {
+            match push(ingress, "/r/re:bak", &borrowed) {
+                Ok((204, _)) => Some(()),
+                _ => None,
+            }
+        });
+    };
+
+    let cut_and_cleanup_via_gateway = |gw: &Node, cut_id: &str, expected_nodes: usize| {
+        let mut attempt_idx = 0usize;
+        let (effective_cut_id, cut_json) = eventually(&format!("V2 cut '{cut_id}'"), || {
+            let cid = if attempt_idx == 0 {
+                cut_id.to_owned()
+            } else {
+                format!("{cut_id}-r{attempt_idx}")
+            };
+            attempt_idx += 1;
+            let payload = serde_json::to_vec(&json!({
+                "cut_id": cid,
+                "wait_ms": 15000,
+            }))
+            .unwrap();
+            let (code, body) =
+                post_json_backup(gw.external, "/api/v1/cluster/backup/v2/cut", &payload).unwrap();
+            let text = String::from_utf8_lossy(&body);
+            if code == 503 && (text.contains("expansion") || text.contains("rebalance")) {
+                return None;
+            }
+            assert_eq!(code, 200, "V2 cut '{cid}' must succeed (HTTP 200): {text}");
+            Some((cid, serde_json::from_slice::<Value>(&body).unwrap()))
+        });
+        let attempt = cut_json["data"]["attempt"]
+            .as_str()
+            .expect("attempt")
+            .to_owned();
+        let status_path = format!("/api/v1/cluster/backup/v2/status?attempt={attempt}");
+        let receipt = eventually("V2 cut complete", || {
+            let (sc, sb) = gw.http("GET", &status_path, &[]).ok()?;
+            if sc != 200 {
+                return None;
+            }
+            let st: Value = serde_json::from_slice(&sb).ok()?;
+            (st["data"]["state"] == "complete").then(|| st["data"]["receipt"].clone())
+        });
+        assert_eq!(receipt["check_passed"], true);
+        let rnodes = receipt["nodes"].as_array().expect("receipt nodes");
+        assert_eq!(rnodes.len(), expected_nodes);
+        let owners: Vec<Value> = rnodes.iter().map(|n| n["owner"].clone()).collect();
+        let clean_payload = serde_json::to_vec(&json!({
+            "cut_id": effective_cut_id,
+            "attempt": attempt,
+            "nodes": owners,
+        }))
+        .unwrap();
+        let (cc, cb) = post_json_backup(
+            gw.external,
+            "/api/v1/cluster/backup/v2/cleanup",
+            &clean_payload,
+        )
+        .unwrap();
+        assert_eq!(
+            cc,
+            200,
+            "V2 cleanup '{effective_cut_id}' must succeed: {}",
+            String::from_utf8_lossy(&cb)
+        );
+    };
+
+    // Seed initial writes across all 8 tablets.
+    write_batch(&gateway, TIME_MS, 1.0);
+
+    // 1. Graceful rolling restart of node 3 while writes continue, then wait for return & catch-up.
+    {
+        let mut child = nodes[2].child.take().unwrap();
+        let sig = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sig.success());
+        let exit = child.wait().unwrap();
+        assert!(exit.success(), "node 3 graceful stop: {exit:?}");
+    }
+    write_batch(&gateway, TIME_MS + 1_000, 2.0);
+    nodes[2].start(&config, false);
+    wait_for_ready_ingresses(&nodes);
+    wait_for_dual_coverage(&nodes[0], "dual coverage after rolling restart");
+
+    // V2 backup must succeed after rolling restart catch-up (regression for stale backfill_started).
+    cut_and_cleanup_via_gateway(&gateway, "after-rolling-restart", 3);
+
+    // 2. Online 3 -> 4 expansion, wait for convergence & dual coverage, then take V2 backup.
+    issue_for_nodes(&root.join("hourwing-test-server"), &tls, 4);
+    let dir4 = root.join("process-4");
+    fs::create_dir(&dir4).unwrap();
+    let sockets = [0, 1].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let mut node4 = Node {
+        id: 4,
+        external: sockets[0].local_addr().unwrap(),
+        peer: sockets[1].local_addr().unwrap(),
+        dir: dir4,
+        tls: tls.clone(),
+        child: None,
+    };
+    let mut topology: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    topology["join_peers"]["4"] = json!(node4.peer);
+    let staged = root.join("next-expand.json");
+    fs::write(&staged, serde_json::to_vec(&topology).unwrap()).unwrap();
+    fs::rename(&staged, &config).unwrap();
+    drop(sockets);
+    node4.start(&config, true);
+    nodes.push(node4);
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let state = raft_disk_state(&nodes[0]);
+        let catalog = &state["catalog"];
+        if catalog["storage_nodes"].as_object().unwrap().len() == 4
+            && catalog["expansion"].is_null()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "3->4 expansion stalled: {}",
+            catalog["expansion"]
+        );
+        thread::sleep(Duration::from_millis(150));
+    }
+    wait_for_ready_ingresses(&nodes);
+    wait_for_dual_coverage(&nodes[0], "dual coverage after 3->4 expansion");
+    write_batch(&gateway, TIME_MS + 2_000, 3.0);
+
+    // V2 backup must succeed after 3->4 expansion catch-up across all 4 storage nodes.
+    cut_and_cleanup_via_gateway(&gateway, "after-expansion-4", 4);
+}
+
 fn post_raw_backup(addr: SocketAddr, path: &str, body: &[u8]) -> std::io::Result<(u16, Vec<u8>)> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
