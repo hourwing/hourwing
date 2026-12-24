@@ -1181,6 +1181,126 @@ mod tests {
     }
 
     #[test]
+    fn peer_allowed_cidrs_and_rfc6598_manifest_validation() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cluster.json");
+
+        // Legacy cluster.json without peer_allowed_cidrs remains compatible.
+        let legacy = serde_json::json!({
+            "cluster": "legacy",
+            "tablets": 8,
+            "peers": {
+                "1": "10.0.0.1:9301",
+                "2": "10.0.0.2:9301",
+                "3": "10.0.0.3:9301"
+            }
+        });
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        assert!(load_and_validate_manifest(&path, Some(1), &ProductOpenOptions::default()).is_ok());
+
+        // RFC 6598 CGNAT (100.64.0.0/10) is allowed by default without extra config.
+        let cgnat = serde_json::json!({
+            "cluster": "cgnat",
+            "tablets": 8,
+            "peers": {
+                "1": "100.64.0.1:9301",
+                "2": "100.64.0.2:9301",
+                "3": "100.127.255.254:9301"
+            }
+        });
+        std::fs::write(&path, cgnat.to_string()).unwrap();
+        assert!(
+            load_and_validate_manifest(&path, Some(1), &ProductOpenOptions::default()).is_ok(),
+            "RFC 6598 CGNAT peers must be accepted by default"
+        );
+
+        // Non-RFC-1918 enterprise VPC range (e.g. 21.196.213.193) is refused by default.
+        let vpc21_default = serde_json::json!({
+            "cluster": "vpc21-default",
+            "tablets": 8,
+            "peers": {
+                "1": "21.196.213.191:9301",
+                "2": "21.196.213.192:9301",
+                "3": "21.196.213.193:9301"
+            }
+        });
+        std::fs::write(&path, vpc21_default.to_string()).unwrap();
+        assert!(
+            load_and_validate_manifest(&path, Some(1), &ProductOpenOptions::default()).is_err()
+        );
+
+        // Explicit peer_allowed_cidrs allows 21.196.213.x (including join_peers).
+        let vpc21_allowed = serde_json::json!({
+            "cluster": "vpc21-allowed",
+            "tablets": 8,
+            "peer_allowed_cidrs": ["21.0.0.0/8"],
+            "peers": {
+                "1": "21.196.213.191:9301",
+                "2": "21.196.213.192:9301",
+                "3": "21.196.213.193:9301"
+            },
+            "join_peers": {
+                "4": "21.196.213.194:9301"
+            }
+        });
+        std::fs::write(&path, vpc21_allowed.to_string()).unwrap();
+        assert!(
+            load_and_validate_manifest(&path, Some(1), &ProductOpenOptions::default()).is_ok(),
+            "configured 21.0.0.0/8 CIDR must allow 21.196.213.x peers and join_peers"
+        );
+
+        // Configuring 21.0.0.0/8 must still refuse undeclared public IPs such as 8.8.8.8.
+        let vpc21_with_public = serde_json::json!({
+            "cluster": "vpc21-public",
+            "tablets": 8,
+            "peer_allowed_cidrs": ["21.0.0.0/8"],
+            "peers": {
+                "1": "21.196.213.191:9301",
+                "2": "21.196.213.192:9301",
+                "3": "8.8.8.8:9301"
+            }
+        });
+        std::fs::write(&path, vpc21_with_public.to_string()).unwrap();
+        assert!(
+            load_and_validate_manifest(&path, Some(1), &ProductOpenOptions::default()).is_err(),
+            "undeclared public IP 8.8.8.8 must remain refused"
+        );
+
+        // Invalid CIDRs fail closed with an explicit CIDR error.
+        for bad_cidr in [
+            "",
+            "not-a-cidr",
+            "21.0.0.0",
+            "21.0.0.0/0",
+            "21.0.0.0/33",
+            "21.0.0.0/+8",
+            "21.0.0.256/8",
+            "::/0",
+            "2001:db8::/129",
+            " 21.0.0.0/8 ",
+        ] {
+            let invalid = serde_json::json!({
+                "cluster": "bad-cidr",
+                "tablets": 8,
+                "peer_allowed_cidrs": [bad_cidr],
+                "peers": {
+                    "1": "10.0.0.1:9301",
+                    "2": "10.0.0.2:9301",
+                    "3": "10.0.0.3:9301"
+                }
+            });
+            std::fs::write(&path, invalid.to_string()).unwrap();
+            let err = load_and_validate_manifest(&path, Some(1), &ProductOpenOptions::default())
+                .err()
+                .expect("invalid CIDR must fail closed");
+            assert!(
+                err.contains("CIDR"),
+                "invalid CIDR {bad_cidr:?} should report CIDR parse error, got: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn single_node_mode_has_one_voter_one_replica_and_cannot_grow() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("cluster.json");

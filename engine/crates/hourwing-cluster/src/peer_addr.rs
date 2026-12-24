@@ -289,6 +289,30 @@ mod tests {
             .contains("public resolves to no private"));
     }
 
+    #[test]
+    fn rfc6598_cgnat_is_allowed_by_default_while_non_private_ranges_remain_refused() {
+        for (text, allowed) in [
+            ("100.64.0.0:9301", true),
+            ("100.64.0.1:9301", true),
+            ("100.100.200.3:9301", true),
+            ("100.127.255.255:9301", true),
+            ("100.63.255.255:9301", false),
+            ("100.128.0.0:9301", false),
+            ("21.196.213.193:9301", false),
+            ("8.8.8.8:9301", false),
+        ] {
+            assert_eq!(parse(text).unwrap().is_allowed(), allowed, "{text}");
+        }
+        let public: SocketAddr = "8.8.8.8:9301".parse().unwrap();
+        let vpc21: SocketAddr = "21.196.213.193:9301".parse().unwrap();
+        let cgnat: SocketAddr = "100.64.12.34:9301".parse().unwrap();
+        assert_eq!(
+            keep_private("cgnat-pod", [public, vpc21, cgnat]).unwrap(),
+            [cgnat]
+        );
+        assert!(keep_private("vpc21-default", [vpc21]).is_err());
+    }
+
     #[tokio::test]
     async fn a_name_binds_on_this_host_and_accepts_connections() {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
