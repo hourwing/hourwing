@@ -45,18 +45,42 @@ Prometheus writes to `http://hourwing.monitoring.svc:9201/r/<route>/api/v1/write
 | `cluster.retentionPeriod`, `cluster.selfMonitoring` | unset, `false` | Can change at any time; storage pods restart one at a time. |
 | `cluster.extraConfig` | `{}` | Other [`cluster.json`](../../../docs/configuration.md#field-reference--mutability-rules) fields, such as `cardinality_quotas` or `route_key_shared_k` (fixed at install). |
 | `storage.replicas` | `3` | `genesisNodes` to 6. Raising it adds nodes online; it cannot be lowered. |
-| `storage.persistence.*` | `20Gi`, default StorageClass | One ReadWriteOnce volume per node. Use local or block storage with low `fdatasync` latency. |
+| `storage.persistence.*` | `20Gi`, default StorageClass | One ReadWriteOnce volume per node. Supports optional `labels` and `annotations` on `volumeClaimTemplates[0].metadata` (for example TKE/multi-AZ binding hints or managed labels). Use local or block storage with low `fdatasync` latency. |
 | `storage.resources`, `gateway.resources` | unset | Hourwing sizes its caches from the container memory limit (`storage.memoryPercent`, default 60). |
 | `storage.podAntiAffinity` | `soft` | `hard` requires one storage pod per Kubernetes node, so a node failure stops only one copy of any tablet. Use `hard` in production. |
 | `storage.terminationGracePeriodSeconds` | `60` | A stopping node first moves its primaries to their secondaries. |
 | `storage.minReadySeconds` | `30` | Pause after a node is ready before a rolling update restarts the next one. |
-| `gateway.enabled`, `gateway.replicas` | `false`, `2` | Stateless gateways scale freely. |
+| `gateway.enabled`, `gateway.replicas`, `gateway.httpPort` | `false`, `2`, `9201` | Stateless gateways scale freely. `gateway.httpPort` matches `service.port` (`9201`) so platforms that rewrite ClusterIP Services to Headless (`ClusterIP: None`) route directly without port mismatch. |
 | `peerTLS.existingSecret`, `peerTLS.crlConfigMap` | required, `<existingSecret>-crl` | The identities from `hourwing cert`, and the ConfigMap with its revocation list `crl.pem`. Pods start without the ConfigMap. |
 | `service.type` | `ClusterIP` | |
 
 ## How Storage Nodes Find Each Other
 
-Pod IPs change whenever a pod is rescheduled, so the generated manifest names each peer by the DNS name of its pod in the headless Service, for example `hourwing-storage-0.hourwing-peers.monitoring.svc.cluster.local:9301`. Peers resolve the name for every new connection and accept only private or loopback addresses, the rule that applies to an IP written in the manifest. Each storage node listens on `0.0.0.0:9301` (`--peer-listen`) because its name can still resolve to the old pod's IP for a few seconds after a restart. The headless Service publishes pods before they are ready, since the first nodes must reach each other to elect a leader. Certificates name `node-N.hourwing`, not addresses, so they survive any address change.
+Pod IPs change whenever a pod is rescheduled, so the generated manifest names each peer by the DNS name of its pod in the headless Service, for example `hourwing-storage-0.hourwing-peers.monitoring.svc.cluster.local:9301`. Peers resolve the name for every new connection and accept loopback, RFC 1918 private, RFC 6598 CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`) addresses by default, the rule that applies to an IP written in the manifest. Each storage node listens on `0.0.0.0:9301` (`--peer-listen`) because its name can still resolve to the old pod's IP for a few seconds after a restart. The headless Service publishes pods before they are ready, since the first nodes must reach each other to elect a leader. Certificates name `node-N.hourwing`, not addresses, so they survive any address change.
+
+### Non-RFC-1918 Enterprise VPCs and Multi-AZ PVC Metadata (e.g., TKE)
+
+On clusters whose pods receive non-RFC-1918 corporate VPC addresses (such as `21.0.0.0/8`), declare the pod CIDR explicitly in `cluster.extraConfig.peer_allowed_cidrs` (shared by both storage and gateway pods via `cluster.json`), or append it via `HOURWING_PEER_ALLOWED_CIDRS` in `storage.extraEnv` and `gateway.extraEnv`. You can also attach PVC `labels` or `annotations` (such as multi-AZ or managed-resource metadata) under `storage.persistence`:
+
+```yaml
+cluster:
+  extraConfig:
+    peer_allowed_cidrs:
+      - "21.0.0.0/8"
+
+storage:
+  persistence:
+    storageClass: cbs
+    size: 100Gi
+    labels:
+      app.kubernetes.io/part-of: hourwing
+    annotations:
+      volume.kubernetes.io/selected-node: "worker-az1"
+  # Optional alternative / addition via environment variable:
+  # extraEnv:
+  #   - name: HOURWING_PEER_ALLOWED_CIDRS
+  #     value: "21.0.0.0/8"
+```
 
 ## Adding Storage Nodes
 

@@ -61,6 +61,9 @@ storage:
     accessModes:
       - ReadWriteOnce
     size: 20Gi
+    # Optional metadata added to volumeClaimTemplates[0].metadata (omitted when empty).
+    labels: {}
+    annotations: {}
   # hard: at most one storage pod per Kubernetes node; soft: spread when possible.
   podAntiAffinity: soft
   # A stopping node first moves its primaries to their secondaries.
@@ -87,7 +90,9 @@ gateway:
   # Stateless query and write gateways that hold no data.
   enabled: false
   replicas: 2
-  httpPort: 9200
+  # Aligned with service.port (9201) so clusters that rewrite ClusterIP Services to Headless
+  # (ClusterIP: None) reach gateway pods directly on the same port.
+  httpPort: 9201
   threads: 2
   memoryPercent: ""
   resources: {}

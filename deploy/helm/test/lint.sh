@@ -51,6 +51,35 @@ case "$(render --set auth.allowAnonymous=true --set peerTLS.crlConfigMap=revocat
 *) echo "the chart ignored peerTLS.crlConfigMap" >&2; exit 1 ;;
 esac
 
+# Default gateway httpPort aligns with service.port (9201) for Headless Service rewrite environments.
+gw_default="$(render --set auth.allowAnonymous=true --set gateway.enabled=true \
+    --show-only templates/gateway.yaml)"
+for want in 'value: "0.0.0.0:9201"' 'containerPort: 9201'; do
+    case "$gw_default" in
+    *"$want"*) ;;
+    *) echo "the rendered gateway lacks $want" >&2; exit 1 ;;
+    esac
+done
+
+# Persistence annotations/labels render when set and cluster.extraConfig supports peer_allowed_cidrs.
+sts_pvc="$(render --set auth.allowAnonymous=true \
+    --set-string 'storage.persistence.labels.owner=team-a' \
+    --set-string 'storage.persistence.annotations.volume\.kubernetes\.io/selected-node=node-1' \
+    --show-only templates/statefulset.yaml)"
+for want in 'owner: team-a' 'volume.kubernetes.io/selected-node: node-1'; do
+    case "$sts_pvc" in
+    *"$want"*) ;;
+    *) echo "the rendered statefulset lacks PVC metadata $want" >&2; exit 1 ;;
+    esac
+done
+cm_cidr="$(render --set auth.allowAnonymous=true \
+    --set 'cluster.extraConfig.peer_allowed_cidrs={21.0.0.0/8}' \
+    --show-only templates/configmap.yaml)"
+case "$cm_cidr" in
+*'"peer_allowed_cidrs": ['*'"21.0.0.0/8"'*) ;;
+*) echo "the rendered cluster.json lacks peer_allowed_cidrs" >&2; exit 1 ;;
+esac
+
 if helm template t "$chart" --set auth.allowAnonymous=true >/dev/null 2>&1; then
     echo "the chart accepted values without peerTLS.existingSecret" >&2
     exit 1

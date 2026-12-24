@@ -191,6 +191,14 @@ spec:
   volumeClaimTemplates:
     - metadata:
         name: data
+        {{- with .Values.storage.persistence.labels }}
+        labels:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with .Values.storage.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
       spec:
         accessModes:
           {{- toYaml .Values.storage.persistence.accessModes | nindent 10 }}
