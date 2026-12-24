@@ -2046,11 +2046,34 @@ impl ClusterRuntime {
                 return Ok(leader);
             }
         }
-        let status = self.cluster_status_json();
-        if let Some(leader) = status["raft"]["leader"].as_u64() {
-            if leader >= 1 {
-                return Ok(leader);
+        let peer_statuses = self.collect_product_peer_statuses(product);
+        let addresses = product.rpc.addresses();
+        let mut best: Option<((u64, bool, u64), u64)> = None;
+        for (&peer_id, st_opt) in &peer_statuses {
+            let Some(raft) = st_opt.as_ref().and_then(|st| st.get("raft")) else {
+                continue;
+            };
+            let Some(leader) = raft.get("leader").and_then(serde_json::Value::as_u64) else {
+                continue;
+            };
+            if leader == 0 || !addresses.contains_key(&leader) {
+                continue;
             }
+            let term = raft
+                .get("term")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let catalog_ver = raft
+                .get("catalog_version")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let rank = (term, leader == peer_id, catalog_ver);
+            if best.is_none_or(|(prev_rank, _)| rank > prev_rank) {
+                best = Some((rank, leader));
+            }
+        }
+        if let Some((_, leader)) = best {
+            return Ok(leader);
         }
         Err(ClusterHttpError::unavailable(
             "Raft leader unavailable for online backup coordination",
