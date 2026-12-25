@@ -242,6 +242,7 @@ struct Mapping {
     file_offset: u64,
     len: usize,
     touched: AtomicBool,
+    last_pinned_ns: AtomicU64,
     last_retired_ns: AtomicU64,
     state: Mutex<PageState>,
 }
@@ -316,10 +317,72 @@ impl PageFile {
         TOUCHED_BYTES.load(Ordering::Relaxed)
     }
 
+    /// Conservative working-set charge for mappings belonging to `kind`.
+    #[inline]
+    pub fn touched_bytes_by_kind(kind: PageKind) -> u64 {
+        KIND_COUNTERS[kind.index()]
+            .touched_bytes
+            .load(Ordering::Relaxed)
+    }
+
+    /// Conservative working-set charge for all mappings except `excluded`.
+    #[inline]
+    pub fn touched_bytes_excluding(excluded: PageKind) -> u64 {
+        let mut sum = 0u64;
+        for kind in PageKind::ALL {
+            if kind != excluded {
+                sum = sum.saturating_add(
+                    KIND_COUNTERS[kind.index()]
+                        .touched_bytes
+                        .load(Ordering::Relaxed),
+                );
+            }
+        }
+        sum
+    }
+
     /// Fast lock-free check for whether any handle on this mapping has already pinned it.
     #[inline]
     pub fn is_mapping_touched(&self) -> bool {
         self.mapping.touched.load(Ordering::Relaxed)
+    }
+
+    /// Return a mapped slice when already pinned or when pinning stays within
+    /// `kind_budget` bytes for `self.kind()`. Returns `None` without touching
+    /// the mapping if pinning would exceed `kind_budget`.
+    #[inline]
+    pub fn as_ref_if_within_budget(&self, kind_budget: u64) -> Option<&[u8]> {
+        if let Some(view) = self.view.get() {
+            return Some(&view[..]);
+        }
+        if self.mapping.touched.load(Ordering::Acquire) {
+            return Some(self.as_ref());
+        }
+        if kind_budget == 0 {
+            return None;
+        }
+        let len = self.mapping.len as u64;
+        let current = KIND_COUNTERS[self.mapping.kind.index()]
+            .touched_bytes
+            .load(Ordering::Relaxed);
+        if current.saturating_add(len) > kind_budget {
+            return None;
+        }
+        Some(self.view.get_or_init(|| self.pin(PinSource::AsRef)))
+    }
+
+    /// Returns `true` when this mapping has not been pinned within `min_idle`.
+    #[inline]
+    pub fn is_idle_for(&self, min_idle: std::time::Duration) -> bool {
+        if min_idle.is_zero() {
+            return true;
+        }
+        let last_pinned = self.mapping.last_pinned_ns.load(Ordering::Relaxed);
+        if last_pinned == 0 {
+            return true;
+        }
+        let min_ns = u64::try_from(min_idle.as_nanos()).unwrap_or(u64::MAX);
+        monotonic_ns().saturating_sub(last_pinned) >= min_ns
     }
 
     /// Nonblocking hint for a maintenance pass. All clones see the same
@@ -523,6 +586,9 @@ impl PageFile {
             }
         }
         state.usage = PageUse::Touched;
+        self.mapping
+            .last_pinned_ns
+            .store(monotonic_ns(), Ordering::Relaxed);
         self.mapping.touched.store(true, Ordering::Release);
         state.pages.clone()
     }
@@ -548,6 +614,7 @@ impl PageFile {
         self.mapping
             .last_retired_ns
             .store(monotonic_ns(), Ordering::Relaxed);
+        self.mapping.last_pinned_ns.store(0, Ordering::Relaxed);
         self.mapping.touched.store(false, Ordering::Release);
         TOUCHED_BYTES.fetch_sub(len, Ordering::Relaxed);
         RELEASED_BYTES.fetch_add(len, Ordering::Relaxed);
@@ -920,6 +987,7 @@ impl PageWriter {
                 file_offset: 0,
                 len: pages.len(),
                 touched: AtomicBool::new(false),
+                last_pinned_ns: AtomicU64::new(0),
                 last_retired_ns: AtomicU64::new(0),
                 state: Mutex::new(PageState {
                     pages: Arc::new(pages),
@@ -1113,6 +1181,7 @@ impl SharedPageBatch {
                     file_offset,
                     len,
                     touched: AtomicBool::new(false),
+                    last_pinned_ns: AtomicU64::new(0),
                     last_retired_ns: AtomicU64::new(0),
                     state: Mutex::new(PageState {
                         pages: Arc::new(pages),

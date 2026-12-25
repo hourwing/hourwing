@@ -184,11 +184,25 @@ impl PrimarySeriesAllocator {
         scope_id: ScopeId,
         packed: &[u8],
     ) -> Option<IdentityHit> {
+        self.base_hit_with_budget(fingerprint, scope_id, packed, 0)
+    }
+
+    #[inline]
+    pub(super) fn base_hit_with_budget(
+        &self,
+        fingerprint: u64,
+        scope_id: ScopeId,
+        packed: &[u8],
+        hot_budget: u64,
+    ) -> Option<IdentityHit> {
         self.frozen
             .iter()
             .rev()
             .find_map(|older| older.find(fingerprint, scope_id, packed))
-            .or_else(|| self.flat.find(fingerprint, scope_id, packed))
+            .or_else(|| {
+                self.flat
+                    .find_with_budget(fingerprint, scope_id, packed, hot_budget)
+            })
     }
 
     #[inline]

@@ -84,7 +84,8 @@ mod selected_read;
 mod staging;
 pub use bounds::SeriesTimeBoundsStats;
 pub use online::{
-    page_trim_stats, OnlineMaintenance, OnlineMaintenanceStep, PageTrimStats, SharedPoolLock,
+    page_trim_stats, MaintenanceMode, OnlineMaintenance, OnlineMaintenanceStep, PageTrimPolicy,
+    PageTrimStats, SharedPoolLock,
 };
 use part_pins::{PartHandle, PartPinRegistry, DEFAULT_MAX_OPEN_PART_FDS};
 pub use rate_read::{RateReadError, RateReadScan, RateReadView};

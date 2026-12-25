@@ -197,15 +197,31 @@ def run(args, cluster, report):
     guard = Guard(args, cluster, report)
     guard.check(True)
     start = int(time.time()) - 3600
+    prefixes = ("hourwing_operation_max_seconds", "hourwing_operation_seconds_count",
+                "hourwing_operation_seconds_sum", "hourwing_storage_slow_syncs_total",
+                "hourwing_storage_wal_late_batches_total",
+                "hourwing_storage_compact_staging_rows", "hourwing_storage_l0_parts",
+                "hourwing_storage_l1_parts", "hourwing_storage_retry_ledger_",
+                "hourwing_identity_", "hourwing_series_bounds_", "hourwing_memory_",
+                "hourwing_label_", "hourwing_part_pages_cache_", "hourwing_tablet_maintenance_",
+                "hourwing_pagefile_", "hourwing_page_trim_", "hourwing_primary_write_",
+                "hourwing_storage_scheduler_")
+    def scrape_metrics():
+        return [
+            {name: value for name, value in latency.metrics(port).items()
+             if name.startswith(prefixes) and math.isfinite(value)}
+            for port in ports]
     chunks = list(mixed.batches(COHORT, start, args.batch))
     metrics = args.series // COHORT
     width = len(chunks) * metrics
     writes, queries = [], []
+    pre_timed_metrics = None
     with ThreadPoolExecutor(args.writers) as workers, ThreadPoolExecutor(4) as readers:
         for wave in range(args.waves + 2):
             point = mixed.sample(wave, start)
             report["in_progress"] = dict(wave=wave, submitted_batches=0)
             if wave == 2:
+                pre_timed_metrics = scrape_metrics()
                 epoch = time.monotonic()
             begin = time.monotonic() if wave < 2 else epoch + (wave - 2) * 5
             if wave >= 2:
@@ -252,17 +268,13 @@ def run(args, cluster, report):
     report["ack_samples_s"] = round(args.series * args.waves / elapsed)
     report["within_deadlines"] = not any(w["lag_ms"] for w in report["waves"])
     report["memory"] = rss_trend([w["rss_mib"] for w in report["waves"] if not w["warmup"]])
-    prefixes = ("hourwing_operation_max_seconds", "hourwing_operation_seconds_count",
-                "hourwing_operation_seconds_sum", "hourwing_storage_slow_syncs_total",
-                "hourwing_storage_wal_late_batches_total",
-                "hourwing_storage_compact_staging_rows", "hourwing_storage_l0_parts",
-                "hourwing_storage_l1_parts", "hourwing_storage_retry_ledger_",
-                "hourwing_identity_", "hourwing_series_bounds_", "hourwing_memory_",
-                "hourwing_label_", "hourwing_part_pages_cache_", "hourwing_tablet_maintenance_")
-    report["storage_metrics"] = [
-        {name: value for name, value in latency.metrics(port).items()
-         if name.startswith(prefixes) and math.isfinite(value)}
-        for port in ports]
+    report["storage_metrics"] = scrape_metrics()
+    if pre_timed_metrics is not None:
+        report["timed_metric_deltas"] = [
+            {name: round(post[name] - pre.get(name, 0.0), 6)
+             for name in post
+             if name.split("{", 1)[0].endswith(("_total", "_sum", "_count"))}
+            for pre, post in zip(pre_timed_metrics, report["storage_metrics"])]
     check_metrics(report, cluster, report["storage_metrics"], "timed")
     for label in ("live", "restarted"):
         if label == "restarted":

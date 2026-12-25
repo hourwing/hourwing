@@ -162,6 +162,9 @@ impl ClusterRuntime {
         request: NodeWindow,
         cancel: Option<&AtomicBool>,
     ) -> Result<Result<bytes::Bytes, Decline>, ClusterHttpError> {
+        if let Ok(product) = self.product() {
+            product.writes.record_query();
+        }
         let NodeWindow { plan, more } = request;
         if more.len() >= WIDTH || plan.expression.len() > MAX_PLAN_BYTES {
             return Err(ClusterHttpError::bad_data(

@@ -349,14 +349,25 @@ impl MaintenanceBacklog {
             .store(rows as u64, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    fn delay(&self, target: usize, elapsed: Duration) -> Duration {
+        self.delay_for(target, elapsed, false)
+    }
+
     /// A pass can take a significant fraction of the normal one-second
     /// interval. Under staging pressure, count that work towards the next
     /// interval, but always yield time for foreground WAL and replica work.
-    fn delay(&self, target: usize, elapsed: Duration) -> Duration {
+    /// When foreground bulk writes are active and urgent draining is not needed,
+    /// pace maintenance at `>= 1000 ms` instead of tight `250 ms` retries.
+    fn delay_for(&self, target: usize, elapsed: Duration, foreground_busy: bool) -> Duration {
+        let missed = self.missed_visit.swap(false, Ordering::Relaxed);
+        if foreground_busy && !self.needs_drain(target) {
+            return Duration::from_millis(1000);
+        }
         // A failed try-lock made no progress and may have missed the
         // backlog sample as well. Retry after one full rest interval.
         // Consume the hint so a later planned deferral cannot renew it.
-        if self.missed_visit.swap(false, Ordering::Relaxed) {
+        if missed {
             return Duration::from_millis(250);
         }
         let segments = self.closed_wals.load(Ordering::Relaxed);
@@ -1065,13 +1076,47 @@ impl ClusterRuntime {
         }
     }
 
+    pub(crate) fn product_write_active(&self) -> bool {
+        self.product
+            .as_ref()
+            .is_some_and(|product| product.writes.write_active())
+    }
+
+    pub(crate) fn product_query_active(&self) -> bool {
+        self.product
+            .as_ref()
+            .is_some_and(|product| product.writes.query_active())
+    }
+
     pub(crate) fn product_page_pressure(&self) -> bool {
-        hourwing_faultfs::PageFile::touched_bytes() > (self.config.memory.label_bytes() / 4) as u64
+        use hourwing_faultfs::{PageFile, PageKind};
+        let other_limit = (self.config.memory.label_bytes() / 4) as u64;
+        let alloc_limit = self.config.memory.allocator_hot_bytes() as u64;
+        PageFile::touched_bytes_excluding(PageKind::Allocator) > other_limit
+            || PageFile::touched_bytes_by_kind(PageKind::Allocator) > alloc_limit
+    }
+
+    pub(crate) fn product_has_idle_trim_work(&self) -> bool {
+        use hourwing_faultfs::{PageFile, PageKind};
+        if self.product_write_active() {
+            return false;
+        }
+        if PageFile::touched_bytes_by_kind(PageKind::Allocator) > 0 {
+            return true;
+        }
+        !self.product_query_active()
+            && (PageFile::touched_bytes_by_kind(PageKind::Directory) > 0
+                || PageFile::touched_bytes_by_kind(PageKind::Label) > 0)
     }
 
     pub(crate) fn product_trim_pages(&self, worker: &mut OnlineMaintenance) {
         if let Ok((_, node)) = self.product_node() {
-            worker.trim_clean_pages_while(&node.pool, || {
+            let policy = hourwing_tablet_store::PageTrimPolicy {
+                write_active: self.product_write_active(),
+                query_active: self.product_query_active(),
+                idle_grace: Duration::from_secs(3),
+            };
+            worker.trim_clean_pages_with_policy(&node.pool, policy, || {
                 node.exclusive_waiting.load(Ordering::Acquire) == 0
             });
         }
@@ -1081,9 +1126,11 @@ impl ClusterRuntime {
         self.product
             .as_ref()
             .map_or(Duration::from_secs(1), |product| {
-                product
-                    .maintenance_backlog
-                    .delay(self.config.memory.target, elapsed)
+                product.maintenance_backlog.delay_for(
+                    self.config.memory.target,
+                    elapsed,
+                    product.writes.foreground_busy(),
+                )
             })
     }
 
@@ -1119,12 +1166,13 @@ impl ClusterRuntime {
             worker.observe_active_scopes(&by_scope);
         }
         let moving = product.rpc.moving_tablets();
+        let foreground_busy = product.writes.foreground_busy();
         let mut hot_flushes = product
             .writes
             .hot_flushes()
             .filter(|&count| count > 0 && !moving);
         let backlog = &product.maintenance_backlog;
-        if moving || hot_flushes.is_some() {
+        if moving || hot_flushes.is_some() || foreground_busy {
             if let Some(pool) = node.pool.try_read() {
                 let pending = pool.maintenance_backlog();
                 let compact = pool.compact_staging_rows();
@@ -1146,11 +1194,17 @@ impl ClusterRuntime {
                 return;
             }
         }
+        let urgent_drain = backlog.needs_drain(self.config.memory.target);
+        let mode = hourwing_tablet_store::MaintenanceMode {
+            foreground_busy,
+            urgent_drain,
+        };
         let mut budget = product
             .maintenance_backlog
             .yield_budget(self.config.memory.target);
-        let result =
-            worker.step_with_pacing(&node.pool, || product.writes.yield_to_wal(&mut budget));
+        let result = worker.step_with_mode(&node.pool, mode, || {
+            product.writes.yield_to_wal(&mut budget)
+        });
         // Keep a non-blocking snapshot for self-monitoring between external scrapes.
         if let Some(pool) = node.pool.try_read() {
             product
@@ -1161,6 +1215,7 @@ impl ClusterRuntime {
         // Yields immediately to exclusive writers, tablet moves, hot flushes, and page pressure.
         if node.exclusive_waiting.load(Ordering::Acquire) == 0
             && !moving
+            && !foreground_busy
             && hot_flushes.is_none()
             && !self.product_page_pressure()
         {
@@ -3387,6 +3442,9 @@ impl ClusterRuntime {
         );
         let stats_window =
             matches!(request.selection, ReadSelection::TimeBounds).then_some(request.range);
+        if let Ok(product) = self.product() {
+            product.writes.record_query();
+        }
         let discovery = request.selection.is_discovery();
         let selection = request.selection.compile(request.range)?;
         const IN_FLIGHT_COMMIT_WAIT: Duration = Duration::from_millis(250);
@@ -4403,5 +4461,29 @@ mod maintenance_tests {
         assert!(gate.try_enter_step().is_none());
         assert!(gate.resume("bak-1"));
         assert!(gate.try_enter_step().is_some());
+    }
+
+    #[test]
+    fn s2_foreground_busy_paces_maintenance_delay_until_urgent_drain() {
+        let backlog = MaintenanceBacklog::default();
+        let target = 1024 * 1024 * 1024usize;
+        backlog.record_checkpoint(false, 200_000);
+        // Idle busy checkpoint uses tight 250ms retry after long elapsed time.
+        assert_eq!(
+            backlog.delay_for(target, Duration::from_secs(1), false),
+            Duration::from_millis(250)
+        );
+        // Foreground busy without urgent drain backs off to >= 1000ms.
+        assert_eq!(
+            backlog.delay_for(target, Duration::from_secs(1), true),
+            Duration::from_millis(1000)
+        );
+        // Once closed WALs hit urgent drain threshold (>= 24), resume fast cadence.
+        backlog.update((10_000, 24), 10_000);
+        assert!(backlog.needs_drain(target));
+        assert_eq!(
+            backlog.delay_for(target, Duration::from_secs(1), true),
+            Duration::from_millis(250)
+        );
     }
 }

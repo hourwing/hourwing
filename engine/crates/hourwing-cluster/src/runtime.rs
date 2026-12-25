@@ -3532,6 +3532,7 @@ impl ClusterRuntime {
         fn resolve_ids_only(
             input: &PrimaryWriteInput,
             snap: Option<ResolveSnap>,
+            allocator_hot_budget: u64,
         ) -> PreResolvedSub {
             let mut pre = PreResolvedSub {
                 epoch: Epoch::ZERO,
@@ -3555,12 +3556,13 @@ impl ClusterRuntime {
                     failed = true;
                     break;
                 };
-                match snap.alloc.find_existing_packed_shared(
+                match snap.alloc.find_existing_packed_shared_with_budget(
                     sub.scope_id,
                     series.slot,
                     packed_labels,
                     Some(snap.omit_def),
                     &snap.directory,
+                    allocator_hot_budget,
                 ) {
                     Ok(Some((series_id, first_origin, None)))
                         if first_origin != OriginSeq::ZERO =>
@@ -3717,6 +3719,7 @@ impl ClusterRuntime {
         }
         let is_product = self.product.is_some();
         let is_single = self.single_replica();
+        let allocator_hot_budget = self.config.memory.allocator_hot_bytes() as u64;
         let mut planned_subs = planned_subs;
         let (preresolved, pre_clean_card_gen): (Vec<PreResolvedSub>, Option<u64>) = {
             let pre_timer = crate::latency::PRIMARY_RESOLVE.timer();
@@ -3776,7 +3779,7 @@ impl ClusterRuntime {
             // immediately before allocating or sorting any flattened sample arrays.
             let mut phase1_resolved = Vec::with_capacity(total_subs);
             for (input, snap) in planned_subs.iter().zip(snaps) {
-                phase1_resolved.push(resolve_ids_only(input, snap));
+                phase1_resolved.push(resolve_ids_only(input, snap, allocator_hot_budget));
             }
             // Phase 2: flatten samples tablet-by-tablet without holding any
             // identity snapshot Arcs, returning transient `ids` buffers to the pool.
@@ -4079,37 +4082,37 @@ impl ClusterRuntime {
                         .as_ref()
                         .map(|(state, ..)| state.for_tablet(sub.tablet_id));
                     for (idx, series) in std::mem::take(&mut sub.series).into_iter().enumerate() {
-                        let (series_id, first_origin, maybe_def, newly_allocated) =
-                            if let Some(series_id) = pre_epoch_matches
+                        let (series_id, first_origin, maybe_def, newly_allocated) = if let Some(
+                            series_id,
+                        ) =
+                            pre_epoch_matches
                                 .then(|| pre.ids.get(idx).copied().flatten())
                                 .flatten()
-                            {
-                                (
-                                    series_id,
-                                    OriginSeq::new(pre.epoch, TabletSeq::FIRST, 0),
-                                    None,
-                                    false,
-                                )
-                            } else {
-                                let start = series.label_start as usize;
-                                let end = start + series.label_len as usize;
-                                let packed_labels =
-                                    label_arena.get(start..end).ok_or_else(|| {
-                                        ClusterHttpError::bad_data(
-                                            "packed label span out of bounds",
-                                        )
-                                    })?;
-                                PrimarySeriesAllocator::resolve_or_allocate_packed_shared(
-                                    alloc,
-                                    sub.scope_id,
-                                    series.slot,
-                                    packed_labels,
-                                    OriginSeq::ZERO,
-                                    resolve_limit,
-                                    directory,
-                                )
-                                .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?
-                            };
+                        {
+                            (
+                                series_id,
+                                OriginSeq::new(pre.epoch, TabletSeq::FIRST, 0),
+                                None,
+                                false,
+                            )
+                        } else {
+                            let start = series.label_start as usize;
+                            let end = start + series.label_len as usize;
+                            let packed_labels = label_arena.get(start..end).ok_or_else(|| {
+                                ClusterHttpError::bad_data("packed label span out of bounds")
+                            })?;
+                            PrimarySeriesAllocator::resolve_or_allocate_packed_shared_with_budget(
+                                alloc,
+                                sub.scope_id,
+                                series.slot,
+                                packed_labels,
+                                OriginSeq::ZERO,
+                                resolve_limit,
+                                directory,
+                                allocator_hot_budget,
+                            )
+                            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?
+                        };
                         if !raw_exemplars.is_empty() {
                             series_ids.push(series_id);
                         }

@@ -73,6 +73,11 @@ impl MemoryBudget {
     pub(crate) fn label_bytes(self) -> usize {
         (self.target / 8).min(self.label_cap)
     }
+    /// Independent hot-write residency budget for `PageKind::Allocator` mappings
+    /// while foreground writes are active (`(label_bytes / 2).min(64 MiB)`).
+    pub(crate) fn allocator_hot_bytes(self) -> usize {
+        (self.label_bytes() / 2).min(64 * MIB)
+    }
     pub(crate) fn page_bytes(self) -> usize {
         self.target / 32
     }

@@ -1470,8 +1470,7 @@ impl PackedArena {
     }
 
     #[inline]
-    fn parts(&self, slab_idx: u32, offset: u32, len: u32) -> [&[u8]; 3] {
-        let slab = &self.slabs[slab_idx as usize];
+    fn parts_in_slab(slab: &[u8], offset: u32, len: u32) -> [&[u8]; 3] {
         let start = (offset & !Self::SHARED) as usize;
         if offset & Self::SHARED == 0 {
             return [&[], &slab[start..start + len as usize], &[]];
@@ -1491,25 +1490,42 @@ impl PackedArena {
     }
 
     #[inline]
+    fn parts(&self, slab_idx: u32, offset: u32, len: u32) -> [&[u8]; 3] {
+        Self::parts_in_slab(&self.slabs[slab_idx as usize], offset, len)
+    }
+
+    #[inline]
     fn matches(&self, slab_idx: u32, offset: u32, len: u32, packed: &[u8]) -> bool {
+        self.matches_with_budget(slab_idx, offset, len, packed, 0)
+    }
+
+    #[inline]
+    fn matches_with_budget(
+        &self,
+        slab_idx: u32,
+        offset: u32,
+        len: u32,
+        packed: &[u8],
+        kind_budget: u64,
+    ) -> bool {
         if len as usize != packed.len() {
             return false;
         }
-        if !self.slabs.is_slab_hot(slab_idx as usize) {
-            return self.slabs.matches_packed_cold(
-                slab_idx as usize,
-                offset,
-                len,
-                Self::SHARED,
-                Self::HEADER,
-                packed,
-            );
+        if let Some(slab) = self.slabs.get_with_budget(slab_idx as usize, kind_budget) {
+            let [prefix, middle, suffix] = Self::parts_in_slab(slab, offset, len);
+            return packed
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(suffix))
+                == Some(middle);
         }
-        let [prefix, middle, suffix] = self.parts(slab_idx, offset, len);
-        packed
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.strip_suffix(suffix))
-            == Some(middle)
+        self.slabs.matches_packed_cold(
+            slab_idx as usize,
+            offset,
+            len,
+            Self::SHARED,
+            Self::HEADER,
+            packed,
+        )
     }
 
     #[inline]
@@ -1643,16 +1659,28 @@ impl FlatAllocatorStore {
     }
 
     #[inline]
-    fn find(&self, fingerprint: u64, scope_id: ScopeId, packed: &[u8]) -> Option<IdentityHit> {
+    fn find_with_budget(
+        &self,
+        fingerprint: u64,
+        scope_id: ScopeId,
+        packed: &[u8],
+        hot_budget: u64,
+    ) -> Option<IdentityHit> {
         let arena = &self.arena;
         self.identity_table
             .find(fingerprint, |e| {
                 e.fingerprint == fingerprint
                     && e.scope_id == scope_id
-                    && arena.matches(e.slab_idx(), e.offset(), e.len(), packed)
+                    && arena.matches_with_budget(
+                        e.slab_idx(),
+                        e.offset(),
+                        e.len(),
+                        packed,
+                        hot_budget,
+                    )
             })
             .copied()
-            .or_else(|| self.cold_identity(fingerprint, scope_id, packed))
+            .or_else(|| self.cold_identity_with_budget(fingerprint, scope_id, packed, hot_budget))
             .map(|e| IdentityHit {
                 series_id: e.series_id,
                 first_origin: e.first_origin(),
@@ -2010,9 +2038,20 @@ impl PrimarySeriesAllocator {
         scope_id: ScopeId,
         packed: &[u8],
     ) -> Option<IdentityHit> {
+        self.lookup_packed_entry_with_budget(fingerprint, scope_id, packed, 0)
+    }
+
+    #[inline]
+    fn lookup_packed_entry_with_budget(
+        &self,
+        fingerprint: u64,
+        scope_id: ScopeId,
+        packed: &[u8],
+        hot_budget: u64,
+    ) -> Option<IdentityHit> {
         self.pending
             .find(fingerprint, scope_id, packed)
-            .or_else(|| self.base_hit(fingerprint, scope_id, packed))
+            .or_else(|| self.base_hit_with_budget(fingerprint, scope_id, packed, hot_budget))
     }
 
     fn upsert_identity_delta(
@@ -2316,6 +2355,30 @@ impl PrimarySeriesAllocator {
         omit_def_if_committed_le: Option<TabletSeq>,
         directory: &ReplicaSeriesDirectory,
     ) -> Result<Option<(SeriesId, OriginSeq, Option<SeriesDef>)>> {
+        self.find_existing_packed_shared_with_budget(
+            scope_id,
+            slot,
+            packed_labels,
+            omit_def_if_committed_le,
+            directory,
+            0,
+        )
+    }
+
+    /// Hot write-path lookup with an independent `PageKind::Allocator` resident
+    /// mapping budget (`allocator_hot_budget`). When non-zero and within budget,
+    /// pins the allocator's existing `Mmap` once and reads directly without
+    /// positional `pread()` syscalls; falls back to bounded cold reads when
+    /// `allocator_hot_budget == 0` or the allocator budget is saturated.
+    pub fn find_existing_packed_shared_with_budget(
+        &self,
+        scope_id: ScopeId,
+        slot: SlotId,
+        packed_labels: &[u8],
+        omit_def_if_committed_le: Option<TabletSeq>,
+        directory: &ReplicaSeriesDirectory,
+        allocator_hot_budget: u64,
+    ) -> Result<Option<(SeriesId, OriginSeq, Option<SeriesDef>)>> {
         if !self.slot_range.contains(slot) {
             return Err(ContractError::SlotOutOfRange {
                 slot,
@@ -2324,7 +2387,12 @@ impl PrimarySeriesAllocator {
         }
         PackedArena::check_key_size(packed_labels.len())?;
         let fingerprint = fingerprint_packed_labels(scope_id, packed_labels);
-        let Some(hit) = self.lookup_packed_entry(fingerprint, scope_id, packed_labels) else {
+        let Some(hit) = self.lookup_packed_entry_with_budget(
+            fingerprint,
+            scope_id,
+            packed_labels,
+            allocator_hot_budget,
+        ) else {
             return Ok(None);
         };
         if hit.durable {
@@ -2379,6 +2447,29 @@ impl PrimarySeriesAllocator {
         omit_def_if_committed_le: Option<TabletSeq>,
         directory: &ReplicaSeriesDirectory,
     ) -> Result<(SeriesId, OriginSeq, Option<SeriesDef>, bool)> {
+        Self::resolve_or_allocate_packed_shared_with_budget(
+            allocator,
+            scope_id,
+            slot,
+            packed_labels,
+            origin,
+            omit_def_if_committed_le,
+            directory,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_or_allocate_packed_shared_with_budget(
+        allocator: &mut Arc<Self>,
+        scope_id: ScopeId,
+        slot: SlotId,
+        packed_labels: &[u8],
+        origin: OriginSeq,
+        omit_def_if_committed_le: Option<TabletSeq>,
+        directory: &ReplicaSeriesDirectory,
+        allocator_hot_budget: u64,
+    ) -> Result<(SeriesId, OriginSeq, Option<SeriesDef>, bool)> {
         if !allocator.slot_range.contains(slot) {
             return Err(ContractError::SlotOutOfRange {
                 slot,
@@ -2387,7 +2478,12 @@ impl PrimarySeriesAllocator {
         }
         PackedArena::check_key_size(packed_labels.len())?;
         let fingerprint = fingerprint_packed_labels(scope_id, packed_labels);
-        if let Some(hit) = allocator.lookup_packed_entry(fingerprint, scope_id, packed_labels) {
+        if let Some(hit) = allocator.lookup_packed_entry_with_budget(
+            fingerprint,
+            scope_id,
+            packed_labels,
+            allocator_hot_budget,
+        ) {
             if hit.durable {
                 let need_def = hit.first_origin == OriginSeq::ZERO
                     || omit_def_if_committed_le
@@ -3540,6 +3636,18 @@ impl ReplicaSeriesDirectory {
     /// Candidate for the pool's existing out-of-lock scratch page trimming.
     pub fn label_page_to_trim(&self) -> Option<hourwing_faultfs::PageFile> {
         self.label_index.page_to_trim()
+    }
+
+    /// Collect touched label page files matching `min_idle`; when `all_images`
+    /// is true, visits every paged label image in this directory.
+    pub fn label_pages_to_trim_matching(
+        &self,
+        min_idle: Option<std::time::Duration>,
+        all_images: bool,
+        out: &mut Vec<hourwing_faultfs::PageFile>,
+    ) {
+        self.label_index
+            .pages_to_trim_matching(min_idle, all_images, out);
     }
 
     /// Iterates all definitions in strictly ascending `SeriesId` order.

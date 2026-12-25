@@ -4,7 +4,7 @@
 //! generations, guarantees exclusive progress for oversized multi-run merges,
 //! and coalesces each wave's distinct tablets into one shared anonymous backing.
 
-use super::{LABEL_FILES_PER_STEP, LABEL_ROWS_PER_STEP};
+use super::LABEL_ROWS_PER_STEP;
 use hourwing_faultfs::{Fs, PageKind};
 use hourwing_tablet_contract::ids::TabletId;
 use hourwing_tablet_contract::label_index::LabelPagePlan;
@@ -14,7 +14,7 @@ use std::time::Instant;
 
 const MIN_TRANSIENT_BYTE_BUDGET: usize = 2 << 20;
 const MAX_TRANSIENT_BYTE_BUDGET: usize = 8 << 20;
-const STARVATION_WAIT_MS: u64 = 5_000;
+pub(super) const STARVATION_WAIT_MS: u64 = 5_000;
 
 /// Compute the per-step transient builder heap budget from the node's effective
 /// label cache allowance (clamped to `[2 MiB, 8 MiB]`).
@@ -32,16 +32,18 @@ pub(super) fn transient_byte_budget(label_cache_bytes: Option<usize>) -> usize {
 /// packs the wave into ONE shared anonymous backing (`PageKind::Label`), syncs
 /// once, installs with dual `(pages, sealed.first)` verification, and enqueues
 /// any follow-up generations for the next wave while budget remains.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_label_paging_step<F: Fs>(
     fs: &F,
     root: &Path,
     mut queue: VecDeque<(TabletId, LabelPagePlan)>,
     byte_budget: usize,
+    max_files: usize,
     label_after: &mut Option<TabletId>,
     label_failure: &mut Option<Instant>,
     before_sync: &mut dyn FnMut(),
 ) {
-    if queue.is_empty() {
+    if queue.is_empty() || max_files == 0 {
         return;
     }
 
@@ -61,7 +63,7 @@ pub(super) fn run_label_paging_step<F: Fs>(
 
     let mut rows_left = LABEL_ROWS_PER_STEP;
     let mut bytes_left = byte_budget.max(MIN_TRANSIENT_BYTE_BUDGET);
-    let mut files_left = LABEL_FILES_PER_STEP;
+    let mut files_left = max_files;
     let mut total_scheduled = 0usize;
 
     while files_left > 0 && !queue.is_empty() {

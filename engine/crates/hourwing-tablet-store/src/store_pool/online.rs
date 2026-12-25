@@ -79,9 +79,13 @@ impl<F: Fs, C: Clock, L: SharedPoolLock<F, C>> SharedPoolLock<F, C> for Arc<L> {
 }
 
 const TABLETS_PER_STEP: usize = 8;
+const FOREGROUND_TABLETS_PER_STEP: usize = 2;
 // At most the rows in a full generation, even when tablets roll over early.
 const LABEL_ROWS_PER_STEP: usize = 65_536;
 const LABEL_FILES_PER_STEP: usize = 8;
+const FOREGROUND_LABEL_FILES_PER_STEP: usize = 2;
+const FOREGROUND_IDENTITY_PLANS_PER_STEP: usize = 2;
+const FOREGROUND_IDENTITY_PASS_BYTES: usize = 4 << 20;
 const TABLET_PROBES_PER_STEP: usize = 2 * TABLETS_PER_STEP;
 const RETRY_TRIM_PER_TABLET: usize = 32;
 const RETRY_PAGE_MIN_HOT: usize = 512;
@@ -327,6 +331,69 @@ fn l1_merge_zstd_level(configured: i32) -> i32 {
         configured.max(L1_MERGE_MIN_ZSTD_LEVEL)
     } else {
         configured
+    }
+}
+
+/// Foreground scheduling hint passed by the serving runtime to
+/// [`OnlineMaintenance::step_with_mode`]. Affects pacing, batch size, and
+/// deferrable heavy compaction only — never alters durability, WAL, or format semantics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaintenanceMode {
+    /// True when foreground bulk writes arrived recently (e.g. `< 500 ms`).
+    pub foreground_busy: bool,
+    /// True when WAL segments (`>= 24`) or staging weight (`>= target / 16`)
+    /// require full-speed draining regardless of foreground write activity.
+    pub urgent_drain: bool,
+}
+
+impl MaintenanceMode {
+    #[inline]
+    pub const fn defer_heavy_work(self) -> bool {
+        self.foreground_busy && !self.urgent_drain
+    }
+}
+
+/// Controls how [`OnlineMaintenance::trim_clean_pages_with_policy`] budgets
+/// `PageKind::Allocator` versus other scratch mappings (`Directory`, `Label`, etc.).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageTrimPolicy {
+    /// When `true` (active write window), `PageKind::Allocator` enjoys an
+    /// independent hot-write budget (`label_cache_bytes / 2`, capped at 64 MiB)
+    /// while non-allocator kinds stay capped at `label_cache_bytes / 4`.
+    /// When `false` (write-idle), cold/retired `Allocator` mappings (and
+    /// `Directory` / `Label` mappings when `query_active == false`) idle for at
+    /// least `idle_grace` are proactively unpinned toward zero.
+    pub write_active: bool,
+    /// When `true` (recent PromQL/storage reads), skip idle-draining `Directory`
+    /// and `Label` pages unless they exceed their active pressure cap, so warm
+    /// read workloads never thrash their active query working set.
+    pub query_active: bool,
+    /// Minimum time since last pin before an idle mapping is unpinned when
+    /// `write_active == false`. Ignored when `write_active == true`.
+    pub idle_grace: Duration,
+}
+
+impl PageTrimPolicy {
+    pub const fn active_write() -> Self {
+        Self {
+            write_active: true,
+            query_active: false,
+            idle_grace: Duration::ZERO,
+        }
+    }
+
+    pub const fn idle_after(idle_grace: Duration) -> Self {
+        Self {
+            write_active: false,
+            query_active: false,
+            idle_grace,
+        }
+    }
+}
+
+impl Default for PageTrimPolicy {
+    fn default() -> Self {
+        Self::idle_after(Duration::ZERO)
     }
 }
 
@@ -708,18 +775,29 @@ impl OnlineMaintenance {
         config
     }
 
-    // Guarantee half the visits in ring order for retention, compaction and
-    // retry expiry. Use spare slots for committed staging within a bounded
-    // lookahead. No catalog or staging snapshots until the selection is final.
+    #[cfg(test)]
     fn visits<'a>(
         &mut self,
         tablets: &'a BTreeMap<TabletId, DiskTabletState>,
     ) -> (usize, impl Iterator<Item = (TabletId, &'a DiskTabletState)>) {
+        self.visits_with_limit(tablets, TABLETS_PER_STEP)
+    }
+
+    // Guarantee half the visits in ring order for retention, compaction and
+    // retry expiry. Use spare slots for committed staging within a bounded
+    // lookahead. No catalog or staging snapshots until the selection is final.
+    fn visits_with_limit<'a>(
+        &mut self,
+        tablets: &'a BTreeMap<TabletId, DiskTabletState>,
+        tablets_limit: usize,
+    ) -> (usize, impl Iterator<Item = (TabletId, &'a DiskTabletState)>) {
+        let tablets_limit = tablets_limit.max(1);
         let start = self.after.map_or(Unbounded, Excluded);
         let mut probes = 0;
         let mut last = self.after;
         let mut candidates = Vec::with_capacity(TABLET_PROBES_PER_STEP);
-        let mut spare = TABLETS_PER_STEP;
+        let mut spare = tablets_limit;
+        let ring_guaranteed = (tablets_limit / 2).max(1);
         for (&id, state) in tablets
             .range((start, Unbounded))
             .chain(tablets.range(..=self.after.unwrap_or(TabletId::INVALID)))
@@ -737,7 +815,7 @@ impl OnlineMaintenance {
             // frames and cuts only at committed sequence boundaries.
             let dirty = fence.committed_seq > fence.checkpoint_cut_seq
                 && (!state.staging_samples.is_empty() || !state.staging_exemplars.is_empty());
-            let priority = candidates.len() < TABLETS_PER_STEP / 2 || dirty;
+            let priority = candidates.len() < ring_guaranteed || dirty;
             candidates.push((id, state, priority));
             if priority {
                 spare -= 1;
@@ -787,9 +865,21 @@ impl OnlineMaintenance {
     pub fn trim_clean_pages_while<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(
         &mut self,
         shared_pool: &L,
+        allowed: impl FnMut() -> bool,
+    ) {
+        self.trim_clean_pages_with_policy(shared_pool, PageTrimPolicy::default(), allowed);
+    }
+
+    /// Scoped trim pass separating hot-write `PageKind::Allocator` residency
+    /// (`label_cache_bytes / 2`) from `Directory` / `Label` (`label_cache_bytes / 4`),
+    /// and proactively draining idle mappings when `policy.write_active == false`.
+    pub fn trim_clean_pages_with_policy<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(
+        &mut self,
+        shared_pool: &L,
+        policy: PageTrimPolicy,
         mut allowed: impl FnMut() -> bool,
     ) {
-        use hourwing_faultfs::PageFile;
+        use hourwing_faultfs::{PageFile, PageKind};
 
         TRIM_CALLS.fetch_add(1, Ordering::Relaxed);
         let mut remaining = MAX_TRIM_BATCHES * TRIM_TABLETS_PER_LOCK;
@@ -809,17 +899,66 @@ impl OnlineMaintenance {
             let Some(bytes) = pool.config.label_cache_bytes else {
                 return;
             };
-            let target = (bytes / 4) as u64;
+            let other_target = (bytes / 4) as u64;
+            let alloc_target = ((bytes / 2) as u64).min(64 << 20);
+            let other_touched = PageFile::touched_bytes_excluding(PageKind::Allocator);
+            let alloc_touched = PageFile::touched_bytes_by_kind(PageKind::Allocator);
+
+            let (scope, budget_tablets) = if policy.write_active {
+                let include_other = other_touched > other_target;
+                let include_allocator = alloc_touched > alloc_target;
+                let b_other = trim_budget(other_touched, other_target);
+                let b_alloc = trim_budget(alloc_touched, alloc_target);
+                (
+                    identity::TrimScope {
+                        include_other,
+                        include_allocator,
+                        min_idle: None,
+                        drain_all_runs: false,
+                    },
+                    b_other.max(b_alloc),
+                )
+            } else {
+                let dir_or_label_touched = PageFile::touched_bytes_by_kind(PageKind::Directory)
+                    .saturating_add(PageFile::touched_bytes_by_kind(PageKind::Label));
+                let pressure_other = other_touched > other_target;
+                let pressure_alloc = alloc_touched > alloc_target;
+                let include_other =
+                    pressure_other || (!policy.query_active && dir_or_label_touched > 0);
+                let include_allocator = pressure_alloc || alloc_touched > 0;
+                if !include_other && !include_allocator {
+                    return;
+                }
+                let min_idle = if pressure_other || pressure_alloc {
+                    None
+                } else {
+                    Some(policy.idle_grace)
+                };
+                let budget = if pressure_other || pressure_alloc {
+                    trim_budget(other_touched, other_target)
+                        .max(trim_budget(alloc_touched, alloc_target))
+                } else {
+                    MAX_TRIM_BATCHES * TRIM_TABLETS_PER_LOCK
+                };
+                (
+                    identity::TrimScope {
+                        include_other,
+                        include_allocator,
+                        min_idle,
+                        drain_all_runs: min_idle.is_some(),
+                    },
+                    budget,
+                )
+            };
+
             // Never expand a turn or revisit a small, unchanged pool.
-            remaining = remaining
-                .min(pool.tablets.len())
-                .min(trim_budget(PageFile::touched_bytes(), target));
+            remaining = remaining.min(pool.tablets.len()).min(budget_tablets);
             if remaining == 0 {
                 return;
             }
             let take = remaining.min(TRIM_TABLETS_PER_LOCK);
             let (candidates, counts) =
-                pool.trim_identity_pages_observed(&mut self.trim_cursor, take);
+                pool.trim_identity_pages_with_scope(&mut self.trim_cursor, take, scope);
             drop(pool);
             TRIM_TABLETS_VISITED.fetch_add(counts.tablets_visited, Ordering::Relaxed);
             TRIM_SHARED_DIR_SKIPPED.fetch_add(counts.shared_directory_skipped, Ordering::Relaxed);
@@ -827,9 +966,24 @@ impl OnlineMaintenance {
             TRIM_CANDIDATES.fetch_add(candidates.len() as u64, Ordering::Relaxed);
             remaining -= take;
             for mut image in candidates {
-                if PageFile::touched_bytes() <= target - target / 4 {
+                let kind = image.kind();
+                let below = if policy.write_active {
+                    if kind == PageKind::Allocator {
+                        PageFile::touched_bytes_by_kind(PageKind::Allocator)
+                            <= alloc_target.saturating_sub(alloc_target / 4)
+                    } else {
+                        PageFile::touched_bytes_excluding(PageKind::Allocator)
+                            <= other_target.saturating_sub(other_target / 4)
+                    }
+                } else if policy.query_active && kind != PageKind::Allocator {
+                    PageFile::touched_bytes_excluding(PageKind::Allocator)
+                        <= other_target.saturating_sub(other_target / 4)
+                } else {
+                    false
+                };
+                if below {
                     TRIM_EARLY_EXIT.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    continue;
                 }
                 TRIM_UNPIN_ATTEMPTED.fetch_add(1, Ordering::Relaxed);
                 if image.unpin() {
@@ -846,7 +1000,7 @@ impl OnlineMaintenance {
         &mut self,
         shared_pool: &L,
     ) -> Result<OnlineMaintenanceStep> {
-        self.step_with_pacing(shared_pool, || {})
+        self.step_with_mode(shared_pool, MaintenanceMode::default(), || {})
     }
 
     /// A serving node may yield briefly to foreground WAL traffic before
@@ -858,6 +1012,20 @@ impl OnlineMaintenance {
     pub fn step_with_pacing<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(
         &mut self,
         shared_pool: &L,
+        before_sync: impl FnMut(),
+    ) -> Result<OnlineMaintenanceStep> {
+        self.step_with_mode(shared_pool, MaintenanceMode::default(), before_sync)
+    }
+
+    /// Foreground-aware variant of [`Self::step_with_pacing`] (SILK-style
+    /// maintenance gating). Defers heavy Zstd-3 compaction, shrinks paging
+    /// steps, and yields between tablets and before manifest publication when
+    /// `mode.defer_heavy_work()` is true; immediately resumes full speed when
+    /// idle or when `mode.urgent_drain` is set.
+    pub fn step_with_mode<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(
+        &mut self,
+        shared_pool: &L,
+        mode: MaintenanceMode,
         mut before_sync: impl FnMut(),
     ) -> Result<OnlineMaintenanceStep> {
         let now_unix_ms = SystemTime::now()
@@ -865,7 +1033,13 @@ impl OnlineMaintenance {
             .ok()
             .and_then(|d| i64::try_from(d.as_millis()).ok())
             .unwrap_or(0);
-        self.step_with_l0_limit(shared_pool, now_unix_ms, MAX_L0_SECTIONS, &mut before_sync)
+        self.step_with_l0_limit_and_mode(
+            shared_pool,
+            now_unix_ms,
+            MAX_L0_SECTIONS,
+            mode,
+            &mut before_sync,
+        )
     }
 
     /// Deterministic wall-clock variant of [`Self::step`] for retention tests.
@@ -874,9 +1048,16 @@ impl OnlineMaintenance {
         shared_pool: &L,
         now_unix_ms: i64,
     ) -> Result<OnlineMaintenanceStep> {
-        self.step_with_l0_limit(shared_pool, now_unix_ms, MAX_L0_SECTIONS, &mut || {})
+        self.step_with_l0_limit_and_mode(
+            shared_pool,
+            now_unix_ms,
+            MAX_L0_SECTIONS,
+            MaintenanceMode::default(),
+            &mut || {},
+        )
     }
 
+    #[cfg(test)]
     fn step_with_l0_limit<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(
         &mut self,
         shared_pool: &L,
@@ -884,6 +1065,29 @@ impl OnlineMaintenance {
         section_limit: usize,
         before_sync: &mut dyn FnMut(),
     ) -> Result<OnlineMaintenanceStep> {
+        self.step_with_l0_limit_and_mode(
+            shared_pool,
+            now_unix_ms,
+            section_limit,
+            MaintenanceMode::default(),
+            before_sync,
+        )
+    }
+
+    fn step_with_l0_limit_and_mode<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(
+        &mut self,
+        shared_pool: &L,
+        now_unix_ms: i64,
+        section_limit: usize,
+        mode: MaintenanceMode,
+        before_sync: &mut dyn FnMut(),
+    ) -> Result<OnlineMaintenanceStep> {
+        let defer_heavy = mode.defer_heavy_work();
+        let tablets_limit = if defer_heavy {
+            FOREGROUND_TABLETS_PER_STEP
+        } else {
+            TABLETS_PER_STEP
+        };
         let mut stats = OnlineMaintenanceStep::default();
         if let Some(activity) = &self.replica_activity {
             self.set_resident_limit(activity.estimate(now_unix_ms));
@@ -916,7 +1120,7 @@ impl OnlineMaintenance {
                 stats.busy = true;
                 return Ok(stats);
             }
-            let (probes, visits) = self.visits(&pool.tablets);
+            let (probes, visits) = self.visits_with_limit(&pool.tablets, tablets_limit);
             stats.tablet_probes = probes;
             let visited_ids: Vec<TabletId> = visits.map(|(id, _)| id).collect();
             stats.tablets_examined = visited_ids.len();
@@ -955,11 +1159,26 @@ impl OnlineMaintenance {
                 pool.update_identity_pressure(false);
             }
             let residency = self.residency(config);
+            let identity_high_water = residency
+                .label_cache_bytes
+                .map(identity::high_watermark)
+                .unwrap_or(usize::MAX);
+            let identity_urgent = !defer_heavy
+                || pool.identity_paused()
+                || pool.identity_unpaged_bytes() >= identity_high_water.saturating_mul(3) / 4;
             let pages = if self
                 .identity_failure
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+                || !identity_urgent
             {
                 Vec::new()
+            } else if defer_heavy {
+                pool.plan_identity_pages_with_limits(
+                    &mut self.identity_cursor,
+                    &residency,
+                    FOREGROUND_IDENTITY_PLANS_PER_STEP,
+                    FOREGROUND_IDENTITY_PASS_BYTES,
+                )
             } else {
                 pool.plan_identity_pages_for(&mut self.identity_cursor, &residency)
             };
@@ -987,16 +1206,22 @@ impl OnlineMaintenance {
                         }
                     }
                     if let Some(plan) = directory.label_page_plan() {
-                        label_pages.push_back((id, plan));
+                        if !defer_heavy
+                            || identity_urgent
+                            || plan.cost().wait_age_ms >= label_sched::STARVATION_WAIT_MS
+                        {
+                            label_pages.push_back((id, plan));
+                        }
                     }
                 }
             }
             // Spill cold RetryLedger prefixes into one shared anonymous scratch
             // PageFile per turn to keep resident RAM flat across the 10m TTL window.
             let mut retry_pages = hourwing_tablet_contract::RetryLedgerPageBatch::new();
-            if self
-                .retry_failure
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+            if !defer_heavy
+                && self
+                    .retry_failure
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
             {
                 let start = self.retry_after.map_or(Unbounded, Excluded);
                 let tablet_ids: Vec<TabletId> = pool
@@ -1061,7 +1286,11 @@ impl OnlineMaintenance {
                         })
                     })
                     .collect();
-                let scan = self.bounds.snapshot(&residency, &pool.tablets);
+                let scan = if defer_heavy {
+                    None
+                } else {
+                    self.bounds.snapshot(&residency, &pool.tablets)
+                };
                 (work, scan)
             };
             pool.online_maintenance = true;
@@ -1105,11 +1334,17 @@ impl OnlineMaintenance {
             stats.max_pool_lock_time = stats.max_pool_lock_time.max(locked_at.elapsed());
         }
         drop(ready);
+        let label_max_files = if defer_heavy {
+            FOREGROUND_LABEL_FILES_PER_STEP
+        } else {
+            LABEL_FILES_PER_STEP
+        };
         label_sched::run_label_paging_step(
             fs.as_ref(),
             &root,
             label_pages,
             label_sched::transient_byte_budget(residency.label_cache_bytes),
+            label_max_files,
             &mut self.label_after,
             &mut self.label_failure,
             before_sync,
@@ -1174,7 +1409,11 @@ impl OnlineMaintenance {
                     })
                 })
                 .collect();
-            scan = self.bounds.snapshot(&residency, &pool.tablets);
+            scan = if defer_heavy {
+                None
+            } else {
+                self.bounds.snapshot(&residency, &pool.tablets)
+            };
             drop(pool);
             stats.max_pool_lock_time = stats.max_pool_lock_time.max(locked_at.elapsed());
         }
@@ -1253,6 +1492,7 @@ impl OnlineMaintenance {
                 &classifier,
                 max_part_span_ms,
                 split_windows,
+                defer_heavy,
                 &work,
                 &mut update,
                 &mut next_part_id,
@@ -1368,6 +1608,9 @@ impl OnlineMaintenance {
                     }
                     stats.checkpoint_rows += count;
                 }
+                if defer_heavy {
+                    outputs.yield_before_sync();
+                }
             }
             if checkpointed
                 || !Arc::ptr_eq(&update.l0, &orig_l0)
@@ -1427,8 +1670,12 @@ impl OnlineMaintenance {
             return Ok(stats);
         }
 
+        if defer_heavy {
+            outputs.yield_before_sync();
+        }
         let publish_started = Instant::now();
-        let publication = manifest.publish(fs.as_ref(), &root, outputs, config.zstd_level)?;
+        let publication =
+            manifest.publish(fs.as_ref(), &root, outputs, config.zstd_level, !defer_heavy)?;
         let next_catalog = publication
             .as_ref()
             .map(|published| Arc::new(published.catalog.clone()));
@@ -1469,6 +1716,7 @@ impl OnlineMaintenance {
         classifier: &ScopeTierClassifier,
         max_part_span_ms: Option<i64>,
         split_windows: bool,
+        defer_heavy: bool,
         work: &Work,
         update: &mut Update,
         next_part_id: &mut u64,
@@ -1552,7 +1800,7 @@ impl OnlineMaintenance {
         } else {
             MergeTurn::Normal
         };
-        let revisit = if regular || l0.is_empty() {
+        let revisit = if !defer_heavy && (regular || l0.is_empty()) {
             // Spare turns do not consume a deferred visit.
             std::mem::replace(
                 &mut turns.revisit,
@@ -1570,7 +1818,7 @@ impl OnlineMaintenance {
         let scope_windows = &self.scope_windows;
         let tablet_id = work.id;
         let tablet_w = |scope: ScopeId| scope_windows.mean(tablet_id, scope);
-        let merge = if regular || extra {
+        let merge = if !defer_heavy && (regular || extra) {
             if regular {
                 turns.new_files = turns.new_files.saturating_sub(L1_FILES_PER_TURN);
             }
@@ -1643,12 +1891,22 @@ impl OnlineMaintenance {
             )?,
         };
         let Some(task) = task else {
-            // A skip on cost must not hide work from the next idle pass.
-            if turn == MergeTurn::Normal {
+            // A skip on cost or foreground deferral must not hide work from the next idle pass.
+            if turn == MergeTurn::Normal && !defer_heavy {
                 self.clean_catalogs.insert(work.id, version);
             }
             return Ok(None);
         };
+        if defer_heavy
+            && matches!(
+                task,
+                CompactionTask::OversizedSplit { .. }
+                    | CompactionTask::PartCountPressureMerge { .. }
+                    | CompactionTask::RegularUnionMerge { .. }
+            )
+        {
+            return Ok(None);
+        }
 
         let policy_for = |scope_id: ScopeId| {
             let mut policy = classifier.policy_for_scope(scope_id);
@@ -2056,6 +2314,7 @@ impl ManifestWork {
         root: &Path,
         outputs: SyncedParts<'_, F>,
         zstd_level: i32,
+        upgrade_data_zstd: bool,
     ) -> Result<Option<CatalogPublication>> {
         let outputs = PartOutputs::Online(outputs);
         let now = MonoMillis(self.snapshot.saved_at_millis);
@@ -2075,7 +2334,14 @@ impl ManifestWork {
                 })
                 .collect();
             return cut
-                .publish(fs, root, &self.snapshot, outputs, zstd_level)
+                .publish_with_zstd_upgrade(
+                    fs,
+                    root,
+                    &self.snapshot,
+                    outputs,
+                    zstd_level,
+                    upgrade_data_zstd,
+                )
                 .map(Some);
         }
         let encoded =
@@ -4936,5 +5202,237 @@ mod tests {
         assert_eq!(ret_worker.tablet_window_w(TABLET, scope_expiring), None);
         assert_eq!(ret_worker.scope_windows.len(), 0);
         assert_eq!(ret_worker.scope_windows.lru.len(), 0);
+    }
+
+    #[test]
+    fn s2_foreground_busy_defers_l1_merge_and_urgent_drain_overrides() {
+        let mut raw = PersistentTabletPool::open(
+            f2_crash_fs(),
+            ROOT,
+            Arc::new(SimClock::default()),
+            TabletPoolConfig {
+                planner_config: crate::compaction::CompactionPlannerConfig {
+                    max_parts_per_scope: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        raw.enable_catalog_v2();
+        let slots = SlotRange::new(0, 63).unwrap();
+        for tid in [TabletId(1), TabletId(2), TabletId(3), TabletId(4)] {
+            raw.register_tablet(TabletRegistration::standard(
+                ScopeGroupId::SHARED,
+                tid,
+                slots,
+                EPOCH,
+                TabletRole::Secondary,
+                CoverageManifest::new_full(ScopeGroupId::SHARED, tid, slots, EPOCH),
+            ))
+            .unwrap();
+        }
+        let pool = Mutex::new(raw);
+        let mut worker = OnlineMaintenance::default();
+        let scope = ScopeId(201);
+
+        // Produce > max_parts_per_scope L1 parts on TABLET (TabletId(1)) while keeping
+        // foreground_busy=true so L1Merge is deferred, verifying micro-step tablet cap <= 2.
+        for wave in 0..4u64 {
+            write_wave(
+                &pool,
+                scope,
+                wave + 1,
+                1,
+                32,
+                1_000 + (wave as i64) * 10_000,
+                true,
+            );
+            for _ in 0..4 {
+                let step = worker
+                    .step_with_mode(
+                        &pool,
+                        MaintenanceMode {
+                            foreground_busy: true,
+                            urgent_drain: false,
+                        },
+                        || {},
+                    )
+                    .unwrap();
+                assert!(
+                    step.tablets_examined <= FOREGROUND_TABLETS_PER_STEP,
+                    "foreground_busy must cap tablets_examined to {}, got {}",
+                    FOREGROUND_TABLETS_PER_STEP,
+                    step.tablets_examined
+                );
+                assert_eq!(
+                    step.l1_merges, 0,
+                    "foreground_busy && !urgent_drain must defer heavy L1Merge"
+                );
+            }
+        }
+        let l1_before_drain = pool.lock().l1_parts(TABLET).unwrap().len();
+        assert!(
+            l1_before_drain >= 3,
+            "expected >= 3 unmerged L1 parts while foreground_busy, got {l1_before_drain}"
+        );
+
+        // Switching urgent_drain=true (even while foreground_busy=true) immediately
+        // re-enables full-speed L1Merge and drains part-count pressure.
+        let mut merged_total = 0usize;
+        for _ in 0..8 {
+            let step = worker
+                .step_with_mode(
+                    &pool,
+                    MaintenanceMode {
+                        foreground_busy: true,
+                        urgent_drain: true,
+                    },
+                    || {},
+                )
+                .unwrap();
+            merged_total += step.l1_merges;
+            if merged_total > 0 {
+                break;
+            }
+        }
+        assert!(
+            merged_total > 0,
+            "urgent_drain=true must override foreground deferral and execute L1Merge"
+        );
+    }
+
+    #[test]
+    fn s1_idle_trim_reclaims_allocator_and_directory_after_write_idle() {
+        use hourwing_faultfs::{PageFile, PageKind, RealFs};
+        let dir = tempfile::tempdir().unwrap();
+        let fs = RealFs::default();
+        let mut pool = PersistentTabletPool::open(
+            fs.clone(),
+            dir.path(),
+            Arc::new(SimClock::default()),
+            TabletPoolConfig {
+                // Large budget (128 MiB -> 32 MiB other / 64 MiB allocator) so active
+                // pressure never triggers, mirroring 4096 MiB B1a/B1b nodes.
+                label_cache_bytes: Some(128 << 20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let slots = SlotRange::new(1, 1).unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            TABLET,
+            slots,
+            EPOCH,
+            TabletRole::Primary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, EPOCH),
+        ))
+        .unwrap();
+
+        let state = pool.tablets.get_mut(&TABLET).unwrap();
+        let mut sample_packed = Vec::new();
+        for local in 1..=256u64 {
+            let def = SeriesDef::new(
+                ScopeId(7),
+                SeriesId::encode(SlotId(1), local).unwrap(),
+                vec![
+                    CanonicalLabel::new("__name__", "http_requests_total").unwrap(),
+                    CanonicalLabel::new("instance", format!("host-{local:04}")).unwrap(),
+                ],
+                OriginSeq::new(EPOCH, TabletSeq(local), 0),
+            )
+            .unwrap();
+            if local == 1 {
+                sample_packed = hourwing_tablet_contract::series::encode_canonical_label_bytes(
+                    &def.canonical_labels,
+                );
+            }
+            Arc::make_mut(&mut state.directory)
+                .apply_series_def_ref(&def)
+                .unwrap();
+            Arc::make_mut(state.allocator.as_mut().unwrap())
+                .restore_existing_ref(&def)
+                .unwrap();
+        }
+        let dir_writer = fs.page_writer(dir.path()).unwrap().unwrap();
+        let dir_pages = state
+            .directory
+            .page_plan(1)
+            .unwrap()
+            .prepare(dir_writer)
+            .unwrap();
+        assert!(dir_pages.install(&mut state.directory, None));
+        drop(dir_pages);
+        let alloc_writer = fs.page_writer(dir.path()).unwrap().unwrap();
+        let alloc_pages = state
+            .allocator
+            .as_ref()
+            .unwrap()
+            .page_plan(1)
+            .unwrap()
+            .prepare(alloc_writer)
+            .unwrap();
+        assert!(alloc_pages.install(&mut state.directory, state.allocator.as_mut()));
+        drop(alloc_pages);
+
+        let baseline_alloc = PageFile::touched_bytes_by_kind(PageKind::Allocator);
+        let baseline_dir = PageFile::touched_bytes_by_kind(PageKind::Directory);
+
+        // Touch both Allocator (via S1 hot budget) and Directory.
+        let hit = state
+            .allocator
+            .as_ref()
+            .unwrap()
+            .find_existing_packed_shared_with_budget(
+                ScopeId(7),
+                SlotId(1),
+                &sample_packed,
+                Some(TabletSeq(u64::MAX)),
+                &state.directory,
+                64 << 20,
+            )
+            .unwrap();
+        assert!(hit.is_some());
+        assert!(state
+            .directory
+            .get(SeriesId::encode(SlotId(1), 1).unwrap())
+            .is_some());
+
+        let touched_alloc = PageFile::touched_bytes_by_kind(PageKind::Allocator);
+        let touched_dir = PageFile::touched_bytes_by_kind(PageKind::Directory);
+        assert!(touched_alloc > baseline_alloc);
+        assert!(touched_dir > baseline_dir);
+
+        let pool = RwLock::new(pool);
+        let mut worker = OnlineMaintenance::default();
+
+        // Active-write trim protects hot Allocator (<= 64 MiB) and Directory (<= 32 MiB).
+        worker.trim_clean_pages_with_policy(&pool, PageTrimPolicy::active_write(), || true);
+        assert_eq!(
+            PageFile::touched_bytes_by_kind(PageKind::Allocator),
+            touched_alloc
+        );
+        assert_eq!(
+            PageFile::touched_bytes_by_kind(PageKind::Directory),
+            touched_dir
+        );
+
+        // Once write-idle, idle trim proactively reclaims both Allocator and Directory.
+        worker.trim_clean_pages_with_policy(
+            &pool,
+            PageTrimPolicy::idle_after(Duration::ZERO),
+            || true,
+        );
+        assert_eq!(
+            PageFile::touched_bytes_by_kind(PageKind::Allocator),
+            baseline_alloc,
+            "idle trim must reclaim Allocator touched_bytes"
+        );
+        assert_eq!(
+            PageFile::touched_bytes_by_kind(PageKind::Directory),
+            baseline_dir,
+            "idle trim must reclaim Directory touched_bytes"
+        );
     }
 }

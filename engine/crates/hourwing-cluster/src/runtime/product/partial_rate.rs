@@ -800,6 +800,9 @@ impl ClusterRuntime {
         compact: bool,
         cancel: Option<&AtomicBool>,
     ) -> Result<RateReply, ClusterHttpError> {
+        if let Ok(product) = self.product() {
+            product.writes.record_query();
+        }
         if request.expression.len() > MAX_PLAN_BYTES {
             return Ok(RateReply::UseRawEvaluator);
         }

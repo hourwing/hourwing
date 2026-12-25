@@ -54,6 +54,16 @@ impl Slab {
         }
     }
 
+    #[inline]
+    pub(super) fn as_slice_with_budget(&self, kind_budget: u64) -> Option<&[u8]> {
+        match self {
+            Self::Heap(data) => Some(data),
+            Self::File(file, range) => file
+                .as_ref_if_within_budget(kind_budget)
+                .map(|bytes| &bytes[range.clone()]),
+        }
+    }
+
     // Inspect the saved range without pinning a mapping via Deref.
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -87,57 +97,46 @@ fn word(data: &[u8], offset: usize) -> u64 {
 struct SlabRun {
     ids: Range<usize>,
     base: usize,
+    ends: Arc<[u64]>,
     bytes: Slab,
 }
 
 impl SlabRun {
+    #[cfg(test)]
     fn parts(&self) -> (&[u8], &[u8]) {
         self.bytes.split_at(self.ids.len() * size_of::<u64>())
     }
 
     #[inline]
-    fn slab(&self, id: usize) -> &[u8] {
-        let (ends, payload) = self.parts();
-        let pos = (id - self.ids.start) * size_of::<u64>();
-        let local = |at| {
-            usize::try_from(word(ends, at))
-                .ok()
-                .and_then(|end| end.checked_sub(self.base))
-                .expect("invalid scratch slab offset")
-        };
-        let start = if pos == 0 {
+    fn slab_bounds(&self, id: usize) -> Option<Range<usize>> {
+        let ends_bytes = self.ids.len().checked_mul(size_of::<u64>())?;
+        let idx = id.checked_sub(self.ids.start)?;
+        let end_off = usize::try_from(*self.ends.get(idx)?)
+            .ok()
+            .and_then(|end| end.checked_sub(self.base))?;
+        let start_off = if idx == 0 {
             0
         } else {
-            local(pos - size_of::<u64>())
-        };
-        &payload[start..local(pos)]
-    }
-
-    fn slab_bounds_cold(&self, id: usize) -> Option<Range<usize>> {
-        let ends_bytes = self.ids.len().checked_mul(size_of::<u64>())?;
-        let pos = id
-            .checked_sub(self.ids.start)?
-            .checked_mul(size_of::<u64>())?;
-        let mut buf = [0u8; 16];
-        let (start_off, end_off) = if pos == 0 {
-            self.bytes.copy_at(0, &mut buf[..8]);
-            let end = usize::try_from(word(&buf, 0))
+            usize::try_from(*self.ends.get(idx - 1)?)
                 .ok()
-                .and_then(|end| end.checked_sub(self.base))?;
-            (0, end)
-        } else {
-            self.bytes.copy_at(pos - size_of::<u64>(), &mut buf);
-            let start = usize::try_from(word(&buf, 0))
-                .ok()
-                .and_then(|end| end.checked_sub(self.base))?;
-            let end = usize::try_from(word(&buf, 8))
-                .ok()
-                .and_then(|end| end.checked_sub(self.base))?;
-            (start, end)
+                .and_then(|end| end.checked_sub(self.base))?
         };
         let lo = ends_bytes.checked_add(start_off)?;
         let hi = ends_bytes.checked_add(end_off)?;
         (lo <= hi && hi <= self.bytes.len()).then_some(lo..hi)
+    }
+
+    #[inline]
+    fn slab(&self, id: usize) -> &[u8] {
+        let range = self.slab_bounds(id).expect("invalid scratch slab offset");
+        &self.bytes[range]
+    }
+
+    #[inline]
+    fn slab_with_budget(&self, id: usize, kind_budget: u64) -> Option<&[u8]> {
+        let range = self.slab_bounds(id)?;
+        let slice = self.bytes.as_slice_with_budget(kind_budget)?;
+        slice.get(range)
     }
 
     fn compare_range_cold(&self, range: Range<usize>, expected: &[u8]) -> bool {
@@ -205,8 +204,20 @@ impl LabelSlabs {
             .is_none_or(|run| run.bytes.is_hot_mapped())
     }
 
+    #[inline]
+    pub(super) fn get_with_budget(&self, id: usize, kind_budget: u64) -> Option<&[u8]> {
+        let frozen = self.frozen_len();
+        if id >= frozen {
+            return self.tail.get(id - frozen).map(Deref::deref);
+        }
+        let pos = self.runs.partition_point(|run| run.ids.end <= id);
+        self.runs.get(pos)?.slab_with_budget(id, kind_budget)
+    }
+
     /// Compare a packed label key against a cold paged slab via bounded
     /// positional `copy_at` reads without pinning the backing mapping.
+    /// Coalesces header+middle and anchor prefix+suffix reads so typical shared
+    /// entries perform at most 2 `copy_at` calls (1 for non-shared entries).
     pub(super) fn matches_packed_cold(
         &self,
         slab_idx: usize,
@@ -227,7 +238,7 @@ impl LabelSlabs {
         let Some(run) = self.runs.get(pos) else {
             return false;
         };
-        let Some(slab_range) = run.slab_bounds_cold(slab_idx) else {
+        let Some(slab_range) = run.slab_bounds(slab_idx) else {
             return false;
         };
         let start = (offset & !shared_bit) as usize;
@@ -255,17 +266,29 @@ impl LabelSlabs {
         if hdr_hi > slab_range.end {
             return false;
         }
-        let mut header = [0u8; 8];
-        run.bytes.copy_at(hdr_lo, &mut header);
-        let field = |i: usize| u16::from_le_bytes([header[i], header[i + 1]]) as usize;
+        // Coalesce header + middle into a single copy_at whenever bounded by 512 B.
+        let mut hdr_mid_buf = [0u8; 512];
+        let avail = slab_range.end - hdr_lo;
+        let prefetch_len = 8usize
+            .saturating_add(packed.len())
+            .min(avail)
+            .min(hdr_mid_buf.len());
+        let prefetched_mid = prefetch_len >= 8 + packed.len().min(avail - 8);
+        let read_len = if prefetched_mid { prefetch_len } else { 8 };
+        run.bytes.copy_at(hdr_lo, &mut hdr_mid_buf[..read_len]);
+        let field = |i: usize| u16::from_le_bytes([hdr_mid_buf[i], hdr_mid_buf[i + 1]]) as usize;
         let Some(base) = start.checked_sub(field(0)) else {
             return false;
         };
-        let Some(end) = base.checked_add(field(2)) else {
+        let anchor_len = field(2);
+        let Some(end) = base.checked_add(anchor_len) else {
             return false;
         };
         let prefix = field(4);
         let suffix = field(6);
+        if prefix.saturating_add(suffix) > anchor_len {
+            return false;
+        }
         let Some(middle_len) = packed
             .len()
             .checked_sub(prefix)
@@ -304,9 +327,27 @@ impl LabelSlabs {
         if p_hi > slab_range.end || m_hi > slab_range.end || s_hi > slab_range.end {
             return false;
         }
-        run.compare_range_cold(p_lo..p_hi, &packed[..prefix])
-            && run.compare_range_cold(m_lo..m_hi, &packed[prefix..prefix + middle_len])
-            && run.compare_range_cold(s_lo..s_hi, &packed[packed.len() - suffix..])
+        let middle_expected = &packed[prefix..prefix + middle_len];
+        if read_len >= 8 + middle_len {
+            if &hdr_mid_buf[8..8 + middle_len] != middle_expected {
+                return false;
+            }
+        } else if !run.compare_range_cold(m_lo..m_hi, middle_expected) {
+            return false;
+        }
+        let prefix_expected = &packed[..prefix];
+        let suffix_expected = &packed[packed.len() - suffix..];
+        if prefix == 0 && suffix == 0 {
+            return true;
+        }
+        if prefix > 0 && suffix > 0 && anchor_len <= 512 {
+            let mut anchor_buf = [0u8; 512];
+            run.bytes.copy_at(p_lo, &mut anchor_buf[..anchor_len]);
+            return &anchor_buf[..prefix] == prefix_expected
+                && &anchor_buf[anchor_len - suffix..anchor_len] == suffix_expected;
+        }
+        (prefix == 0 || run.compare_range_cold(p_lo..p_hi, prefix_expected))
+            && (suffix == 0 || run.compare_range_cold(s_lo..s_hi, suffix_expected))
     }
 
     #[inline]
@@ -321,6 +362,11 @@ impl LabelSlabs {
 
     pub(super) fn heap_bytes(&self) -> usize {
         self.runs.capacity() * size_of::<SlabRun>()
+            + self
+                .runs
+                .iter()
+                .map(|run| size_of_val(&*run.ends))
+                .sum::<usize>()
             + self.tail.capacity() * size_of::<Slab>()
             + self.tail.iter().map(Slab::capacity).sum::<usize>()
     }
@@ -330,12 +376,14 @@ impl LabelSlabs {
         file: &mut PageWriter,
         cut: Cut<'_>,
         scratch: &mut Vec<u8>,
-    ) -> io::Result<usize> {
+    ) -> io::Result<(usize, Vec<u64>)> {
         let merged = &self.runs[cut.kept.len()..];
         debug_assert_eq!(merged.len(), cut.merged.len());
+        let total_slabs = merged.iter().map(|run| run.ends.len()).sum::<usize>() + self.tail.len();
+        let mut ends = Vec::with_capacity(total_slabs);
         for run in merged {
-            run.bytes
-                .append_range(file, 0..run.ids.len() * size_of::<u64>(), scratch)?;
+            ends.extend_from_slice(&run.ends);
+            write_words(file, &run.ends)?;
         }
         let mut end = cut
             .merged
@@ -345,7 +393,9 @@ impl LabelSlabs {
             end = end.checked_add(slab.len()).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "label arena size overflow")
             })?;
-            file.append(&(end as u64).to_le_bytes())?;
+            let end_u64 = end as u64;
+            ends.push(end_u64);
+            file.append(&end_u64.to_le_bytes())?;
         }
         let start = file.position();
         for run in merged {
@@ -364,7 +414,7 @@ impl LabelSlabs {
                 "inconsistent label payload",
             ));
         }
-        Ok(end)
+        Ok((end, ends))
     }
 }
 
@@ -824,16 +874,23 @@ impl Run {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn bucket_range(&self, fingerprint: u64) -> Range<usize> {
+        self.bucket_range_with_budget(fingerprint, 0)
+    }
+
+    #[inline]
+    fn bucket_range_with_budget(&self, fingerprint: u64, kind_budget: u64) -> Range<usize> {
         #[cfg(test)]
         paging_tests::BUCKET_VISITS.set(paging_tests::BUCKET_VISITS.get() + 1);
         if self.data.is_empty() || !self.absent_filter.may_contain(fingerprint) {
             return 0..0;
         }
         let pos = ((fingerprint >> self.shift) as usize) * 8;
-        let (first, second) = if self.offsets.is_hot_mapped() {
-            let slice = &self.offsets[pos..pos + 16];
+        let (first, second) = if let Some(offsets) = self.offsets.as_slice_with_budget(kind_budget)
+        {
+            let slice = &offsets[pos..pos + 16];
             (word(slice, 0), word(slice, 8))
         } else {
             let mut offsets = [0; 16];
@@ -1043,13 +1100,28 @@ impl FlatAllocatorStore {
         scope: ScopeId,
         packed: &[u8],
     ) -> Option<FlatIdentityEntry> {
+        self.cold_identity_with_budget(fp, scope, packed, 0)
+    }
+
+    #[inline]
+    pub(super) fn cold_identity_with_budget(
+        &self,
+        fp: u64,
+        scope: ScopeId,
+        packed: &[u8],
+        hot_budget: u64,
+    ) -> Option<FlatIdentityEntry> {
         self.cold.as_ref()?.runs.iter().find_map(|run| {
-            run.find(fp, frozen_width, |row| {
+            run.find_with_budget(fp, frozen_width, hot_budget, |row| {
                 let e = FlatIdentityEntry::read_from(row);
                 (e.scope_id == scope
-                    && self
-                        .arena
-                        .matches(e.slab_idx(), e.offset(), e.len(), packed))
+                    && self.arena.matches_with_budget(
+                        e.slab_idx(),
+                        e.offset(),
+                        e.len(),
+                        packed,
+                        hot_budget,
+                    ))
                 .then_some(e)
             })
         })
@@ -1163,6 +1235,7 @@ fn visit_ordered<T>(
 
 struct StagedImageParts {
     slab_range: Range<usize>,
+    slab_ends: Vec<u64>,
     columns: Vec<Range<usize>>,
     sparse_bounds: Option<(SeriesId, SeriesId)>,
     sparse_fences: Vec<SparseFence>,
@@ -1216,6 +1289,7 @@ impl StagedImageParts {
         arena.runs.push(SlabRun {
             ids: self.cut_slabs..slabs.len(),
             base: self.cut_slab_bytes,
+            ends: self.slab_ends.into(),
             bytes: slice(self.slab_range),
         });
         let mut runs = Vec::with_capacity(self.kept_len + 1);
@@ -1269,7 +1343,7 @@ fn stage_image_into<T>(
 ) -> io::Result<StagedImageParts> {
     let slab_start = file.position() - base_offset;
     let mut copy_buffer = Vec::new();
-    let sealed_slab_bytes = slabs.append_suffix(file, cut, &mut copy_buffer)?;
+    let (sealed_slab_bytes, slab_ends) = slabs.append_suffix(file, cut, &mut copy_buffer)?;
     let slab_end = file.position() - base_offset;
     let mut columns = scratch(slots.by_slot.len())?;
     for column in &slots.by_slot {
@@ -1337,6 +1411,7 @@ fn stage_image_into<T>(
     let length = file.position() - base_offset;
     Ok(StagedImageParts {
         slab_range: slab_start..slab_end,
+        slab_ends,
         columns,
         sparse_bounds: bounds,
         sparse_fences: fences,
@@ -1596,8 +1671,20 @@ pub struct PreparedIdentityPages {
 
 impl DenseSlotTable {
     fn unpin(&mut self, slabs: &mut LabelSlabs, index: &mut BucketPages) -> Option<PageFile> {
-        // Retire at most one run per call, outside the pool lock. Skip
-        // busy mappings. A pinned oldest run must not starve younger runs.
+        let mut out = Vec::with_capacity(1);
+        self.unpin_matching(slabs, index, None, false, &mut out);
+        out.pop()
+    }
+
+    fn unpin_matching(
+        &mut self,
+        slabs: &mut LabelSlabs,
+        index: &mut BucketPages,
+        min_idle: Option<std::time::Duration>,
+        all_runs: bool,
+        out: &mut Vec<PageFile>,
+    ) {
+        // Skip busy mappings. A pinned oldest run must not starve younger runs.
         let count = index.runs.len();
         for _ in 0..count {
             let pos = index.trim_next;
@@ -1609,6 +1696,11 @@ impl DenseSlotTable {
             if file.try_is_touched() != Some(true) {
                 continue;
             }
+            if let Some(idle) = min_idle {
+                if !file.is_idle_for(idle) {
+                    continue;
+                }
+            }
             let candidate = file.clone();
             slabs.runs[pos].bytes.unpin();
             for column in &mut self.by_slot {
@@ -1619,9 +1711,11 @@ impl DenseSlotTable {
             }
             run.data.unpin();
             run.offsets.unpin();
-            return Some(candidate);
+            out.push(candidate);
+            if !all_runs {
+                return;
+            }
         }
-        None
     }
 
     fn buffer_bytes(&self) -> usize {
@@ -1726,6 +1820,26 @@ impl ReplicaSeriesDirectory {
             }
         }
         None
+    }
+
+    /// Retire clean runs matching `min_idle` when uniquely owned; when `all_runs`
+    /// is true, collects all eligible runs in this directory in one lock pass.
+    pub fn unpin_identity_pages_matching(
+        &mut self,
+        min_idle: Option<std::time::Duration>,
+        all_runs: bool,
+        out: &mut Vec<PageFile>,
+    ) {
+        if let (Some(store), Some(aliases)) = (
+            Arc::get_mut(&mut self.store),
+            Arc::get_mut(&mut self.fast_identities),
+        ) {
+            if let Some(index) = aliases.cold.as_mut() {
+                store
+                    .slots
+                    .unpin_matching(&mut store.arena.slabs, index, min_idle, all_runs, out);
+            }
+        }
     }
 
     /// Live filter payload and its shared subset, counted once per backing
@@ -1840,6 +1954,20 @@ impl PrimarySeriesAllocator {
             }
         }
         None
+    }
+
+    pub fn unpin_identity_pages_matching(
+        &mut self,
+        min_idle: Option<std::time::Duration>,
+        all_runs: bool,
+        out: &mut Vec<PageFile>,
+    ) {
+        if let Some(flat) = Arc::get_mut(&mut self.flat) {
+            if let Some(index) = flat.cold.as_mut() {
+                flat.by_id
+                    .unpin_matching(&mut flat.arena.slabs, index, min_idle, all_runs, out);
+            }
+        }
     }
 
     /// Payload budget of the overlays and the slot corrections. Shared keys
@@ -2520,7 +2648,15 @@ mod paging_tests {
             assert_eq!(slabs.runs.len(), expected_runs);
             assert_eq!(slabs.tail.capacity(), 0);
             assert_eq!(slabs.tail_bytes(), 0);
-            assert_eq!(slabs.heap_bytes(), expected_runs * size_of::<SlabRun>());
+            assert_eq!(
+                slabs.heap_bytes(),
+                expected_runs * size_of::<SlabRun>()
+                    + slabs
+                        .runs
+                        .iter()
+                        .map(|run| size_of_val(&*run.ends))
+                        .sum::<usize>()
+            );
         }
     }
 
@@ -3029,7 +3165,12 @@ mod paging_tests {
             }
             seal_indexes(&mut dir, &mut alloc, 1);
             let buffers = (dir.identity_buffers(), alloc.identity_buffers());
-            assert_eq!(*baseline.get_or_insert(buffers), buffers);
+            let base = *baseline.get_or_insert(buffers);
+            // Each sealed slab adds only one cached u64 end offset (8 B/slab);
+            // no dictionaries, filters or hot buffers grow between cuts.
+            let expected_ends_delta = (total as usize - 2) * size_of::<u64>();
+            assert_eq!(buffers.0, (base.0 .0 + expected_ends_delta, base.0 .1));
+            assert_eq!(buffers.1, (base.1 .0 + expected_ends_delta, base.1 .1));
             for slabs in [&dir.store.arena.slabs, &alloc.flat.arena.slabs] {
                 assert_eq!(slabs.len(), total as usize);
                 let (ends, data) = slabs.runs[0].parts();
@@ -3542,5 +3683,98 @@ mod paging_tests {
         assert_eq!(column.prefix_len(), 4096);
         assert_eq!(column.get(2049).unwrap().origin_ordinal, 15);
         assert_eq!(column.get(2048).unwrap().origin_ordinal, 0);
+    }
+
+    #[test]
+    fn s1_allocator_hot_budget_zero_syscall_and_cold_coalesced_fallback() {
+        let (mut dir, mut alloc) = indexes();
+        let mut keys = Vec::with_capacity(512);
+        for local in 1..=512u64 {
+            let def = label_row(local, false);
+            let packed = encode_canonical_label_bytes(&def.canonical_labels);
+            Arc::make_mut(&mut dir).apply_series_def_ref(&def).unwrap();
+            Arc::make_mut(&mut alloc)
+                .restore_existing_ref(&def)
+                .unwrap();
+            keys.push((def.scope_id, def.series_id, packed));
+        }
+        seal_indexes(&mut dir, &mut alloc, 1);
+
+        // 1) Cold fallback (budget = 0): zero Allocator pinning, coalesced reads <= 4/lookup.
+        let before_cold = PageFile::metrics_snapshot().kind(PageKind::Allocator);
+        for &(scope, expected_id, ref packed) in &keys {
+            let hit = alloc
+                .find_existing_packed_shared_with_budget(
+                    scope,
+                    SlotId(1),
+                    packed,
+                    Some(TabletSeq(u64::MAX)),
+                    &dir,
+                    0,
+                )
+                .unwrap();
+            assert_eq!(hit.map(|(id, _, _)| id), Some(expected_id));
+        }
+        let after_cold = PageFile::metrics_snapshot().kind(PageKind::Allocator);
+        let cold_copy_ops = after_cold
+            .copy_at_ok_total
+            .saturating_sub(before_cold.copy_at_ok_total);
+        assert_eq!(
+            after_cold.touched_bytes, before_cold.touched_bytes,
+            "cold fallback with budget=0 must not pin Allocator pages"
+        );
+        // With cached SlabRun.ends and coalesced matches_packed_cold, each lookup
+        // does 1 offsets + 1 bucket + <=2 label copy_at (<= 4 total, down from 6-7).
+        assert!(
+            cold_copy_ops <= (keys.len() as u64) * 4,
+            "expected <= 4 copy_at/lookup on cold path, got {cold_copy_ops} for {} keys",
+            keys.len()
+        );
+
+        // 2) Hot write budget: pins Allocator once and serves all lookups with 0 copy_at syscalls.
+        let before_hot = PageFile::metrics_snapshot();
+        for &(scope, expected_id, ref packed) in &keys {
+            let hit = alloc
+                .find_existing_packed_shared_with_budget(
+                    scope,
+                    SlotId(1),
+                    packed,
+                    Some(TabletSeq(u64::MAX)),
+                    &dir,
+                    64 << 20,
+                )
+                .unwrap();
+            assert_eq!(hit.map(|(id, _, _)| id), Some(expected_id));
+        }
+        let after_hot = PageFile::metrics_snapshot();
+        let hot_copy_ops = after_hot
+            .kind(PageKind::Allocator)
+            .copy_at_ok_total
+            .saturating_sub(before_hot.kind(PageKind::Allocator).copy_at_ok_total);
+        assert_eq!(
+            hot_copy_ops, 0,
+            "hot write lookup within Allocator budget must perform 0 copy_at syscalls"
+        );
+        assert!(
+            after_hot.kind(PageKind::Allocator).touched_bytes
+                > before_hot.kind(PageKind::Allocator).touched_bytes,
+            "hot write lookup should pin Allocator mapping once"
+        );
+
+        // 3) Idle trim unpins the Allocator mapping cleanly back to baseline.
+        let mut candidates = Vec::new();
+        Arc::get_mut(&mut alloc)
+            .unwrap()
+            .unpin_identity_pages_matching(Some(std::time::Duration::ZERO), true, &mut candidates);
+        assert!(!candidates.is_empty());
+        for mut page in candidates {
+            assert!(page.unpin());
+        }
+        let after_unpin = PageFile::metrics_snapshot().kind(PageKind::Allocator);
+        assert_eq!(
+            after_unpin.touched_bytes,
+            before_hot.kind(PageKind::Allocator).touched_bytes,
+            "idle unpin must release Allocator touched_bytes back to baseline"
+        );
     }
 }

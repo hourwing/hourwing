@@ -341,6 +341,7 @@ pub(crate) fn validate_v2_manifest_snapshot(snapshot: &NodeManifestSnapshot) -> 
 
 /// Prepare and commit one exact node generation. New packs are synced as they
 /// seal. No reclaim receipt exists until the root's post-rename fsync succeeds.
+#[cfg(test)]
 pub(crate) fn publish_manifest_v2<'a, 'p, F: Fs + 'p>(
     fs: &F,
     dir: &Path,
@@ -350,17 +351,42 @@ pub(crate) fn publish_manifest_v2<'a, 'p, F: Fs + 'p>(
     new_part_outputs: impl Into<PartOutputs<'p, F>>,
     zstd_level: i32,
 ) -> Result<CatalogPublication> {
-    publish_with_limits(
+    publish_manifest_v2_with_zstd_upgrade(
+        fs,
+        dir,
+        snapshot,
+        prior,
+        updates,
+        new_part_outputs,
+        zstd_level,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_manifest_v2_with_zstd_upgrade<'a, 'p, F: Fs + 'p>(
+    fs: &F,
+    dir: &Path,
+    snapshot: &NodeManifestSnapshot,
+    prior: Option<&CatalogRoot>,
+    updates: impl IntoIterator<Item = (TabletId, CatalogEdit<'a>)>,
+    new_part_outputs: impl Into<PartOutputs<'p, F>>,
+    zstd_level: i32,
+    upgrade_data_zstd: bool,
+) -> Result<CatalogPublication> {
+    publish_with_limits_and_zstd(
         (fs, dir),
         snapshot,
         prior,
         updates,
         new_part_outputs,
         zstd_level,
+        upgrade_data_zstd,
         repack::LIMITS,
     )
 }
 
+#[cfg(test)]
 fn publish_with_limits<'a, 'p, F: Fs + 'p>(
     (fs, dir): (&F, &Path),
     snapshot: &NodeManifestSnapshot,
@@ -368,6 +394,29 @@ fn publish_with_limits<'a, 'p, F: Fs + 'p>(
     updates: impl IntoIterator<Item = (TabletId, CatalogEdit<'a>)>,
     new_part_outputs: impl Into<PartOutputs<'p, F>>,
     zstd_level: i32,
+    limits: repack::Limits,
+) -> Result<CatalogPublication> {
+    publish_with_limits_and_zstd(
+        (fs, dir),
+        snapshot,
+        prior,
+        updates,
+        new_part_outputs,
+        zstd_level,
+        true,
+        limits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_with_limits_and_zstd<'a, 'p, F: Fs + 'p>(
+    (fs, dir): (&F, &Path),
+    snapshot: &NodeManifestSnapshot,
+    prior: Option<&CatalogRoot>,
+    updates: impl IntoIterator<Item = (TabletId, CatalogEdit<'a>)>,
+    new_part_outputs: impl Into<PartOutputs<'p, F>>,
+    zstd_level: i32,
+    upgrade_data_zstd: bool,
     limits: repack::Limits,
 ) -> Result<CatalogPublication> {
     let slots = metadata::validate_snapshot(snapshot)?;
@@ -413,9 +462,13 @@ fn publish_with_limits<'a, 'p, F: Fs + 'p>(
     let mut parts = new_part_outputs.into();
     let mut before_seal = || parts.yield_before_sync();
     // Long-lived series definition packs benefit substantially from Zstd level >= 3
-    // (mirroring L1 compaction merges), while metadata-only cuts switch back to the
-    // configured fast level before writing incompressible retry-ledger frames.
-    let data_zstd_level = zstd_level.max(3);
+    // (mirroring L1 compaction merges), while foreground-busy cuts keep the configured
+    // fast level to avoid CPU spikes during timed writes.
+    let data_zstd_level = if upgrade_data_zstd {
+        zstd_level.max(3)
+    } else {
+        zstd_level
+    };
     let mut files = OutputFiles::new(
         fs,
         dir,

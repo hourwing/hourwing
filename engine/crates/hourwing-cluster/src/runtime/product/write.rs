@@ -1733,6 +1733,22 @@ impl PrimaryWrites {
             .then(|| self.shared_flush_hints.load(Ordering::Relaxed))
     }
 
+    pub(super) fn foreground_busy(&self) -> bool {
+        self.foreground.foreground_busy()
+    }
+
+    pub(super) fn write_active(&self) -> bool {
+        self.foreground.write_active()
+    }
+
+    pub(super) fn record_query(&self) {
+        self.foreground.record_query();
+    }
+
+    pub(super) fn query_active(&self) -> bool {
+        self.foreground.query_active()
+    }
+
     pub(super) fn yield_to_wal(&self, remaining: &mut Duration) {
         let waited = self.foreground.yield_to_wal(remaining);
         if !waited.is_zero() {
@@ -2155,6 +2171,8 @@ impl ClusterRuntime {
             &caught_up_tablets,
             &mut flattened,
         );
+        let total_samples: usize = flattened.iter().map(|item| item.sample_count).sum();
+        writes.foreground.record_primary_write(total_samples);
         let bulk = writes.foreground.begin_bulk(&flattened);
         let join = bulk.as_ref().map_or(colocated::Collect::Off, |group| {
             writes.traffic.begin(&product.rpc, group)

@@ -20,7 +20,7 @@ pub(super) struct Admission {
     rebuilding: Arc<parking_lot::Mutex<RepairLoad>>,
 }
 
-fn high_watermark(budget: usize) -> usize {
+pub(super) fn high_watermark(budget: usize) -> usize {
     budget.max(16 << 20)
 }
 
@@ -380,6 +380,25 @@ pub(super) struct TrimScanCounts {
     pub(super) shared_allocator_skipped: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TrimScope {
+    pub(super) include_other: bool,
+    pub(super) include_allocator: bool,
+    pub(super) min_idle: Option<std::time::Duration>,
+    pub(super) drain_all_runs: bool,
+}
+
+impl Default for TrimScope {
+    fn default() -> Self {
+        Self {
+            include_other: true,
+            include_allocator: true,
+            min_idle: None,
+            drain_all_runs: false,
+        }
+    }
+}
+
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     pub(super) fn repair_allowance(&self) -> RecoveryLimit {
         RecoveryLimit::new(&self.config).after(self.identity_unpaged_bytes())
@@ -406,10 +425,22 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     }
 
     /// Same as [`Self::trim_identity_pages`] with lock-free scan counts for observability.
+    #[cfg(test)]
     pub(super) fn trim_identity_pages_observed(
         &mut self,
         after: &mut Option<TabletId>,
         limit: usize,
+    ) -> (Vec<hourwing_faultfs::PageFile>, TrimScanCounts) {
+        self.trim_identity_pages_with_scope(after, limit, TrimScope::default())
+    }
+
+    /// Scoped identity page trim separating hot-write `Allocator` mappings from
+    /// `Directory` / `Label` mappings and supporting idle-age draining.
+    pub(super) fn trim_identity_pages_with_scope(
+        &mut self,
+        after: &mut Option<TabletId>,
+        limit: usize,
+        scope: TrimScope,
     ) -> (Vec<hourwing_faultfs::PageFile>, TrimScanCounts) {
         let mut candidates = Vec::new();
         let mut counts = TrimScanCounts::default();
@@ -431,17 +462,33 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 continue;
             };
             counts.tablets_visited += 1;
-            candidates.extend(state.directory.label_page_to_trim());
-            if let Some(directory) = Arc::get_mut(&mut state.directory) {
-                candidates.extend(directory.unpin_identity_pages());
-            } else {
-                counts.shared_directory_skipped += 1;
-            }
-            if let Some(primary) = state.allocator.as_mut() {
-                if let Some(unique) = Arc::get_mut(primary) {
-                    candidates.extend(unique.unpin_identity_pages());
+            if scope.include_other {
+                state.directory.label_pages_to_trim_matching(
+                    scope.min_idle,
+                    scope.drain_all_runs,
+                    &mut candidates,
+                );
+                if let Some(directory) = Arc::get_mut(&mut state.directory) {
+                    directory.unpin_identity_pages_matching(
+                        scope.min_idle,
+                        scope.drain_all_runs,
+                        &mut candidates,
+                    );
                 } else {
-                    counts.shared_allocator_skipped += 1;
+                    counts.shared_directory_skipped += 1;
+                }
+            }
+            if scope.include_allocator {
+                if let Some(primary) = state.allocator.as_mut() {
+                    if let Some(unique) = Arc::get_mut(primary) {
+                        unique.unpin_identity_pages_matching(
+                            scope.min_idle,
+                            scope.drain_all_runs,
+                            &mut candidates,
+                        );
+                    } else {
+                        counts.shared_allocator_skipped += 1;
+                    }
                 }
             }
         }
@@ -599,8 +646,16 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         cursor: &mut Option<TabletId>,
         residency: &TabletPoolConfig,
     ) -> Plans {
-        const PASS_BYTES: usize = 16 << 20;
-        const PASS_PLANS: usize = 8;
+        self.plan_identity_pages_with_limits(cursor, residency, 8, 16 << 20)
+    }
+
+    pub(super) fn plan_identity_pages_with_limits(
+        &self,
+        cursor: &mut Option<TabletId>,
+        residency: &TabletPoolConfig,
+        pass_plans: usize,
+        pass_bytes: usize,
+    ) -> Plans {
         let Some(mut budget) = threshold(&self.config, self.tablets.len()) else {
             return Vec::new();
         };
@@ -651,12 +706,12 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
             // Leave the first deferred tablet at the head of the next pass.
             // A single oversized tablet may run alone with both indexes.
-            if prior != 0 && (plans.len() > PASS_PLANS || planned_bytes > PASS_BYTES) {
+            if prior != 0 && (plans.len() > pass_plans || planned_bytes > pass_bytes) {
                 plans.truncate(prior);
                 break;
             }
             *cursor = Some(id);
-            if plans.len() >= PASS_PLANS || planned_bytes >= PASS_BYTES {
+            if plans.len() >= pass_plans || planned_bytes >= pass_bytes {
                 break;
             }
         }

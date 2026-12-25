@@ -810,7 +810,9 @@ impl ProductNode {
                     Ok(scheduler) => {
                         scheduler
                             .run_maintenance(move || {
-                                if work_runtime.product_page_pressure() {
+                                if work_runtime.product_page_pressure()
+                                    || (run_checkpoint && work_runtime.product_has_idle_trim_work())
+                                {
                                     work_runtime.product_trim_pages(&mut worker);
                                 }
                                 if run_checkpoint {

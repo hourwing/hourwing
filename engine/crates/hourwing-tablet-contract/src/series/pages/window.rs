@@ -104,14 +104,24 @@ impl Run {
         &self,
         fp: u64,
         width: fn(&[u8]) -> usize,
+        check: impl FnMut(&[u8]) -> Option<T>,
+    ) -> Option<T> {
+        self.find_with_budget(fp, width, 0, check)
+    }
+
+    pub(super) fn find_with_budget<T>(
+        &self,
+        fp: u64,
+        width: fn(&[u8]) -> usize,
+        kind_budget: u64,
         mut check: impl FnMut(&[u8]) -> Option<T>,
     ) -> Option<T> {
-        let range = self.bucket_range(fp);
+        let range = self.bucket_range_with_budget(fp, kind_budget);
         if range.is_empty() {
             return None;
         }
-        if self.data.is_hot_mapped() {
-            let mut bytes = &self.data[range];
+        if let Some(data) = self.data.as_slice_with_budget(kind_budget) {
+            let mut bytes = &data[range];
             while !bytes.is_empty() {
                 let n = width(bytes);
                 if word(bytes, 0) == fp {

@@ -7,13 +7,26 @@ use super::{Condvar, Duration, Instant, Mutex, NodeId, PeerRpc, PrimaryWriteInpu
 use crate::peer_addr::PeerAddr;
 use crate::product::MAX_STORAGE_NODES;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 const ACTIVE: Duration = Duration::from_millis(250);
 const BULK_ROWS: usize = 1024;
+const FOREGROUND_BUSY_WINDOW: Duration = Duration::from_millis(500);
+const WRITE_ACTIVE_WINDOW: Duration = Duration::from_secs(5);
 const SLOW_BARRIER: Duration = Duration::from_millis(1);
 const APPEND_LIMIT: Duration = Duration::from_millis(26);
 const ADVANCE_LIMIT: Duration = Duration::from_millis(14);
 const SYNC_YIELD_LIMIT: Duration = Duration::from_millis(40);
+
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn monotonic_ns() -> u64 {
+    let origin = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    u64::try_from(origin.elapsed().as_nanos())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
 
 /// Only qualifying groups are counted. Maintenance never owns a resource
 /// needed by the group while waiting for this counter to reach zero.
@@ -21,12 +34,18 @@ const SYNC_YIELD_LIMIT: Duration = Duration::from_millis(40);
 pub(super) struct Foreground {
     active: Mutex<usize>,
     idle: Condvar,
+    last_write_ns: AtomicU64,
+    last_bulk_write_ns: AtomicU64,
+    last_query_ns: AtomicU64,
 }
 
 pub(super) struct Writing<'a>(&'a Foreground);
 
 impl Drop for Writing<'_> {
     fn drop(&mut self) {
+        let now = monotonic_ns();
+        self.0.last_write_ns.store(now, Ordering::Relaxed);
+        self.0.last_bulk_write_ns.store(now, Ordering::Relaxed);
         let mut active = self.0.active.lock();
         *active -= 1;
         if *active == 0 {
@@ -36,6 +55,53 @@ impl Drop for Writing<'_> {
 }
 
 impl Foreground {
+    /// Record any primary write batch for write-active page residency (5 s) and
+    /// foreground-busy maintenance gating (500 ms for `>= BULK_ROWS`).
+    pub(super) fn record_primary_write(&self, samples: usize) {
+        if samples == 0 {
+            return;
+        }
+        let now = monotonic_ns();
+        self.last_write_ns.store(now, Ordering::Relaxed);
+        if samples >= BULK_ROWS {
+            self.last_bulk_write_ns.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// True while a foreground bulk write happened within the last 500 ms
+    /// (independent of loopback colocation or `hot_flushes`).
+    pub(super) fn foreground_busy(&self) -> bool {
+        let last = self.last_bulk_write_ns.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        monotonic_ns().saturating_sub(last) < FOREGROUND_BUSY_WINDOW.as_nanos() as u64
+    }
+
+    /// True while any primary or replica write happened within the last 5 s.
+    pub(super) fn write_active(&self) -> bool {
+        let last = self.last_write_ns.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        monotonic_ns().saturating_sub(last) < WRITE_ACTIVE_WINDOW.as_nanos() as u64
+    }
+
+    /// Record a storage-node query read so idle page trimming does not evict
+    /// `Directory` / `Label` mappings during warm query bursts.
+    pub(super) fn record_query(&self) {
+        self.last_query_ns.store(monotonic_ns(), Ordering::Relaxed);
+    }
+
+    /// True while any storage-node read query ran within the last 5 s.
+    pub(super) fn query_active(&self) -> bool {
+        let last = self.last_query_ns.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        monotonic_ns().saturating_sub(last) < WRITE_ACTIVE_WINDOW.as_nanos() as u64
+    }
+
     /// Even a fast device can share a CPU with catalog and part encoders.
     /// This only lets background work spend its existing bounded yield
     /// budget. Waiting to *combine* writes has stricter requirements below.
@@ -47,11 +113,21 @@ impl Foreground {
     }
 
     pub(super) fn enter(&self) -> Writing<'_> {
+        let now = monotonic_ns();
+        self.last_write_ns.store(now, Ordering::Relaxed);
+        self.last_bulk_write_ns.store(now, Ordering::Relaxed);
         *self.active.lock() += 1;
         Writing(self)
     }
 
     pub(super) fn replica_flush<T>(&self, samples: usize, flush: impl FnOnce() -> T) -> T {
+        if samples > 0 {
+            let now = monotonic_ns();
+            self.last_write_ns.store(now, Ordering::Relaxed);
+            if samples >= BULK_ROWS {
+                self.last_bulk_write_ns.store(now, Ordering::Relaxed);
+            }
+        }
         let _active = (samples >= BULK_ROWS).then(|| self.enter());
         flush()
     }
@@ -450,5 +526,20 @@ mod tests {
             "10.0.0.1:9991".parse().unwrap()
         )));
         assert!(loopback(&PeerAddr::Socket("[::1]:9991".parse().unwrap())));
+    }
+
+    #[test]
+    fn s2_foreground_tracks_bulk_and_write_activity_without_colocation() {
+        let foreground = Foreground::default();
+        assert!(!foreground.write_active());
+        assert!(!foreground.foreground_busy());
+
+        foreground.record_primary_write(BULK_ROWS - 1);
+        assert!(foreground.write_active());
+        assert!(!foreground.foreground_busy());
+
+        foreground.record_primary_write(BULK_ROWS);
+        assert!(foreground.write_active());
+        assert!(foreground.foreground_busy());
     }
 }

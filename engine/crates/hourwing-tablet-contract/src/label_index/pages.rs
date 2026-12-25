@@ -234,6 +234,37 @@ impl LabelIndex {
         let file = &pages.images[at].file;
         (file.try_is_touched() == Some(true)).then(|| file.clone())
     }
+
+    pub(crate) fn pages_to_trim_matching(
+        &self,
+        min_idle: Option<std::time::Duration>,
+        all_images: bool,
+        out: &mut Vec<PageFile>,
+    ) {
+        let Some(pages) = self.state.try_read().ok().and_then(|s| s.pages.clone()) else {
+            return;
+        };
+        if pages.images.is_empty() {
+            return;
+        }
+        let eligible = |file: &PageFile| {
+            file.try_is_touched() == Some(true)
+                && min_idle.is_none_or(|idle| file.is_idle_for(idle))
+        };
+        if all_images {
+            for img in &pages.images {
+                if eligible(&img.file) {
+                    out.push(img.file.clone());
+                }
+            }
+        } else {
+            let at = pages.trim_next.fetch_add(1, Ordering::Relaxed) % pages.images.len();
+            let file = &pages.images[at].file;
+            if eligible(file) {
+                out.push(file.clone());
+            }
+        }
+    }
 }
 
 fn reserve(cache: &Arc<LabelCache>, bytes: usize) -> io::Result<IndexCharge> {

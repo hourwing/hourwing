@@ -3,7 +3,9 @@
 //! Integration of catalog generations with the pool's durable WAL and manifest cuts.
 
 use super::*;
-use crate::manifest::{publish_manifest_v2, CatalogEdit, CatalogPublication, CatalogRoot};
+use crate::manifest::{
+    publish_manifest_v2_with_zstd_upgrade, CatalogEdit, CatalogPublication, CatalogRoot,
+};
 use hourwing_tablet_contract::SeriesDefinitionsSnapshot;
 
 type DirtyDefinitions = Arc<BTreeMap<SeriesId, u64>>;
@@ -95,6 +97,18 @@ impl CatalogCut {
         new_outputs: impl Into<crate::manifest::PartOutputs<'p, F>>,
         zstd_level: i32,
     ) -> Result<CatalogPublication> {
+        self.publish_with_zstd_upgrade(fs, root, snapshot, new_outputs, zstd_level, true)
+    }
+
+    pub(super) fn publish_with_zstd_upgrade<'p, F: Fs + 'p>(
+        &self,
+        fs: &F,
+        root: &Path,
+        snapshot: &NodeManifestSnapshot,
+        new_outputs: impl Into<crate::manifest::PartOutputs<'p, F>>,
+        zstd_level: i32,
+        upgrade_data_zstd: bool,
+    ) -> Result<CatalogPublication> {
         let mut edits = Vec::with_capacity(self.edits.len());
         for (&id, edit) in &self.edits {
             let edit = match edit {
@@ -114,7 +128,7 @@ impl CatalogCut {
             };
             edits.push((id, edit));
         }
-        publish_manifest_v2(
+        publish_manifest_v2_with_zstd_upgrade(
             fs,
             root,
             snapshot,
@@ -122,6 +136,7 @@ impl CatalogCut {
             edits,
             new_outputs,
             zstd_level,
+            upgrade_data_zstd,
         )
     }
 
