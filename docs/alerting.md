@@ -63,9 +63,13 @@ groups:
 
 ## 3. Ready-to-Use Hourwing Cluster Alert Rules
 
-Save the rules below as `hourwing-alerts.yml`. Rules using `hourwing_self_*` query `/r/hourwing-internal` directly; rules using scraped node metrics (`hourwing_disk_*`, `hourwing_governance_*`, `hourwing_peer_*`, `hourwing_memory_*`, `hourwing_promql_*`, `hourwing_identity_*`) assume Prometheus/`vmagent` scrapes each node's `/metrics` endpoint into the same cluster (or your monitoring scope).
+Split alert rules by datasource so queries against `/r/hourwing-internal` alone do not silently miss node `/metrics` alerts:
+
+- **`hourwing-internal-alerts.yml` (datasource: `http://<gateway>:9201/r/hourwing-internal`)**: evaluates `hourwing_self_*` series emitted by built-in self-monitoring (`availability`, `disk_and_membership`, `ingestion_and_queries`, and `wal_backlog`).
+- **`hourwing-scraped-alerts.yml` (datasource: external Prometheus / `vmagent` scraping `http://<node>:9201/metrics`)**: evaluates raw node counters (`hourwing_memory_*`, `hourwing_promql_*`, `hourwing_governance_*`, `hourwing_identity_*`, `hourwing_peer_*`). Note that `HTTP 429` cardinality refusal bodies attribute contributors within the rejecting node's primary shards for that product over the last 15 minutes; use `GET /api/v1/status/cardinality` for cluster-wide rankings.
 
 ```yaml
+# --- hourwing-internal-alerts.yml (evaluate against /r/hourwing-internal) ---
 groups:
   - name: hourwing.availability
     interval: 15s
@@ -89,12 +93,13 @@ groups:
           description: "Cluster self-monitoring stopped emitting samples for 2m."
 
       - alert: HourwingFrequentRestarts
-        expr: changes(hourwing_self_uptime_seconds[10m]) > 2
+        expr: resets(hourwing_self_uptime_seconds[10m]) > 2
         for: 1m
         labels:
           severity: warning
         annotations:
           summary: "Hourwing process restarting repeatedly on {{ $labels.node }}"
+          description: "hourwing_self_uptime_seconds reset more than twice in 10m (normal continuous operation increases every 15s with 0 resets)."
 
   - name: hourwing.disk_and_membership
     interval: 15s
@@ -145,6 +150,22 @@ groups:
         annotations:
           summary: "Query error ratio > 5% on {{ $labels.node }}"
 
+      - alert: HourwingWalBacklogHigh
+        expr: max by (node) (hourwing_self_closed_wal_segments) > 32
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Closed WAL segment backlog > 32 on {{ $labels.node }}"
+          description: "Check disk sync health and checkpoint throughput via `hourwing status`."
+```
+
+```yaml
+# --- hourwing-scraped-alerts.yml (evaluate against scraped /metrics datasource) ---
+groups:
+  - name: hourwing.scraped.queries_and_governance
+    interval: 30s
+    rules:
       - alert: HourwingQueryMemoryRejections
         expr: sum by (instance) (increase(hourwing_memory_query_rejections_total[5m])) > 0
         for: 2m
@@ -161,9 +182,6 @@ groups:
         annotations:
           summary: "Elevated client-disconnected PromQL cancellations on {{ $labels.instance }}"
 
-  - name: hourwing.churn_and_governance
-    interval: 30s
-    rules:
       - alert: HourwingCardinalityQuotaRejected
         expr: sum by (instance) (increase(hourwing_governance_quota_rejections_total[5m])) > 0
         for: 1m
@@ -171,18 +189,9 @@ groups:
           severity: warning
         annotations:
           summary: "Cardinality quota rejected writes (HTTP 429) on {{ $labels.instance }}"
-          description: "Inspect GET /api/v1/status/cardinality (or Console #governance) to identify the offending metric and changing label."
+          description: "HTTP 429 bodies report per-node 15m primary-shard contributors for the rejected product; inspect GET /api/v1/status/cardinality (or Console #governance) for cluster-wide rankings."
 
-      - alert: HourwingWalBacklogHigh
-        expr: max by (node) (hourwing_self_closed_wal_segments) > 32
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Closed WAL segment backlog > 32 on {{ $labels.node }}"
-          description: "Check disk sync health and checkpoint throughput via `hourwing status`."
-
-  - name: hourwing.security_and_storage
+  - name: hourwing.scraped.security_and_storage
     interval: 30s
     rules:
       - alert: HourwingIdentityPageFailures

@@ -8,8 +8,10 @@
 set -eu
 tag="$1"
 dir="$2"
-releases="$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 \
-  --json tagName --jq '.[].tagName' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)"
+# Query published releases first without swallowing gh failures (auth/API/network errors must fail closed).
+raw_releases="$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 \
+  --json tagName --jq '.[].tagName')"
+releases="$(printf '%s\n' "${raw_releases}" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)"
 case "${tag}" in
   v[0-9]*.[0-9]*.[0-9]*)
     previous="$(printf '%s\n%s\n' "${releases}" "${tag}" | sed '/^$/d' | sort -uV |
@@ -17,7 +19,11 @@ case "${tag}" in
   *)
     previous="$(printf '%s\n' "${releases}" | sed '/^$/d' | sort -V | tail -n 1)" ;;
 esac
-[ -n "${previous}" ] || exit 0
+if [ -z "${previous}" ]; then
+  echo "previous-release: confirmed no published release precedes ${tag}" >&2
+  exit 0
+fi
+echo "previous-release: selected ${previous} before ${tag}" >&2
 archive="hourwing-${previous}-x86_64-unknown-linux-gnu"
 mkdir -p "${dir}"
 gh release download "${previous}" --dir "${dir}" --clobber \
