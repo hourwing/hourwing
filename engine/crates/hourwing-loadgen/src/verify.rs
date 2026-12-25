@@ -8,7 +8,7 @@ use crate::args::Args;
 use crate::dataset::workload_from_manifest;
 use crate::http::{request, urlencode};
 use crate::util;
-use crate::workload::{splitmix64, SeriesKey, Workload, SCRAPE_INTERVAL_MS};
+use crate::workload::{splitmix64, SeriesKey, Workload};
 use std::collections::BTreeMap;
 
 /// Picks `n` distinct series: the first and last series of the data set plus random ones.
@@ -116,7 +116,7 @@ fn export_time_query(w: &Workload, manifest: &serde_json::Value) -> String {
         let end_s = w.end_ms() as f64 / 1000.0;
         format!("start={start_s:.3}&end={end_s:.3}")
     } else {
-        let end_s = w.end_ms().saturating_add(SCRAPE_INTERVAL_MS) as f64 / 1000.0;
+        let end_s = w.end_ms().saturating_add(w.scrape_interval_ms) as f64 / 1000.0;
         format!("start=0&end={end_s:.3}")
     }
 }
@@ -247,6 +247,7 @@ mod tests {
             round_offset: 0,
             rounds: 9,
             start_ms: 1_700_000_000_000,
+            scrape_interval_ms: crate::workload::SCRAPE_INTERVAL_MS,
             seed: 3,
             batch: 11,
             churn: None,

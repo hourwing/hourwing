@@ -336,18 +336,42 @@ def main(argv=None):
         raise SystemExit(", ".join(report["failure_reasons"]))
 
 
+def compute_sharded_quota(series: int, tablets: int = 64, skew_factor: float = 1.15) -> dict:
+    """Cluster-wide quota with per-tablet skew headroom under static 64-tablet splitting.
+
+    Hourwing divides `cardinality_quotas` statically across reachable physical tablets.
+    At 2,000,000 series across 64 tablets, uniform share is 31,250/tablet while actual
+    xxh3 hashing puts ~31,794 on the hottest tablet; applying `skew_factor` (default 1.15)
+    keeps quota enforcement enabled with deterministic headroom (35,938/tablet at 2M).
+    """
+    if series <= 0 or tablets <= 0 or skew_factor < 1.0:
+        raise ValueError("series and tablets must be positive and skew_factor >= 1.0")
+    effective = max(2_000_000, series)
+    per_tablet = math.ceil((effective / tablets) * skew_factor)
+    cap = per_tablet * tablets
+    return {
+        "cap": cap,
+        "tablets": tablets,
+        "per_tablet": per_tablet,
+        "skew_factor": skew_factor,
+    }
+
+
 def run_cluster(args, report):
     with tempfile.TemporaryDirectory(prefix="hw-capacity-") as path:
         root = Path(path)
-        latency.Cluster.create(root, tablets=64, route_key_shared_k={"large": 32})
+        tablets = 64
+        latency.Cluster.create(root, tablets=tablets, route_key_shared_k={"large": 32})
         manifest = root / "cluster.json"
         config = json.loads(manifest.read_text())
         # Only the test tenant receives an explicit cap. Retain all production defaults.
-        cap = max(2_000_000, math.ceil(args.series * 0.60))
+        quota = compute_sharded_quota(args.series, tablets=tablets)
+        cap = quota["cap"]
         limits = {"max_active_series": cap, "new_series_burst": cap,
                   "max_new_series_per_hour": max(2_000_000, cap)}
         config["cardinality_quotas"] = {kind: {"large": limits} for kind in ("scopes", "tenants")}
         report["tenant_cap_per_primary"] = cap
+        report["quota_per_tablet"] = quota["per_tablet"]
         manifest.write_text(json.dumps(config))
         cluster = latency.Cluster(root, args.binary.resolve(), 2,
                                   server_args=["--memory-budget-mib", str(args.node_target_mib)])

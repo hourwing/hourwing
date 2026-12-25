@@ -358,14 +358,19 @@ def compute_reanchored_start_ms(
     total_rounds: int,
     *,
     step_ms: int = 15_000,
+    targets: int = 1,
     safety_margin_ms: int = 10_000,
     active_window_ms: int = 2 * 60 * 60 * 1000,
 ) -> int:
     """Computes a segment-anchored start timestamp keeping all rounds inside the live 2h window.
 
-    Prevents long multi-hour B2 schedules from aging out into backfill or producing future timestamps.
+    Accounts for both round span `(total_rounds - 1) * step_ms` and target scrape offset
+    `(targets - 1) * (step_ms // targets)` so no target produces future or backfill timestamps.
     """
-    span_ms = max(total_rounds - 1, 0) * step_ms
+    if targets < 1 or step_ms < 1:
+        raise ValueError("targets and step_ms must be >= 1")
+    target_span_ms = (targets - 1) * (step_ms // targets)
+    span_ms = max(total_rounds - 1, 0) * step_ms + target_span_ms
     max_span = active_window_ms - 60_000 - safety_margin_ms
     if span_ms > max_span:
         raise ValueError(
@@ -381,17 +386,20 @@ def validate_zero_backfill_and_future(
     step_ms: int,
     segment_now_ms: int,
     *,
+    targets: int = 1,
     active_window_ms: int = 2 * 60 * 60 * 1000,
 ) -> dict[str, int]:
-    """Verifies every logical round timestamp falls strictly in `(now - 2h, now]`."""
+    """Verifies every logical (target, round) timestamp falls strictly in `(now - 2h, now]`."""
     backfill_rounds = 0
     future_rounds = 0
     cutoff_ms = segment_now_ms - active_window_ms + 60_000
+    target_span_ms = max(targets - 1, 0) * (step_ms // max(targets, 1))
     for r in range(total_rounds):
-        ts = start_ms + r * step_ms
-        if ts <= cutoff_ms:
+        first_ts = start_ms + r * step_ms
+        last_ts = first_ts + target_span_ms
+        if first_ts <= cutoff_ms:
             backfill_rounds += 1
-        if ts > segment_now_ms:
+        if last_ts > segment_now_ms:
             future_rounds += 1
     if backfill_rounds > 0 or future_rounds > 0:
         raise ValueError(
@@ -399,6 +407,34 @@ def validate_zero_backfill_and_future(
             f"backfill_rounds={backfill_rounds}, future_rounds={future_rounds}"
         )
     return {"backfill_rounds": backfill_rounds, "future_rounds": future_rounds}
+
+
+def validate_route_acks(
+    replay_res: dict,
+    expected_urls: list[str],
+    expected_samples_per_route: int,
+) -> dict[str, dict[str, int]]:
+    """Verify multi-route replay delivered non-empty, exact sample counts to EVERY route."""
+    if len(expected_urls) <= 1:
+        return {}
+    route_acks = replay_res.get("route_acks")
+    if not isinstance(route_acks, dict):
+        raise RuntimeError("multi-route replay missing route_acks breakdown")
+    missing = [u for u in expected_urls if u not in route_acks]
+    if missing:
+        raise RuntimeError(f"multi-route replay missing routes: {missing[:4]}")
+    summary: dict[str, dict[str, int]] = {}
+    for u in expected_urls:
+        entry = route_acks[u]
+        reqs = int(entry.get("requests_ok", 0))
+        samples = int(entry.get("acked_samples", 0))
+        if reqs <= 0 or samples != expected_samples_per_route:
+            raise RuntimeError(
+                f"route {u} ack mismatch: requests_ok={reqs}, acked_samples={samples} "
+                f"(expected {expected_samples_per_route})"
+            )
+        summary[u] = {"requests_ok": reqs, "acked_samples": samples}
+    return summary
 
 
 def validate_perf_replay_no_rejects(replay_res: dict) -> None:
@@ -967,6 +1003,7 @@ def _unit_spec(unit_name: str, args: argparse.Namespace) -> dict:
             "gauges": 8,
             "counters": 2,
             "spm": 1000,
+            "batch": 2000,
             "warmup_rounds": args.warmup_rounds,
             "measured_rounds": args.steady_rounds,
             "churn_every": None,
@@ -981,6 +1018,7 @@ def _unit_spec(unit_name: str, args: argparse.Namespace) -> dict:
             "gauges": 8,
             "counters": 2,
             "spm": 1000,
+            "batch": 2000,
             "warmup_rounds": args.warmup_rounds,
             "measured_rounds": args.churn_rounds,
             "churn_every": 1,
@@ -988,13 +1026,16 @@ def _unit_spec(unit_name: str, args: argparse.Namespace) -> dict:
             "console_poll": False,
         }
     if unit_name in ("multi_tenant_8x4_20k_20pct", "multi_tenant_8x4_console_10s"):
+        # Deterministic 32-product split keeping total active series = 20,000/round
+        # (625 series/product, 125 rotating/product at 20% churn, 1 request/product/round).
         return {
             "name": unit_name,
             "routes": MULTI_TENANT_ROUTES,
-            "targets": 2,
-            "gauges": 8,
-            "counters": 2,
-            "spm": 1000,
+            "targets": len(MULTI_TENANT_ROUTES),
+            "gauges": 4,
+            "counters": 1,
+            "spm": 125,
+            "batch": 625,
             "warmup_rounds": args.warmup_rounds,
             "measured_rounds": args.churn_rounds,
             "churn_every": 1,
@@ -1007,21 +1048,22 @@ def _unit_spec(unit_name: str, args: argparse.Namespace) -> dict:
 def _measure_write_run(
     binary: Path,
     loadgen: Path,
-    dataset_dir: Path,
-    manifest: dict,
+    wl: dict,
     *,
-    routes: tuple[str, ...],
     governance_enabled: bool,
     tablets: int,
     concurrency: int,
-    warmup_rounds: int,
-    measured_rounds: int,
+    step_ms: int,
+    seed: int,
     memory_mib: int,
     unique_series_upper_bound: int,
-    console_poll: bool = False,
     console_window: str = "15m",
 ) -> dict:
-    per_round = manifest["requests_per_round"]
+    routes = wl["routes"]
+    warmup_rounds = wl["warmup_rounds"]
+    measured_rounds = wl["measured_rounds"]
+    total_rounds = warmup_rounds + measured_rounds
+    console_poll = wl["console_poll"]
     perf_bounds = compute_perf_quota_bounds(unique_series_upper_bound, tablets)
     tenants = sorted({GovernanceLedger.tenant_of(r) for r in routes})
     quotas = {
@@ -1030,6 +1072,41 @@ def _measure_write_run(
     }
     with tempfile.TemporaryDirectory(prefix=f"hw-w8-ovh-{'on' if governance_enabled else 'off'}-") as td:
         work = Path(td)
+        # Re-anchor timestamps fresh for this segment, accounting for target scrape offsets,
+        # and generate the segment dataset inside `work` so it is reclaimed immediately after.
+        seg_now_ms = int(time.time() * 1000)
+        start_ms = compute_reanchored_start_ms(
+            seg_now_ms,
+            total_rounds,
+            step_ms=step_ms,
+            targets=wl["targets"],
+        )
+        time_check_pre = validate_zero_backfill_and_future(
+            start_ms,
+            total_rounds,
+            step_ms,
+            seg_now_ms,
+            targets=wl["targets"],
+        )
+        dataset_dir = work / "dataset"
+        manifest = cb.run_loadgen_gen(
+            loadgen,
+            dataset_dir,
+            targets=wl["targets"],
+            gauges=wl["gauges"],
+            counters=wl["counters"],
+            spm=wl["spm"],
+            rounds=total_rounds,
+            desired_start_ms=start_ms,
+            churn_every=wl["churn_every"],
+            churn=wl["churn"],
+            batch=wl["batch"],
+            seed=seed,
+            threads=4,
+            step_ms=step_ms,
+        )
+        per_round = manifest["requests_per_round"]
+        active_per_round = manifest["active_series"]
         cluster = start_cluster(
             work,
             binary,
@@ -1049,21 +1126,29 @@ def _measure_write_run(
                         break
                     time.sleep(0.1)
 
-            primary_route = routes[0]
-            url = f"http://127.0.0.1:{ports[0]}/r/{primary_route}/api/v1/write"
+            route_urls = [f"http://127.0.0.1:{ports[0]}/r/{r}/api/v1/write" for r in routes]
+            multi_urls = route_urls if len(route_urls) > 1 else None
+            primary_url = route_urls[0]
             if warmup_rounds > 0:
                 warm_res = cb.run_replay(
                     loadgen,
-                    url,
+                    primary_url,
                     dataset_dir,
                     work / "warmup.json",
                     concurrency=concurrency,
                     first_request=0,
                     requests=warmup_rounds * per_round,
                     threads=4,
+                    urls=multi_urls,
                 )
                 cb.validate_replay(warm_res, manifest, 0, warmup_rounds * per_round, vm=False)
                 validate_perf_replay_no_rejects(warm_res)
+                if multi_urls:
+                    validate_route_acks(
+                        warm_res,
+                        multi_urls,
+                        (active_per_round // len(multi_urls)) * warmup_rounds,
+                    )
 
             pre_gov = get_json(ports[0], f"/api/v1/status/cardinality?window={console_window}&limit=10")["data"]
             pre_new = int(pre_gov["totals"].get("new_series_in_window", 0))
@@ -1074,13 +1159,14 @@ def _measure_write_run(
 
             meas_res = cb.run_replay(
                 loadgen,
-                url,
+                primary_url,
                 dataset_dir,
                 work / "measured.json",
                 concurrency=concurrency,
                 first_request=warmup_rounds * per_round,
                 requests=measured_rounds * per_round,
                 threads=4,
+                urls=multi_urls,
             )
             console_stats = poller.stop() if poller is not None else None
             poller = None
@@ -1092,8 +1178,31 @@ def _measure_write_run(
                 vm=False,
             )
             validate_perf_replay_no_rejects(meas_res)
+            route_acks = (
+                validate_route_acks(
+                    meas_res,
+                    multi_urls,
+                    (active_per_round // len(multi_urls)) * measured_rounds,
+                )
+                if multi_urls
+                else {}
+            )
+            end_now_ms = int(time.time() * 1000)
+            time_check_post = validate_zero_backfill_and_future(
+                start_ms,
+                total_rounds,
+                step_ms,
+                end_now_ms,
+                targets=wl["targets"],
+            )
+            if console_stats is not None and (
+                console_stats["errors"] > 0 or console_stats["partial_responses"] > 0
+            ):
+                raise RuntimeError(f"console poller encountered errors/partial responses: {console_stats}")
 
             post_gov = get_json(ports[0], f"/api/v1/status/cardinality?window={console_window}&limit=10")["data"]
+            if post_gov.get("partial"):
+                raise RuntimeError("post-segment cardinality status returned partial=True")
             post_new = int(post_gov["totals"].get("new_series_in_window", 0))
             return {
                 "governance_enabled": governance_enabled,
@@ -1102,6 +1211,14 @@ def _measure_write_run(
                 "write_p50_ms": round(float(meas_res["latency_ms"]["p50"]), 3),
                 "write_p99_ms": round(float(meas_res["latency_ms"]["p99"]), 3),
                 "acked_samples": int(meas_res["acked_samples"]),
+                "routes_acked": len(route_acks) if multi_urls else 1,
+                "time_reanchor": {
+                    "start_ms": start_ms,
+                    "end_ms": manifest["end_ms"],
+                    "step_ms": step_ms,
+                    "pre": time_check_pre,
+                    "post": time_check_post,
+                },
                 "active_series": post_gov["totals"]["active_series"],
                 "warmup_new_series": pre_new,
                 "measured_new_series_delta": max(post_new - pre_new, 0),
@@ -1124,141 +1241,114 @@ def run_overhead(args: argparse.Namespace) -> dict:
 
     results = {}
     all_pass = True
-    with tempfile.TemporaryDirectory(prefix="hw-w8-datasets-") as dtd:
-        droot = Path(dtd)
-        for unit_name in selected_units:
-            wl = _unit_spec(unit_name, args)
-            total_rounds = wl["warmup_rounds"] + wl["measured_rounds"]
-            step_ms = args.logical_step_ms
-            seg_now_ms = int(time.time() * 1000)
-            start_ms = compute_reanchored_start_ms(seg_now_ms, total_rounds, step_ms=step_ms)
-            time_check = validate_zero_backfill_and_future(start_ms, total_rounds, step_ms, seg_now_ms)
-            ds_dir = droot / wl["name"]
-            manifest = cb.run_loadgen_gen(
-                loadgen,
-                ds_dir,
-                targets=wl["targets"],
-                gauges=wl["gauges"],
-                counters=wl["counters"],
-                spm=wl["spm"],
-                rounds=total_rounds,
-                desired_start_ms=start_ms,
-                churn_every=wl["churn_every"],
-                churn=wl["churn"],
-                batch=2000,
-                seed=args.seed,
-                threads=4,
+    for unit_name in selected_units:
+        wl = _unit_spec(unit_name, args)
+        total_rounds = wl["warmup_rounds"] + wl["measured_rounds"]
+        step_ms = args.logical_step_ms
+        base_series = wl["targets"] * (wl["gauges"] + wl["counters"]) * wl["spm"]
+        churn_frac = wl["churn"] or 0.0
+        unique_upper = int(math.ceil(base_series * (1.0 + churn_frac * total_rounds)))
+
+        pilot_summary = None
+        if args.pilot_aa:
+            aa_off: list[tuple[float, float]] = []
+            aa_on: list[tuple[float, float]] = []
+            for _ in range(3):
+                a = _measure_write_run(
+                    binary, loadgen, wl,
+                    governance_enabled=False, tablets=args.tablets,
+                    concurrency=args.concurrency, step_ms=step_ms, seed=args.seed,
+                    memory_mib=args.memory_mib, unique_series_upper_bound=unique_upper,
+                    console_window=args.console_window,
+                )
+                b = _measure_write_run(
+                    binary, loadgen, wl,
+                    governance_enabled=False, tablets=args.tablets,
+                    concurrency=args.concurrency, step_ms=step_ms, seed=args.seed,
+                    memory_mib=args.memory_mib, unique_series_upper_bound=unique_upper,
+                    console_window=args.console_window,
+                )
+                aa_off.append((a["samples_per_sec"], b["samples_per_sec"]))
+            for _ in range(3):
+                a = _measure_write_run(
+                    binary, loadgen, wl,
+                    governance_enabled=True, tablets=args.tablets,
+                    concurrency=args.concurrency, step_ms=step_ms, seed=args.seed,
+                    memory_mib=args.memory_mib, unique_series_upper_bound=unique_upper,
+                    console_window=args.console_window,
+                )
+                b = _measure_write_run(
+                    binary, loadgen, wl,
+                    governance_enabled=True, tablets=args.tablets,
+                    concurrency=args.concurrency, step_ms=step_ms, seed=args.seed,
+                    memory_mib=args.memory_mib, unique_series_upper_bound=unique_upper,
+                    console_window=args.console_window,
+                )
+                aa_on.append((a["samples_per_sec"], b["samples_per_sec"]))
+            pilot_summary = evaluate_aa_pilot(aa_off, aa_on)
+
+        pairs = []
+        off_sps = []
+        on_sps = []
+        drops_pct = []
+        for item in schedule:
+            run_pair: dict[str, dict] = {}
+            for mode in item["order"]:
+                enabled = mode == "on"
+                res = _measure_write_run(
+                    binary,
+                    loadgen,
+                    wl,
+                    governance_enabled=enabled,
+                    tablets=args.tablets,
+                    concurrency=args.concurrency,
+                    step_ms=step_ms,
+                    seed=args.seed,
+                    memory_mib=args.memory_mib,
+                    unique_series_upper_bound=unique_upper,
+                    console_window=args.console_window,
+                )
+                run_pair[mode] = res
+            drop_pct = paired_drop_pct(run_pair["off"]["samples_per_sec"], run_pair["on"]["samples_per_sec"])
+            off_sps.append(run_pair["off"]["samples_per_sec"])
+            on_sps.append(run_pair["on"]["samples_per_sec"])
+            drops_pct.append(drop_pct)
+            pairs.append(
+                {
+                    "pair": item["pair"],
+                    "block": item["block"],
+                    "block_pattern": item["block_pattern"],
+                    "order": item["order_label"],
+                    "drop_pct": drop_pct,
+                    **run_pair,
+                }
             )
-            base_series = wl["targets"] * (wl["gauges"] + wl["counters"]) * wl["spm"]
-            churn_frac = wl["churn"] or 0.0
-            unique_upper = int(math.ceil(base_series * (1.0 + churn_frac * total_rounds)))
+            print(
+                f"[{wl['name']}] pair {item['pair']}/{args.pairs} ({item['block_pattern']} {item['order_label']}): "
+                f"OFF={run_pair['off']['samples_per_sec']:.1f} sps "
+                f"ON={run_pair['on']['samples_per_sec']:.1f} sps drop={drop_pct:+.3f}% "
+                f"routes={run_pair['on']['routes_acked']} sketch={run_pair['on']['sketch_bytes']}B",
+                flush=True,
+            )
 
-            pilot_summary = None
-            if args.pilot_aa:
-                aa_off: list[tuple[float, float]] = []
-                aa_on: list[tuple[float, float]] = []
-                for _ in range(3):
-                    a = _measure_write_run(
-                        binary, loadgen, ds_dir, manifest,
-                        routes=wl["routes"], governance_enabled=False, tablets=args.tablets,
-                        concurrency=args.concurrency, warmup_rounds=wl["warmup_rounds"],
-                        measured_rounds=wl["measured_rounds"], memory_mib=args.memory_mib,
-                        unique_series_upper_bound=unique_upper,
-                        console_poll=wl["console_poll"], console_window=args.console_window,
-                    )
-                    b = _measure_write_run(
-                        binary, loadgen, ds_dir, manifest,
-                        routes=wl["routes"], governance_enabled=False, tablets=args.tablets,
-                        concurrency=args.concurrency, warmup_rounds=wl["warmup_rounds"],
-                        measured_rounds=wl["measured_rounds"], memory_mib=args.memory_mib,
-                        unique_series_upper_bound=unique_upper,
-                        console_poll=wl["console_poll"], console_window=args.console_window,
-                    )
-                    aa_off.append((a["samples_per_sec"], b["samples_per_sec"]))
-                for _ in range(3):
-                    a = _measure_write_run(
-                        binary, loadgen, ds_dir, manifest,
-                        routes=wl["routes"], governance_enabled=True, tablets=args.tablets,
-                        concurrency=args.concurrency, warmup_rounds=wl["warmup_rounds"],
-                        measured_rounds=wl["measured_rounds"], memory_mib=args.memory_mib,
-                        unique_series_upper_bound=unique_upper,
-                        console_poll=wl["console_poll"], console_window=args.console_window,
-                    )
-                    b = _measure_write_run(
-                        binary, loadgen, ds_dir, manifest,
-                        routes=wl["routes"], governance_enabled=True, tablets=args.tablets,
-                        concurrency=args.concurrency, warmup_rounds=wl["warmup_rounds"],
-                        measured_rounds=wl["measured_rounds"], memory_mib=args.memory_mib,
-                        unique_series_upper_bound=unique_upper,
-                        console_poll=wl["console_poll"], console_window=args.console_window,
-                    )
-                    aa_on.append((a["samples_per_sec"], b["samples_per_sec"]))
-                pilot_summary = evaluate_aa_pilot(aa_off, aa_on)
-
-            pairs = []
-            off_sps = []
-            on_sps = []
-            drops_pct = []
-            for item in schedule:
-                run_pair: dict[str, dict] = {}
-                for mode in item["order"]:
-                    enabled = mode == "on"
-                    res = _measure_write_run(
-                        binary,
-                        loadgen,
-                        ds_dir,
-                        manifest,
-                        routes=wl["routes"],
-                        governance_enabled=enabled,
-                        tablets=args.tablets,
-                        concurrency=args.concurrency,
-                        warmup_rounds=wl["warmup_rounds"],
-                        measured_rounds=wl["measured_rounds"],
-                        memory_mib=args.memory_mib,
-                        unique_series_upper_bound=unique_upper,
-                        console_poll=wl["console_poll"],
-                        console_window=args.console_window,
-                    )
-                    run_pair[mode] = res
-                drop_pct = paired_drop_pct(run_pair["off"]["samples_per_sec"], run_pair["on"]["samples_per_sec"])
-                off_sps.append(run_pair["off"]["samples_per_sec"])
-                on_sps.append(run_pair["on"]["samples_per_sec"])
-                drops_pct.append(drop_pct)
-                pairs.append(
-                    {
-                        "pair": item["pair"],
-                        "block": item["block"],
-                        "block_pattern": item["block_pattern"],
-                        "order": item["order_label"],
-                        "drop_pct": drop_pct,
-                        **run_pair,
-                    }
-                )
-                print(
-                    f"[{wl['name']}] pair {item['pair']}/{args.pairs} ({item['block_pattern']} {item['order_label']}): "
-                    f"OFF={run_pair['off']['samples_per_sec']:.1f} sps "
-                    f"ON={run_pair['on']['samples_per_sec']:.1f} sps drop={drop_pct:+.3f}% "
-                    f"sketch={run_pair['on']['sketch_bytes']}B",
-                    flush=True,
-                )
-
-            stats = evaluate_paired_verdict(drops_pct, bonferroni_units=len(selected_units))
-            all_pass = all_pass and stats["passed"]
-            results[wl["name"]] = {
-                "routes_count": len(wl["routes"]),
-                "console_poll": wl["console_poll"],
-                "time_reanchor": {"start_ms": start_ms, "step_ms": step_ms, **time_check},
-                "unique_series_upper_bound": unique_upper,
-                "pilot_aa": pilot_summary,
-                "pairs": pairs,
-                "off_sps_median": round(statistics.median(off_sps), 1),
-                "on_sps_median": round(statistics.median(on_sps), 1),
-                "drop_pct_per_pair": drops_pct,
-                "stats": stats,
-                "max_sketch_bytes": max(p["on"]["sketch_bytes"] for p in pairs),
-                "any_partial": any(p["on"]["partial"] or p["off"]["partial"] for p in pairs),
-                "pass_3pct": stats["passed"],
-            }
+        stats = evaluate_paired_verdict(drops_pct, bonferroni_units=len(selected_units))
+        all_pass = all_pass and stats["passed"]
+        results[wl["name"]] = {
+            "routes_count": len(wl["routes"]),
+            "console_poll": wl["console_poll"],
+            "logical_step_ms": step_ms,
+            "per_segment_reanchored": True,
+            "unique_series_upper_bound": unique_upper,
+            "pilot_aa": pilot_summary,
+            "pairs": pairs,
+            "off_sps_median": round(statistics.median(off_sps), 1),
+            "on_sps_median": round(statistics.median(on_sps), 1),
+            "drop_pct_per_pair": drops_pct,
+            "stats": stats,
+            "max_sketch_bytes": max(p["on"]["sketch_bytes"] for p in pairs),
+            "any_partial": any(p["on"]["partial"] or p["off"]["partial"] for p in pairs),
+            "pass_3pct": stats["passed"],
+        }
 
     return {
         "subcommand": "overhead",

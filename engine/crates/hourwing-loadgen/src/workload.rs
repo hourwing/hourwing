@@ -81,6 +81,8 @@ pub struct Workload {
     pub rounds: u32,
     /// Timestamp of target 0 in the first round of this dataset.
     pub start_ms: i64,
+    /// Logical step between consecutive rounds in milliseconds (default 15,000).
+    pub scrape_interval_ms: i64,
     pub seed: u64,
     /// Max series (= samples, one sample per series) per request.
     pub batch: u32,
@@ -124,8 +126,13 @@ impl Workload {
         if self.round_offset.checked_add(self.rounds).is_none() {
             return Err("round-offset + rounds exceeds the supported round range".into());
         }
-        let duration = i64::from(self.rounds - 1) * SCRAPE_INTERVAL_MS
-            + i64::from(s.targets - 1) * self.offset_step_ms();
+        if self.scrape_interval_ms <= 0 {
+            return Err("step-ms must be > 0".into());
+        }
+        let duration = i64::from(self.rounds - 1)
+            .checked_mul(self.scrape_interval_ms)
+            .and_then(|d| d.checked_add(i64::from(s.targets - 1) * self.offset_step_ms()))
+            .ok_or("last sample timestamp overflows i64")?;
         if self.start_ms.checked_add(duration).is_none() {
             return Err("last sample timestamp overflows i64".into());
         }
@@ -180,14 +187,14 @@ impl Workload {
     }
 
     pub fn offset_step_ms(&self) -> i64 {
-        SCRAPE_INTERVAL_MS / i64::from(self.shape.targets)
+        self.scrape_interval_ms / i64::from(self.shape.targets)
     }
 
     #[inline]
     pub fn timestamp(&self, target: u32, round: u32) -> i64 {
         self.start_ms
             + i64::from(target) * self.offset_step_ms()
-            + i64::from(round) * SCRAPE_INTERVAL_MS
+            + i64::from(round) * self.scrape_interval_ms
     }
 
     /// Last timestamp in the data set.
@@ -427,6 +434,7 @@ mod tests {
             round_offset: 0,
             rounds,
             start_ms: 1_700_000_000_000,
+            scrape_interval_ms: SCRAPE_INTERVAL_MS,
             seed: 42,
             batch,
             churn: None,
@@ -472,6 +480,7 @@ mod tests {
             round_offset: 0,
             rounds: 40,
             start_ms: 0,
+            scrape_interval_ms: SCRAPE_INTERVAL_MS,
             seed: 1,
             batch: 2000,
             churn: None,

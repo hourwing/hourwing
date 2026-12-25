@@ -1,8 +1,16 @@
 """Timing analysis is independent of the acceptance decision in capacity.py."""
 
+import importlib.util
+from pathlib import Path
 import unittest
 
 from capacity_deadlines import analyze, ladder
+
+_CAP_SPEC = importlib.util.spec_from_file_location(
+    "capacity_mod", Path(__file__).resolve().with_name("capacity.py")
+)
+_CAP = importlib.util.module_from_spec(_CAP_SPEC)
+_CAP_SPEC.loader.exec_module(_CAP)
 
 
 def receipt():
@@ -126,3 +134,15 @@ class LadderTest(unittest.TestCase):
             other[parent][key] -= 1
             with self.subTest(field=key), self.assertRaises(ValueError):
                 ladder([first, other])
+
+
+class ShardedQuotaTest(unittest.TestCase):
+    def test_2m_quota_includes_per_tablet_skew_headroom(self):
+        q = _CAP.compute_sharded_quota(2_000_000, tablets=64)
+        self.assertEqual(q["cap"] % 64, 0)
+        # Uniform share is 31,250; hottest xxh3 shard at 2M is 31,794.
+        self.assertGreater(q["per_tablet"], 31_794)
+        self.assertEqual(q["cap"], 2_300_032)
+        self.assertEqual(q["per_tablet"], 35_938)
+        q4m = _CAP.compute_sharded_quota(4_000_000, tablets=64)
+        self.assertGreater(q4m["per_tablet"], 4_000_000 // 64)

@@ -2,7 +2,7 @@
 //! u64 per counter, in target, counter metric, and series order, at the final round of the window.
 
 use crate::util;
-use crate::workload::{SeriesKey, Workload, SCRAPE_INTERVAL_MS};
+use crate::workload::{SeriesKey, Workload};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -164,8 +164,8 @@ fn metadata(w: &Workload, through_round: u32, file_bytes: usize, sha256: &str) -
         "sha256": sha256,
         "seed": w.seed,
         "batch": w.batch,
-        "origin_ms": w.start_ms - i64::from(w.round_offset) * SCRAPE_INTERVAL_MS,
-        "scrape_interval_ms": SCRAPE_INTERVAL_MS,
+        "origin_ms": w.start_ms - i64::from(w.round_offset) * w.scrape_interval_ms,
+        "scrape_interval_ms": w.scrape_interval_ms,
         "shape": {
             "targets": w.shape.targets,
             "gauges": w.shape.gauges,

@@ -36,6 +36,7 @@ nonzero when the counts disagree or a step fails. All processes share one host, 
 """
 import argparse
 import concurrent.futures
+import http.client
 import importlib.util
 import json
 import math
@@ -372,6 +373,53 @@ def post_rw(port, path, body, timeout=60):
         raise RuntimeError(f'POST 127.0.0.1:{port}{path} returned {code}: {reply[:200]!r}')
 
 
+def post_internal(port, path, timeout=120):
+    """Send an empty POST to a VictoriaMetrics /internal/* endpoint and require 200/204."""
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+    try:
+        conn.request('POST', path, body=b'')
+        reply = conn.getresponse()
+        body = reply.read()
+        if reply.status not in (200, 204):
+            raise RuntimeError(f'POST 127.0.0.1:{port}{path} returned {reply.status}: {body[:200]!r}')
+        return reply.status, body
+    finally:
+        conn.close()
+
+
+def wait_vm_quiet(storage, quiet_s, timeout_s, *, metric_fn=metric_sum, sleep_fn=time.sleep,
+                  monotonic_fn=time.monotonic):
+    """Wait until every vmstorage reports 0 active merges for quiet_s seconds, bounded by timeout_s."""
+    deadline = monotonic_fn() + timeout_s
+    quiet_since = monotonic_fn()
+    while True:
+        active = sum(metric_fn(node['http'], 'vm_active_merges') for node in storage)
+        now = monotonic_fn()
+        if active > 0:
+            quiet_since = now
+        elif now - quiet_since >= quiet_s:
+            return {'quiet_s': quiet_s, 'active_merges': active}
+        if now >= deadline:
+            raise RuntimeError(
+                f'vmstorage merges did not settle within {timeout_s}s (active_merges={active})'
+            )
+        sleep_fn(min(2.0, max(0.0, deadline - now)))
+
+
+def retry_ledger_metrics(ports):
+    """Aggregate Hourwing retry-ledger entries and charged bytes across storage nodes."""
+    entries = sum(metric_sum(port, 'hourwing_storage_retry_ledger_entries') for port in ports)
+    charge = sum(metric_sum(port, 'hourwing_storage_retry_ledger_charge_bytes') for port in ports)
+    return {'entries': int(round(entries)), 'charge_bytes': int(round(charge))}
+
+
+def fixed_endpoint_deadline(wall_start, scrapes, pace_seconds):
+    """Return the monotonic wall-clock end of the final scrape period for paced fixed-series runs."""
+    if pace_seconds <= 0 or scrapes <= 0:
+        return None
+    return wall_start + scrapes * pace_seconds
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -495,10 +543,12 @@ def main():
                             'scrape': scrape_no,
                             'logical_s': (scrape_no - 1) * args.step_seconds,
                             't_s': round(time.time() - started, 1),
+                            'wall_elapsed_s': round(time.monotonic() - wall_start, 3),
                             'rows_sent': rows_sent,
                             'hourwing': usage(hourwing_dirs,
                                               lambda rel, name: hourwing_category(name)),
                             'hourwing_catalog_breakdown': hourwing_catalog_breakdown(hourwing_dirs),
+                            'hourwing_retry_ledger': retry_ledger_metrics(sorted(cluster.http.values())),
                             'victoriametrics': usage(vm_dirs, lambda rel, name: vm_category(rel)),
                         }
                         result['timeline'].append(snap)
@@ -514,17 +564,43 @@ def main():
                             'vm_total': snap['victoriametrics']['total']['allocated'],
                             'vm_index': vm_idx,
                         }), flush=True)
+            # Complete the final scrape period (e.g. 960 * 15s = 14,400s full 4h wall clock)
+            # and capture an endpoint snapshot before draining/settling.
+            end_wall = fixed_endpoint_deadline(wall_start, args.scrapes, args.pace_seconds)
+            if end_wall is not None:
+                rem = end_wall - time.monotonic()
+                if rem > 0:
+                    time.sleep(rem)
+                endpoint_snap = {
+                    'scrape': args.scrapes,
+                    'endpoint': True,
+                    'logical_s': args.scrapes * args.step_seconds,
+                    't_s': round(time.time() - started, 1),
+                    'wall_elapsed_s': round(time.monotonic() - wall_start, 3),
+                    'rows_sent': rows_sent,
+                    'hourwing': usage(hourwing_dirs, lambda rel, name: hourwing_category(name)),
+                    'hourwing_catalog_breakdown': hourwing_catalog_breakdown(hourwing_dirs),
+                    'hourwing_retry_ledger': retry_ledger_metrics(sorted(cluster.http.values())),
+                    'victoriametrics': usage(vm_dirs, lambda rel, name: vm_category(rel)),
+                }
+                result['timeline'].append(endpoint_snap)
             low, high = base_s - 0.5, last_s + 0.5
-            # Wait for VM storage nodes to ingest both RF=2 copies, then flush to indexdb/data.
+            # Wait for VM storage nodes to ingest both RF=2 copies (fail-closed on timeout),
+            # then flush to indexdb/data via POST with status validation.
             vm_wait_deadline = time.monotonic() + 300
-            while time.monotonic() < vm_wait_deadline:
+            added = 0.0
+            while True:
                 added = sum(metric_sum(node['http'], 'vm_rows_added_to_storage_total')
                             for node in storage)
                 if added >= 2 * expected_samples:
                     break
+                if time.monotonic() >= vm_wait_deadline:
+                    raise RuntimeError(
+                        f'vmstorage received {added} rows < expected {2 * expected_samples} within 300s'
+                    )
                 time.sleep(1)
             for node in storage:
-                ql.get(node['http'], '/internal/force_flush', timeout=120)
+                post_internal(node['http'], '/internal/force_flush', timeout=120)
             time.sleep(2)
         else:
             jobs = {'hourwing': [f'127.0.0.1:{port}' for port in sorted(cluster.http.values())],
@@ -615,28 +691,21 @@ def main():
                                                        timeout_s=args.settle_timeout)
         except RuntimeError as error:
             result['hourwing_settle'] = {'error': str(error)}
+            raise
         for node in storage:
-            ql.get(node['http'], '/internal/force_flush', timeout=120)
-        quiet_since, merge_deadline = time.monotonic(), time.monotonic() + args.settle_timeout
-        while time.monotonic() < merge_deadline:
-            if sum(metric_sum(node['http'], 'vm_active_merges') for node in storage) > 0:
-                quiet_since = time.monotonic()
-            elif time.monotonic() - quiet_since >= QUIET_S:
-                break
-            time.sleep(2)
+            post_internal(node['http'], '/internal/force_flush', timeout=120)
+        result['vm_settle'] = wait_vm_quiet(storage, QUIET_S, args.settle_timeout)
         settled = {
             'hourwing': usage(hourwing_dirs, lambda rel, name: hourwing_category(name)),
             'hourwing_catalog_breakdown': hourwing_catalog_breakdown(hourwing_dirs),
             'victoriametrics': usage(vm_dirs, lambda rel, name: vm_category(rel))}
         for node in storage:
-            ql.get(node['http'], '/internal/force_merge', timeout=3600)
-        quiet_since = time.monotonic()
-        while time.monotonic() - quiet_since < QUIET_S:
-            if sum(metric_sum(node['http'], 'vm_active_merges') for node in storage) > 0:
-                quiet_since = time.monotonic()
-            time.sleep(2)
+            post_internal(node['http'], '/internal/force_merge', timeout=3600)
+        result['vm_force_merge_settle'] = wait_vm_quiet(storage, QUIET_S, args.settle_timeout)
         merged = usage(vm_dirs, lambda rel, name: vm_category(rel))
         series_count = counts['hourwing_series']
+        if series_count <= 0:
+            raise RuntimeError('zero series observed after run; refusing empty denominator')
         hw_cat_ps = per_series(settled['hourwing'], series_count, 'catalog')
         hw_data_only = {
             'categories': {'data_packs': settled['hourwing_catalog_breakdown']['data_packs']}
@@ -644,6 +713,8 @@ def main():
         hw_cat_data_ps = per_series(hw_data_only, series_count, 'data_packs')
         vm_idx_ps = per_series(settled['victoriametrics'], series_count, 'index')
         vm_idx_merged_ps = per_series(merged, series_count, 'index')
+        if not vm_idx_ps or not vm_idx_ps['allocated_total']:
+            raise RuntimeError('empty VictoriaMetrics index denominator after settle')
         result['measured'] = {
             'settled': settled, 'vm_after_force_merge': merged,
             'bytes_per_sample': {

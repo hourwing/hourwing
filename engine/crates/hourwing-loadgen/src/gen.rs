@@ -56,14 +56,22 @@ pub fn workload_from_args(a: &Args) -> Result<Workload, String> {
     };
     let rounds: u32 = a.get("rounds")?.ok_or("--rounds is required")?;
     let round_offset = a.get_or("round-offset", 0u32)?;
+    let scrape_interval_ms = a.get_or("step-ms", SCRAPE_INTERVAL_MS)?;
+    if scrape_interval_ms <= 0 {
+        return Err("--step-ms must be > 0".into());
+    }
     let start_ms = match a.get::<i64>("start-ms")? {
         Some(s) => s
-            .checked_add(i64::from(round_offset) * SCRAPE_INTERVAL_MS)
+            .checked_add(
+                i64::from(round_offset)
+                    .checked_mul(scrape_interval_ms)
+                    .ok_or("window start timestamp overflows i64")?,
+            )
             .ok_or("window start timestamp overflows i64")?,
         None if round_offset != 0 => return Err("nonzero --round-offset needs --start-ms".into()),
         None => {
-            util::now_unix_ms() / SCRAPE_INTERVAL_MS * SCRAPE_INTERVAL_MS
-                - i64::from(rounds) * SCRAPE_INTERVAL_MS
+            util::now_unix_ms() / scrape_interval_ms * scrape_interval_ms
+                - i64::from(rounds) * scrape_interval_ms
         }
     };
     let churn = match a.get::<u32>("churn-every")? {
@@ -88,6 +96,7 @@ pub fn workload_from_args(a: &Args) -> Result<Workload, String> {
         round_offset,
         rounds,
         start_ms,
+        scrape_interval_ms,
         seed: a.get_or("seed", 1u64)?,
         batch: a.get_or("batch", 2000u32)?,
         churn,
@@ -331,7 +340,7 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         "active_series": w.shape.active_series(),
         "unique_series": w.unique_series(),
         "rounds": w.rounds,
-        "scrape_interval_ms": SCRAPE_INTERVAL_MS,
+        "scrape_interval_ms": w.scrape_interval_ms,
         "target_offset_step_ms": w.offset_step_ms(),
         "start_ms": w.start_ms,
         "end_ms": w.end_ms(),

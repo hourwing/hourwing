@@ -213,6 +213,37 @@ class GovernanceLedgerTest(unittest.TestCase):
         self.assertEqual(out["recombination_new_series"], 10)
         self.assertEqual(out["pure_churn_by_label"], {"pod": 60})
 
+    def test_w8d_multi_route_spec_reanchor_and_route_ack_validation(self):
+        import types
+
+        fake_args = types.SimpleNamespace(warmup_rounds=40, steady_rounds=180, churn_rounds=120)
+        spec = cg._unit_spec("multi_tenant_8x4_20k_20pct", fake_args)
+        self.assertEqual(len(spec["routes"]), 32)
+        self.assertEqual(spec["targets"], 32)
+        self.assertEqual(spec["targets"] * (spec["gauges"] + spec["counters"]) * spec["spm"], 20_000)
+        self.assertEqual(spec["batch"], 625)
+
+        # Target offset must be accounted for in re-anchoring so target 31 is never in the future.
+        now_ms = 1_800_000_000_000
+        start_ms = cg.compute_reanchored_start_ms(now_ms, total_rounds=160, step_ms=5_000, targets=32)
+        chk = cg.validate_zero_backfill_and_future(start_ms, 160, 5_000, now_ms, targets=32)
+        self.assertEqual(chk, {"backfill_rounds": 0, "future_rounds": 0})
+        last_ts = start_ms + 159 * 5_000 + 31 * (5_000 // 32)
+        self.assertLessEqual(last_ts, now_ms)
+
+        # Missing or zero-sample route MUST fail route_acks validation.
+        urls = [f"http://127.0.0.1:9201/r/{r}/api/v1/write" for r in spec["routes"]]
+        good_acks = {u: {"requests_ok": 120, "acked_samples": 625 * 120} for u in urls}
+        cg.validate_route_acks({"route_acks": good_acks}, urls, 625 * 120)
+        bad_acks = dict(good_acks)
+        bad_acks[urls[-1]] = {"requests_ok": 0, "acked_samples": 0}
+        with self.assertRaisesRegex(RuntimeError, "ack mismatch"):
+            cg.validate_route_acks({"route_acks": bad_acks}, urls, 625 * 120)
+        missing_acks = dict(good_acks)
+        del missing_acks[urls[-1]]
+        with self.assertRaisesRegex(RuntimeError, "missing routes"):
+            cg.validate_route_acks({"route_acks": missing_acks}, urls, 625 * 120)
+
 
 if __name__ == "__main__":
     unittest.main()

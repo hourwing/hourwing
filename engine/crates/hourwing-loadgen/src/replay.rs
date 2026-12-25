@@ -27,7 +27,7 @@ use crate::util::{self, r3};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
@@ -81,6 +81,9 @@ struct Shared {
     target: Target,
     /// Alternate target and the full corpus's requests per round, independent of order mode.
     alternate: Option<(Target, u64)>,
+    /// Multi-route targets (`--urls`) routed deterministically by `(i % per_round) % urls.len()`.
+    route_urls: Option<(Vec<(String, Target)>, u64)>,
+    route_acks: Vec<(AtomicU64, AtomicU64)>,
     begin: u64,
     end: u64,
     /// Next unclaimed request in unsharded modes, highest claimed request for sharded read-ahead.
@@ -270,6 +273,7 @@ async fn worker(sh: Arc<Shared>) -> Vec<u32> {
     let mut lat_us = Vec::new();
     let mut base_sender = None;
     let mut alternate_sender = None;
+    let mut route_senders: HashMap<String, Option<Sender>> = HashMap::new();
     let t0 = tokio::time::Instant::from_std(sh.t0);
     let sharded = !sh.shard_next.is_empty();
     loop {
@@ -333,11 +337,20 @@ async fn worker(sh: Arc<Shared>) -> Vec<u32> {
             off: e.off as usize,
             len: e.len as usize,
         });
-        let (target, sender) = match &sh.alternate {
-            Some((target, per_round)) if (i % *per_round) % 2 == 1 => {
-                (target, &mut alternate_sender)
+        let (target, sender, route_idx) = if let Some((ref urls, per_round)) = sh.route_urls {
+            let idx = ((i % per_round) as usize) % urls.len();
+            let target = &urls[idx].1;
+            let sender = route_senders
+                .entry(target.authority.clone())
+                .or_insert(None);
+            (target, sender, Some(idx))
+        } else {
+            match &sh.alternate {
+                Some((target, per_round)) if (i % *per_round) % 2 == 1 => {
+                    (target, &mut alternate_sender, None)
+                }
+                _ => (&sh.target, &mut base_sender, None),
             }
-            _ => (&sh.target, &mut base_sender),
         };
         let mut backoff = MIN_BACKOFF;
         let mut attempt = 0u32;
@@ -350,6 +363,12 @@ async fn worker(sh: Arc<Shared>) -> Vec<u32> {
                     lat_us.push(start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
                     sh.last_ack_ns.fetch_max(sh.ns(), Relaxed);
                     sh.note_outcome(st.to_string(), Some(e.samples));
+                    if let Some(idx) = route_idx {
+                        sh.route_acks[idx].0.fetch_add(1, Relaxed);
+                        sh.route_acks[idx]
+                            .1
+                            .fetch_add(u64::from(e.samples), Relaxed);
+                    }
                     break;
                 }
                 Outcome::Status(st, msg) => {
@@ -497,8 +516,21 @@ fn progress(sh: &Shared, mut file: Option<File>, interval: Duration) {
 
 pub fn run(raw: &[String]) -> Result<(), String> {
     let a = Args::parse(raw, &[])?;
-    let url = a.req_str("url")?;
+    let urls_raw = a.str("urls");
+    let url = match (a.str("url"), urls_raw.as_deref()) {
+        (Some(u), _) => u.to_string(),
+        (None, Some(list)) => list
+            .split(',')
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .ok_or("--urls must contain at least one URL")?
+            .to_string(),
+        (None, None) => return Err("--url or --urls is required".into()),
+    };
     let alternate_url = a.str("alternate-url");
+    if alternate_url.is_some() && urls_raw.is_some() {
+        return Err("--urls and --alternate-url are mutually exclusive".into());
+    }
     let dir = a.req_str("dir")?;
     let concurrency: usize = a.get_or("concurrency", 32)?;
     let rate: Option<f64> = a.get("rate")?;
@@ -529,13 +561,34 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         .as_deref()
         .map(|url| parse_url(url).map_err(|e| format!("--alternate-url: {e}")))
         .transpose()?;
+    let parsed_urls = urls_raw
+        .as_deref()
+        .map(|list| {
+            let items: Vec<String> = list
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if items.is_empty() {
+                return Err("--urls must contain at least one URL".to_string());
+            }
+            items
+                .into_iter()
+                .map(|u| {
+                    let t = parse_url(&u).map_err(|e| format!("--urls: {e}"))?;
+                    Ok((u, t))
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .transpose()?;
     let ds = Dataset::open(&dir)?;
     let n = ds.entries.len() as u64;
     if begin > n {
         return Err(format!("--first-request {begin} > {n} requests"));
     }
     let requests_per_round = ds.manifest["requests_per_round"].as_u64();
-    let alternate = if let Some(target) = alternate_target {
+    let validate_per_round = || -> Result<u64, String> {
         let per_round = requests_per_round
             .filter(|&size| size > 0)
             .ok_or("manifest: requests_per_round must be a positive integer")?;
@@ -547,10 +600,26 @@ pub fn run(raw: &[String]) -> Result<(), String> {
                 ds.manifest["rounds"]
             ));
         }
-        Some((target, per_round))
+        Ok(per_round)
+    };
+    let alternate = if let Some(target) = alternate_target {
+        Some((target, validate_per_round()?))
     } else {
         None
     };
+    let route_urls = if let Some(urls) = parsed_urls {
+        Some((urls, validate_per_round()?))
+    } else {
+        None
+    };
+    let route_acks: Vec<(AtomicU64, AtomicU64)> = route_urls
+        .as_ref()
+        .map(|(urls, _)| {
+            (0..urls.len())
+                .map(|_| (AtomicU64::new(0), AtomicU64::new(0)))
+                .collect()
+        })
+        .unwrap_or_default();
     let order_lag = match order.as_str() {
         "series" | "shards" => requests_per_round.ok_or("manifest: requests_per_round")?,
         "none" => 0,
@@ -612,6 +681,8 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         ds,
         target,
         alternate,
+        route_urls,
+        route_acks,
         begin,
         end,
         next: AtomicU64::new(begin),
@@ -646,9 +717,10 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         errors: Mutex::new(Vec::new()),
     });
     let started_unix_ms = util::now_unix_ms();
-    let destination = match &alternate_url {
-        Some(alternate) => format!("{url} (even shards), {alternate} (odd shards)"),
-        None => url.clone(),
+    let destination = match (&alternate_url, &sh.route_urls) {
+        (Some(alternate), _) => format!("{url} (even shards), {alternate} (odd shards)"),
+        (_, Some((urls, _))) => format!("{} routes ({url}, ...)", urls.len()),
+        (None, None) => url.clone(),
     };
     eprintln!(
         "replay: {} requests ({} samples) -> {destination}, concurrency {concurrency}, {threads} client threads, rate {}, order {order}",
@@ -776,6 +848,21 @@ pub fn run(raw: &[String]) -> Result<(), String> {
     });
     if let Some(alternate_url) = alternate_url {
         result["alternate_url"] = serde_json::json!(alternate_url);
+    }
+    if let Some((ref urls, _)) = sh.route_urls {
+        let url_list: Vec<&str> = urls.iter().map(|(u, _)| u.as_str()).collect();
+        let mut acks_map = serde_json::Map::new();
+        for (idx, (u, _)) in urls.iter().enumerate() {
+            acks_map.insert(
+                u.clone(),
+                serde_json::json!({
+                    "requests_ok": sh.route_acks[idx].0.load(Relaxed),
+                    "acked_samples": sh.route_acks[idx].1.load(Relaxed),
+                }),
+            );
+        }
+        result["urls"] = serde_json::json!(url_list);
+        result["route_acks"] = serde_json::Value::Object(acks_map);
     }
     util::write_json_line(result_path.as_deref(), &result)?;
     eprintln!(
@@ -1371,5 +1458,57 @@ mod tests {
             assert!((0..3).all(|shard| claim(shard).is_none()));
             assert_eq!(front.load(Relaxed), end - 1);
         }
+    }
+
+    #[test]
+    fn multi_route_urls_distribute_shards_and_report_route_acks() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().to_str().unwrap();
+        generate_five_shards(out);
+        let (addr, _, attempts) = start_server();
+        let paths = [
+            "/r/t0:p0/api/v1/write",
+            "/r/t0:p1/api/v1/write",
+            "/r/t1:p0/api/v1/write",
+            "/r/t1:p1/api/v1/write",
+            "/r/t2:p0/api/v1/write",
+        ];
+        let urls: Vec<String> = paths.iter().map(|p| format!("http://{addr}{p}")).collect();
+        let joined = urls.join(",");
+        let result = dir.path().join("multi.json");
+        super::run(&v(&[
+            "--urls",
+            &joined,
+            "--dir",
+            out,
+            "--concurrency",
+            "1",
+            "--threads",
+            "1",
+            "--order",
+            "shards",
+            "--result",
+            result.to_str().unwrap(),
+        ]))
+        .unwrap();
+
+        let r: serde_json::Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
+        assert_eq!(r["requests_ok"], 15);
+        assert_eq!(r["urls"].as_array().unwrap().len(), 5);
+        let route_acks = r["route_acks"].as_object().unwrap();
+        for u in &urls {
+            assert_eq!(route_acks[u]["requests_ok"], 3, "route {u}");
+            assert!(
+                route_acks[u]["acked_samples"].as_u64().unwrap() > 0,
+                "route {u}"
+            );
+        }
+        let seen_paths: std::collections::BTreeSet<String> = attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| a.path.clone())
+            .collect();
+        assert_eq!(seen_paths.len(), 5);
     }
 }

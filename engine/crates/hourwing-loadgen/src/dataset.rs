@@ -1,6 +1,6 @@
 //! A generated data set on disk: manifest + memory-mapped payloads + request index.
 
-use crate::workload::{Churn, Shape, Workload};
+use crate::workload::{Churn, Shape, Workload, SCRAPE_INTERVAL_MS};
 use memmap2::{Advice, Mmap};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -92,6 +92,10 @@ pub fn workload_from_manifest(m: &serde_json::Value) -> Result<Workload, String>
             u32::try_from(u("round_offset")?).map_err(|_| "manifest: round_offset out of range")?
         }
     };
+    let scrape_interval_ms = match m.get("scrape_interval_ms") {
+        None => SCRAPE_INTERVAL_MS,
+        Some(v) => v.as_i64().ok_or("manifest: scrape_interval_ms")?,
+    };
     let w = Workload {
         shape: Shape {
             targets: u("targets")? as u32,
@@ -102,6 +106,7 @@ pub fn workload_from_manifest(m: &serde_json::Value) -> Result<Workload, String>
         round_offset,
         rounds: u("rounds")? as u32,
         start_ms: m["start_ms"].as_i64().ok_or("manifest: start_ms")?,
+        scrape_interval_ms,
         seed: u("seed")?,
         batch: u("batch")? as u32,
         churn,

@@ -99,6 +99,63 @@ class ArithmeticTest(unittest.TestCase):
         self.assertEqual(out['allocated_per_series_per_copy'], 50.0)
         self.assertIsNone(probe.per_series(measured, 0, 'catalog'))
 
+    def test_fixed_endpoint_deadline_covers_full_four_hours(self):
+        self.assertEqual(probe.fixed_endpoint_deadline(100.0, 960, 15.0), 100.0 + 14400.0)
+        self.assertIsNone(probe.fixed_endpoint_deadline(100.0, 960, 0.0))
+
+    def test_wait_vm_quiet_fails_closed_on_timeout(self):
+        clock = [0.0]
+
+        def fake_mono():
+            return clock[0]
+
+        def fake_sleep(dt):
+            clock[0] += dt
+
+        storage = [{'http': 1}]
+        with self.assertRaisesRegex(RuntimeError, 'did not settle'):
+            probe.wait_vm_quiet(storage, quiet_s=30, timeout_s=10,
+                                metric_fn=lambda _p, _m: 1.0,
+                                sleep_fn=fake_sleep, monotonic_fn=fake_mono)
+
+        clock[0] = 0.0
+        res = probe.wait_vm_quiet(storage, quiet_s=6, timeout_s=20,
+                                  metric_fn=lambda _p, _m: 0.0,
+                                  sleep_fn=fake_sleep, monotonic_fn=fake_mono)
+        self.assertEqual(res['active_merges'], 0.0)
+
+    def test_post_internal_uses_post_and_checks_status(self):
+        import http.server
+        import threading
+
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append(('POST', self.path))
+                code = 200 if self.path == '/internal/force_flush' else 500
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(b'ok' if code == 200 else b'err')
+
+            def log_message(self, *_args):
+                pass
+
+        srv = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            status, _ = probe.post_internal(port, '/internal/force_flush', timeout=5)
+            self.assertEqual(status, 200)
+            with self.assertRaisesRegex(RuntimeError, 'returned 500'):
+                probe.post_internal(port, '/internal/force_merge', timeout=5)
+            self.assertEqual(seen, [('POST', '/internal/force_flush'),
+                                    ('POST', '/internal/force_merge')])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == '__main__':
     os.environ.setdefault('PYTHONDONTWRITEBYTECODE', '1')

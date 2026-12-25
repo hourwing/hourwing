@@ -127,13 +127,13 @@ def metric_name(metric: int, gauges: int) -> str:
     return f"avalanche_counter_metric_mmmmm_0_{metric - gauges}_total"
 
 
-def offset_step_ms(targets: int) -> int:
-    return SCRAPE_MS // targets
+def offset_step_ms(targets: int, step_ms: int = SCRAPE_MS) -> int:
+    return step_ms // targets
 
 
-def gen_start_ms_arg(desired_first_ms: int, round_offset: int) -> int:
-    """`hourwing-loadgen gen` adds `round_offset * SCRAPE_INTERVAL_MS` to `--start-ms`."""
-    return desired_first_ms - round_offset * SCRAPE_MS
+def gen_start_ms_arg(desired_first_ms: int, round_offset: int, step_ms: int = SCRAPE_MS) -> int:
+    """`hourwing-loadgen gen` adds `round_offset * step_ms` to `--start-ms`."""
+    return desired_first_ms - round_offset * step_ms
 
 
 def utc_date_str(ms: int) -> str:
@@ -296,18 +296,21 @@ def check_payload(out: Path, manifest: dict):
 def run_loadgen_gen(loadgen: Path, out: Path, *, targets: int, gauges: int, counters: int, spm: int,
                     rounds: int, desired_start_ms: int, round_offset: int = 0,
                     churn_every: int | None = None, churn: float | None = None,
-                    batch: int = 2000, seed: int = 1, threads: int = 4) -> dict:
-    if min(targets, gauges + counters, spm, rounds, batch) <= 0 or min(gauges, counters, round_offset) < 0:
+                    batch: int = 2000, seed: int = 1, threads: int = 4,
+                    step_ms: int = SCRAPE_MS) -> dict:
+    if min(targets, gauges + counters, spm, rounds, batch, step_ms) <= 0 or min(gauges, counters, round_offset) < 0:
         raise ValueError("invalid workload dimensions")
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         str(loadgen), "gen",
         "--targets", str(targets), "--gauges", str(gauges), "--counters", str(counters),
         "--series-per-metric", str(spm), "--rounds", str(rounds),
-        "--start-ms", str(gen_start_ms_arg(desired_start_ms, round_offset)),
+        "--start-ms", str(gen_start_ms_arg(desired_start_ms, round_offset, step_ms)),
         "--round-offset", str(round_offset), "--batch", str(batch),
         "--seed", str(seed), "--threads", str(threads), "--out", str(out),
     ]
+    if step_ms != SCRAPE_MS:
+        cmd.extend(["--step-ms", str(step_ms)])
     if churn_every is not None:
         cmd.extend(["--churn-every", str(churn_every), "--churn", str(churn)])
     if not (out / "manifest.json").exists():
@@ -315,7 +318,7 @@ def run_loadgen_gen(loadgen: Path, out: Path, *, targets: int, gauges: int, coun
     manifest = json.loads((out / "manifest.json").read_text(), object_pairs_hook=unique_keys)
     active = targets * (gauges + counters) * spm
     per_round = (active + batch - 1) // batch
-    step = offset_step_ms(targets)
+    step = offset_step_ms(targets, step_ms)
     unique = active
     churn_spec = None
     if churn_every is not None:
@@ -328,8 +331,8 @@ def run_loadgen_gen(loadgen: Path, out: Path, *, targets: int, gauges: int, coun
         "format": "hourwing-loadgen/1", "workload": "avalanche-v0.7.0-scraped",
         "targets": targets, "gauges": gauges, "counters": counters, "series_per_metric": spm,
         "rounds": rounds, "start_ms": desired_start_ms, "round_offset": round_offset,
-        "end_ms": desired_start_ms + (rounds - 1) * SCRAPE_MS + (targets - 1) * step,
-        "seed": seed, "batch": batch, "churn": churn_spec, "scrape_interval_ms": SCRAPE_MS,
+        "end_ms": desired_start_ms + (rounds - 1) * step_ms + (targets - 1) * step,
+        "seed": seed, "batch": batch, "churn": churn_spec, "scrape_interval_ms": step_ms,
         "target_offset_step_ms": step, "active_series": active, "unique_series": unique,
         "requests_per_round": per_round, "requests": rounds * per_round, "total_samples": rounds * active,
         "label_count": 10, "labels_per_series": 15,
@@ -363,13 +366,17 @@ def validate_replay(result: dict, manifest: dict, first: int, requests: int, *, 
 def run_replay(loadgen: Path, url: str, dataset: Path, result: Path, *, concurrency: int = 32,
                rate: int = 0, first_request: int | None = None, requests: int | None = None,
                max_retries: int = 50, order: str = "shards", timeout: int = 60,
-               threads: int = 4) -> dict:
+               threads: int = 4, urls: list[str] | None = None) -> dict:
     cmd = [
-        str(loadgen), "replay", "--url", url, "--dir", str(dataset),
+        str(loadgen), "replay", "--dir", str(dataset),
         "--concurrency", str(concurrency), "--max-retries", str(max_retries),
         "--order", order, "--timeout", str(timeout), "--threads", str(threads),
         "--result", str(result),
     ]
+    if urls:
+        cmd.extend(["--urls", ",".join(urls)])
+    else:
+        cmd.extend(["--url", url])
     if rate > 0:
         cmd.extend(["--rate", str(rate)])
     if first_request is not None:
