@@ -192,6 +192,8 @@ meter::-moz-meter-bar { background: #14946b; }
 .cli-grid { margin-top: 12px; }
 .cli-card-title { font-size: 14px; margin-bottom: 7px; }
 .gov-grid { margin-top: 20px; }
+.gov-grid .compact-table th, .gov-grid .compact-table td { padding: 8px 8px; }
+.gov-grid .wrap-cell { min-width: 96px; }
 .gov-controls, .gov-tabs, .gov-window, .share-cell { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .gov-tabs { background: #eef3ef; padding: 3px; border-radius: 8px; gap: 2px; }
 .gov-tabs button { padding: 5px 10px; font-size: 12px; font-weight: 560; border-radius: 6px; color: var(--muted); }

@@ -327,9 +327,14 @@ pub(crate) struct PrimaryCardinality {
     wall_ms: i64,
     started_at_ms: i64,
     generation: u64,
+    /// Monotonically incremented on node-wide topology/recovery/governance transitions
+    /// (tablet forget/handoff, recovery, governance toggle) so 429 cache entries never cross epochs.
+    global_attr_epoch: u64,
+    /// Per-scope attribution version incremented on fresh `created` (including pure historical
+    /// backfills with `active_until == None`), new active insertions, and scope expirations.
+    /// Unrelated scopes and pure known-series renewals leave other scopes' versions untouched.
+    scope_attr_versions: FastHashMap<ScopeId, u64>,
     backfill_cursor_tablet: Option<TabletId>,
-    /// Lock-free ephemeral cache for v2 RPC 34 paginated snapshots and cross-primary baseline lookups.
-    pub(in crate::runtime) snapshot_cache: Mutex<governance::GovernanceSnapshotCache>,
 }
 
 impl PrimaryCardinality {
@@ -367,9 +372,190 @@ impl PrimaryCardinality {
             wall_ms: 0,
             started_at_ms: now_ms,
             generation: 0,
+            global_attr_epoch: 0,
+            scope_attr_versions: FastHashMap::new(),
             backfill_cursor_tablet: None,
-            snapshot_cache: Mutex::new(governance::GovernanceSnapshotCache::default()),
         }
+    }
+
+    #[inline]
+    fn bump_scope_attr_version(&mut self, scope: ScopeId) {
+        let v = self.scope_attr_versions.entry(scope).or_default();
+        *v = v.wrapping_add(1);
+    }
+
+    #[inline]
+    fn bump_global_attr_epoch(&mut self) {
+        self.global_attr_epoch = self.global_attr_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn scope_attr_cache_key(
+        &self,
+        scope: ScopeId,
+        minute: i64,
+    ) -> governance::Local429CacheKey {
+        governance::Local429CacheKey {
+            scope,
+            global_epoch: self.global_attr_epoch,
+            scope_version: self.scope_attr_versions.get(&scope).copied().unwrap_or(0),
+            minute,
+        }
+    }
+
+    /// Captures a lightweight O(blocks) snapshot for off-lock bounded 429 attribution (`D3–D5`):
+    /// returns `Ok((cached, fallback))` on cache hit, or `Err((capture, fallback))` on miss.
+    /// Never expands `Vec<SeriesId>` or scans unrelated scopes' minute logs under lock.
+    #[allow(clippy::result_large_err)]
+    pub(in crate::runtime) fn capture_local_429_snapshot(
+        &mut self,
+        scope: ScopeId,
+        wall_ms: i64,
+        cache: &Mutex<governance::Local429AttrCache>,
+    ) -> Result<
+        (
+            governance::LocalScope15mAttribution,
+            governance::Local429FallbackSummary,
+        ),
+        (
+            governance::Local429Capture,
+            governance::Local429FallbackSummary,
+        ),
+    > {
+        self.expire();
+        let cut_ms = (wall_ms / 1000) * 1000;
+        let window_ms = 15 * 60 * 1000i64;
+        let window_start_ms = governance::governance_window_start_ms(cut_ms, window_ms);
+        let window_end_ms =
+            (cut_ms.div_euclid(EXPIRY_BUCKET_MS) + 1).saturating_mul(EXPIRY_BUCKET_MS);
+        let now_min = cut_ms.div_euclid(EXPIRY_BUCKET_MS);
+        let cache_key = self.scope_attr_cache_key(scope, now_min);
+        let fallback = self.governance.capture_fallback_summary(scope, wall_ms);
+        if let Some(hit) = cache.lock().get(cache_key) {
+            return Ok((hit, fallback));
+        }
+        if !self.governance.enabled {
+            return Ok((
+                governance::LocalScope15mAttribution {
+                    incomplete_reason: Some("governance_disabled"),
+                    ..Default::default()
+                },
+                fallback,
+            ));
+        }
+
+        let mut current_active: BTreeMap<(TabletId, u64), u64> = BTreeMap::new();
+        let mut continuous_since_ms = self.started_at_ms;
+        for (&tablet_id, shard) in &self.tablets {
+            if let Some(ts) = shard.continuous_since_ms {
+                continuous_since_ms = continuous_since_ms.max(ts);
+            }
+            if shard.scopes.get(&scope).copied().unwrap_or(0) > 0 {
+                shard.identities.visit_scope_blocks(|sc, block, mask| {
+                    if sc == scope {
+                        *current_active.entry((tablet_id, block)).or_default() |= mask;
+                    }
+                });
+            }
+        }
+        let s_min = window_start_ms.div_euclid(EXPIRY_BUCKET_MS);
+        let t_min = window_end_ms
+            .saturating_sub(1)
+            .max(window_start_ms)
+            .div_euclid(EXPIRY_BUCKET_MS);
+        let state_now_min = self.wall_ms.div_euclid(EXPIRY_BUCKET_MS);
+        let blocks = self.governance.minute_log.reconstruct_scope_blocks(
+            &current_active,
+            scope,
+            s_min,
+            t_min,
+            state_now_min,
+        );
+        let mut tablet_generations = BTreeMap::new();
+        for tid in blocks.referenced_tablets() {
+            let gen = self.tablet_generations.get(&tid).copied().unwrap_or(0);
+            tablet_generations.insert(tid, gen);
+        }
+        Err((
+            governance::Local429Capture {
+                cache_key,
+                blocks,
+                tablet_generations,
+                continuous_since_ms,
+                window_start_ms,
+                governance_enabled: true,
+            },
+            fallback,
+        ))
+    }
+
+    /// Checks that every tablet referenced by `capture` still has the exact same `tablet_generation`
+    /// (no forget/handoff/reinstall occurred while cloning `ReplicaSeriesDirectory` snapshots).
+    pub(in crate::runtime) fn verify_capture_tablet_generations(
+        &self,
+        tablet_generations: &BTreeMap<TabletId, u64>,
+    ) -> bool {
+        tablet_generations.iter().all(|(&tid, &want_gen)| {
+            self.tablet_generations.get(&tid).copied().unwrap_or(0) == want_gen
+        })
+    }
+
+    pub(in crate::runtime) fn format_deferred_429_off_lock(
+        rejection: &DeferredQuotaRejection,
+        local_node_id: Option<u64>,
+        fallback: &governance::Local429FallbackSummary,
+        exact_local: &governance::LocalScope15mAttribution,
+    ) -> ClusterHttpError {
+        let batch_refs: Vec<&[u8]> = rejection
+            .rejected_batch_labels
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let explained = governance::format_local_429_message(
+            &rejection.route_key,
+            rejection.tenant_namespace.as_deref(),
+            rejection.dimension,
+            rejection.limit,
+            rejection.observed,
+            rejection.cluster_limits,
+            rejection.rate_estimate,
+            rejection.shard_ctx,
+            &batch_refs,
+            local_node_id,
+            fallback,
+            exact_local,
+        );
+        ClusterHttpError::new(429, "quota_exceeded", explained, true)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::runtime) fn format_deferred_429(
+        &mut self,
+        rejection: &DeferredQuotaRejection,
+        local_node_id: Option<u64>,
+        exact_local: Option<&governance::LocalScope15mAttribution>,
+    ) -> ClusterHttpError {
+        let batch_refs: Vec<&[u8]> = rejection
+            .rejected_batch_labels
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let explained = self.governance.explain_quota_exceeded_exact(
+            rejection.scope,
+            &rejection.route_key,
+            rejection.tenant_namespace.as_deref(),
+            rejection.dimension,
+            rejection.limit,
+            rejection.observed,
+            rejection.cluster_limits,
+            rejection.rate_estimate,
+            rejection.shard_ctx,
+            &batch_refs,
+            rejection.wall_ms,
+            local_node_id,
+            exact_local,
+        );
+        ClusterHttpError::new(429, "quota_exceeded", explained, true)
     }
 
     #[inline]
@@ -629,6 +815,7 @@ impl PrimaryCardinality {
                 shard.continuous_since_ms = Some(self.wall_ms);
             }
         }
+        self.bump_global_attr_epoch();
     }
 
     /// Returns `true` if any active tablet still has deferred `schema_id == 0` identities waiting
@@ -781,6 +968,11 @@ impl PrimaryCardinality {
             *next_gen = next_gen.wrapping_add(1);
             self.shard_ledger
                 .retain(|(_, target), _| target.tablet_id != *id);
+            // Always forget minute_log entries for this tablet even if it only held pure
+            // historical backfills (`active_until == None`) and had no entry in `self.tablets`.
+            if self.governance.enabled {
+                self.governance.minute_log.forget_tablet(*id);
+            }
             if let Some(tablet) = self.tablets.remove(id) {
                 changed = true;
                 self.total -= tablet.identities.len() as u64;
@@ -794,9 +986,11 @@ impl PrimaryCardinality {
                     for ((scope, schema_id), count) in tablet.schemas {
                         self.governance.registry.sub_active(scope, schema_id, count);
                     }
-                    self.governance.minute_log.forget_tablet(*id);
                 }
             }
+        }
+        if !tablets.is_empty() {
+            self.bump_global_attr_epoch();
         }
         if changed {
             if self.governance.enabled {
@@ -892,6 +1086,7 @@ impl PrimaryCardinality {
         }
         let mut evicted = false;
         self.next_expiry = i64::MAX;
+        let mut evicted_scopes: FastHashSet<ScopeId> = FastHashSet::new();
         let active_by_scope = &mut self.active_by_scope;
         let held_expiry_by_scope = &mut self.held_expiry_by_scope;
         let scope_to_namespace = &self.scope_to_namespace;
@@ -923,6 +1118,7 @@ impl PrimaryCardinality {
                             tablet.pending_schema_backfill.clear_mask(key, mask);
                             subtract(&mut tablet.scopes, scope, count);
                             subtract(active_by_scope, scope, count);
+                            evicted_scopes.insert(scope);
                             let mut held_promoted: u64 = 0;
                             if !tablet.pinned_renewals.is_empty() {
                                 let mut m = mask;
@@ -972,6 +1168,9 @@ impl PrimaryCardinality {
                 || !tablet.held_expiry.is_empty()
         });
         if evicted {
+            for scope in evicted_scopes {
+                self.bump_scope_attr_version(scope);
+            }
             if self.governance.enabled {
                 let now_minute = self.wall_ms.div_euclid(EXPIRY_BUCKET_MS);
                 self.governance.minute_log.prune(now_minute);
@@ -1034,6 +1233,7 @@ impl PrimaryCardinality {
             tablet_id: tablet,
         };
         let (key, update) = shard.identities.mark(id, scope, expiry, schema_id);
+        let mut added_new = false;
         match update {
             Update::Unchanged => return,
             Update::Added {
@@ -1085,6 +1285,7 @@ impl PrimaryCardinality {
                     }
                 }
                 self.total += 1;
+                added_new = true;
             }
             Update::Extended {
                 remove_deadline,
@@ -1116,6 +1317,9 @@ impl PrimaryCardinality {
         shard.expiry_buffers -= due.allocation_size();
         due.insert(key);
         shard.expiry_buffers += due.allocation_size();
+        if added_new {
+            self.bump_scope_attr_version(scope);
+        }
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -1305,6 +1509,24 @@ struct GroupRenewalPin {
     series_id: SeriesId,
 }
 
+/// Lightweight 429 rejection payload captured inside `cardinality.write()` so exact local-node
+/// baseline-relative attribution (`MinuteDeltaLog` + `ReplicaSeriesDirectory`) can execute
+/// completely off both write locks in `runtime.rs`.
+#[derive(Clone, Debug)]
+pub(in crate::runtime) struct DeferredQuotaRejection {
+    pub scope: ScopeId,
+    pub route_key: String,
+    pub tenant_namespace: Option<String>,
+    pub dimension: QuotaDimension,
+    pub limit: u64,
+    pub observed: u64,
+    pub cluster_limits: QuotaLimits,
+    pub shard_ctx: Option<governance::ShardQuotaExplanation>,
+    pub rate_estimate: Option<hourwing_router::CardinalityRateEstimate>,
+    pub wall_ms: i64,
+    pub rejected_batch_labels: Vec<Vec<u8>>,
+}
+
 /// Preview the whole node WAL group against a single view of the local buckets.
 /// Settlement charges only fresh, locally durable receipts. The primary still owes
 /// replication for a durable tail, so an RPC failure never refunds that tail's charge.
@@ -1350,6 +1572,7 @@ impl CardinalityGroup {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn reserve_with_labels(
         &mut self,
@@ -1362,6 +1585,34 @@ impl CardinalityGroup {
         label_arena: &[u8],
         now: MonoMillis,
     ) -> Result<(), ClusterHttpError> {
+        self.reserve_with_labels_deferred(
+            state,
+            snapshot,
+            scope,
+            scope_group,
+            tablet,
+            changes,
+            label_arena,
+            now,
+        )
+        .map_err(|err| match err {
+            Ok(deferred) => state.format_deferred_429(&deferred, None, None),
+            Err(http) => http,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn reserve_with_labels_deferred(
+        &mut self,
+        state: &mut PrimaryCardinality,
+        snapshot: &RoutingTableSnapshot,
+        scope: ScopeId,
+        scope_group: ScopeGroupId,
+        tablet: TabletId,
+        changes: &[SeriesChange],
+        label_arena: &[u8],
+        now: MonoMillis,
+    ) -> Result<(), Result<Box<DeferredQuotaRejection>, ClusterHttpError>> {
         let now = state.note_mono_now(now);
         // Deduplicate repeated SeriesIds within the same sub-batch, merging `new` and max expiry.
         let mut dedup: FastHashMap<Identity, (bool, Option<i64>)> =
@@ -1396,9 +1647,9 @@ impl CardinalityGroup {
 
         let route = snapshot.resolve_route_key(scope);
         if route.is_none() && !scope.is_reserved() {
-            return Err(ClusterHttpError::unavailable(
+            return Err(Err(ClusterHttpError::unavailable(
                 "primary quota route unavailable",
-            ));
+            )));
         }
         let ns = route
             .filter(|key| !key.is_reserved_system_namespace())
@@ -1478,8 +1729,8 @@ impl CardinalityGroup {
                     (tenant_ns, t_limits, ns_bkey, ns_slice, ns_reachable)
                 });
 
-                let build_429 =
-                    |state: &mut PrimaryCardinality,
+                let build_deferred =
+                    |state: &PrimaryCardinality,
                      tenant_ns: Option<&str>,
                      dimension: QuotaDimension,
                      limit: u64,
@@ -1487,37 +1738,42 @@ impl CardinalityGroup {
                      cluster_limits: QuotaLimits,
                      slice: ShardBudgetSlice,
                      rate_estimate: Option<hourwing_router::CardinalityRateEstimate>|
-                     -> ClusterHttpError {
-                        let batch_labels: Vec<&[u8]> = changes
-                            .iter()
-                            .filter_map(|c| {
-                                let (start, len) = c.label_span?;
-                                label_arena.get(start as usize..start as usize + len as usize)
-                            })
-                            .collect();
-                        let shard_ctx = governance::ShardQuotaExplanation {
-                            shard_limit: slice.max_active_series,
-                            cluster_limit: cluster_limits.max_active_series,
-                            shard_burst: slice.new_series_burst,
-                            cluster_burst: cluster_limits.new_series_burst,
-                            shard_refill_per_hour: slice.max_new_series_per_hour,
-                            cluster_refill_per_hour: cluster_limits.max_new_series_per_hour,
-                        };
+                     -> DeferredQuotaRejection {
                         let wall_ms = state.current_wall_ms();
-                        let explained = state.governance.explain_quota_exceeded_with_shard(
+                        let rejected_batch_labels =
+                            if state.governance.has_confirmed_scope_state(scope, wall_ms) {
+                                Vec::new()
+                            } else {
+                                changes
+                                    .iter()
+                                    .filter_map(|c| {
+                                        let (start, len) = c.label_span?;
+                                        label_arena
+                                            .get(start as usize..start as usize + len as usize)
+                                            .map(ToOwned::to_owned)
+                                    })
+                                    .collect()
+                            };
+                        DeferredQuotaRejection {
                             scope,
-                            scope_key.unwrap_or("default"),
-                            tenant_ns,
+                            route_key: scope_key.unwrap_or("default").to_owned(),
+                            tenant_namespace: tenant_ns.map(ToOwned::to_owned),
                             dimension,
                             limit,
                             observed,
                             cluster_limits,
+                            shard_ctx: Some(governance::ShardQuotaExplanation {
+                                shard_limit: slice.max_active_series,
+                                cluster_limit: cluster_limits.max_active_series,
+                                shard_burst: slice.new_series_burst,
+                                cluster_burst: cluster_limits.new_series_burst,
+                                shard_refill_per_hour: slice.max_new_series_per_hour,
+                                cluster_refill_per_hour: cluster_limits.max_new_series_per_hour,
+                            }),
                             rate_estimate,
-                            Some(shard_ctx),
-                            &batch_labels,
                             wall_ms,
-                        );
-                        ClusterHttpError::new(429, "quota_exceeded", explained, true)
+                            rejected_batch_labels,
+                        }
                     };
 
                 // Phase 1: Preview BOTH product shard and namespace shard BEFORE mutating either!
@@ -1648,7 +1904,7 @@ impl CardinalityGroup {
                             .borrow_queue
                             .enqueue(demand_key, target, want);
                     }
-                    return Err(build_429(
+                    return Err(Ok(Box::new(build_deferred(
                         state,
                         tenant_ns,
                         dimension,
@@ -1657,7 +1913,7 @@ impl CardinalityGroup {
                         cluster_limits,
                         slice,
                         rate_estimate,
-                    ));
+                    ))));
                 }
 
                 // Phase 2: Commit BOTH product shard and namespace shard atomically.
@@ -1760,13 +2016,6 @@ impl CardinalityGroup {
                             } else {
                                 scope_limits
                             };
-                            let batch_labels: Vec<&[u8]> = changes
-                                .iter()
-                                .filter_map(|c| {
-                                    let (start, len) = c.label_span?;
-                                    label_arena.get(start as usize..start as usize + len as usize)
-                                })
-                                .collect();
                             let rate_estimate = if *dimension == QuotaDimension::NewSeriesRate {
                                 let held_new = state
                                     .enforcer
@@ -1783,24 +2032,38 @@ impl CardinalityGroup {
                                 None
                             };
                             let wall_ms = state.current_wall_ms();
-                            let explained = state.governance.explain_quota_exceeded(
+                            let rejected_batch_labels =
+                                if state.governance.has_confirmed_scope_state(scope, wall_ms) {
+                                    Vec::new()
+                                } else {
+                                    changes
+                                        .iter()
+                                        .filter_map(|c| {
+                                            let (start, len) = c.label_span?;
+                                            label_arena
+                                                .get(start as usize..start as usize + len as usize)
+                                                .map(ToOwned::to_owned)
+                                        })
+                                        .collect()
+                                };
+                            Ok(Box::new(DeferredQuotaRejection {
                                 scope,
-                                scope_key.unwrap_or("default"),
-                                tenant_namespace.as_deref(),
-                                *dimension,
-                                *limit,
-                                *observed,
-                                tripped_limits,
+                                route_key: scope_key.unwrap_or("default").to_owned(),
+                                tenant_namespace: tenant_namespace.clone(),
+                                dimension: *dimension,
+                                limit: *limit,
+                                observed: *observed,
+                                cluster_limits: tripped_limits,
+                                shard_ctx: None,
                                 rate_estimate,
-                                &batch_labels,
                                 wall_ms,
-                            );
-                            ClusterHttpError::new(429, "quota_exceeded", explained, true)
+                                rejected_batch_labels,
+                            }))
                         } else {
-                            ClusterHttpError::from_client_error(error.to_client_response(
-                                ViewerPrivilege::Tenant {
+                            Err(ClusterHttpError::from_client_error(
+                                error.to_client_response(ViewerPrivilege::Tenant {
                                     authorized_scopes: &[scope],
-                                },
+                                }),
                             ))
                         }
                     })?;
@@ -2076,6 +2339,7 @@ impl CardinalityGroup {
                     .governance
                     .minute_log
                     .record_created(id.0, scope, cur_bucket, blk, bit);
+                state.bump_scope_attr_version(scope);
                 if let Some(bytes) = packed {
                     state.governance.churn.record_new_series_packed(
                         &mut state.governance.registry,
@@ -3623,6 +3887,149 @@ mod tests {
         assert_eq!(
             state.active_entry((TabletId(1), SeriesId(1))),
             Some((s_skew, expiry_of(ts2)))
+        );
+    }
+
+    #[test]
+    fn w8_d3_pure_historical_backfill_and_handoff_must_invalidate_429_cache() {
+        let mut state = PrimaryCardinality::new(
+            QuotaLimits {
+                max_active_series: 100,
+                max_new_series_per_hour: 0,
+                new_series_burst: 10,
+                ..QuotaLimits::default()
+            },
+            CardinalityConfig::default(),
+            None,
+        );
+        let scope = ScopeId(2);
+        let now = MonoMillis(1_000);
+        let wall_ms = state.current_wall_ms();
+        state.wall_ms = wall_ms;
+        let slot_range = SlotRange::new(0, 4095).unwrap();
+        let tablet = TabletRouteEntry {
+            scope_group: ScopeGroupId::SHARED,
+            tablet_id: TabletId(1),
+            slot_range,
+            epoch: Epoch(1),
+            primary: ReplicaRouteState::healthy_primary(
+                NodeId(1),
+                ScopeGroupId::SHARED,
+                TabletId(1),
+                slot_range,
+                Epoch(1),
+                TabletSeq::ZERO,
+            ),
+            secondary: None,
+            retained_donors: Vec::new(),
+        };
+        let mut builder = RoutingTableBuilder::new(1);
+        builder
+            .add_scope_group(ScopeGroupTopology::new(ScopeGroupId::SHARED, vec![tablet]).unwrap());
+        builder
+            .register_scope(
+                RouteKey::parse("acme:hist").unwrap(),
+                scope,
+                ScopePlacement::Shared { k: 1 },
+            )
+            .unwrap();
+        let snapshot = builder.build().unwrap();
+
+        // 1. Warm the dedicated 429 cache at `wall_ms` with confirmed_15m_total = 0.
+        let cache = Mutex::new(governance::Local429AttrCache::default());
+        let prep1 = state.capture_local_429_snapshot(scope, wall_ms, &cache);
+        let (cap1, _) = prep1.expect_err("cold cache miss");
+        cache.lock().insert(
+            cap1.cache_key,
+            governance::LocalScope15mAttribution {
+                confirmed_15m_total: 0,
+                ..Default::default()
+            },
+        );
+        assert!(state
+            .capture_local_429_snapshot(scope, wall_ms, &cache)
+            .is_ok());
+
+        // 1b. Unrelated scope write must NOT invalidate `scope`'s cache entry!
+        let other_scope = ScopeId(3);
+        state.mark_active_with_schema_in_group(
+            (TabletId(1), SeriesId(999)),
+            ScopeGroupId::SHARED,
+            other_scope,
+            expiry_of(wall_ms),
+            None,
+        );
+        assert!(
+            state
+                .capture_local_429_snapshot(scope, wall_ms, &cache)
+                .is_ok(),
+            "unrelated scope write must not evict scope's per-scope attr version"
+        );
+
+        // 2. Settle a pure historical backfill series (`new=true`, `active_until=None`).
+        //    Its timestamp is older than `wall_ms - active_window`, so it creates a new ID in
+        //    MinuteDeltaLog without entering `active_by_scope`!
+        let old_ts = wall_ms - 9_000_000;
+        let ch = state
+            .for_tablet(TabletId(1))
+            .change(SeriesId(77), true, old_ts)
+            .expect("historical new series emits change");
+        assert!(ch.new && ch.active_until.is_none());
+        let changes = vec![ch];
+        let mut g = CardinalityGroup::default();
+        g.reserve_with_labels(
+            &mut state,
+            &snapshot,
+            scope,
+            ScopeGroupId::SHARED,
+            TabletId(1),
+            &changes,
+            &[],
+            now,
+        )
+        .expect("reserve historical new");
+        g.settle_with_labels(
+            &mut state,
+            &snapshot,
+            scope,
+            ScopeGroupId::SHARED,
+            TabletId(1),
+            changes,
+            &[],
+            now,
+        );
+        g.release_reservations_at(&mut state, now);
+
+        // 3. Cache MUST now MISS (not return stale confirmed_15m_total=0) and contain SeriesId(77)!
+        let prep2 = state.capture_local_429_snapshot(scope, wall_ms, &cache);
+        let (cap2, _) = prep2.expect_err("pure historical backfill must invalidate 429 cache");
+        assert_ne!(cap2.cache_key, cap1.cache_key);
+        assert!(
+            !cap2.blocks.created_blocks.is_empty(),
+            "captured created_blocks must include pure historical new ID"
+        );
+
+        // 4. Warm cache with cap2, then forget TabletId(1) even when scope only has historical
+        //    backfill on that tablet -> MUST clear minute_log and invalidate via global_attr_epoch!
+        cache.lock().insert(
+            cap2.cache_key,
+            governance::LocalScope15mAttribution {
+                confirmed_15m_total: 1,
+                ..Default::default()
+            },
+        );
+        let mut forgot = FastHashSet::default();
+        forgot.insert(TabletId(1));
+        state.forget_tablets(&forgot);
+        assert!(
+            !state.verify_capture_tablet_generations(&cap2.tablet_generations),
+            "forgotten tablet must fail generation verification"
+        );
+        let prep3 = state.capture_local_429_snapshot(scope, wall_ms, &cache);
+        let (cap3, _) = prep3.expect_err("forget_tablets must invalidate 429 cache");
+        assert!(
+            cap3.blocks.created_blocks.is_empty(),
+            "forget_tablets must clear pure-backfill minute_log entries"
         );
     }
 }

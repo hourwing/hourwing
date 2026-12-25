@@ -61,6 +61,8 @@ const I18N = {
     "gov_col_share": "占比",
     "gov_col_context": "主要指标",
     "gov_sources_title": "基数来源 Top-N",
+    "gov_rank_active": "按活跃",
+    "gov_rank_rate": "按新增速率",
     "gov_dim_tenants": "租户",
     "gov_dim_products": "产品",
     "gov_dim_metrics": "指标",
@@ -81,6 +83,7 @@ const I18N = {
     "gov_unverified_churn": "数据不完整，无法确认是否存在换代。",
     "gov_partial_prefix": "结果不完整（部分存储节点未返回完整治理数据）",
     "gov_incomplete_badge": "不完整",
+    "gov_rate_unsupported": "当前后端版本未提供独立新增速率 Top-N 字段。",
     "docs": "文档",
     "load_title": "各节点活跃序列",
     "memory_title": "各节点内存",
@@ -169,6 +172,8 @@ const I18N = {
     "gov_col_share": "Share",
     "gov_col_context": "Top metrics",
     "gov_sources_title": "Cardinality sources",
+    "gov_rank_active": "By active",
+    "gov_rank_rate": "By new / s",
     "gov_dim_tenants": "Tenants",
     "gov_dim_products": "Products",
     "gov_dim_metrics": "Metrics",
@@ -189,6 +194,7 @@ const I18N = {
     "gov_unverified_churn": "Incomplete data — churn cannot be verified.",
     "gov_partial_prefix": "Partial results (some storage nodes did not return complete governance data)",
     "gov_incomplete_badge": "partial",
+    "gov_rate_unsupported": "This backend does not expose independent new-series-rate Top-N fields.",
     "docs": "Docs",
     "load_title": "Active series by node",
     "memory_title": "Memory by node",
@@ -228,6 +234,7 @@ let lastGovData = null;
 let govUnavailable = false;
 let govWindow = "15m";
 let govDim = "top_products";
+let govRankMode = "active";
 let govAttrMode = "by_label";
 let timerId = null;
 
@@ -487,9 +494,83 @@ function showView() {
   }
 }
 
-function selectGovernanceRows(data, dim) {
+function hasRateRanking(data, dim) {
+  return Boolean(data && typeof data === "object" && Array.isArray(data[`${dim}_by_rate`]));
+}
+
+function governanceCoverageStatus(data) {
+  if (!data || typeof data !== "object") return null;
+  const coverage = data.coverage || null;
+  const partialNodes = data.partial === true || Number(data.active_only_fallback_nodes || 0) > 0;
+  if (!coverage || typeof coverage !== "object") {
+    return partialNodes ? "partial_nodes" : null;
+  }
+  if (typeof coverage.coverage_status === "string" && coverage.coverage_status) {
+    return coverage.coverage_status;
+  }
+  if (partialNodes) return "partial_nodes";
+
+  const hasWindowComplete = typeof coverage.window_complete === "boolean";
+  const hasBaselineComplete = typeof coverage.baseline_complete === "boolean";
+  const hasBucketStart = typeof coverage.bucket_start_ms === "number" && Number.isFinite(coverage.bucket_start_ms);
+  const hasEffectiveStart = typeof coverage.effective_start_ms === "number" && Number.isFinite(coverage.effective_start_ms);
+  const hasAsOf = typeof coverage.as_of_ms === "number" && Number.isFinite(coverage.as_of_ms);
+  const hasContinuousSince = typeof coverage.continuous_since_ms === "number" && Number.isFinite(coverage.continuous_since_ms);
+  const hasReqSecs = typeof coverage.requested_window_seconds === "number"
+    && Number.isFinite(coverage.requested_window_seconds)
+    && coverage.requested_window_seconds > 0;
+  const hasCovSecs = typeof coverage.covered_seconds === "number"
+    && Number.isFinite(coverage.covered_seconds)
+    && coverage.covered_seconds >= 0;
+
+  if (coverage.history_complete === false) return "history_gap";
+  if (hasContinuousSince && hasBucketStart && coverage.continuous_since_ms > coverage.bucket_start_ms) {
+    return "history_gap";
+  }
+  if (hasContinuousSince && hasEffectiveStart && hasBucketStart && coverage.effective_start_ms > coverage.bucket_start_ms) {
+    return "history_gap";
+  }
+
+  const historyContinuous = coverage.history_complete === true
+    || (hasContinuousSince && hasBucketStart && hasEffectiveStart
+      && coverage.continuous_since_ms <= coverage.bucket_start_ms
+      && coverage.effective_start_ms <= coverage.bucket_start_ms);
+
+  if (hasWindowComplete && hasBaselineComplete && coverage.window_complete && coverage.baseline_complete) {
+    return "complete";
+  }
+
+  if ((historyContinuous || coverage.window_complete === true) && hasBaselineComplete && !coverage.baseline_complete) {
+    return "baseline_incomplete";
+  }
+
+  if (
+    historyContinuous
+    && hasBaselineComplete && coverage.baseline_complete
+    && hasWindowComplete && !coverage.window_complete
+    && hasBucketStart && hasAsOf && hasReqSecs && hasCovSecs
+  ) {
+    const windowEndMs = coverage.bucket_start_ms + coverage.requested_window_seconds * 1000;
+    const remainingMs = windowEndMs - coverage.as_of_ms;
+    const missingSecs = coverage.requested_window_seconds - coverage.covered_seconds;
+    if (
+      coverage.as_of_ms >= coverage.bucket_start_ms
+      && remainingMs > 0
+      && remainingMs <= 60000
+      && missingSecs > 0
+      && missingSecs <= 60
+    ) {
+      return "current_minute_in_progress";
+    }
+  }
+
+  return "unknown";
+}
+
+function selectGovernanceRows(data, dim, rankMode = "active") {
   if (!data || typeof data !== "object") return [];
-  const rows = Array.isArray(data[dim]) ? data[dim] : [];
+  const field = rankMode === "rate" ? `${dim}_by_rate` : dim;
+  const rows = Array.isArray(data[field]) ? data[field] : [];
   return rows.map((row) => {
     if (dim === "top_tenants") {
       return {
@@ -547,9 +628,18 @@ function renderGovernance(data) {
 
   const totals = data.totals || {};
   const coverage = data.coverage || null;
-  const isPartial = data.partial === true;
-  const coverageIncomplete = Boolean(
-    coverage && (coverage.window_complete === false || coverage.baseline_complete === false)
+  const isPartial = data.partial === true || Number(data.active_only_fallback_nodes || 0) > 0;
+  const covStatus = governanceCoverageStatus(data);
+  const currentMinuteOpen = covStatus === "current_minute_in_progress";
+  const realCoverageGap = Boolean(
+    coverage && !currentMinuteOpen && covStatus !== "complete" && (
+      covStatus === "unknown"
+      || covStatus === "history_gap"
+      || covStatus === "baseline_incomplete"
+      || coverage.history_complete === false
+      || coverage.baseline_complete === false
+      || coverage.window_complete === false
+    )
   );
   const overflowActive = Number(totals.overflow_active_series || 0);
   const incompleteNew = Number(totals.incomplete_new_series || 0);
@@ -577,15 +667,46 @@ function renderGovernance(data) {
         : `${fmtInt(overflowActive)} 条活跃序列超出结构表容量（已溢出）`
     );
   }
-  if (coverageIncomplete && coverage) {
+  if (coverage && currentMinuteOpen) {
+    const covSecs = Math.max(0, Math.floor(Number(coverage.covered_seconds || 0)));
+    const covM = Math.floor(covSecs / 60);
+    const covS = covSecs % 60;
+    const reqMin = Math.max(1, Math.round(Number(coverage.requested_window_seconds || data.window_seconds || 900) / 60));
+    const ratioPct = Math.round(Math.min(1, Math.max(0, Number(coverage.coverage_ratio || 0))) * 100);
+    const asOf = Number(coverage.as_of_ms || 0) > 0 ? new Date(Number(coverage.as_of_ms)).toLocaleTimeString() : "";
+    const spanZh = `${covM}分${String(covS).padStart(2, "0")}秒`;
+    const spanEn = `${covM}m ${String(covS).padStart(2, "0")}s`;
+    notices.push(
+      en
+        ? `Live minute window in progress: continuously covered ${spanEn} / ${reqMin}m (${ratioPct}%${asOf ? ` as of ${asOf}` : ""}) — current minute still open, no history gap`
+        : `实时分钟窗口进行中：已连续覆盖 ${spanZh} / ${reqMin}分钟（${ratioPct}%${asOf ? `，截止 ${asOf}` : ""}），当前分钟尚未结束，无历史缺失`
+    );
+  } else if (coverage && covStatus === "baseline_incomplete") {
+    notices.push(
+      en
+        ? "Baseline incomplete (memory budget or backfill gap); pure churn cannot be fully verified"
+        : "基线不完整（内存预算或回填缺口），无法完整确认纯换代"
+    );
+  } else if (coverage && covStatus === "history_gap") {
     const covMin = Math.floor(Number(coverage.covered_seconds || 0) / 60);
     const reqMin = Math.max(1, Math.round(Number(coverage.requested_window_seconds || data.window_seconds || 900) / 60));
     const ratioPct = Math.round(Math.min(1, Math.max(0, Number(coverage.coverage_ratio || 0))) * 100);
     const asOf = Number(coverage.as_of_ms || 0) > 0 ? new Date(Number(coverage.as_of_ms)).toLocaleTimeString() : "";
     notices.push(
       en
-        ? `Covered ${covMin}/${reqMin} min (${ratioPct}%${asOf ? ` as of ${asOf}` : ""}) — pre-restart or handoff history missing`
-        : `已覆盖 ${covMin}/${reqMin} 分钟（${ratioPct}%${asOf ? `，截止 ${asOf}` : ""}），重启或接管前历史缺失`
+        ? `Covered ${covMin}/${reqMin} min (${ratioPct}%${asOf ? ` as of ${asOf}` : ""}) — pre-restart, handoff, or startup history missing`
+        : `已覆盖 ${covMin}/${reqMin} 分钟（${ratioPct}%${asOf ? `，截止 ${asOf}` : ""}），重启、接管或启动前历史缺失`
+    );
+  } else if (coverage && covStatus === "unknown") {
+    const hasRatio = typeof coverage.coverage_ratio === "number" && Number.isFinite(coverage.coverage_ratio);
+    const ratioPct = hasRatio ? Math.round(Math.min(1, Math.max(0, coverage.coverage_ratio)) * 100) : null;
+    const asOf = Number(coverage.as_of_ms || 0) > 0 ? new Date(Number(coverage.as_of_ms)).toLocaleTimeString() : "";
+    const detailEn = ratioPct !== null ? ` (${ratioPct}%${asOf ? ` as of ${asOf}` : ""})` : "";
+    const detailZh = ratioPct !== null ? `（${ratioPct}%${asOf ? `，截止 ${asOf}` : ""}）` : "";
+    notices.push(
+      en
+        ? `Coverage status unknown${detailEn} — legacy backend did not report full continuity metadata`
+        : `覆盖状态未知${detailZh}：旧版后端未提供完整连续性字段，无法确认窗口覆盖完整性`
     );
   }
   if (incompleteNew > 0 || noBaselineNew > 0) {
@@ -608,7 +729,7 @@ function renderGovernance(data) {
   const kpiGrid = $("gov-kpi-grid");
   kpiGrid.replaceChildren();
   const winLabel = `${Math.round((data.window_seconds || 900) / 60)}m`;
-  const incompleteView = isPartial || coverageIncomplete || incompleteNew > 0;
+  const incompleteView = isPartial || realCoverageGap || incompleteNew > 0;
   const hasTrackedSchemas = totals.tracked_schemas !== undefined && totals.tracked_schemas !== null;
   const hasSketchBytes = totals.sketch_bytes !== undefined && totals.sketch_bytes !== null;
   const activeSubParts = [];
@@ -715,6 +836,9 @@ function renderGovernance(data) {
     }
   }
 
+  document.querySelectorAll("[data-gov-rank]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(btn.dataset.govRank === govRankMode));
+  });
   document.querySelectorAll("[data-gov-dim]").forEach((btn) => {
     btn.setAttribute("aria-pressed", String(btn.dataset.govDim === govDim));
   });
@@ -723,12 +847,16 @@ function renderGovernance(data) {
     : govDim === "top_metrics" ? "gov_col_product" : "gov_col_distinct_short";
   $("gov-src-col-extra").textContent = dict[extraKey];
 
-  const srcRows = selectGovernanceRows(data, govDim);
+  const rateSupported = hasRateRanking(data, govDim);
+  const srcRows = selectGovernanceRows(data, govDim, govRankMode);
   const srcBody = $("gov-sources-tbody");
   srcBody.replaceChildren();
   if (srcRows.length === 0) {
     const tr = el("tr");
-    const td = el("td", "", dict.no_data);
+    const emptyMsg = govRankMode === "rate"
+      ? (rateSupported ? dict.gov_no_churn : dict.gov_rate_unsupported)
+      : dict.no_data;
+    const td = el("td", "", emptyMsg);
     td.colSpan = 5;
     tr.append(td);
     srcBody.append(tr);
@@ -1281,6 +1409,12 @@ document.addEventListener("DOMContentLoaded", () => {
   $("gov-window-select")?.addEventListener("change", (e) => {
     govWindow = e.target.value || "15m";
     fetchGovernance();
+  });
+  document.querySelectorAll("[data-gov-rank]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      govRankMode = btn.dataset.govRank || "active";
+      if (lastGovData) renderGovernance(lastGovData);
+    });
   });
   document.querySelectorAll("[data-gov-dim]").forEach((btn) => {
     btn.addEventListener("click", () => {

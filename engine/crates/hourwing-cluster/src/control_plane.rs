@@ -6032,28 +6032,31 @@ mod quorum_contact_tests {
             .into_iter()
             .find(|&id| id != orig_primary && id != orig_secondary)
             .unwrap();
-        assert!(matches!(
-            leader
-                .propose(CpRequest::FailoverTablet {
-                    scope_group: 0,
-                    tablet_id: 1,
-                    new_epoch: 2,
-                    new_primary: orig_primary,
-                    new_secondary: Some(spare),
-                    backfill_cut_seq: 5,
-                    backfill_time_range: None,
-                    donor_node: Some(orig_primary),
-                    retain_old_donor: Some(CpRetainedDonor {
-                        node_id: orig_secondary,
-                        max_donatable_seq: 5,
-                        covered_time_bounds: None,
-                        is_migration_source: false,
-                        from_seq: 1,
-                    }),
-                })
-                .unwrap(),
-            CpResponse::EpochTransition { epoch: 2, .. }
-        ));
+        let silence = leader.silence_window_remaining_ns(clock.now());
+        if silence > 0 {
+            clock.advance_ns(silence);
+        }
+        assert!(leader.refresh_quorum_contact(clock.now()).0);
+        let (new_epoch, _) = leader
+            .failover_tablet_unplanned(
+                ScopeGroupId::SHARED,
+                TabletId(1),
+                NodeId(orig_primary),
+                Some(NodeId(spare)),
+                TabletSeq(5),
+                None,
+                Some(NodeId(orig_primary)),
+                Some(CpRetainedDonor {
+                    node_id: orig_secondary,
+                    max_donatable_seq: 5,
+                    covered_time_bounds: None,
+                    is_migration_source: false,
+                    from_seq: 1,
+                }),
+                clock.now(),
+            )
+            .unwrap();
+        assert_eq!(new_epoch, Epoch(2));
         assert!(matches!(
             leader
                 .propose(CpRequest::StartBackfill {

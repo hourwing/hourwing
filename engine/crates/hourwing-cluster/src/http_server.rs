@@ -1519,13 +1519,26 @@ impl ClusterHttpApp {
             .map(|q| form_urlencoded::parse(q.as_bytes()).into_owned().collect())
             .unwrap_or_default();
         let rt = Arc::clone(&self.runtime);
+        let cancel = crate::peer_rpc::StreamCancel::new();
+        struct CancelOnDrop(Arc<crate::peer_rpc::StreamCancel>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.trigger();
+            }
+        }
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
         let res = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
                 .iter()
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
-            rt.execute_cardinality_status(&raw_uri, &borrowed_hdrs, &params)
+            rt.execute_cardinality_status_with_cancel(
+                &raw_uri,
+                &borrowed_hdrs,
+                &params,
+                Some(&cancel),
+            )
         })
         .await;
 

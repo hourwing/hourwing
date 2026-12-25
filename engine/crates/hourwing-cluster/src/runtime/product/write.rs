@@ -89,6 +89,264 @@ impl ScopeWriteStats {
     }
 }
 
+/// Deferred off-lock 429 explanation payload captured during primary settlement (`D3–D5`).
+/// Carried outside `wal_gate`, replication, and successful write replies so explanation work
+/// never stalls healthy writes or control traffic.
+pub(in crate::runtime) struct PendingQuotaExplain {
+    pub primary_nid: NodeId,
+    pub rejection: super::cardinality::DeferredQuotaRejection,
+    pub capture: super::cardinality::governance::Local429Capture,
+    pub fallback: super::cardinality::governance::Local429FallbackSummary,
+    pub rejected: WriteCounts,
+}
+
+enum PrimaryGroupReply {
+    Ready(WriteReply),
+    DeferredQuota {
+        work: Box<PendingQuotaExplain>,
+        leases: Vec<TicketLease>,
+    },
+}
+
+struct QuotaExplainWaiter {
+    work: Box<PendingQuotaExplain>,
+    leases: Vec<TicketLease>,
+    reply: WriteResponder,
+    _credit: WriteCredit,
+    deadline: Instant,
+}
+
+struct InFlightExplain {
+    runtime: Weak<ClusterRuntime>,
+    primary_nid: NodeId,
+    capture: super::cardinality::governance::Local429Capture,
+    cancel: Arc<crate::peer_rpc::StreamCancel>,
+    waiters: Vec<QuotaExplainWaiter>,
+}
+
+struct QuotaExplainState {
+    in_flight: BTreeMap<super::cardinality::governance::Local429CacheKey, InFlightExplain>,
+    queue: VecDeque<super::cardinality::governance::Local429CacheKey>,
+    closed: bool,
+}
+
+/// Bounded lazy 2-worker single-flight executor for uncached local 429 explanations (`D5`).
+/// Coalesces concurrent rejections sharing the exact same `Local429CacheKey` so 100 concurrent
+/// same-version 429s run the bounded exact aggregator only once.
+pub(crate) struct QuotaExplainExecutor {
+    inner: Arc<(Mutex<QuotaExplainState>, Condvar)>,
+    started: std::sync::OnceLock<()>,
+    executed: Arc<AtomicU64>,
+}
+
+const QUOTA_EXPLAIN_WORKERS: usize = 2;
+const QUOTA_EXPLAIN_MAX_IN_FLIGHT_KEYS: usize = 16;
+const QUOTA_EXPLAIN_MAX_WAITERS_PER_KEY: usize = 256;
+
+impl Default for QuotaExplainExecutor {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(QuotaExplainState {
+                    in_flight: BTreeMap::new(),
+                    queue: VecDeque::new(),
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+            started: std::sync::OnceLock::new(),
+            executed: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+impl Drop for QuotaExplainExecutor {
+    fn drop(&mut self) {
+        let mut st = self.inner.0.lock();
+        st.closed = true;
+        for entry in st.in_flight.values() {
+            entry.cancel.trigger();
+        }
+        self.inner.1.notify_all();
+    }
+}
+
+impl QuotaExplainExecutor {
+    fn ensure_started(&self) {
+        self.started.get_or_init(|| {
+            for idx in 0..QUOTA_EXPLAIN_WORKERS {
+                let inner = Arc::clone(&self.inner);
+                let executed = Arc::clone(&self.executed);
+                let _ = std::thread::Builder::new()
+                    .name(format!("hw-quota-explain-{idx}"))
+                    .spawn(move || loop {
+                        let (key, runtime_weak, primary_nid, capture, cancel, max_deadline) = {
+                            let mut st = inner.0.lock();
+                            loop {
+                                if let Some(k) = st.queue.pop_front() {
+                                    let Some(entry) = st.in_flight.get_mut(&k) else {
+                                        continue;
+                                    };
+                                    let now = Instant::now();
+                                    entry
+                                        .waiters
+                                        .retain(|w| !w.reply.is_closed() && now < w.deadline);
+                                    if entry.waiters.is_empty() {
+                                        st.in_flight.remove(&k);
+                                        continue;
+                                    }
+                                    let max_d = entry
+                                        .waiters
+                                        .iter()
+                                        .map(|w| w.deadline)
+                                        .max()
+                                        .unwrap_or(now);
+                                    break (
+                                        k,
+                                        entry.runtime.clone(),
+                                        entry.primary_nid,
+                                        entry.capture.clone(),
+                                        Arc::clone(&entry.cancel),
+                                        max_d,
+                                    );
+                                }
+                                if st.closed {
+                                    return;
+                                }
+                                inner.1.wait(&mut st);
+                            }
+                        };
+
+                        let exact = if let Some(rt) = runtime_weak.upgrade() {
+                            if let Some(cached) = rt
+                                .product()
+                                .ok()
+                                .and_then(|p| p.local_429_cache.lock().get(key))
+                            {
+                                cached
+                            } else {
+                                executed.fetch_add(1, Ordering::Relaxed);
+                                rt.compute_local_quota_429_attribution(
+                                    primary_nid,
+                                    &capture,
+                                    Some(&cancel),
+                                    Some(max_deadline),
+                                )
+                            }
+                        } else {
+                            super::cardinality::governance::LocalScope15mAttribution {
+                                incomplete_reason: Some("missing_directory"),
+                                ..Default::default()
+                            }
+                        };
+
+                        let waiters = {
+                            let mut st = inner.0.lock();
+                            st.in_flight
+                                .remove(&key)
+                                .map(|entry| entry.waiters)
+                                .unwrap_or_default()
+                        };
+                        let now = Instant::now();
+                        for waiter in waiters {
+                            if waiter.reply.is_closed() || now >= waiter.deadline {
+                                continue;
+                            }
+                            let err =
+                                super::cardinality::PrimaryCardinality::format_deferred_429_off_lock(
+                                    &waiter.work.rejection,
+                                    Some(waiter.work.primary_nid.0),
+                                    &waiter.work.fallback,
+                                    &exact,
+                                );
+                            waiter.reply.send(Ok(PrimaryReply::Quota {
+                                quota: err.message,
+                                rejected: waiter.work.rejected,
+                                leases: waiter.leases,
+                            }));
+                        }
+                    });
+            }
+        });
+    }
+
+    fn submit(
+        &self,
+        runtime: &Arc<ClusterRuntime>,
+        work: Box<PendingQuotaExplain>,
+        leases: Vec<TicketLease>,
+        reply: WriteResponder,
+        credit: WriteCredit,
+        deadline: Instant,
+    ) {
+        if reply.is_closed() || Instant::now() >= deadline {
+            return;
+        }
+        let key = work.capture.cache_key;
+        self.ensure_started();
+        let mut st = self.inner.0.lock();
+        if st.closed {
+            return;
+        }
+        if let Some(existing) = st.in_flight.get_mut(&key) {
+            if existing.waiters.len() < QUOTA_EXPLAIN_MAX_WAITERS_PER_KEY {
+                existing.waiters.push(QuotaExplainWaiter {
+                    work,
+                    leases,
+                    reply,
+                    _credit: credit,
+                    deadline,
+                });
+                return;
+            }
+        } else if st.in_flight.len() < QUOTA_EXPLAIN_MAX_IN_FLIGHT_KEYS {
+            let primary_nid = work.primary_nid;
+            let capture = work.capture.clone();
+            let waiter = QuotaExplainWaiter {
+                work,
+                leases,
+                reply,
+                _credit: credit,
+                deadline,
+            };
+            st.in_flight.insert(
+                key,
+                InFlightExplain {
+                    runtime: Arc::downgrade(runtime),
+                    primary_nid,
+                    capture,
+                    cancel: crate::peer_rpc::StreamCancel::new(),
+                    waiters: vec![waiter],
+                },
+            );
+            st.queue.push_back(key);
+            self.inner.1.notify_one();
+            return;
+        }
+        drop(st);
+        let busy_attr = super::cardinality::governance::LocalScope15mAttribution {
+            incomplete_reason: Some("explain_queue_busy"),
+            ..Default::default()
+        };
+        let err = super::cardinality::PrimaryCardinality::format_deferred_429_off_lock(
+            &work.rejection,
+            Some(work.primary_nid.0),
+            &work.fallback,
+            &busy_attr,
+        );
+        reply.send(Ok(PrimaryReply::Quota {
+            quota: err.message,
+            rejected: work.rejected,
+            leases,
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn executed_computations(&self) -> u64 {
+        self.executed.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BackupFreezeOwner {
@@ -1354,7 +1612,7 @@ impl PrimaryWrites {
     fn work(runtime: Weak<ClusterRuntime>, queue: Arc<WriteQueue>, cold_mode: Arc<AtomicBool>) {
         // Never hold a strong `Arc<ClusterRuntime>` while sleeping in `take_group`, otherwise
         // `ClusterRuntime` cannot drop and call `PrimaryWrites::drop` to close the queue.
-        while let Some((requests, _active_guard)) = Self::take_group(&queue, &cold_mode) {
+        while let Some((requests, active_guard)) = Self::take_group(&queue, &cold_mode) {
             let Some(runtime_ref) = runtime.upgrade() else {
                 let now = Instant::now();
                 for request in requests {
@@ -1380,7 +1638,7 @@ impl PrimaryWrites {
             if work.is_empty() {
                 continue;
             }
-            match runtime_ref.run_primary_group(work) {
+            match runtime_ref.run_primary_group_split(work) {
                 Ok((results, lease_anchor, had_new_series)) => {
                     if let Some(product) = &runtime_ref.product {
                         product
@@ -1388,24 +1646,52 @@ impl PrimaryWrites {
                             .cold_mode
                             .store(had_new_series, Ordering::Relaxed);
                     }
-                    for ((reply, _credit, queued_at), mut result) in
-                        responders.into_iter().zip(results)
-                    {
-                        if let Ok(response) = &mut result {
-                            let leases = match response {
-                                PrimaryReply::Accepted(leases)
-                                | PrimaryReply::Quota { leases, .. } => leases,
-                            };
-                            // Include both queue wait and group execution elapsed before
-                            // `ticket_lease` sampled `remaining_ns`, without ever exceeding
-                            // actual primary-side elapsed time.
-                            let elapsed_ns =
-                                lease_anchor.saturating_duration_since(queued_at).as_nanos() as u64;
-                            for lease in leases {
-                                lease.queued_ns = elapsed_ns;
+                    let mut deferred_to_explain = Vec::new();
+                    // 1. Deliver EVERY ready reply (all accepted writes & non-429 errors) FIRST!
+                    for ((reply, credit, queued_at), item) in responders.into_iter().zip(results) {
+                        let elapsed_ns =
+                            lease_anchor.saturating_duration_since(queued_at).as_nanos() as u64;
+                        match item {
+                            PrimaryGroupReply::Ready(mut result) => {
+                                if let Ok(response) = &mut result {
+                                    let leases = match response {
+                                        PrimaryReply::Accepted(leases)
+                                        | PrimaryReply::Quota { leases, .. } => leases,
+                                    };
+                                    for lease in leases {
+                                        lease.queued_ns = elapsed_ns;
+                                    }
+                                }
+                                reply.send(result);
+                                drop(credit);
+                            }
+                            PrimaryGroupReply::DeferredQuota { work, mut leases } => {
+                                // Stamp `queued_ns` from `lease_anchor` BEFORE handing off so
+                                // 429 explanation wait is NEVER added to lease queued_ns.
+                                for lease in &mut leases {
+                                    lease.queued_ns = elapsed_ns;
+                                }
+                                let deadline = queued_at + crate::peer_rpc::PRIMARY_REPLY_WAIT;
+                                deferred_to_explain.push((work, leases, reply, credit, deadline));
                             }
                         }
-                        reply.send(result);
+                    }
+                    // 2. Release the primary write-group active guard BEFORE offloading 429 work!
+                    drop(active_guard);
+                    // 3. Dispatch uncached 429 explanations to the bounded single-flight executor.
+                    if !deferred_to_explain.is_empty() {
+                        if let Some(product) = &runtime_ref.product {
+                            for (work, leases, reply, credit, deadline) in deferred_to_explain {
+                                product.quota_explain.submit(
+                                    &runtime_ref,
+                                    work,
+                                    leases,
+                                    reply,
+                                    credit,
+                                    deadline,
+                                );
+                            }
+                        }
                     }
                 }
                 Err(error) => {
@@ -1666,10 +1952,33 @@ impl ClusterRuntime {
         Ok(())
     }
 
+    #[cfg(test)]
     fn run_primary_group(
         &self,
         requests: Vec<Vec<PrimaryWriteInput>>,
     ) -> Result<(Vec<WriteReply>, Instant, bool), ClusterHttpError> {
+        let (split, lease_anchor, had_new_series) = self.run_primary_group_split(requests)?;
+        let resolved = split
+            .into_iter()
+            .map(|item| match item {
+                PrimaryGroupReply::Ready(res) => res,
+                PrimaryGroupReply::DeferredQuota { work, leases } => {
+                    let err = self.resolve_pending_quota_explain(&work, None, None);
+                    Ok(PrimaryReply::Quota {
+                        quota: err.message,
+                        rejected: err.rejected,
+                        leases,
+                    })
+                }
+            })
+            .collect();
+        Ok((resolved, lease_anchor, had_new_series))
+    }
+
+    fn run_primary_group_split(
+        &self,
+        requests: Vec<Vec<PrimaryWriteInput>>,
+    ) -> Result<(Vec<PrimaryGroupReply>, Instant, bool), ClusterHttpError> {
         let _group = crate::latency::PRIMARY_GROUP.timer();
         let (id, node) = self.product_node()?;
         let product = self.product()?;
@@ -1853,7 +2162,7 @@ impl ClusterRuntime {
         if join != colocated::Collect::Off {
             writes.shared_flush_hints.fetch_add(1, Ordering::Relaxed);
         }
-        let mut results = self.append_primary_by_sub(
+        let (mut results, mut deferred_quota_map) = self.append_primary_by_sub_deferred(
             id,
             flattened,
             &tickets,
@@ -1902,50 +2211,75 @@ impl ClusterRuntime {
             ));
         }
         let lease_anchor = Instant::now();
-        let mut results = results.into_iter();
+        let mut results = results.into_iter().enumerate();
         let mut replies = Vec::with_capacity(sizes.len());
         for size in sizes {
-            replies.push(size.and_then(|size| {
-                // Consume all the sub-results even when one sub-batch failed.
-                let mut first_err = None;
-                let mut leases = Vec::with_capacity(size);
-                for result in results.by_ref().take(size).map(|result| {
-                    let item = result?;
-                    let ticket = tickets[&(id, item.tablet_id)];
-                    let fence = node.check_primary_ticket_snapshot(&ticket, self.clock.as_ref())?;
-                    check_route_snapshot(
-                        id,
-                        &snapshot,
-                        &fence,
-                        item.scope_group,
-                        item.epoch,
-                        item.secondary_node,
-                        single,
-                    )?;
-                    if fence.committed_seq < item.tablet_seq {
-                        return Err(failed.get(&item.tablet_id).cloned().unwrap_or_else(|| {
-                            ClusterHttpError::unavailable(
-                                "write has no committed dual-disk receipt",
-                            )
-                        }));
+            replies.push(match size {
+                Err(err) => PrimaryGroupReply::Ready(Err(err)),
+                Ok(size) => {
+                    let mut first_err = None;
+                    let mut first_deferred: Option<PendingQuotaExplain> = None;
+                    let mut leases = Vec::with_capacity(size);
+                    for (sub_idx, result) in results.by_ref().take(size) {
+                        let mapped = result.and_then(|item| {
+                            let ticket = tickets[&(id, item.tablet_id)];
+                            let fence =
+                                node.check_primary_ticket_snapshot(&ticket, self.clock.as_ref())?;
+                            check_route_snapshot(
+                                id,
+                                &snapshot,
+                                &fence,
+                                item.scope_group,
+                                item.epoch,
+                                item.secondary_node,
+                                single,
+                            )?;
+                            if fence.committed_seq < item.tablet_seq {
+                                return Err(failed.get(&item.tablet_id).cloned().unwrap_or_else(
+                                    || {
+                                        ClusterHttpError::unavailable(
+                                            "write has no committed dual-disk receipt",
+                                        )
+                                    },
+                                ));
+                            }
+                            Ok(self.ticket_lease(item.scope_group, ticket, product))
+                        });
+                        match mapped {
+                            Ok(lease) => leases.push(lease),
+                            Err(error) => {
+                                if error.status_code == 429 {
+                                    if let Some(pending) = deferred_quota_map.remove(&sub_idx) {
+                                        if first_deferred.is_none() {
+                                            first_deferred = Some(pending);
+                                        }
+                                    }
+                                }
+                                ClusterHttpError::remember_write_error(&mut first_err, error);
+                            }
+                        }
                     }
-                    Ok(self.ticket_lease(item.scope_group, ticket, product))
-                }) {
-                    match result {
-                        Ok(lease) => leases.push(lease),
-                        Err(error) => ClusterHttpError::remember_write_error(&mut first_err, error),
+                    match first_err {
+                        None => PrimaryGroupReply::Ready(Ok(PrimaryReply::Accepted(leases))),
+                        Some(error) if error.status_code == 429 => {
+                            if let Some(mut pending) = first_deferred {
+                                pending.rejected = error.rejected;
+                                PrimaryGroupReply::DeferredQuota {
+                                    work: Box::new(pending),
+                                    leases,
+                                }
+                            } else {
+                                PrimaryGroupReply::Ready(Ok(PrimaryReply::Quota {
+                                    quota: error.message,
+                                    rejected: error.rejected,
+                                    leases,
+                                }))
+                            }
+                        }
+                        Some(error) => PrimaryGroupReply::Ready(Err(error)),
                     }
                 }
-                match first_err {
-                    None => Ok(PrimaryReply::Accepted(leases)),
-                    Some(error) if error.status_code == 429 => Ok(PrimaryReply::Quota {
-                        quota: error.message,
-                        rejected: error.rejected,
-                        leases,
-                    }),
-                    Some(error) => Err(error),
-                }
-            }));
+            });
         }
         Ok((replies, lease_anchor, had_new_series))
     }
@@ -2298,6 +2632,9 @@ mod tests {
                 fanout: Default::default(),
                 scheduler: Default::default(),
                 cardinality: RwLock::new(cardinality),
+                governance_snapshot_cache: Mutex::default(),
+                local_429_cache: Mutex::default(),
+                quota_explain: Default::default(),
                 maintenance: Default::default(),
                 maintenance_backlog: Default::default(),
                 maintenance_gate: Default::default(),
@@ -4772,6 +5109,221 @@ mod tests {
         assert!(
             after.churn_scopes.is_empty(),
             "schema backfill must never fabricate churn new_series counts"
+        );
+    }
+
+    #[test]
+    fn w8_d5_single_flight_100_concurrent_429_and_group_isolation() {
+        let temp = tempfile::tempdir().unwrap();
+        let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let peers = Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)]));
+        let rpc = PeerRpc::for_test(1, peers);
+        let specs = build_uniform_shared_specs(3, 2).unwrap();
+        let control = LocalControlPlane::new(
+            &[NodeId(1), NodeId(2), NodeId(3)],
+            &specs,
+            &[],
+            LeaseTimingConfig::default(),
+        )
+        .unwrap();
+        let primary = open_node(
+            temp.path(),
+            rpc,
+            Arc::new(control),
+            Arc::new(SystemMonoClock::new()),
+            &specs,
+            false,
+        );
+        let spec = specs
+            .iter()
+            .find(|s| s.primary == NodeId(1))
+            .expect("node 1 primary tablet");
+        let tablet = spec.tablet_id;
+        let slot = SlotId(spec.slot_range.start);
+        let scope = ScopeId::DEFAULT;
+
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let mut sids = Vec::new();
+        {
+            let mut pool = primary.product_node().unwrap().1.pool.write();
+            let mut defs = Vec::new();
+            let mut samples = Vec::new();
+            for i in 0..8usize {
+                let (def, _) = pool
+                    .allocate_series(
+                        tablet,
+                        scope,
+                        slot,
+                        vec![
+                            CanonicalLabel::new("__name__", "d5_single_flight_total").unwrap(),
+                            CanonicalLabel::new("env", "prod").unwrap(),
+                            CanonicalLabel::new("pod", format!("p-{i}")).unwrap(),
+                        ],
+                        OriginSeq::ZERO,
+                    )
+                    .unwrap();
+                sids.push(def.series_id);
+                samples.push((def.series_id, now_ms, SampleValue::Float(1.0)));
+                defs.push(def);
+            }
+            let batch = NodeWriteBatch {
+                sub_batches: vec![TabletWriteSubBatch {
+                    tablet_id: tablet,
+                    epoch: spec.epoch,
+                    scope_id: scope,
+                    sub_batch_id: SubBatchId(9_101),
+                    payload_sha256: [9u8; 32],
+                    series_defs: defs,
+                    samples,
+                    exemplars: Vec::new(),
+                }],
+            };
+            let out = pool.submit_node_write_batch(batch);
+            assert!(out.results[0].is_ok(), "{:?}", out.results[0]);
+        }
+
+        // Register all 8 created series in cardinality as fresh new series in current minute.
+        let snap = write_test_snapshot();
+        let (capture, fallback) = {
+            let product = primary.product().unwrap();
+            let mut card = product.cardinality.write();
+            *card = cardinality::PrimaryCardinality::new(
+                hourwing_router::QuotaLimits {
+                    max_active_series: 100,
+                    new_series_burst: 100,
+                    ..hourwing_router::QuotaLimits::default()
+                },
+                Default::default(),
+                None,
+            );
+            let view = card.for_tablet_at(tablet, now_ms);
+            let changes: Vec<_> = sids
+                .iter()
+                .map(|&sid| view.change(sid, true, now_ms).unwrap())
+                .collect();
+            let mut group = cardinality::CardinalityGroup::default();
+            group
+                .reserve(
+                    &mut card,
+                    &snap,
+                    scope,
+                    &changes,
+                    hourwing_tablet_contract::MonoMillis(1),
+                )
+                .unwrap();
+            group.settle(
+                &mut card,
+                &snap,
+                scope,
+                changes,
+                hourwing_tablet_contract::MonoMillis(1),
+            );
+            group.release_reservations_at(&mut card, hourwing_tablet_contract::MonoMillis(1));
+            card.capture_local_429_snapshot(scope, now_ms, &product.local_429_cache)
+                .expect_err("cold cache miss before first single-flight execution")
+        };
+
+        // Submit 100 concurrent same-version 429 requests to QuotaExplainExecutor.
+        let product = primary.product().unwrap();
+        let credit_bytes = Arc::new(AtomicUsize::new(0));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut receivers = Vec::with_capacity(100);
+        for i in 0..100usize {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let rejection = cardinality::DeferredQuotaRejection {
+                scope,
+                route_key: "default".to_owned(),
+                tenant_namespace: None,
+                dimension: hourwing_router::QuotaDimension::NewSeriesRate,
+                limit: 8,
+                observed: 9,
+                cluster_limits: hourwing_router::QuotaLimits {
+                    new_series_burst: 8,
+                    ..hourwing_router::QuotaLimits::default()
+                },
+                rate_estimate: None,
+                shard_ctx: None,
+                wall_ms: now_ms,
+                rejected_batch_labels: Vec::new(),
+            };
+            let work = Box::new(PendingQuotaExplain {
+                primary_nid: NodeId(1),
+                rejection,
+                capture: capture.clone(),
+                fallback: fallback.clone(),
+                rejected: WriteCounts {
+                    floats: i + 1,
+                    histograms: 0,
+                    exemplars: 0,
+                },
+            });
+            credit_bytes.fetch_add(64, Ordering::Relaxed);
+            let credit = WriteCredit {
+                bytes: Arc::clone(&credit_bytes),
+                amount: 64,
+            };
+            product.quota_explain.submit(
+                &primary,
+                work,
+                Vec::new(),
+                WriteResponder::Local(tx),
+                credit,
+                deadline,
+            );
+            receivers.push((i + 1, rx));
+        }
+
+        for (expected_samples, rx) in receivers {
+            let reply = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("waiter must receive reply")
+                .expect("quota reply is Ok(PrimaryReply::Quota)");
+            match reply {
+                PrimaryReply::Quota {
+                    quota, rejected, ..
+                } => {
+                    assert_eq!(rejected.floats, expected_samples);
+                    assert!(
+                        quota.contains("node-1"),
+                        "missing local node tag in 429: {quota}"
+                    );
+                    assert!(
+                        quota.contains("confirmed_15m=8"),
+                        "missing exact denominator in 429: {quota}"
+                    );
+                    assert!(
+                        quota.contains("pod(8 vals, 8/8 = 100.00% confirmed_15m)"),
+                        "missing exact pod attribution in 429: {quota}"
+                    );
+                }
+                _ => {
+                    panic!("expected PrimaryReply::Quota")
+                }
+            }
+        }
+        assert_eq!(
+            product.quota_explain.executed_computations(),
+            1,
+            "100 concurrent same-version 429s must coalesce into exactly 1 computation"
+        );
+        assert_eq!(
+            credit_bytes.load(Ordering::Relaxed),
+            0,
+            "all WriteCredit bytes must be released after single-flight replies"
+        );
+        assert!(
+            product
+                .cardinality
+                .write()
+                .capture_local_429_snapshot(scope, now_ms, &product.local_429_cache)
+                .is_ok(),
+            "subsequent 429 at same scope version must hit local_429_cache immediately"
         );
     }
 }

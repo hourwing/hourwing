@@ -3331,6 +3331,42 @@ impl ClusterRuntime {
         product_snapshot: Option<&RoutingTableSnapshot>,
         collect_until: impl FnOnce() -> Option<Instant>,
     ) -> Result<Vec<Result<PrimaryDurableSub, ClusterHttpError>>, ClusterHttpError> {
+        let (mut durable, deferred_map) = self.append_primary_by_sub_deferred(
+            primary_nid,
+            planned_subs,
+            write_tickets,
+            caught_up_tablets,
+            product_snapshot,
+            collect_until,
+        )?;
+        // `_wal` gate is ALREADY released before resolving any deferred 429 explanation.
+        if !deferred_map.is_empty() {
+            for (idx, pending) in deferred_map {
+                let err = self.resolve_pending_quota_explain(&pending, None, None);
+                if let Some(slot) = durable.get_mut(idx) {
+                    *slot = Err(err);
+                }
+            }
+        }
+        Ok(durable)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn append_primary_by_sub_deferred(
+        &self,
+        primary_nid: NodeId,
+        planned_subs: Vec<PrimaryWriteInput>,
+        write_tickets: &WriteTickets,
+        caught_up_tablets: &BTreeSet<TabletId>,
+        product_snapshot: Option<&RoutingTableSnapshot>,
+        collect_until: impl FnOnce() -> Option<Instant>,
+    ) -> Result<
+        (
+            Vec<Result<PrimaryDurableSub, ClusterHttpError>>,
+            BTreeMap<usize, product::write::PendingQuotaExplain>,
+        ),
+        ClusterHttpError,
+    > {
         let mut primary_durable = Vec::with_capacity(planned_subs.len());
         let primary_node = self
             .nodes
@@ -3792,6 +3828,11 @@ impl ClusterRuntime {
             (resolved_meta, pre_clean_card_gen)
         };
 
+        let mut deferred_rejections: Vec<(
+            usize,
+            product::cardinality::DeferredQuotaRejection,
+            WriteCounts,
+        )> = Vec::new();
         let (prepared_write, collect_until) = {
             let wait = crate::latency::PRIMARY_LOCK_WAIT.timer();
             let mut pool = primary_node.pool.write();
@@ -3823,7 +3864,11 @@ impl ClusterRuntime {
             };
             let mut prepare = |pool: &mut PersistentTabletPool<RealFs, SystemMonoClock>,
                                input: PrimaryWriteInput,
-                               pre: PreResolvedSub| {
+                               pre: PreResolvedSub,
+                               deferred_slot: &mut Option<(
+                product::cardinality::DeferredQuotaRejection,
+                WriteCounts,
+            )>| {
                 let frame_size = if self.product.is_some() && !self.single_replica() {
                     input.replica_frame
                 } else {
@@ -4150,22 +4195,25 @@ impl ClusterRuntime {
                 {
                     known_defs.retain(|def| def.first_origin.tablet_seq > cut.0);
                 }
+                let rejected_counts = || {
+                    let (floats, histograms) = if let Some(pre) = preverified_floats.as_ref() {
+                        (pre.rows.len(), 0)
+                    } else {
+                        let h = flat_samples
+                            .iter()
+                            .filter(|(_, _, value)| matches!(value, SampleValue::Histogram(_)))
+                            .count();
+                        (flat_samples.len() - h, h)
+                    };
+                    WriteCounts {
+                        floats,
+                        histograms,
+                        exemplars: flat_exemplars.len(),
+                    }
+                };
                 let count_rejected = |mut error: ClusterHttpError| {
                     if error.status_code == 429 {
-                        let (floats, histograms) = if let Some(pre) = preverified_floats.as_ref() {
-                            (pre.rows.len(), 0)
-                        } else {
-                            let h = flat_samples
-                                .iter()
-                                .filter(|(_, _, value)| matches!(value, SampleValue::Histogram(_)))
-                                .count();
-                            (flat_samples.len() - h, h)
-                        };
-                        error.rejected = WriteCounts {
-                            floats,
-                            histograms,
-                            exemplars: flat_exemplars.len(),
-                        };
+                        error.rejected = rejected_counts();
                     }
                     error
                 };
@@ -4184,7 +4232,7 @@ impl ClusterRuntime {
                     // before touching the enforcer. Active-window extensions still pin renewals.
                     if !changes.is_empty() {
                         group
-                            .reserve_with_labels(
+                            .reserve_with_labels_deferred(
                                 state,
                                 snapshot,
                                 sub.scope_id,
@@ -4194,7 +4242,21 @@ impl ClusterRuntime {
                                 &label_arena,
                                 *now,
                             )
-                            .map_err(count_rejected)?;
+                            .map_err(|err| match err {
+                                Ok(deferred) => {
+                                    let counts = rejected_counts();
+                                    *deferred_slot = Some((*deferred, counts));
+                                    let mut placeholder = ClusterHttpError::new(
+                                        429,
+                                        "quota_exceeded",
+                                        "quota exceeded",
+                                        true,
+                                    );
+                                    placeholder.rejected = counts;
+                                    placeholder
+                                }
+                                Err(http) => count_rejected(http),
+                            })?;
                     }
                 }
                 let settled_arena = if changes.iter().any(|c| c.has_label_span()) {
@@ -4219,18 +4281,23 @@ impl ClusterRuntime {
                     (sub, committed, known_defs, changes, settled_arena),
                 ))
             };
+            let mut prepared_deferred: Vec<
+                Option<(product::cardinality::DeferredQuotaRejection, WriteCounts)>,
+            > = Vec::with_capacity(planned_subs.len());
             for (input, pre) in planned_subs.into_iter().zip(preresolved) {
                 let all_resolved = pre.all_resolved;
+                let mut slot = None;
                 prepared.push(if product_snapshot.is_some() && !all_resolved {
                     pool.with_series_reservations(input.sub.tablet_id, |pool| {
-                        prepare(pool, input, pre)
+                        prepare(pool, input, pre, &mut slot)
                     })
                 } else {
-                    prepare(&mut pool, input, pre)
+                    prepare(&mut pool, input, pre, &mut slot)
                 });
+                prepared_deferred.push(slot);
             }
             drop(cardinality_guard);
-            for entry in prepared.drain(..) {
+            for (entry, deferred_slot) in prepared.drain(..).zip(prepared_deferred) {
                 let ready = entry.and_then(|(write, starts, pre, meta)| {
                     primary_node.check_primary_ticket(
                         &pool,
@@ -4246,7 +4313,13 @@ impl ClusterRuntime {
                         preverified_per_sub.push(pre);
                         sub_metas.push(Ok(meta));
                     }
-                    Err(err) if self.product.is_some() => sub_metas.push(Err(err)),
+                    Err(err) if self.product.is_some() => {
+                        let meta_idx = sub_metas.len();
+                        if let Some((deferred, rej_counts)) = deferred_slot {
+                            deferred_rejections.push((meta_idx, deferred, rej_counts));
+                        }
+                        sub_metas.push(Err(err));
+                    }
                     Err(err) => return Err(err),
                 }
             }
@@ -4346,6 +4419,51 @@ impl ClusterRuntime {
             }
         }
 
+        // Capture lightweight O(blocks) D3 snapshots for deferred 429s under a microsecond
+        // cardinality lock, with ZERO directory decoding or Vec<SeriesId> expansion inside
+        // `append_primary_by_sub_deferred` (so `_wal` gate and replication proceed immediately).
+        let mut deferred_quota_map: BTreeMap<usize, product::write::PendingQuotaExplain> =
+            BTreeMap::new();
+        if !deferred_rejections.is_empty() {
+            if let Some(product) = &self.product {
+                let mut state = product.cardinality.write();
+                for (meta_idx, deferred, rej_counts) in deferred_rejections {
+                    let captured = state.capture_local_429_snapshot(
+                        deferred.scope,
+                        deferred.wall_ms,
+                        &product.local_429_cache,
+                    );
+                    match captured {
+                        Ok((cached, fallback)) => {
+                            let mut err =
+                                product::cardinality::PrimaryCardinality::format_deferred_429_off_lock(
+                                    &deferred,
+                                    Some(primary_nid.0),
+                                    &fallback,
+                                    &cached,
+                                );
+                            err.rejected = rej_counts;
+                            if let Some(slot) = sub_metas.get_mut(meta_idx) {
+                                *slot = Err(err);
+                            }
+                        }
+                        Err((capture, fallback)) => {
+                            deferred_quota_map.insert(
+                                meta_idx,
+                                product::write::PendingQuotaExplain {
+                                    primary_nid,
+                                    rejection: deferred,
+                                    capture,
+                                    fallback,
+                                    rejected: rej_counts,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         let mut results = outcome.results.into_iter().zip(replicate_payloads);
         for meta in sub_metas {
             primary_durable.push(meta.and_then(|(sub, committed, known_defs, _, _)| {
@@ -4382,7 +4500,123 @@ impl ClusterRuntime {
                 })
             }));
         }
-        Ok(primary_durable)
+        Ok((primary_durable, deferred_quota_map))
+    }
+
+    /// Computes exact local-node 15m attribution for `capture` completely off write locks and
+    /// outside `wal_gate`, cloning only referenced `Arc<ReplicaSeriesDirectory>` snapshots and
+    /// verifying tablet generations before running the D4 bounded-workspace aggregator.
+    pub(crate) fn compute_local_quota_429_attribution(
+        &self,
+        primary_nid: NodeId,
+        capture: &product::cardinality::governance::Local429Capture,
+        cancel: Option<&crate::peer_rpc::StreamCancel>,
+        deadline: Option<Instant>,
+    ) -> product::cardinality::governance::LocalScope15mAttribution {
+        use product::cardinality::governance::{
+            compute_local_scope_15m_attribution_bounded, LocalScope15mAttribution,
+            DEFAULT_429_WORKSPACE_BYTES,
+        };
+        let Some(product) = &self.product else {
+            return LocalScope15mAttribution {
+                incomplete_reason: Some("missing_directory"),
+                ..Default::default()
+            };
+        };
+        if let Some(hit) = product.local_429_cache.lock().get(capture.cache_key) {
+            return hit;
+        }
+        if !capture.governance_enabled {
+            return LocalScope15mAttribution {
+                incomplete_reason: Some("governance_disabled"),
+                ..Default::default()
+            };
+        }
+        let Some(primary_node) = self.nodes.get(&primary_nid) else {
+            return LocalScope15mAttribution {
+                incomplete_reason: Some("missing_directory"),
+                ..Default::default()
+            };
+        };
+
+        // Phase 2: brief `pool.read()` (NO cardinality lock held!) to clone directory Arcs.
+        let mut tablet_dirs = BTreeMap::new();
+        let mut missing_dir = false;
+        if !capture.tablet_generations.is_empty() && !capture.blocks.budget_incomplete {
+            let pool = primary_node.pool.read();
+            for &tid in capture.tablet_generations.keys() {
+                if let Ok((_, _, dir, _)) = pool.primary_resolve_snapshot(tid) {
+                    tablet_dirs.insert(tid, dir);
+                } else {
+                    missing_dir = true;
+                }
+            }
+        }
+
+        // Verify no tablet was forgotten/reinstalled between Phase 1 capture and Phase 2 dir clone.
+        if !missing_dir && !capture.tablet_generations.is_empty() {
+            let still_same_gen = product
+                .cardinality
+                .read()
+                .verify_capture_tablet_generations(&capture.tablet_generations);
+            if !still_same_gen {
+                missing_dir = true;
+            }
+        }
+
+        // Phase 3: 100% lock-free bounded-workspace exact attribution (zero ID-count cutoff!).
+        let mut should_abort = || {
+            cancel.is_some_and(crate::peer_rpc::StreamCancel::is_cancelled)
+                || deadline.is_some_and(|d| Instant::now() >= d)
+        };
+        let computed = match compute_local_scope_15m_attribution_bounded(
+            &capture.blocks,
+            &tablet_dirs,
+            capture.continuous_since_ms,
+            capture.window_start_ms,
+            missing_dir,
+            capture.governance_enabled,
+            DEFAULT_429_WORKSPACE_BYTES,
+            &mut should_abort,
+        ) {
+            Ok(attr) => attr,
+            Err(_) => {
+                // Cooperative deadline/cancel abort: do NOT cache partial/aborted result.
+                return LocalScope15mAttribution {
+                    incomplete_reason: Some("explain_deadline_exceeded"),
+                    ..Default::default()
+                };
+            }
+        };
+
+        // Phase 4: cache under the dedicated `local_429_cache` mutex (keyed by exact version!).
+        product
+            .local_429_cache
+            .lock()
+            .insert(capture.cache_key, computed.clone());
+        computed
+    }
+
+    pub(in crate::runtime) fn resolve_pending_quota_explain(
+        &self,
+        pending: &product::write::PendingQuotaExplain,
+        cancel: Option<&crate::peer_rpc::StreamCancel>,
+        deadline: Option<Instant>,
+    ) -> ClusterHttpError {
+        let exact = self.compute_local_quota_429_attribution(
+            pending.primary_nid,
+            &pending.capture,
+            cancel,
+            deadline,
+        );
+        let mut err = product::cardinality::PrimaryCardinality::format_deferred_429_off_lock(
+            &pending.rejection,
+            Some(pending.primary_nid.0),
+            &pending.fallback,
+            &exact,
+        );
+        err.rejected = pending.rejected;
+        err
     }
 
     fn execute_local_write(
@@ -5738,9 +5972,20 @@ impl ClusterRuntime {
         headers: &[(&[u8], &[u8])],
         params: &[(String, String)],
     ) -> Result<Vec<u8>, ClusterHttpError> {
+        self.execute_cardinality_status_with_cancel(raw_uri, headers, params, None)
+    }
+
+    pub(crate) fn execute_cardinality_status_with_cancel(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        params: &[(String, String)],
+        cancel: Option<&crate::peer_rpc::StreamCancel>,
+    ) -> Result<Vec<u8>, ClusterHttpError> {
         use product::cardinality::governance::{
-            aggregate_cluster_governance_exact, DEFAULT_GOVERNANCE_WINDOW_SECS,
-            MAX_GOVERNANCE_LIMIT, MAX_GOVERNANCE_WINDOW_SECS, MIN_GOVERNANCE_WINDOW_SECS,
+            aggregate_cluster_governance_exact_sorted, GovernanceSortOrder,
+            DEFAULT_GOVERNANCE_WINDOW_SECS, MAX_GOVERNANCE_LIMIT, MAX_GOVERNANCE_WINDOW_SECS,
+            MIN_GOVERNANCE_WINDOW_SECS,
         };
         let anon_viewer = ViewerPrivilege::Tenant {
             authorized_scopes: &[],
@@ -5775,6 +6020,16 @@ impl ClusterRuntime {
                     )));
                 }
                 parsed as usize
+            }
+        };
+
+        let sort = match first_param(params, "sort") {
+            None | Some("active") => GovernanceSortOrder::Active,
+            Some("new_series_rate") | Some("rate") => GovernanceSortOrder::NewSeriesRate,
+            Some(_) => {
+                return Err(ClusterHttpError::bad_data(
+                    "sort must be 'active' or 'new_series_rate'",
+                ))
             }
         };
 
@@ -5814,12 +6069,13 @@ impl ClusterRuntime {
                 window_ms,
                 window_secs,
                 scope_filter.as_ref(),
+                cancel,
             );
             let (quota_cfg, defaults) = {
                 let card = product.cardinality.read();
                 (card.config().clone(), card.defaults())
             };
-            aggregate_cluster_governance_exact(
+            aggregate_cluster_governance_exact_sorted(
                 &snapshots,
                 &scope_names,
                 &quota_cfg,
@@ -5831,9 +6087,10 @@ impl ClusterRuntime {
                 Some(&report),
                 exact_attr.as_ref(),
                 Some(&coverage),
+                sort,
             )
         } else {
-            aggregate_cluster_governance_exact(
+            aggregate_cluster_governance_exact_sorted(
                 &[],
                 &scope_names,
                 &product::cardinality::CardinalityConfig::default(),
@@ -5845,6 +6102,7 @@ impl ClusterRuntime {
                 None,
                 None,
                 None,
+                sort,
             )
         };
         serde_json::to_vec(&value)

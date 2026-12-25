@@ -12,6 +12,7 @@ use hourwing_tablet_contract::{CanonicalLabel, ScopeId, SeriesId, TabletId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub(crate) const DEFAULT_GOVERNANCE_WINDOW_SECS: u64 = 900;
 pub(crate) const MIN_GOVERNANCE_WINDOW_SECS: u64 = 60;
@@ -1383,6 +1384,77 @@ impl MinuteDeltaLog {
             budget_incomplete_scopes,
         }
     }
+
+    /// Reconstructs compact block-level bitmasks for ONE scope without expanding `Vec<SeriesId>`.
+    pub(crate) fn reconstruct_scope_blocks(
+        &self,
+        current_active: &BTreeMap<(TabletId, u64), u64>,
+        scope: ScopeId,
+        s_min: i64,
+        t_min: i64,
+        now_min: i64,
+    ) -> ScopeWindowBlocks {
+        let mut baseline_blocks: BTreeMap<(TabletId, u64), u64> = BTreeMap::new();
+        let mut created_blocks: BTreeMap<(TabletId, u64), u64> = BTreeMap::new();
+
+        for (&(tid, block), &mask) in current_active {
+            if mask != 0 {
+                baseline_blocks.insert((tid, block), mask);
+            }
+        }
+
+        let delta_end = t_min.max(now_min);
+        if s_min <= delta_end {
+            for (&minute, map) in self.buckets.range(s_min..=delta_end) {
+                for (&(tid, sc), sb) in map {
+                    if sc != scope {
+                        continue;
+                    }
+                    for entry in sb.blocks.values() {
+                        if entry.delta != 0 {
+                            let m = baseline_blocks.entry((tid, entry.block)).or_default();
+                            *m ^= entry.delta;
+                        }
+                        if minute <= t_min && entry.created != 0 {
+                            let c = created_blocks.entry((tid, entry.block)).or_default();
+                            *c |= entry.created;
+                        }
+                    }
+                }
+            }
+        }
+
+        baseline_blocks.retain(|_, mask| *mask != 0);
+        created_blocks.retain(|_, mask| *mask != 0);
+        let budget_incomplete = self.budget.has_overflow_in_window(scope, s_min);
+
+        ScopeWindowBlocks {
+            baseline_blocks,
+            created_blocks,
+            budget_incomplete,
+        }
+    }
+}
+
+/// Compact block-level bitmask snapshot for one scope over `[S, T)` — O(blocks), zero `Vec<SeriesId>`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScopeWindowBlocks {
+    pub baseline_blocks: BTreeMap<(TabletId, u64), u64>,
+    pub created_blocks: BTreeMap<(TabletId, u64), u64>,
+    pub budget_incomplete: bool,
+}
+
+impl ScopeWindowBlocks {
+    pub(crate) fn referenced_tablets(&self) -> BTreeSet<TabletId> {
+        let mut out = BTreeSet::new();
+        for &(tid, _) in self.baseline_blocks.keys() {
+            out.insert(tid);
+        }
+        for &(tid, _) in self.created_blocks.keys() {
+            out.insert(tid);
+        }
+        out
+    }
 }
 
 /// Reconstructed exact baseline-at-`S` and created-in-`[S, T)` identity sets for a storage node.
@@ -1677,6 +1749,862 @@ pub(crate) struct GovernanceState {
     pub quota_rejections: u64,
 }
 
+/// Default bounded workspace memory budget (8 MiB) for one off-lock local 429 exact attribution.
+/// When a metric's working set exceeds this budget, the aggregator transparently switches to
+/// bounded multi-pass cursor/semi-join replay — NEVER skipping or truncating by ID count.
+pub(crate) const DEFAULT_429_WORKSPACE_BYTES: usize = 8 << 20;
+const LOCAL_429_CACHE_MAX_ENTRIES: usize = 32;
+
+/// Exact local-node 15-minute confirmed attribution for a single scope (used off-lock on HTTP 429).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LocalScope15mAttribution {
+    /// Total confirmed new series in this scope on this node over `[S, T)`.
+    pub confirmed_15m_total: u64,
+    /// Confirmed 15m new-series counts per metric (from exact decoded tuples).
+    pub metric_new_counts: BTreeMap<String, u64>,
+    /// Exact per-label `(attributed_new_series, distinct_new_values)` from `attribute_metric_exact`.
+    pub by_label: BTreeMap<String, (u64, u64)>,
+    /// Recombination count (new combinations of existing baseline values) in `[S, T)`.
+    pub recombination: u64,
+    /// Explicit reason when exact attribution cannot be certified (never equal-split or fabricated).
+    pub incomplete_reason: Option<&'static str>,
+}
+
+/// Versioned cache key isolating each scope's attribution version from unrelated products and
+/// ensuring pure historical backfills, expirations, handoffs, and minute rollovers invalidate cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Local429CacheKey {
+    pub scope: ScopeId,
+    pub global_epoch: u64,
+    pub scope_version: u64,
+    pub minute: i64,
+}
+
+/// Compact fallback metric/churn counts captured under `cardinality` lock so off-lock 429
+/// formatting never needs to re-acquire `cardinality.write()`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Local429FallbackSummary {
+    pub active_metrics: BTreeMap<String, u64>,
+    pub fallback_15m_total: u64,
+    pub fallback_15m_metrics: BTreeMap<String, u64>,
+}
+
+/// Lightweight O(blocks) capture taken inside `cardinality` lock for off-lock D3–D5 attribution.
+#[derive(Clone, Debug)]
+pub(crate) struct Local429Capture {
+    pub cache_key: Local429CacheKey,
+    pub blocks: ScopeWindowBlocks,
+    pub tablet_generations: BTreeMap<TabletId, u64>,
+    pub continuous_since_ms: i64,
+    pub window_start_ms: i64,
+    pub governance_enabled: bool,
+}
+
+/// Bounded per-scope cache of off-lock 429 exact attributions keyed by `Local429CacheKey`.
+#[derive(Default)]
+pub(crate) struct Local429AttrCache {
+    entries: Vec<(Local429CacheKey, LocalScope15mAttribution)>,
+}
+
+impl Local429AttrCache {
+    pub(crate) fn get(&self, key: Local429CacheKey) -> Option<LocalScope15mAttribution> {
+        self.entries
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone())
+    }
+
+    pub(crate) fn insert(&mut self, key: Local429CacheKey, val: LocalScope15mAttribution) {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+            *existing = val;
+            return;
+        }
+        if self.entries.len() >= LOCAL_429_CACHE_MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, val));
+    }
+}
+
+/// Iterates every set `(TabletId, SeriesId)` bit in sorted block order with O(1) memory.
+fn iter_block_ids(
+    blocks: &BTreeMap<(TabletId, u64), u64>,
+) -> impl Iterator<Item = (TabletId, SeriesId)> + '_ {
+    blocks.iter().flat_map(|(&(tid, blk), &initial_mask)| {
+        let mut mask = initial_mask;
+        std::iter::from_fn(move || {
+            if mask == 0 {
+                return None;
+            }
+            let tz = mask.trailing_zeros();
+            mask &= !(1u64 << tz);
+            Some((tid, SeriesId((blk << 6) | u64::from(tz))))
+        })
+    })
+}
+
+/// Returns `Ok(Some(metric))` if the series exists in `dirs`, or `Ok(None)` if directory/ID is missing.
+fn series_metric_name(
+    dirs: &BTreeMap<TabletId, Arc<ReplicaSeriesDirectory>>,
+    tid: TabletId,
+    sid: SeriesId,
+) -> Option<String> {
+    let dir = dirs.get(&tid)?;
+    let mut metric: Option<String> = None;
+    let found = dir.visit_labels(sid, |k, v| {
+        if k == "__name__" {
+            metric = Some(v.to_owned());
+            return false;
+        }
+        true
+    });
+    if !found {
+        return None;
+    }
+    Some(metric.unwrap_or_else(|| UNKNOWN_METRIC.to_owned()))
+}
+
+/// Visits labels of `(tid, sid)` into reusable `buf` if its `__name__` matches `target_metric`.
+/// Returns `Some(true)` if matched, `Some(false)` if different metric, `None` if missing in dir.
+fn read_series_if_metric(
+    dirs: &BTreeMap<TabletId, Arc<ReplicaSeriesDirectory>>,
+    tid: TabletId,
+    sid: SeriesId,
+    target_metric: &str,
+    buf: &mut Vec<(String, Vec<u8>)>,
+) -> Option<bool> {
+    let dir = dirs.get(&tid)?;
+    buf.clear();
+    let mut metric_seen: Option<bool> = None;
+    let found = dir.visit_labels(sid, |k, v| {
+        if k == "__name__" {
+            let matches = v == target_metric;
+            metric_seen = Some(matches);
+            return matches;
+        }
+        buf.push((k.to_owned(), v.as_bytes().to_vec()));
+        true
+    });
+    if !found {
+        return None;
+    }
+    let matches = metric_seen.unwrap_or_else(|| target_metric == UNKNOWN_METRIC);
+    if !matches {
+        buf.clear();
+        return Some(false);
+    }
+    buf.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(true)
+}
+
+/// Exact cursor-based bounded distinct-value counter for one `(metric, label)` over `blocks`.
+/// Keeps only the smallest `K >= 1` distinct values strictly greater than `cursor` that fit inside
+/// `workspace_budget_bytes`, guaranteeing exact distinct count in bounded RAM regardless of N.
+#[allow(clippy::too_many_arguments)]
+fn count_distinct_values_bounded(
+    blocks: &BTreeMap<(TabletId, u64), u64>,
+    dirs: &BTreeMap<TabletId, Arc<ReplicaSeriesDirectory>>,
+    target_metric: &str,
+    target_label: &str,
+    exclude_set: Option<&std::collections::HashSet<Vec<u8>>>,
+    exclude_baseline_blocks: Option<&BTreeMap<(TabletId, u64), u64>>,
+    workspace_budget_bytes: usize,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> Result<u64, String> {
+    let budget = workspace_budget_bytes.max(128);
+    let mut cursor: Option<Vec<u8>> = None;
+    let mut total_distinct: u64 = 0;
+    let mut row_buf: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut step = 0usize;
+
+    loop {
+        let mut window: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut window_bytes: usize = 0;
+
+        for (tid, sid) in iter_block_ids(blocks) {
+            if step & 0xff == 0 && should_abort() {
+                return Err("peer RPC deadline exceeded".to_owned());
+            }
+            step += 1;
+            if read_series_if_metric(dirs, tid, sid, target_metric, &mut row_buf) != Some(true) {
+                continue;
+            }
+            for (k, v) in &row_buf {
+                if k != target_label {
+                    continue;
+                }
+                if cursor
+                    .as_ref()
+                    .is_some_and(|c| v.as_slice() <= c.as_slice())
+                {
+                    continue;
+                }
+                if exclude_set.is_some_and(|ex| ex.contains(v)) {
+                    continue;
+                }
+                if !window.contains(v) {
+                    let cost = v.len().saturating_add(48);
+                    window.insert(v.clone());
+                    window_bytes = window_bytes.saturating_add(cost);
+                    while window.len() > 1 && window_bytes > budget {
+                        if let Some(evicted) = window.pop_last() {
+                            window_bytes =
+                                window_bytes.saturating_sub(evicted.len().saturating_add(48));
+                        }
+                    }
+                }
+            }
+        }
+
+        if window.is_empty() {
+            break;
+        }
+        let next_cursor = window.last().cloned();
+        if let Some(base_blocks) = exclude_baseline_blocks {
+            // Subtract any value in `window` that already appeared in the baseline for `(target_metric, target_label)`.
+            for (tid, sid) in iter_block_ids(base_blocks) {
+                if step & 0xff == 0 && should_abort() {
+                    return Err("peer RPC deadline exceeded".to_owned());
+                }
+                step += 1;
+                if read_series_if_metric(dirs, tid, sid, target_metric, &mut row_buf) != Some(true)
+                {
+                    continue;
+                }
+                for (k, v) in &row_buf {
+                    if k == target_label {
+                        window.remove(v);
+                    }
+                }
+                if window.is_empty() {
+                    break;
+                }
+            }
+        }
+        total_distinct = total_distinct.saturating_add(window.len() as u64);
+        cursor = next_cursor;
+    }
+
+    Ok(total_distinct)
+}
+
+/// Bounded-workspace exact Initial-distribution attribution for one metric (0 pre-existing baseline).
+fn compute_initial_metric_bounded(
+    created_blocks: &BTreeMap<(TabletId, u64), u64>,
+    dirs: &BTreeMap<TabletId, Arc<ReplicaSeriesDirectory>>,
+    metric: &str,
+    created_count: u64,
+    workspace_budget_bytes: usize,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> Result<BTreeMap<String, (u64, u64)>, String> {
+    let budget = workspace_budget_bytes.max(128);
+    let mut row_buf: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut label_vals: BTreeMap<String, std::collections::HashSet<Vec<u8>>> = BTreeMap::new();
+    let mut all_label_names: BTreeSet<String> = BTreeSet::new();
+    let mut used_bytes: usize = 0;
+    let mut spilled = false;
+
+    for (step, (tid, sid)) in iter_block_ids(created_blocks).enumerate() {
+        if step & 0xff == 0 && should_abort() {
+            return Err("peer RPC deadline exceeded".to_owned());
+        }
+        if read_series_if_metric(dirs, tid, sid, metric, &mut row_buf) != Some(true) {
+            continue;
+        }
+        for (k, v) in &row_buf {
+            if !all_label_names.contains(k) {
+                all_label_names.insert(k.clone());
+            }
+            if !spilled {
+                let set = label_vals.entry(k.clone()).or_default();
+                if !set.contains(v) {
+                    used_bytes = used_bytes.saturating_add(v.len().saturating_add(48));
+                    set.insert(v.clone());
+                    if used_bytes > budget {
+                        label_vals.clear();
+                        spilled = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut distinct_by_label: BTreeMap<String, u64> = BTreeMap::new();
+    if !spilled {
+        for (k, set) in label_vals {
+            distinct_by_label.insert(k, set.len() as u64);
+        }
+    } else {
+        for lname in &all_label_names {
+            let d = count_distinct_values_bounded(
+                created_blocks,
+                dirs,
+                metric,
+                lname,
+                None,
+                None,
+                budget,
+                should_abort,
+            )?;
+            distinct_by_label.insert(lname.clone(), d);
+        }
+    }
+
+    let changing: Vec<(String, u64)> = distinct_by_label
+        .iter()
+        .filter_map(|(k, &d)| (d > 1).then_some((k.clone(), 1)))
+        .collect();
+    let mut out = BTreeMap::new();
+    if !changing.is_empty() && created_count > 0 {
+        for (k, share) in distribute_proportional(created_count, &changing) {
+            if share > 0 {
+                let d = distinct_by_label.get(&k).copied().unwrap_or(1);
+                out.insert(k, (share, d));
+            }
+        }
+    }
+    Ok(out)
+}
+
+type LabelAttrMap = BTreeMap<String, (u64, u64)>;
+
+/// Bounded-workspace exact Established-baseline attribution for one metric (`baseline_count > 0`).
+/// Fast-paths in RAM when baseline fits in `workspace / 2`; otherwise streams created batches
+/// with exact baseline semi-join replay + bounded distinct-value cursor paging.
+#[allow(clippy::too_many_arguments)]
+fn compute_established_metric_bounded(
+    baseline_blocks: &BTreeMap<(TabletId, u64), u64>,
+    created_blocks: &BTreeMap<(TabletId, u64), u64>,
+    dirs: &BTreeMap<TabletId, Arc<ReplicaSeriesDirectory>>,
+    metric: &str,
+    baseline_count: u64,
+    workspace_budget_bytes: usize,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> Result<(LabelAttrMap, u64), String> {
+    let budget = workspace_budget_bytes.max(256);
+    let base_budget = (budget / 2).max(128);
+    let distinct_budget = (budget / 3).max(128);
+    let batch_byte_budget = (budget / 3).max(256);
+    const MAX_BATCH_ROWS: usize = 2048;
+
+    let mut row_buf: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut series_with_label: BTreeMap<String, u64> = BTreeMap::new();
+    let mut base_vals: BTreeMap<String, std::collections::HashSet<Vec<u8>>> = BTreeMap::new();
+    let mut base_bytes: usize = 0;
+    let mut baseline_spilled = false;
+    let mut step = 0usize;
+
+    // Pass B1: compute exact `series_with_label` (mandatory labels) and try caching baseline values.
+    for (tid, sid) in iter_block_ids(baseline_blocks) {
+        if step & 0xff == 0 && should_abort() {
+            return Err("peer RPC deadline exceeded".to_owned());
+        }
+        step += 1;
+        if read_series_if_metric(dirs, tid, sid, metric, &mut row_buf) != Some(true) {
+            continue;
+        }
+        for (k, v) in &row_buf {
+            *series_with_label.entry(k.clone()).or_default() += 1;
+            if !baseline_spilled {
+                let set = base_vals.entry(k.clone()).or_default();
+                if !set.contains(v) {
+                    base_bytes = base_bytes.saturating_add(v.len().saturating_add(48));
+                    set.insert(v.clone());
+                    if base_bytes > base_budget {
+                        base_vals.clear();
+                        baseline_spilled = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mandatory: Vec<String> = series_with_label
+        .into_iter()
+        .filter_map(|(k, c)| (c == baseline_count).then_some(k))
+        .collect();
+
+    let mut combo_counts: BTreeMap<Vec<String>, u64> = BTreeMap::new();
+    let mut recombination: u64 = 0;
+    let mut distinct_new: BTreeMap<String, std::collections::HashSet<Vec<u8>>> = BTreeMap::new();
+    let mut absent_seen: BTreeSet<String> = BTreeSet::new();
+    let mut distinct_bytes: usize = 0;
+    let mut distinct_spilled = false;
+
+    if !baseline_spilled {
+        // Fast path: baseline fits in workspace -> single streaming pass over created_blocks!
+        for (tid, sid) in iter_block_ids(created_blocks) {
+            if step & 0xff == 0 && should_abort() {
+                return Err("peer RPC deadline exceeded".to_owned());
+            }
+            step += 1;
+            if read_series_if_metric(dirs, tid, sid, metric, &mut row_buf) != Some(true) {
+                continue;
+            }
+            let mut changed: Vec<String> = Vec::new();
+            for (k, v) in &row_buf {
+                let is_known = base_vals.get(k).is_some_and(|set| set.contains(v));
+                if !is_known {
+                    changed.push(k.clone());
+                    if !distinct_spilled {
+                        let set = distinct_new.entry(k.clone()).or_default();
+                        if !set.contains(v) {
+                            distinct_bytes =
+                                distinct_bytes.saturating_add(v.len().saturating_add(48));
+                            set.insert(v.clone());
+                            if distinct_bytes > distinct_budget {
+                                distinct_new.clear();
+                                distinct_spilled = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for m_lbl in &mandatory {
+                if row_buf.binary_search_by(|(k, _)| k.cmp(m_lbl)).is_err() {
+                    changed.push(m_lbl.clone());
+                    absent_seen.insert(m_lbl.clone());
+                }
+            }
+            changed.sort();
+            changed.dedup();
+            if changed.is_empty() {
+                recombination = recombination.saturating_add(1);
+            } else {
+                *combo_counts.entry(changed).or_default() += 1;
+            }
+        }
+    } else {
+        // Bounded semi-join fallback: process created rows in bounded batches, replaying baseline_blocks
+        // once per batch to classify every `(k, v)` with 100% exactness in bounded RAM.
+        let mut batch: Vec<Vec<(String, Vec<u8>)>> = Vec::new();
+        let mut batch_bytes: usize = 0;
+
+        let mut flush_batch = |batch: &mut Vec<Vec<(String, Vec<u8>)>>,
+                               step: &mut usize,
+                               should_abort: &mut dyn FnMut() -> bool|
+         -> Result<(), String> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let mut probe: BTreeMap<String, std::collections::HashSet<Vec<u8>>> = BTreeMap::new();
+            for row in batch.iter() {
+                for (k, v) in row {
+                    probe.entry(k.clone()).or_default().insert(v.clone());
+                }
+            }
+            let mut in_baseline: BTreeMap<String, std::collections::HashSet<Vec<u8>>> =
+                BTreeMap::new();
+            let mut base_row: Vec<(String, Vec<u8>)> = Vec::new();
+            for (btid, bsid) in iter_block_ids(baseline_blocks) {
+                if *step & 0xff == 0 && should_abort() {
+                    return Err("peer RPC deadline exceeded".to_owned());
+                }
+                *step += 1;
+                if read_series_if_metric(dirs, btid, bsid, metric, &mut base_row) != Some(true) {
+                    continue;
+                }
+                for (k, v) in &base_row {
+                    if probe.get(k).is_some_and(|set| set.contains(v)) {
+                        in_baseline.entry(k.clone()).or_default().insert(v.clone());
+                    }
+                }
+            }
+            for row in batch.drain(..) {
+                let mut changed: Vec<String> = Vec::new();
+                for (k, v) in &row {
+                    let is_known = in_baseline.get(k).is_some_and(|set| set.contains(v));
+                    if !is_known {
+                        changed.push(k.clone());
+                        if !distinct_spilled {
+                            let set = distinct_new.entry(k.clone()).or_default();
+                            if !set.contains(v) {
+                                distinct_bytes =
+                                    distinct_bytes.saturating_add(v.len().saturating_add(48));
+                                set.insert(v.clone());
+                                if distinct_bytes > distinct_budget {
+                                    distinct_new.clear();
+                                    distinct_spilled = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                for m_lbl in &mandatory {
+                    if row.binary_search_by(|(k, _)| k.cmp(m_lbl)).is_err() {
+                        changed.push(m_lbl.clone());
+                        absent_seen.insert(m_lbl.clone());
+                    }
+                }
+                changed.sort();
+                changed.dedup();
+                if changed.is_empty() {
+                    recombination = recombination.saturating_add(1);
+                } else {
+                    *combo_counts.entry(changed).or_default() += 1;
+                }
+            }
+            Ok(())
+        };
+
+        for (tid, sid) in iter_block_ids(created_blocks) {
+            if step & 0xff == 0 && should_abort() {
+                return Err("peer RPC deadline exceeded".to_owned());
+            }
+            step += 1;
+            if read_series_if_metric(dirs, tid, sid, metric, &mut row_buf) != Some(true) {
+                continue;
+            }
+            let row_cost: usize = row_buf
+                .iter()
+                .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(48))
+                .sum::<usize>()
+                .max(64);
+            if !batch.is_empty()
+                && (batch.len() >= MAX_BATCH_ROWS
+                    || batch_bytes.saturating_add(row_cost) > batch_byte_budget)
+            {
+                flush_batch(&mut batch, &mut step, should_abort)?;
+                batch_bytes = 0;
+            }
+            batch.push(std::mem::take(&mut row_buf));
+            batch_bytes = batch_bytes.saturating_add(row_cost);
+        }
+        flush_batch(&mut batch, &mut step, should_abort)?;
+    }
+
+    // Allocate votes ONCE across all aggregated `(changed_set, count)` combos (exact largest-remainder).
+    let mut votes_by_label: BTreeMap<String, u64> = BTreeMap::new();
+    for (combo, count) in combo_counts {
+        let weights: Vec<(String, u64)> = combo.into_iter().map(|l| (l, 1)).collect();
+        for (lbl, share) in distribute_proportional(count, &weights) {
+            *votes_by_label.entry(lbl).or_default() += share;
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for (lbl, attributed) in votes_by_label {
+        if attributed == 0 {
+            continue;
+        }
+        let absent_bonus = u64::from(absent_seen.contains(&lbl));
+        let distinct = if !distinct_spilled {
+            let val_cnt = distinct_new.get(&lbl).map_or(0, |s| s.len() as u64);
+            val_cnt.saturating_add(absent_bonus)
+        } else if !baseline_spilled {
+            let ex = base_vals.get(&lbl);
+            let val_cnt = count_distinct_values_bounded(
+                created_blocks,
+                dirs,
+                metric,
+                &lbl,
+                ex,
+                None,
+                distinct_budget,
+                should_abort,
+            )?;
+            val_cnt.saturating_add(absent_bonus)
+        } else {
+            let val_cnt = count_distinct_values_bounded(
+                created_blocks,
+                dirs,
+                metric,
+                &lbl,
+                None,
+                Some(baseline_blocks),
+                distinct_budget,
+                should_abort,
+            )?;
+            val_cnt.saturating_add(absent_bonus)
+        };
+        out.insert(lbl, (attributed, distinct.max(1)));
+    }
+
+    Ok((out, recombination))
+}
+
+/// Computes exact local-node 15-minute confirmed attribution for a single scope directly from
+/// compact block bitmasks + frozen `ReplicaSeriesDirectory` snapshots inside a bounded RAM workspace.
+/// Never degrades or skips by ID count; preserves honest incomplete reporting for real gaps.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_local_scope_15m_attribution_bounded(
+    blocks: &ScopeWindowBlocks,
+    dirs: &BTreeMap<TabletId, Arc<ReplicaSeriesDirectory>>,
+    continuous_since_ms: i64,
+    bucket_start_ms: i64,
+    missing_dir_initial: bool,
+    governance_enabled: bool,
+    workspace_budget_bytes: usize,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> Result<LocalScope15mAttribution, String> {
+    if !governance_enabled {
+        return Ok(LocalScope15mAttribution {
+            incomplete_reason: Some("governance_disabled"),
+            ..Default::default()
+        });
+    }
+    let mut metric_new_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut missing_dir = missing_dir_initial;
+    let mut step = 0usize;
+
+    for (tid, sid) in iter_block_ids(&blocks.created_blocks) {
+        if step & 0xff == 0 && should_abort() {
+            return Err("peer RPC deadline exceeded".to_owned());
+        }
+        step += 1;
+        if let Some(metric) = series_metric_name(dirs, tid, sid) {
+            *metric_new_counts.entry(metric).or_default() += 1;
+        } else {
+            missing_dir = true;
+        }
+    }
+
+    let confirmed_15m_total: u64 = metric_new_counts.values().sum();
+    if blocks.budget_incomplete {
+        return Ok(LocalScope15mAttribution {
+            confirmed_15m_total,
+            metric_new_counts,
+            incomplete_reason: Some("budget_overflow"),
+            ..Default::default()
+        });
+    }
+    if missing_dir {
+        return Ok(LocalScope15mAttribution {
+            confirmed_15m_total,
+            metric_new_counts,
+            incomplete_reason: Some("missing_directory"),
+            ..Default::default()
+        });
+    }
+    if confirmed_15m_total == 0 {
+        return Ok(LocalScope15mAttribution {
+            confirmed_15m_total: 0,
+            metric_new_counts,
+            ..Default::default()
+        });
+    }
+
+    let mut metric_baseline_counts: BTreeMap<String, u64> = BTreeMap::new();
+    for (tid, sid) in iter_block_ids(&blocks.baseline_blocks) {
+        if step & 0xff == 0 && should_abort() {
+            return Err("peer RPC deadline exceeded".to_owned());
+        }
+        step += 1;
+        if let Some(metric) = series_metric_name(dirs, tid, sid) {
+            if metric_new_counts.contains_key(&metric) {
+                *metric_baseline_counts.entry(metric).or_default() += 1;
+            }
+        } else {
+            missing_dir = true;
+        }
+    }
+    if missing_dir {
+        return Ok(LocalScope15mAttribution {
+            confirmed_15m_total,
+            metric_new_counts,
+            incomplete_reason: Some("missing_directory"),
+            ..Default::default()
+        });
+    }
+
+    let history_continuous = continuous_since_ms <= bucket_start_ms;
+    for metric in metric_new_counts.keys() {
+        let has_baseline = metric_baseline_counts.get(metric).copied().unwrap_or(0) > 0;
+        if has_baseline && !history_continuous {
+            return Ok(LocalScope15mAttribution {
+                confirmed_15m_total,
+                metric_new_counts,
+                by_label: BTreeMap::new(),
+                recombination: 0,
+                incomplete_reason: Some("history_gap"),
+            });
+        }
+    }
+
+    let mut by_label: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut recombination: u64 = 0;
+
+    for (metric, &m_created) in &metric_new_counts {
+        let base_cnt = metric_baseline_counts.get(metric).copied().unwrap_or(0);
+        if base_cnt == 0 {
+            let m_labels = compute_initial_metric_bounded(
+                &blocks.created_blocks,
+                dirs,
+                metric,
+                m_created,
+                workspace_budget_bytes,
+                should_abort,
+            )?;
+            for (lname, (share, distinct)) in m_labels {
+                let entry = by_label.entry(lname).or_default();
+                entry.0 = entry.0.saturating_add(share);
+                entry.1 = entry.1.saturating_add(distinct);
+            }
+        } else {
+            let (m_labels, m_recomb) = compute_established_metric_bounded(
+                &blocks.baseline_blocks,
+                &blocks.created_blocks,
+                dirs,
+                metric,
+                base_cnt,
+                workspace_budget_bytes,
+                should_abort,
+            )?;
+            recombination = recombination.saturating_add(m_recomb);
+            for (lname, (attr, distinct)) in m_labels {
+                let entry = by_label.entry(lname).or_default();
+                entry.0 = entry.0.saturating_add(attr);
+                entry.1 = entry.1.saturating_add(distinct);
+            }
+        }
+    }
+
+    Ok(LocalScope15mAttribution {
+        confirmed_15m_total,
+        metric_new_counts,
+        by_label,
+        recombination,
+        incomplete_reason: None,
+    })
+}
+
+/// Computes exact local-node 15-minute confirmed attribution for `scope` using the identical B1
+/// baseline-relative engine (`attribute_metric_exact`) as `/api/v1/status/cardinality`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_local_scope_15m_attribution(
+    scope: ScopeId,
+    baselines: &BTreeMap<(u32, String), MetricBaselineSummary>,
+    created_tuples: &[SeriesLabelTuple],
+    continuous_since_ms: i64,
+    bucket_start_ms: i64,
+    budget_incomplete: bool,
+    missing_dir: bool,
+    decode_overflow: bool,
+    governance_enabled: bool,
+) -> LocalScope15mAttribution {
+    if !governance_enabled {
+        return LocalScope15mAttribution {
+            incomplete_reason: Some("governance_disabled"),
+            ..Default::default()
+        };
+    }
+    let mut created_by_metric: BTreeMap<String, Vec<SeriesLabelTuple>> = BTreeMap::new();
+    let mut metric_new_counts: BTreeMap<String, u64> = BTreeMap::new();
+    for tuple in created_tuples {
+        if tuple.scope_id != scope.0 {
+            continue;
+        }
+        *metric_new_counts.entry(tuple.metric.clone()).or_default() += 1;
+        created_by_metric
+            .entry(tuple.metric.clone())
+            .or_default()
+            .push(tuple.clone());
+    }
+    let confirmed_15m_total: u64 = metric_new_counts.values().sum();
+    if budget_incomplete {
+        return LocalScope15mAttribution {
+            confirmed_15m_total,
+            metric_new_counts,
+            incomplete_reason: Some("budget_overflow"),
+            ..Default::default()
+        };
+    }
+    if missing_dir {
+        return LocalScope15mAttribution {
+            confirmed_15m_total,
+            metric_new_counts,
+            incomplete_reason: Some("missing_directory"),
+            ..Default::default()
+        };
+    }
+    if decode_overflow {
+        return LocalScope15mAttribution {
+            confirmed_15m_total,
+            metric_new_counts,
+            incomplete_reason: Some("decode_budget_exceeded"),
+            ..Default::default()
+        };
+    }
+    if confirmed_15m_total == 0 {
+        return LocalScope15mAttribution {
+            confirmed_15m_total: 0,
+            metric_new_counts,
+            ..Default::default()
+        };
+    }
+
+    let history_continuous = continuous_since_ms <= bucket_start_ms;
+    let mut by_label: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut recombination: u64 = 0;
+    let mut any_incomplete = false;
+
+    for (metric, tuples) in &created_by_metric {
+        let baseline = baselines.get(&(scope.0, metric.clone()));
+        let has_baseline = baseline.is_some_and(|b| b.baseline_series_count > 0);
+        // Same rule as `build_cluster_exact_attribution_and_coverage`: continuous history covers
+        // established baselines; brand-new clusters with 0 pre-existing baseline series are Initial;
+        // restarted nodes with recovered pre-existing series (`has_baseline && !history_continuous`)
+        // are Incomplete and must NEVER fabricate shares.
+        let effective_complete = history_continuous || !has_baseline;
+        let attr = attribute_metric_exact(baseline, effective_complete, tuples);
+        recombination = recombination.saturating_add(attr.recombination);
+        match attr.baseline_kind {
+            BaselineKind::Established => {
+                for (lname, &attributed) in &attr.by_label_churn {
+                    if attributed == 0 {
+                        continue;
+                    }
+                    let distinct = attr
+                        .distinct_new_values_by_label
+                        .get(lname)
+                        .copied()
+                        .unwrap_or(1);
+                    let entry = by_label.entry(lname.clone()).or_default();
+                    entry.0 = entry.0.saturating_add(attributed);
+                    entry.1 = entry.1.saturating_add(distinct);
+                }
+            }
+            BaselineKind::Initial => {
+                for (lname, &share) in &attr.initial_distribution {
+                    if share == 0 {
+                        continue;
+                    }
+                    let distinct = attr
+                        .distinct_new_values_by_label
+                        .get(lname)
+                        .copied()
+                        .unwrap_or(1);
+                    let entry = by_label.entry(lname.clone()).or_default();
+                    entry.0 = entry.0.saturating_add(share);
+                    entry.1 = entry.1.saturating_add(distinct);
+                }
+            }
+            BaselineKind::Incomplete => {
+                any_incomplete = true;
+            }
+        }
+    }
+
+    if any_incomplete {
+        return LocalScope15mAttribution {
+            confirmed_15m_total,
+            metric_new_counts,
+            by_label: BTreeMap::new(),
+            recombination,
+            incomplete_reason: Some("history_gap"),
+        };
+    }
+
+    LocalScope15mAttribution {
+        confirmed_15m_total,
+        metric_new_counts,
+        by_label,
+        recombination,
+        incomplete_reason: None,
+    }
+}
+
 /// Shard-vs-cluster budget context for tenant-safe 429 explanations (W8 Step 9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ShardQuotaExplanation {
@@ -1850,6 +2778,7 @@ impl GovernanceState {
     /// Builds a tenant-safe, actionable HTTP 429 explanation naming the exact tripped quota
     /// and top contributing metrics + changing labels (combining tracked scope state and the
     /// offending batch's own labels). Never exposes raw `ScopeId` or sibling scope names.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn explain_quota_exceeded(
         &mut self,
@@ -1879,8 +2808,27 @@ impl GovernanceState {
         )
     }
 
+    /// Returns `true` if this node already holds confirmed active or 15m-window state for `scope`.
+    pub(crate) fn has_confirmed_scope_state(&self, scope: ScopeId, wall_ms: i64) -> bool {
+        if self
+            .registry
+            .schemas
+            .values()
+            .any(|s| s.active_series > 0 && s.scope == scope)
+        {
+            return true;
+        }
+        let now_minute = wall_ms.div_euclid(CHURN_BUCKET_MS);
+        let min_minute = now_minute.saturating_sub(14);
+        self.churn
+            .buckets
+            .range(min_minute..=now_minute)
+            .any(|(_, b)| b.by_scope.get(&scope).is_some_and(|sb| sb.new_series > 0))
+    }
+
     /// Shard-aware variant of [`Self::explain_quota_exceeded`] that explicitly distinguishes
     /// local shard budgets from cluster-wide configured limits while preserving tenant isolation.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn explain_quota_exceeded_with_shard(
         &mut self,
@@ -1895,6 +2843,44 @@ impl GovernanceState {
         shard_ctx: Option<ShardQuotaExplanation>,
         batch_packed_labels: &[&[u8]],
         wall_ms: i64,
+    ) -> String {
+        self.explain_quota_exceeded_exact(
+            scope,
+            route_key,
+            tenant_namespace,
+            dimension,
+            limit,
+            observed,
+            limits,
+            rate_estimate,
+            shard_ctx,
+            batch_packed_labels,
+            wall_ms,
+            None,
+            None,
+        )
+    }
+
+    /// Exact local-node variant of [`Self::explain_quota_exceeded_with_shard`] that consumes
+    /// off-lock B1 baseline-relative attribution (`exact_local`) and explicitly declares the
+    /// rejecting storage node scope, 15m window, and confirmed denominator.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn explain_quota_exceeded_exact(
+        &mut self,
+        scope: ScopeId,
+        route_key: &str,
+        tenant_namespace: Option<&str>,
+        dimension: QuotaDimension,
+        limit: u64,
+        observed: u64,
+        limits: QuotaLimits,
+        rate_estimate: Option<hourwing_router::CardinalityRateEstimate>,
+        shard_ctx: Option<ShardQuotaExplanation>,
+        batch_packed_labels: &[&[u8]],
+        wall_ms: i64,
+        local_node_id: Option<u64>,
+        exact_local: Option<&LocalScope15mAttribution>,
     ) -> String {
         self.quota_rejections = self.quota_rejections.saturating_add(1);
         let quota_desc = match dimension {
@@ -1915,9 +2901,14 @@ impl GovernanceState {
             None => format!("product \"{route_key}\""),
         };
 
-        // Gather existing scope metric counts & recent churn sketches (authorized scope only).
+        // Gather ONLY confirmed scope metric counts & confirmed 15m churn buckets (authorized scope only).
+        // Never mix the rejected batch into confirmed contributor metrics or churn shares (W8(b)).
         let mut metric_counts: BTreeMap<String, u64> = BTreeMap::new();
-        let mut label_sketches: BTreeMap<String, (u64, ValueSketch)> = BTreeMap::new();
+        let mut confirmed_by_metric: BTreeMap<String, (u64, BTreeMap<String, ValueSketch>)> =
+            BTreeMap::new();
+        let mut confirmed_label_distinct: BTreeMap<String, ValueSketch> = BTreeMap::new();
+        let mut confirmed_15m_total: u64 = 0;
+        let mut confirmed_15m_overflow: u64 = 0;
 
         if dimension == QuotaDimension::ActiveSeries {
             for schema in self.registry.schemas.values() {
@@ -1928,59 +2919,183 @@ impl GovernanceState {
             }
         }
 
-        // Merge recent 15m churn window for this scope.
+        // Merge confirmed recent 15m churn window for this scope.
         let now_minute = wall_ms.div_euclid(CHURN_BUCKET_MS);
         let min_minute = now_minute.saturating_sub(14);
         for (_, bucket) in self.churn.buckets.range(min_minute..=now_minute) {
             if let Some(sb) = bucket.by_scope.get(&scope) {
-                if dimension == QuotaDimension::NewSeriesRate {
-                    for (m_key, mb) in &sb.by_metric {
-                        if let MetricKey::Named(m) = m_key {
+                confirmed_15m_total = confirmed_15m_total.saturating_add(sb.new_series);
+                confirmed_15m_overflow =
+                    confirmed_15m_overflow.saturating_add(sb.overflow_new_series);
+                for (m_key, mb) in &sb.by_metric {
+                    if let MetricKey::Named(m) = m_key {
+                        if dimension == QuotaDimension::NewSeriesRate {
                             *metric_counts.entry(m.to_string()).or_default() += mb.new_series;
+                        }
+                        let (m_new, lmap) = confirmed_by_metric
+                            .entry(m.to_string())
+                            .or_insert_with(|| (0, BTreeMap::new()));
+                        *m_new = m_new.saturating_add(mb.new_series);
+                        for (&lid, sk) in &mb.label_values {
+                            if let Some(lname) = self.registry.label_name(lid) {
+                                lmap.entry(lname.to_owned()).or_default().merge(sk);
+                            }
                         }
                     }
                 }
                 for (&lid, lb) in &sb.by_label {
                     if let Some(lname) = self.registry.label_name(lid) {
-                        let (cnt, sk) = label_sketches
+                        confirmed_label_distinct
                             .entry(lname.to_owned())
-                            .or_insert_with(|| (0, ValueSketch::default()));
-                        *cnt += lb.new_series;
-                        sk.merge(&lb.values);
+                            .or_default()
+                            .merge(&lb.values);
                     }
                 }
             }
         }
 
-        // Merge the offending batch's own labels so even the first over-limit batch has clear attribution.
-        for &packed in batch_packed_labels {
-            let mut metric = UNKNOWN_METRIC;
-            for (k, v) in PackedLabelsIter::new(packed) {
-                if k == "__name__" {
-                    metric = v;
-                } else {
-                    let (cnt, sk) = label_sketches
-                        .entry(k.to_owned())
-                        .or_insert_with(|| (0, ValueSketch::default()));
-                    *cnt += 1;
-                    sk.insert_bytes(v.as_bytes());
+        // When exact off-lock local attribution is available, use its exact confirmed 15m total
+        // and metric counts for NewSeriesRate so denominator and numerator share one exact source.
+        let effective_15m_total = match exact_local {
+            Some(local) if local.incomplete_reason.is_none() => local.confirmed_15m_total,
+            Some(local) if local.confirmed_15m_total > 0 => local.confirmed_15m_total,
+            _ => confirmed_15m_total,
+        };
+        if dimension == QuotaDimension::NewSeriesRate {
+            if let Some(local) = exact_local {
+                if !local.metric_new_counts.is_empty() {
+                    metric_counts = local.metric_new_counts.clone();
                 }
             }
-            *metric_counts.entry(metric.to_owned()).or_default() += 1;
         }
+
+        // Fall back to confirmed 15m metric counts only if active schema table is empty while
+        // confirmed 15m churn exists (e.g., schema table overflow).
+        if metric_counts.is_empty() && !confirmed_by_metric.is_empty() {
+            for (m, (cnt, _)) in &confirmed_by_metric {
+                if *cnt > 0 {
+                    metric_counts.insert(m.clone(), *cnt);
+                }
+            }
+        }
+
+        let has_confirmed_state = !metric_counts.is_empty() || effective_15m_total > 0;
 
         let mut top_metrics: Vec<(String, u64)> = metric_counts.into_iter().collect();
         top_metrics.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         top_metrics.truncate(3);
 
-        let mut changing: Vec<(String, u64, u64)> = label_sketches
-            .into_iter()
-            .map(|(name, (cnt, sk))| (name, sk.estimate(), cnt))
-            .filter(|(_, d, _)| *d > 1)
-            .collect();
-        changing.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let total_candidates = changing.len();
+        // Compute top changing labels strictly from verified baseline-relative attribution.
+        // Never equal-split a multi-changing-label metric without a verified baseline!
+        let mut changing: Vec<(String, u64, u64)> = Vec::new();
+        let mut incomplete_reason: Option<&'static str> = None;
+        let mut recombination_15m: u64 = 0;
+
+        if has_confirmed_state {
+            if let Some(local) = exact_local {
+                recombination_15m = local.recombination;
+                if let Some(reason) = local.incomplete_reason {
+                    incomplete_reason = Some(reason);
+                } else {
+                    changing = local
+                        .by_label
+                        .iter()
+                        .filter_map(|(name, &(attributed, distinct))| {
+                            (attributed > 0).then_some((name.clone(), distinct.max(1), attributed))
+                        })
+                        .collect();
+                }
+            } else if effective_15m_total > 0 {
+                // Direct fallback (e.g. unit test without ReplicaSeriesDirectory): only allow
+                // unambiguous single-changing-label metrics; refuse to equal-split multi-label
+                // metrics when baseline truth is unavailable.
+                let mut confirmed_attr_by_label: BTreeMap<String, u64> = BTreeMap::new();
+                let mut ambiguous_multi_label = false;
+                for (m_new, lmap) in confirmed_by_metric.values() {
+                    if *m_new == 0 {
+                        continue;
+                    }
+                    let changing_in_metric: Vec<String> = lmap
+                        .iter()
+                        .filter(|(_, sk)| sk.estimate() > 1)
+                        .map(|(lname, _)| lname.clone())
+                        .collect();
+                    match changing_in_metric.len() {
+                        0 => {}
+                        1 => {
+                            *confirmed_attr_by_label
+                                .entry(changing_in_metric[0].clone())
+                                .or_default() += *m_new;
+                        }
+                        _ => {
+                            ambiguous_multi_label = true;
+                            break;
+                        }
+                    }
+                }
+                if ambiguous_multi_label {
+                    incomplete_reason = Some("baseline_unavailable");
+                } else {
+                    changing = confirmed_attr_by_label
+                        .into_iter()
+                        .filter_map(|(name, attributed)| {
+                            let distinct = confirmed_label_distinct
+                                .get(&name)
+                                .map_or(0, ValueSketch::estimate);
+                            (attributed > 0 && distinct > 1).then_some((name, distinct, attributed))
+                        })
+                        .collect();
+                }
+            }
+        }
+        changing.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
         changing.truncate(3);
+
+        // Cold-start / multi-row rejected batch preview (ONLY when confirmed state cannot identify
+        // any confirmed changing label yet, e.g., confirmed=0 or a partial first batch with only
+        // 1 confirmed series on a sibling shard): kept strictly separate from confirmed metrics and
+        // NEVER given a fabricated churn percentage. Single-series rejections have d <= 1 so they
+        // never leak any rejected label name here.
+        let mut rejected_metrics: Vec<(String, u64)> = Vec::new();
+        let mut rejected_labels: Vec<(String, u64)> = Vec::new();
+        if (!has_confirmed_state
+            || (changing.is_empty() && incomplete_reason.is_none() && effective_15m_total > 0))
+            && !batch_packed_labels.is_empty()
+        {
+            let mut batch_m: BTreeMap<String, u64> = BTreeMap::new();
+            let mut batch_l: BTreeMap<String, ValueSketch> = BTreeMap::new();
+            for &packed in batch_packed_labels {
+                let mut metric = UNKNOWN_METRIC;
+                for (k, v) in PackedLabelsIter::new(packed) {
+                    if k == "__name__" {
+                        metric = v;
+                    } else {
+                        batch_l
+                            .entry(k.to_owned())
+                            .or_default()
+                            .insert_bytes(v.as_bytes());
+                    }
+                }
+                *batch_m.entry(metric.to_owned()).or_default() += 1;
+            }
+            if !has_confirmed_state {
+                rejected_metrics = batch_m.into_iter().collect();
+                rejected_metrics.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                rejected_metrics.truncate(3);
+            }
+
+            rejected_labels = batch_l
+                .into_iter()
+                .map(|(l, sk)| (l, sk.estimate()))
+                .filter(|(_, d)| *d > 1)
+                .collect();
+            rejected_labels.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            rejected_labels.truncate(3);
+        }
 
         let mut msg = if let Some(est) = rate_estimate {
             let retry_str = match est.retry_after_ms {
@@ -2028,6 +3143,315 @@ impl GovernanceState {
                 "quota exceeded for {quota_desc} on {target_desc}: observed {observed} > limit {limit}"
             )
         };
+
+        // Explicitly declare local rejecting storage node scope, 15m window, and confirmed denominator.
+        let node_tag = match local_node_id {
+            Some(id) => format!("node-{id}"),
+            None => "local".to_owned(),
+        };
+        if let Some(reason) = incomplete_reason {
+            msg.push_str(&format!(
+                "; attribution_scope=local_node({node_tag}, primary_tablets, window=15m, confirmed_15m={effective_15m_total}, incomplete={reason})"
+            ));
+        } else {
+            msg.push_str(&format!(
+                "; attribution_scope=local_node({node_tag}, primary_tablets, window=15m, confirmed_15m={effective_15m_total})"
+            ));
+        }
+
+        if has_confirmed_state {
+            if !top_metrics.is_empty() {
+                let list: Vec<String> = top_metrics
+                    .iter()
+                    .map(|(m, c)| format!("{m}({c})"))
+                    .collect();
+                msg.push_str("; top_metrics=[");
+                msg.push_str(&list.join(", "));
+                msg.push(']');
+            }
+            if let Some(reason) = incomplete_reason {
+                msg.push_str(&format!(
+                    "; top_changing_labels=[] (attribution_incomplete={reason})"
+                ));
+            } else if !changing.is_empty() && effective_15m_total > 0 {
+                let denom = effective_15m_total as f64;
+                let list: Vec<String> = changing
+                    .iter()
+                    .map(|(l, d, attributed)| {
+                        let pct = round2((*attributed as f64 / denom) * 100.0);
+                        format!(
+                            "{l}({d} vals, {attributed}/{effective_15m_total} = {pct:.2}% confirmed_15m)"
+                        )
+                    })
+                    .collect();
+                msg.push_str("; top_changing_labels=[");
+                msg.push_str(&list.join(", "));
+                msg.push(']');
+                if recombination_15m > 0 {
+                    msg.push_str(&format!("; recombination_15m={recombination_15m}"));
+                }
+                if confirmed_15m_overflow > 0 && exact_local.is_none() {
+                    msg.push_str(&format!(
+                        "; confirmed_15m_overflow={confirmed_15m_overflow}"
+                    ));
+                }
+            } else if effective_15m_total == 0 {
+                msg.push_str("; top_changing_labels=[] (confirmed_15m=0)");
+            } else if recombination_15m > 0 {
+                msg.push_str(&format!(
+                    "; top_changing_labels=[] (recombination_15m={recombination_15m})"
+                ));
+            } else if !rejected_labels.is_empty() {
+                let list: Vec<String> = rejected_labels
+                    .iter()
+                    .map(|(l, d)| format!("{l}({d} vals)"))
+                    .collect();
+                msg.push_str("; rejected_batch_changing_labels=[");
+                msg.push_str(&list.join(", "));
+                msg.push(']');
+            }
+        } else {
+            msg.push_str("; top_metrics=[] (confirmed=0)");
+            if !rejected_metrics.is_empty() {
+                let list: Vec<String> = rejected_metrics
+                    .iter()
+                    .map(|(m, c)| format!("{m}({c})"))
+                    .collect();
+                msg.push_str("; rejected_batch_metrics=[");
+                msg.push_str(&list.join(", "));
+                msg.push(']');
+            }
+            if !rejected_labels.is_empty() {
+                let list: Vec<String> = rejected_labels
+                    .iter()
+                    .map(|(l, d)| format!("{l}({d} vals)"))
+                    .collect();
+                msg.push_str("; rejected_batch_changing_labels=[");
+                msg.push_str(&list.join(", "));
+                msg.push(']');
+            }
+        }
+        msg
+    }
+
+    /// Captures compact active-metric and 15m churn fallback counts for `scope` under lock
+    /// so off-lock 429 formatting never needs to re-acquire `cardinality.write()`.
+    pub(crate) fn capture_fallback_summary(
+        &self,
+        scope: ScopeId,
+        wall_ms: i64,
+    ) -> Local429FallbackSummary {
+        let mut active_metrics: BTreeMap<String, u64> = BTreeMap::new();
+        for schema in self.registry.schemas.values() {
+            if schema.active_series > 0 && schema.scope == scope {
+                *active_metrics.entry(schema.metric.to_string()).or_default() +=
+                    schema.active_series;
+            }
+        }
+        let mut fallback_15m_total: u64 = 0;
+        let mut fallback_15m_metrics: BTreeMap<String, u64> = BTreeMap::new();
+        let now_minute = wall_ms.div_euclid(CHURN_BUCKET_MS);
+        let min_minute = now_minute.saturating_sub(14);
+        for (_, bucket) in self.churn.buckets.range(min_minute..=now_minute) {
+            if let Some(sb) = bucket.by_scope.get(&scope) {
+                fallback_15m_total = fallback_15m_total.saturating_add(sb.new_series);
+                for (m_key, mb) in &sb.by_metric {
+                    if let MetricKey::Named(m) = m_key {
+                        if mb.new_series > 0 {
+                            *fallback_15m_metrics.entry(m.to_string()).or_default() +=
+                                mb.new_series;
+                        }
+                    }
+                }
+            }
+        }
+        Local429FallbackSummary {
+            active_metrics,
+            fallback_15m_total,
+            fallback_15m_metrics,
+        }
+    }
+}
+
+/// Lock-free formatter for off-lock 429 explanations using a pre-captured `Local429FallbackSummary`
+/// and exact `LocalScope15mAttribution`. Produces byte-for-byte identical format to
+/// `GovernanceState::explain_quota_exceeded_exact` without touching `cardinality` lock.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_local_429_message(
+    route_key: &str,
+    tenant_namespace: Option<&str>,
+    dimension: QuotaDimension,
+    limit: u64,
+    observed: u64,
+    limits: QuotaLimits,
+    rate_estimate: Option<hourwing_router::CardinalityRateEstimate>,
+    shard_ctx: Option<ShardQuotaExplanation>,
+    batch_packed_labels: &[&[u8]],
+    local_node_id: Option<u64>,
+    fallback: &Local429FallbackSummary,
+    exact_local: &LocalScope15mAttribution,
+) -> String {
+    let quota_desc = match dimension {
+        QuotaDimension::ActiveSeries => {
+            format!(
+                "active_series (max_active_series={})",
+                limits.max_active_series
+            )
+        }
+        QuotaDimension::NewSeriesRate => format!(
+            "new_series_rate (new_series_burst={}, max_new_series_per_hour={})",
+            limits.new_series_burst, limits.max_new_series_per_hour
+        ),
+        other => other.as_str().to_owned(),
+    };
+    let target_desc = match tenant_namespace {
+        Some(ns) => format!("tenant \"{ns}\" (product \"{route_key}\")"),
+        None => format!("product \"{route_key}\""),
+    };
+
+    let mut metric_counts = if dimension == QuotaDimension::ActiveSeries {
+        fallback.active_metrics.clone()
+    } else if !exact_local.metric_new_counts.is_empty() {
+        exact_local.metric_new_counts.clone()
+    } else {
+        fallback.fallback_15m_metrics.clone()
+    };
+    let effective_15m_total =
+        if exact_local.incomplete_reason.is_none() || exact_local.confirmed_15m_total > 0 {
+            exact_local.confirmed_15m_total
+        } else {
+            fallback.fallback_15m_total
+        };
+    if metric_counts.is_empty() && !fallback.fallback_15m_metrics.is_empty() {
+        metric_counts = fallback.fallback_15m_metrics.clone();
+    }
+
+    let has_confirmed_state = !metric_counts.is_empty() || effective_15m_total > 0;
+    let mut top_metrics: Vec<(String, u64)> = metric_counts.into_iter().collect();
+    top_metrics.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_metrics.truncate(3);
+
+    let incomplete_reason = if has_confirmed_state {
+        exact_local.incomplete_reason
+    } else {
+        None
+    };
+    let recombination_15m = if has_confirmed_state {
+        exact_local.recombination
+    } else {
+        0
+    };
+    let mut changing: Vec<(String, u64, u64)> =
+        if has_confirmed_state && incomplete_reason.is_none() {
+            exact_local
+                .by_label
+                .iter()
+                .filter_map(|(name, &(attributed, distinct))| {
+                    (attributed > 0).then_some((name.clone(), distinct.max(1), attributed))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    changing.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    changing.truncate(3);
+
+    let mut rejected_metrics: Vec<(String, u64)> = Vec::new();
+    let mut rejected_labels: Vec<(String, u64)> = Vec::new();
+    if (!has_confirmed_state
+        || (changing.is_empty() && incomplete_reason.is_none() && effective_15m_total > 0))
+        && !batch_packed_labels.is_empty()
+    {
+        let mut batch_m: BTreeMap<String, u64> = BTreeMap::new();
+        let mut batch_l: BTreeMap<String, ValueSketch> = BTreeMap::new();
+        for &packed in batch_packed_labels {
+            let mut metric = UNKNOWN_METRIC;
+            for (k, v) in PackedLabelsIter::new(packed) {
+                if k == "__name__" {
+                    metric = v;
+                } else {
+                    batch_l
+                        .entry(k.to_owned())
+                        .or_default()
+                        .insert_bytes(v.as_bytes());
+                }
+            }
+            *batch_m.entry(metric.to_owned()).or_default() += 1;
+        }
+        if !has_confirmed_state {
+            rejected_metrics = batch_m.into_iter().collect();
+            rejected_metrics.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            rejected_metrics.truncate(3);
+        }
+        rejected_labels = batch_l
+            .into_iter()
+            .map(|(l, sk)| (l, sk.estimate()))
+            .filter(|(_, d)| *d > 1)
+            .collect();
+        rejected_labels.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        rejected_labels.truncate(3);
+    }
+
+    let mut msg = if let Some(est) = rate_estimate {
+        let retry_str = match est.retry_after_ms {
+            Some(ms) => ms.to_string(),
+            None => "null".to_owned(),
+        };
+        let reason_str = match est.reason {
+            hourwing_router::RateRecoveryReason::Refillable => "refillable_no_concurrency_estimate",
+            hourwing_router::RateRecoveryReason::ZeroRefillRate => "zero_refill_rate",
+            hourwing_router::RateRecoveryReason::ExceedsBurstCapacity => "exceeds_burst_capacity",
+            hourwing_router::RateRecoveryReason::PendingInFlight => "pending_inflight_reservations",
+            hourwing_router::RateRecoveryReason::WaitingForClusterBudget => {
+                "waiting_for_cluster_budget"
+            }
+        };
+        let shard_suffix = match shard_ctx {
+            Some(ctx)
+                if ctx.shard_burst < ctx.cluster_burst
+                    || ctx.shard_refill_per_hour < ctx.cluster_refill_per_hour =>
+            {
+                format!(
+                    " [shard_budget; cluster_burst={}, cluster_refill_per_hour={}]",
+                    ctx.cluster_burst, ctx.cluster_refill_per_hour
+                )
+            }
+            _ => String::new(),
+        };
+        format!(
+            "quota exceeded for {quota_desc} on {target_desc}: requested={} available={} burst={} refill_per_hour={} retry_after_ms={} ({reason_str}){shard_suffix}",
+            est.requested, est.available, est.burst, est.refill_per_hour, retry_str
+        )
+    } else if let Some(ctx) = shard_ctx.filter(|ctx| ctx.shard_limit < ctx.cluster_limit) {
+        format!(
+            "quota exceeded for {quota_desc} on {target_desc}: observed {observed} > shard_limit {} (cluster_limit={})",
+            ctx.shard_limit, ctx.cluster_limit
+        )
+    } else {
+        format!(
+            "quota exceeded for {quota_desc} on {target_desc}: observed {observed} > limit {limit}"
+        )
+    };
+
+    let node_tag = match local_node_id {
+        Some(id) => format!("node-{id}"),
+        None => "local".to_owned(),
+    };
+    if let Some(reason) = incomplete_reason {
+        msg.push_str(&format!(
+            "; attribution_scope=local_node({node_tag}, primary_tablets, window=15m, confirmed_15m={effective_15m_total}, incomplete={reason})"
+        ));
+    } else {
+        msg.push_str(&format!(
+            "; attribution_scope=local_node({node_tag}, primary_tablets, window=15m, confirmed_15m={effective_15m_total})"
+        ));
+    }
+
+    if has_confirmed_state {
         if !top_metrics.is_empty() {
             let list: Vec<String> = top_metrics
                 .iter()
@@ -2037,18 +3461,64 @@ impl GovernanceState {
             msg.push_str(&list.join(", "));
             msg.push(']');
         }
-        if !changing.is_empty() && total_candidates > 0 {
-            let equal_pct = 100.0 / total_candidates as f64;
+        if let Some(reason) = incomplete_reason {
+            msg.push_str(&format!(
+                "; top_changing_labels=[] (attribution_incomplete={reason})"
+            ));
+        } else if !changing.is_empty() && effective_15m_total > 0 {
+            let denom = effective_15m_total as f64;
             let list: Vec<String> = changing
                 .iter()
-                .map(|(l, d, _)| format!("{l}({d} vals, {equal_pct:.1}% churn)"))
+                .map(|(l, d, attributed)| {
+                    let pct = round2((*attributed as f64 / denom) * 100.0);
+                    format!(
+                        "{l}({d} vals, {attributed}/{effective_15m_total} = {pct:.2}% confirmed_15m)"
+                    )
+                })
                 .collect();
             msg.push_str("; top_changing_labels=[");
             msg.push_str(&list.join(", "));
             msg.push(']');
+            if recombination_15m > 0 {
+                msg.push_str(&format!("; recombination_15m={recombination_15m}"));
+            }
+        } else if effective_15m_total == 0 {
+            msg.push_str("; top_changing_labels=[] (confirmed_15m=0)");
+        } else if recombination_15m > 0 {
+            msg.push_str(&format!(
+                "; top_changing_labels=[] (recombination_15m={recombination_15m})"
+            ));
+        } else if !rejected_labels.is_empty() {
+            let list: Vec<String> = rejected_labels
+                .iter()
+                .map(|(l, d)| format!("{l}({d} vals)"))
+                .collect();
+            msg.push_str("; rejected_batch_changing_labels=[");
+            msg.push_str(&list.join(", "));
+            msg.push(']');
         }
-        msg
+    } else {
+        msg.push_str("; top_metrics=[] (confirmed=0)");
+        if !rejected_metrics.is_empty() {
+            let list: Vec<String> = rejected_metrics
+                .iter()
+                .map(|(m, c)| format!("{m}({c})"))
+                .collect();
+            msg.push_str("; rejected_batch_metrics=[");
+            msg.push_str(&list.join(", "));
+            msg.push(']');
+        }
+        if !rejected_labels.is_empty() {
+            let list: Vec<String> = rejected_labels
+                .iter()
+                .map(|(l, d)| format!("{l}({d} vals)"))
+                .collect();
+            msg.push_str("; rejected_batch_changing_labels=[");
+            msg.push_str(&list.join(", "));
+            msg.push(']');
+        }
     }
+    msg
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2129,6 +3599,25 @@ pub(crate) struct MetricBaselinePageEntry {
     pub summary: MetricBaselineSummary,
 }
 
+/// Primary ranking order for `/api/v1/status/cardinality` `top_*` arrays (W8(a)).
+/// Independent `top_*_by_rate` arrays are always emitted alongside `top_*` before truncation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GovernanceSortOrder {
+    #[default]
+    Active,
+    NewSeriesRate,
+}
+
+impl GovernanceSortOrder {
+    #[inline]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::NewSeriesRate => "new_series_rate",
+        }
+    }
+}
+
 /// S4 coverage & continuity metadata emitted by `/api/v1/status/cardinality`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GovernanceCoverage {
@@ -2142,6 +3631,72 @@ pub(crate) struct GovernanceCoverage {
     pub coverage_ratio: f64,
     pub window_complete: bool,
     pub baseline_complete: bool,
+    #[serde(default)]
+    pub history_complete: bool,
+    #[serde(default)]
+    pub current_minute_in_progress: bool,
+    #[serde(default)]
+    pub coverage_status: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_governance_coverage(
+    window_secs: u64,
+    cut_ms: i64,
+    continuous_since_ms: Option<i64>,
+    partial: bool,
+    any_missing_node: bool,
+    all_v2: bool,
+    baseline_complete: bool,
+) -> GovernanceCoverage {
+    let window_ms = (window_secs as i64).saturating_mul(1000);
+    let bucket_start_ms = governance_window_start_ms(cut_ms, window_ms);
+    let missing = partial || any_missing_node;
+    let effective_start_ms = if missing {
+        cut_ms
+    } else {
+        continuous_since_ms.map_or(cut_ms, |c| bucket_start_ms.max(c))
+    };
+    let covered_seconds = if missing || effective_start_ms >= cut_ms {
+        0
+    } else {
+        ((cut_ms.saturating_sub(effective_start_ms)) / 1000)
+            .min(window_secs as i64)
+            .max(0) as u64
+    };
+    let coverage_ratio =
+        round3((covered_seconds as f64 / window_secs.max(1) as f64).clamp(0.0, 1.0));
+    let history_complete = !missing && continuous_since_ms.is_some_and(|c| c <= bucket_start_ms);
+    let window_complete = !missing
+        && all_v2
+        && effective_start_ms <= bucket_start_ms
+        && covered_seconds >= window_secs;
+    let current_minute_in_progress = history_complete && baseline_complete && !window_complete;
+    let coverage_status = if missing {
+        "partial_nodes"
+    } else if !history_complete {
+        "history_gap"
+    } else if !baseline_complete {
+        "baseline_incomplete"
+    } else if window_complete {
+        "complete"
+    } else {
+        "current_minute_in_progress"
+    };
+    GovernanceCoverage {
+        requested_window_seconds: window_secs,
+        bucket_start_ms,
+        effective_start_ms,
+        as_of_ms: cut_ms,
+        continuous_since_ms,
+        covered_seconds,
+        coverage_ratio,
+        window_complete,
+        baseline_complete,
+        history_complete,
+        current_minute_in_progress,
+        coverage_status: coverage_status.to_owned(),
+    }
 }
 
 /// Computes a deterministic hash binding a pagination cursor to the exact authorized scope set.
@@ -2190,7 +3745,7 @@ pub(crate) fn evaluate_baseline_queries(
         .collect()
 }
 
-struct CachedGovernanceSnapshot {
+pub(crate) struct CachedGovernanceSnapshot {
     scope_filter_hash: u64,
     window_ms: i64,
     cut_ms: i64,
@@ -2228,6 +3783,7 @@ impl GovernanceSnapshotCache {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert(
         &mut self,
@@ -2240,13 +3796,51 @@ impl GovernanceSnapshotCache {
         baselines: BTreeMap<(u32, String), MetricBaselineSummary>,
         now_ms: i64,
     ) {
-        self.prune_expired(now_ms);
+        let mut encoded_bytes = 0usize;
         let approx_bytes: usize = pages
             .iter()
-            .map(|p| serde_json::to_vec(p).map_or(0, |v| v.len()))
+            .map(|p| json_encoded_len(p, &mut encoded_bytes).unwrap_or(0))
             .sum();
+        let _ = self.insert_with_size(
+            snapshot_id,
+            scope_filter_hash,
+            window_ms,
+            cut_ms,
+            expires_at_ms,
+            pages,
+            baselines,
+            approx_bytes,
+            now_ms,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_with_size(
+        &mut self,
+        snapshot_id: u64,
+        scope_filter_hash: u64,
+        window_ms: i64,
+        cut_ms: i64,
+        expires_at_ms: i64,
+        pages: Vec<NodeGovernanceSnapshot>,
+        baselines: BTreeMap<(u32, String), MetricBaselineSummary>,
+        approx_bytes: usize,
+        now_ms: i64,
+    ) -> Result<Vec<CachedGovernanceSnapshot>, String> {
+        let mut evicted = Vec::new();
+        let expired: Vec<u64> = self
+            .entries
+            .iter()
+            .filter_map(|(&id, entry)| (now_ms > entry.expires_at_ms).then_some(id))
+            .collect();
+        for id in expired {
+            if let Some(removed) = self.entries.remove(&id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                evicted.push(removed);
+            }
+        }
         if approx_bytes > GOVERNANCE_SNAPSHOT_CACHE_MAX_BYTES {
-            return;
+            return Err("governance snapshot exceeds cache byte budget".to_owned());
         }
         while self.entries.len() >= GOVERNANCE_SNAPSHOT_CACHE_MAX_ENTRIES
             || self.total_bytes.saturating_add(approx_bytes) > GOVERNANCE_SNAPSHOT_CACHE_MAX_BYTES
@@ -2256,6 +3850,7 @@ impl GovernanceSnapshotCache {
             };
             if let Some(removed) = self.entries.remove(&oldest_id) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                evicted.push(removed);
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
@@ -2271,9 +3866,11 @@ impl GovernanceSnapshotCache {
                 baselines,
             },
         );
+        Ok(evicted)
     }
 
     /// Validates cursor authorization, window, cut, and expiry, then returns the requested page.
+    /// Entries remain available for concurrent readers or retries until TTL expiry or bounded eviction.
     pub(crate) fn get_page(
         &mut self,
         cursor: &GovernancePageCursor,
@@ -2296,16 +3893,11 @@ impl GovernanceSnapshotCache {
         {
             return Err("governance snapshot cursor unauthorized or mismatched".to_owned());
         }
-        let Some(page) = entry.pages.get(cursor.page_index).cloned() else {
-            return Err("governance snapshot page index out of bounds".to_owned());
-        };
-        let is_last = page.next_cursor.is_none();
-        if is_last {
-            if let Some(removed) = self.entries.remove(&cursor.snapshot_id) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
-            }
-        }
-        Ok(page)
+        entry
+            .pages
+            .get(cursor.page_index)
+            .cloned()
+            .ok_or_else(|| "governance snapshot page index out of bounds".to_owned())
     }
 
     pub(crate) fn lookup_baselines(
@@ -2324,12 +3916,41 @@ impl GovernanceSnapshotCache {
     }
 }
 
+pub(crate) const MAX_GOVERNANCE_PAGES_PER_NODE: usize = 64;
+/// Wire `Result::Ok(...)` JSON envelope overhead (`{"Ok":` + `}`).
+const GOVERNANCE_RESULT_ENVELOPE_BYTES: usize = 7;
+
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_encoded_len<T: Serialize>(value: &T, total_counter: &mut usize) -> Result<usize, String> {
+    let mut counter = JsonByteCounter(0);
+    serde_json::to_writer(&mut counter, value)
+        .map_err(|e| format!("encode governance page: {e}"))?;
+    *total_counter = total_counter.saturating_add(counter.0);
+    Ok(counter.0)
+}
+
 /// Slices a v2 governance response into pages strictly bounded by actual serialized JSON bytes
-/// (`<= effective_budget`, default 1 MiB, hard ceiling `< 8 MiB`). Splits oversized single-metric
-/// baseline summaries across chunks without double-counting `baseline_series_count`.
+/// (`<= effective_budget`, default 1 MiB, hard ceiling `< 8 MiB`) in O(final bytes + pages) time.
+/// Splits oversized single-metric baseline summaries across chunks without double-counting
+/// `baseline_series_count`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn slice_governance_v2_pages(
-    mut base_summary: NodeGovernanceSnapshot,
+    base_summary: NodeGovernanceSnapshot,
     baselines: BTreeMap<(u32, String), MetricBaselineSummary>,
     created: Vec<SeriesLabelTuple>,
     incomplete_scopes: Vec<u32>,
@@ -2341,79 +3962,150 @@ pub(crate) fn slice_governance_v2_pages(
     expires_at_ms: i64,
     requested_byte_budget: Option<usize>,
 ) -> Result<Vec<NodeGovernanceSnapshot>, String> {
+    let (pages, _, _) = slice_governance_v2_pages_cancellable(
+        base_summary,
+        baselines,
+        created,
+        incomplete_scopes,
+        cut_ms,
+        continuous_since_ms,
+        snapshot_id,
+        scope_filter_hash,
+        window_ms,
+        expires_at_ms,
+        requested_byte_budget,
+        &mut || false,
+    )?;
+    Ok(pages)
+}
+
+/// Linear single-pass O(final bytes + pages) v2 governance page slicer with cooperative
+/// cancellation and exact wire/encoded byte accounting.
+/// Returns `(pages, total_wire_bytes, total_serializer_bytes)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn slice_governance_v2_pages_cancellable(
+    mut base_summary: NodeGovernanceSnapshot,
+    baselines: BTreeMap<(u32, String), MetricBaselineSummary>,
+    created: Vec<SeriesLabelTuple>,
+    incomplete_scopes: Vec<u32>,
+    cut_ms: i64,
+    continuous_since_ms: i64,
+    snapshot_id: u64,
+    scope_filter_hash: u64,
+    window_ms: i64,
+    expires_at_ms: i64,
+    requested_byte_budget: Option<usize>,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> Result<(Vec<NodeGovernanceSnapshot>, usize, usize), String> {
     let hard_cap = GOVERNANCE_RPC_HARD_MAX_BYTES - GOVERNANCE_RPC_SAFETY_MARGIN_BYTES;
     let budget = requested_byte_budget
         .unwrap_or(GOVERNANCE_RPC_TARGET_PAGE_BYTES)
         .clamp(4 * 1024, hard_cap);
+    let mut total_encoded_bytes = 0usize;
 
-    // Flatten baselines into atomic chunkable entries (splitting any single oversized metric by label/values).
+    let check_abort = |step: usize, abort: &mut dyn FnMut() -> bool| -> Result<(), String> {
+        if step & 0xff == 0 && abort() {
+            return Err("peer RPC deadline exceeded".to_owned());
+        }
+        Ok(())
+    };
+
+    // Exact worst-case overhead of `,"next_cursor":<cursor>` plus `{"Ok":...}` reply envelope.
+    let sample_cursor = GovernancePageCursor {
+        snapshot_id,
+        scope_filter_hash,
+        window_ms,
+        cut_ms,
+        page_index: MAX_GOVERNANCE_PAGES_PER_NODE,
+        expires_at_ms,
+    };
+    let cursor_overhead =
+        15usize.saturating_add(json_encoded_len(&sample_cursor, &mut total_encoded_bytes)?);
+    let page_limit = budget.saturating_sub(cursor_overhead + GOVERNANCE_RESULT_ENVELOPE_BYTES);
+
+    // Stream baseline entries into bounded atomic chunks linearly (never re-encoding a huge metric).
+    let chunk_target = (page_limit / 2).max(1024);
     let mut baseline_items: Vec<MetricBaselinePageEntry> = Vec::new();
+    let mut step = 0usize;
     for ((scope_id, metric), summary) in baselines {
-        let single = MetricBaselinePageEntry {
-            scope_id,
-            metric: metric.clone(),
-            summary,
-        };
-        let encoded_len = serde_json::to_vec(&single).map_or(usize::MAX, |v| v.len());
-        if encoded_len + 512 <= budget {
-            baseline_items.push(single);
-        } else {
-            // Split label_values across smaller chunks; ONLY the first chunk carries baseline_series_count.
-            let mut remaining_count = single.summary.baseline_series_count;
-            let mut cur_map: BTreeMap<String, BaselineLabelValues> = BTreeMap::new();
-            let mut cur_est = 128usize;
-            for (lname, lv) in single.summary.label_values {
-                let mut val_iter = lv.values.into_iter().peekable();
-                let mut series_with_lbl = lv.series_with_label;
-                while val_iter.peek().is_some() || series_with_lbl > 0 {
-                    let mut chunk_vals = BTreeSet::new();
-                    while let Some(v) = val_iter.peek() {
-                        let v_est = v.len() * 4 + 16;
-                        if !chunk_vals.is_empty() && cur_est + v_est + lname.len() + 64 > budget / 2
-                        {
-                            break;
-                        }
-                        if let Some(val) = val_iter.next() {
-                            cur_est += val.len() * 4 + 16;
-                            chunk_vals.insert(val);
-                        }
-                    }
-                    cur_map.insert(
-                        lname.clone(),
-                        BaselineLabelValues {
-                            series_with_label: series_with_lbl,
-                            values: chunk_vals,
+        check_abort(step, should_abort)?;
+        step += 1;
+        let metric_header_bytes =
+            96usize.saturating_add(json_encoded_len(&metric, &mut total_encoded_bytes)?);
+        let mut remaining_count = summary.baseline_series_count;
+        let mut cur_map: BTreeMap<String, BaselineLabelValues> = BTreeMap::new();
+        let mut cur_bytes = metric_header_bytes;
+
+        for (lname, lv) in summary.label_values {
+            let lname_overhead =
+                40usize.saturating_add(json_encoded_len(&lname, &mut total_encoded_bytes)?);
+            let mut val_iter = lv.values.into_iter().peekable();
+            let mut series_with_lbl = lv.series_with_label;
+            while val_iter.peek().is_some() || series_with_lbl > 0 {
+                check_abort(step, should_abort)?;
+                step += 1;
+                if !cur_map.is_empty() && cur_bytes.saturating_add(lname_overhead) > chunk_target {
+                    baseline_items.push(MetricBaselinePageEntry {
+                        scope_id,
+                        metric: metric.clone(),
+                        summary: MetricBaselineSummary {
+                            baseline_series_count: remaining_count,
+                            label_values: std::mem::take(&mut cur_map),
                         },
-                    );
-                    series_with_lbl = 0;
-                    if val_iter.peek().is_some() || cur_est >= budget / 2 {
-                        baseline_items.push(MetricBaselinePageEntry {
-                            scope_id,
-                            metric: metric.clone(),
-                            summary: MetricBaselineSummary {
-                                baseline_series_count: remaining_count,
-                                label_values: std::mem::take(&mut cur_map),
-                            },
-                        });
-                        remaining_count = 0;
-                        cur_est = 128;
+                    });
+                    remaining_count = 0;
+                    cur_bytes = metric_header_bytes;
+                }
+                cur_bytes = cur_bytes.saturating_add(lname_overhead);
+                let mut chunk_vals = BTreeSet::new();
+                while let Some(val_ref) = val_iter.peek() {
+                    check_abort(step, should_abort)?;
+                    step += 1;
+                    let v_len =
+                        json_encoded_len(val_ref, &mut total_encoded_bytes)?.saturating_add(1);
+                    if !chunk_vals.is_empty() && cur_bytes.saturating_add(v_len) > chunk_target {
+                        break;
+                    }
+                    if let Some(val) = val_iter.next() {
+                        cur_bytes = cur_bytes.saturating_add(v_len);
+                        chunk_vals.insert(val);
                     }
                 }
-            }
-            if !cur_map.is_empty() || remaining_count > 0 {
-                baseline_items.push(MetricBaselinePageEntry {
-                    scope_id,
-                    metric,
-                    summary: MetricBaselineSummary {
-                        baseline_series_count: remaining_count,
-                        label_values: cur_map,
+                cur_map.insert(
+                    lname.clone(),
+                    BaselineLabelValues {
+                        series_with_label: series_with_lbl,
+                        values: chunk_vals,
                     },
-                });
+                );
+                series_with_lbl = 0;
+                if val_iter.peek().is_some() || cur_bytes >= chunk_target {
+                    baseline_items.push(MetricBaselinePageEntry {
+                        scope_id,
+                        metric: metric.clone(),
+                        summary: MetricBaselineSummary {
+                            baseline_series_count: remaining_count,
+                            label_values: std::mem::take(&mut cur_map),
+                        },
+                    });
+                    remaining_count = 0;
+                    cur_bytes = metric_header_bytes;
+                }
             }
+        }
+        if !cur_map.is_empty() || remaining_count > 0 {
+            baseline_items.push(MetricBaselinePageEntry {
+                scope_id,
+                metric,
+                summary: MetricBaselineSummary {
+                    baseline_series_count: remaining_count,
+                    label_values: cur_map,
+                },
+            });
         }
     }
 
-    // Reserve base metadata on Page 0; strip active_schemas/churn_scopes into continuation pages if needed.
+    // Reserve base metadata on Page 0; pack the four variable-length lists linearly.
     let extra_active_schemas = std::mem::take(&mut base_summary.active_schemas);
     let extra_churn_scopes = std::mem::take(&mut base_summary.churn_scopes);
     base_summary.accepted_version = Some(GOVERNANCE_RPC_PROTOCOL_V2);
@@ -2435,99 +4127,153 @@ pub(crate) fn slice_governance_v2_pages(
         ..NodeGovernanceSnapshot::default()
     };
 
-    let fits_budget = |snap: &NodeGovernanceSnapshot| -> Result<bool, String> {
-        let len = serde_json::to_vec(snap)
-            .map_err(|e| format!("encode governance page: {e}"))?
-            .len();
-        // Reserve 256 bytes for `next_cursor` serialization overhead.
-        Ok(len.saturating_add(256) <= budget)
-    };
-
-    let mut pages: Vec<NodeGovernanceSnapshot> = vec![base_summary];
-    if !fits_budget(&pages[0])? {
+    let mut cur_len = json_encoded_len(&base_summary, &mut total_encoded_bytes)?;
+    if cur_len > page_limit {
+        return Err("governance base summary exceeds page byte budget".to_owned());
+    }
+    let cont_base_len = json_encoded_len(&make_continuation(), &mut total_encoded_bytes)?;
+    if cont_base_len > page_limit {
         return Err("governance base summary exceeds page byte budget".to_owned());
     }
 
-    // Pack active_schemas
+    let mut pages: Vec<NodeGovernanceSnapshot> = vec![base_summary];
+
+    // Helper: roll to a new continuation page while enforcing the 64-page protocol ceiling.
+    let open_next_page = |pages: &mut Vec<NodeGovernanceSnapshot>,
+                          item_cost_on_empty: usize,
+                          oversize_err: &str|
+     -> Result<usize, String> {
+        if cont_base_len.saturating_add(item_cost_on_empty) > page_limit {
+            return Err(oversize_err.to_owned());
+        }
+        if pages.len() >= MAX_GOVERNANCE_PAGES_PER_NODE {
+            return Err("governance response exceeds maximum page count".to_owned());
+        }
+        pages.push(make_continuation());
+        Ok(cont_base_len.saturating_add(item_cost_on_empty))
+    };
+
+    // 1. Pack active_schemas ("active_schemas":[] is always serialized in base JSON).
     for item in extra_active_schemas {
+        check_abort(step, should_abort)?;
+        step += 1;
+        let item_len = json_encoded_len(&item, &mut total_encoded_bytes)?;
         let cur = pages.last_mut().expect("non-empty pages");
-        cur.active_schemas.push(item);
-        if !fits_budget(cur)? {
-            let popped = cur.active_schemas.pop().expect("pushed item");
-            let mut next = make_continuation();
-            next.active_schemas.push(popped);
-            if !fits_budget(&next)? {
-                return Err("single active_schema entry exceeds page byte budget".to_owned());
-            }
-            pages.push(next);
+        let delta = if cur.active_schemas.is_empty() {
+            item_len
+        } else {
+            item_len.saturating_add(1)
+        };
+        if cur_len.saturating_add(delta) <= page_limit {
+            cur.active_schemas.push(item);
+            cur_len = cur_len.saturating_add(delta);
+        } else {
+            cur_len = open_next_page(
+                &mut pages,
+                item_len,
+                "single active_schema entry exceeds page byte budget",
+            )?;
+            pages
+                .last_mut()
+                .expect("non-empty pages")
+                .active_schemas
+                .push(item);
         }
     }
 
-    // Pack churn_scopes
+    // 2. Pack churn_scopes ("churn_scopes":[] is always serialized in base JSON).
     for item in extra_churn_scopes {
+        check_abort(step, should_abort)?;
+        step += 1;
+        let item_len = json_encoded_len(&item, &mut total_encoded_bytes)?;
         let cur = pages.last_mut().expect("non-empty pages");
-        cur.churn_scopes.push(item);
-        if !fits_budget(cur)? {
-            let popped = cur.churn_scopes.pop().expect("pushed item");
-            let mut next = make_continuation();
-            next.churn_scopes.push(popped);
-            if !fits_budget(&next)? {
-                return Err("single churn_scope entry exceeds page byte budget".to_owned());
-            }
-            pages.push(next);
+        let delta = if cur.churn_scopes.is_empty() {
+            item_len
+        } else {
+            item_len.saturating_add(1)
+        };
+        if cur_len.saturating_add(delta) <= page_limit {
+            cur.churn_scopes.push(item);
+            cur_len = cur_len.saturating_add(delta);
+        } else {
+            cur_len = open_next_page(
+                &mut pages,
+                item_len,
+                "single churn_scope entry exceeds page byte budget",
+            )?;
+            pages
+                .last_mut()
+                .expect("non-empty pages")
+                .churn_scopes
+                .push(item);
         }
     }
 
-    // Pack exact baseline entries
+    // 3. Pack exact_baseline_page (`,"exact_baseline_page":[` + `]` = 25 bytes when first added).
+    const BASELINE_FIELD_OPEN_BYTES: usize = 25;
     for item in baseline_items {
+        check_abort(step, should_abort)?;
+        step += 1;
+        let item_len = json_encoded_len(&item, &mut total_encoded_bytes)?;
         let cur = pages.last_mut().expect("non-empty pages");
-        cur.exact_baseline_page
-            .get_or_insert_with(Vec::new)
-            .push(item);
-        if !fits_budget(cur)? {
-            let popped = cur
-                .exact_baseline_page
-                .as_mut()
-                .and_then(Vec::pop)
-                .expect("pushed baseline");
-            if cur.exact_baseline_page.as_ref().is_some_and(Vec::is_empty) {
-                cur.exact_baseline_page = None;
-            }
-            let mut next = make_continuation();
-            next.exact_baseline_page = Some(vec![popped]);
-            if !fits_budget(&next)? {
-                return Err("single baseline entry exceeds page byte budget".to_owned());
-            }
-            pages.push(next);
+        let delta = if cur.exact_baseline_page.is_none() {
+            BASELINE_FIELD_OPEN_BYTES.saturating_add(item_len)
+        } else {
+            item_len.saturating_add(1)
+        };
+        if cur_len.saturating_add(delta) <= page_limit {
+            cur.exact_baseline_page
+                .get_or_insert_with(Vec::new)
+                .push(item);
+            cur_len = cur_len.saturating_add(delta);
+        } else {
+            cur_len = open_next_page(
+                &mut pages,
+                BASELINE_FIELD_OPEN_BYTES.saturating_add(item_len),
+                "single baseline entry exceeds page byte budget",
+            )?;
+            pages
+                .last_mut()
+                .expect("non-empty pages")
+                .exact_baseline_page = Some(vec![item]);
         }
     }
 
-    // Pack exact created label tuples
+    // 4. Pack exact_created_page (`,"exact_created_page":[` + `]` = 24 bytes when first added).
+    const CREATED_FIELD_OPEN_BYTES: usize = 24;
     for item in created {
+        check_abort(step, should_abort)?;
+        step += 1;
+        let item_len = json_encoded_len(&item, &mut total_encoded_bytes)?;
         let cur = pages.last_mut().expect("non-empty pages");
-        cur.exact_created_page
-            .get_or_insert_with(Vec::new)
-            .push(item);
-        if !fits_budget(cur)? {
-            let popped = cur
-                .exact_created_page
-                .as_mut()
-                .and_then(Vec::pop)
-                .expect("pushed created tuple");
-            if cur.exact_created_page.as_ref().is_some_and(Vec::is_empty) {
-                cur.exact_created_page = None;
-            }
-            let mut next = make_continuation();
-            next.exact_created_page = Some(vec![popped]);
-            if !fits_budget(&next)? {
-                return Err("single created series tuple exceeds page byte budget".to_owned());
-            }
-            pages.push(next);
+        let delta = if cur.exact_created_page.is_none() {
+            CREATED_FIELD_OPEN_BYTES.saturating_add(item_len)
+        } else {
+            item_len.saturating_add(1)
+        };
+        if cur_len.saturating_add(delta) <= page_limit {
+            cur.exact_created_page
+                .get_or_insert_with(Vec::new)
+                .push(item);
+            cur_len = cur_len.saturating_add(delta);
+        } else {
+            cur_len = open_next_page(
+                &mut pages,
+                CREATED_FIELD_OPEN_BYTES.saturating_add(item_len),
+                "single created series tuple exceeds page byte budget",
+            )?;
+            pages
+                .last_mut()
+                .expect("non-empty pages")
+                .exact_created_page = Some(vec![item]);
         }
     }
 
+    // Attach real cursors and verify every sealed page's exact wire size against budget & hard cap.
     let total_pages = pages.len();
+    let mut total_wire_bytes = 0usize;
     for (idx, page) in pages.iter_mut().enumerate() {
+        check_abort(idx, should_abort)?;
         if idx + 1 < total_pages {
             page.next_cursor = Some(GovernancePageCursor {
                 snapshot_id,
@@ -2538,8 +4284,18 @@ pub(crate) fn slice_governance_v2_pages(
                 expires_at_ms,
             });
         }
+        let actual_len = json_encoded_len(page, &mut total_encoded_bytes)?;
+        if actual_len.saturating_add(GOVERNANCE_RESULT_ENVELOPE_BYTES) > budget
+            || actual_len.saturating_add(GOVERNANCE_RESULT_ENVELOPE_BYTES) > hard_cap
+        {
+            return Err(format!(
+                "sealed governance page {idx} wire size {actual_len} exceeds page byte budget {budget}"
+            ));
+        }
+        total_wire_bytes = total_wire_bytes.saturating_add(actual_len);
     }
-    Ok(pages)
+
+    Ok((pages, total_wire_bytes, total_encoded_bytes))
 }
 
 /// Computes S4 cluster coverage and cross-primary exact attribution from collected node snapshots.
@@ -2557,21 +4313,6 @@ pub(crate) fn build_cluster_exact_attribution_and_coverage(
             .all(|s| s.accepted_version == Some(GOVERNANCE_RPC_PROTOCOL_V2));
     let any_missing_node = report.failed_nodes > 0 || report.active_only_nodes > 0;
     let continuous_since_ms = snapshots.iter().filter_map(|s| s.continuous_since_ms).max();
-
-    let effective_start_ms = if any_missing_node {
-        cut_ms
-    } else {
-        continuous_since_ms.map_or(cut_ms, |c| bucket_start_ms.max(c))
-    };
-    let covered_seconds = if any_missing_node || effective_start_ms >= cut_ms {
-        0
-    } else {
-        ((cut_ms.saturating_sub(effective_start_ms)) / 1000)
-            .min(window_secs as i64)
-            .max(0) as u64
-    };
-    let coverage_ratio =
-        round3((covered_seconds as f64 / window_secs.max(1) as f64).clamp(0.0, 1.0));
 
     let mut budget_incomplete_scopes: BTreeSet<u32> = BTreeSet::new();
     let mut merged_baselines: BTreeMap<(u32, String), MetricBaselineSummary> = BTreeMap::new();
@@ -2601,28 +4342,21 @@ pub(crate) fn build_cluster_exact_attribution_and_coverage(
         }
     }
 
-    let window_complete = !report.partial
-        && all_v2
-        && !any_missing_node
-        && effective_start_ms <= bucket_start_ms
-        && covered_seconds >= window_secs;
     let baseline_complete_global = !report.partial
         && all_v2
         && !any_missing_node
         && continuous_since_ms.is_some_and(|c| c <= bucket_start_ms)
         && budget_incomplete_scopes.is_empty();
 
-    let coverage = GovernanceCoverage {
-        requested_window_seconds: window_secs,
-        bucket_start_ms,
-        effective_start_ms,
-        as_of_ms: cut_ms,
+    let coverage = build_governance_coverage(
+        window_secs,
+        cut_ms,
         continuous_since_ms,
-        covered_seconds,
-        coverage_ratio,
-        window_complete,
-        baseline_complete: baseline_complete_global,
-    };
+        report.partial,
+        any_missing_node,
+        all_v2,
+        baseline_complete_global,
+    );
 
     if !all_v2 {
         return (None, coverage);
@@ -2995,6 +4729,7 @@ pub(crate) fn aggregate_cluster_governance_with_report(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn aggregate_cluster_governance_exact(
     snapshots: &[NodeGovernanceSnapshot],
@@ -3008,6 +4743,37 @@ pub(crate) fn aggregate_cluster_governance_exact(
     collection: Option<&GovernanceCollectionReport>,
     exact_attribution: Option<&ExactClusterAttribution>,
     coverage_override: Option<&GovernanceCoverage>,
+) -> serde_json::Value {
+    aggregate_cluster_governance_exact_sorted(
+        snapshots,
+        scope_names,
+        quota_config,
+        default_limits,
+        limit,
+        window_secs,
+        partial_flag,
+        is_scoped,
+        collection,
+        exact_attribution,
+        coverage_override,
+        GovernanceSortOrder::Active,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn aggregate_cluster_governance_exact_sorted(
+    snapshots: &[NodeGovernanceSnapshot],
+    scope_names: &BTreeMap<u32, String>,
+    quota_config: &CardinalityConfig,
+    default_limits: QuotaLimits,
+    limit: usize,
+    window_secs: u64,
+    partial_flag: bool,
+    is_scoped: bool,
+    collection: Option<&GovernanceCollectionReport>,
+    exact_attribution: Option<&ExactClusterAttribution>,
+    coverage_override: Option<&GovernanceCoverage>,
+    sort: GovernanceSortOrder,
 ) -> serde_json::Value {
     let window_f = window_secs.max(1) as f64;
     let enabled = match collection {
@@ -3142,16 +4908,39 @@ pub(crate) fn aggregate_cluster_governance_exact(
             }),
         ));
     }
+    // Independently rank new-series-rate Top-N BEFORE active truncation (W8(a)).
+    let mut products_by_rate_idx: Vec<usize> = products
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, p)| (p.1 > 0).then_some(idx))
+        .collect();
+    products_by_rate_idx.sort_by(|&ia, &ib| {
+        let a = &products[ia];
+        let b = &products[ib];
+        b.1.cmp(&a.1)
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let top_products_by_rate: Vec<serde_json::Value> = products_by_rate_idx
+        .into_iter()
+        .take(limit)
+        .map(|idx| products[idx].3.clone())
+        .collect();
+
     products.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
     });
-    let top_products: Vec<serde_json::Value> = products
+    let active_top_products: Vec<serde_json::Value> = products
         .into_iter()
         .take(limit)
         .map(|(_, _, _, v)| v)
         .collect();
+    let top_products = match sort {
+        GovernanceSortOrder::Active => active_top_products,
+        GovernanceSortOrder::NewSeriesRate => top_products_by_rate.clone(),
+    };
 
     let mut tenants: Vec<(u64, u64, String, serde_json::Value)> = tenants_map
         .into_iter()
@@ -3181,16 +4970,38 @@ pub(crate) fn aggregate_cluster_governance_exact(
             )
         })
         .collect();
+    let mut tenants_by_rate_idx: Vec<usize> = tenants
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, t)| (t.1 > 0).then_some(idx))
+        .collect();
+    tenants_by_rate_idx.sort_by(|&ia, &ib| {
+        let a = &tenants[ia];
+        let b = &tenants[ib];
+        b.1.cmp(&a.1)
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let top_tenants_by_rate: Vec<serde_json::Value> = tenants_by_rate_idx
+        .into_iter()
+        .take(limit)
+        .map(|idx| tenants[idx].3.clone())
+        .collect();
+
     tenants.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
     });
-    let top_tenants: Vec<serde_json::Value> = tenants
+    let active_top_tenants: Vec<serde_json::Value> = tenants
         .into_iter()
         .take(limit)
         .map(|(_, _, _, v)| v)
         .collect();
+    let top_tenants = match sort {
+        GovernanceSortOrder::Active => active_top_tenants,
+        GovernanceSortOrder::NewSeriesRate => top_tenants_by_rate.clone(),
+    };
 
     // 2. Metrics
     let mut all_metrics: BTreeSet<(u32, String)> = active_by_metric.keys().cloned().collect();
@@ -3223,17 +5034,40 @@ pub(crate) fn aggregate_cluster_governance_exact(
             )
         })
         .collect();
+    let mut metrics_by_rate_idx: Vec<usize> = metrics
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, m)| (m.1 > 0).then_some(idx))
+        .collect();
+    metrics_by_rate_idx.sort_by(|&ia, &ib| {
+        let a = &metrics[ia];
+        let b = &metrics[ib];
+        b.1.cmp(&a.1)
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let top_metrics_by_rate: Vec<serde_json::Value> = metrics_by_rate_idx
+        .into_iter()
+        .take(limit)
+        .map(|idx| metrics[idx].4.clone())
+        .collect();
+
     metrics.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
     });
-    let top_metrics: Vec<serde_json::Value> = metrics
+    let active_top_metrics: Vec<serde_json::Value> = metrics
         .into_iter()
         .take(limit)
         .map(|(_, _, _, _, v)| v)
         .collect();
+    let top_metrics = match sort {
+        GovernanceSortOrder::Active => active_top_metrics,
+        GovernanceSortOrder::NewSeriesRate => top_metrics_by_rate.clone(),
+    };
 
     // 3. Labels
     let mut all_labels: BTreeSet<String> = active_by_label.keys().cloned().collect();
@@ -3259,16 +5093,38 @@ pub(crate) fn aggregate_cluster_governance_exact(
             )
         })
         .collect();
+    let mut labels_by_rate_idx: Vec<usize> = labels
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, l)| (l.1 > 0).then_some(idx))
+        .collect();
+    labels_by_rate_idx.sort_by(|&ia, &ib| {
+        let a = &labels[ia];
+        let b = &labels[ib];
+        b.1.cmp(&a.1)
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let top_labels_by_rate: Vec<serde_json::Value> = labels_by_rate_idx
+        .into_iter()
+        .take(limit)
+        .map(|idx| labels[idx].3.clone())
+        .collect();
+
     labels.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
     });
-    let top_labels: Vec<serde_json::Value> = labels
+    let active_top_labels: Vec<serde_json::Value> = labels
         .into_iter()
         .take(limit)
         .map(|(_, _, _, v)| v)
         .collect();
+    let top_labels = match sort {
+        GovernanceSortOrder::Active => active_top_labels,
+        GovernanceSortOrder::NewSeriesRate => top_labels_by_rate.clone(),
+    };
 
     // 4. Churn Attribution (W8(c) / B1): exact per-series attribution when cross-primary
     // baseline + created tuples are available; equal-split initial distribution for brand-new
@@ -3603,41 +5459,33 @@ pub(crate) fn aggregate_cluster_governance_exact(
         let window_ms = (window_secs as i64).saturating_mul(1000);
         let bucket_start_ms = governance_window_start_ms(as_of_ms, window_ms);
         let continuous_since_ms = snapshots.iter().filter_map(|s| s.continuous_since_ms).max();
-        let effective_start_ms = if partial {
-            as_of_ms
-        } else {
-            continuous_since_ms.map_or(bucket_start_ms, |c| bucket_start_ms.max(c))
-        };
-        let covered_seconds = if partial || effective_start_ms >= as_of_ms {
-            0
-        } else {
-            ((as_of_ms.saturating_sub(effective_start_ms)) / 1000)
-                .min(window_secs as i64)
-                .max(0) as u64
-        };
-        let coverage_ratio =
-            round3((covered_seconds as f64 / window_secs.max(1) as f64).clamp(0.0, 1.0));
-        let window_complete =
-            !partial && effective_start_ms <= bucket_start_ms && covered_seconds >= window_secs;
         let baseline_complete = !partial
             && continuous_since_ms.is_some_and(|c| c <= bucket_start_ms)
             && exact_attribution.is_some();
-        GovernanceCoverage {
-            requested_window_seconds: window_secs,
-            bucket_start_ms,
-            effective_start_ms,
+        let any_missing_node =
+            collection.is_some_and(|r| r.failed_nodes > 0 || r.active_only_nodes > 0);
+        let all_v2 = exact_attribution.is_some()
+            || (!snapshots.is_empty()
+                && snapshots
+                    .iter()
+                    .all(|s| s.accepted_version == Some(GOVERNANCE_RPC_PROTOCOL_V2)));
+        // Preserve unit-test semantics when continuous_since_ms is omitted on synthetic snapshots.
+        let effective_cont = continuous_since_ms.or(Some(bucket_start_ms));
+        build_governance_coverage(
+            window_secs,
             as_of_ms,
-            continuous_since_ms,
-            covered_seconds,
-            coverage_ratio,
-            window_complete,
+            effective_cont,
+            partial,
+            any_missing_node,
+            all_v2,
             baseline_complete,
-        }
+        )
     });
 
     let mut data = serde_json::Map::new();
     data.insert("enabled".to_owned(), json!(enabled));
     data.insert("window_seconds".to_owned(), json!(window_secs));
+    data.insert("sort".to_owned(), json!(sort.as_str()));
     data.insert("generated_at_ms".to_owned(), json!(generated_at_ms));
     data.insert("partial".to_owned(), json!(partial));
     data.insert("coverage".to_owned(), json!(computed_coverage));
@@ -3657,6 +5505,13 @@ pub(crate) fn aggregate_cluster_governance_exact(
     data.insert("top_products".to_owned(), json!(top_products));
     data.insert("top_metrics".to_owned(), json!(top_metrics));
     data.insert("top_labels".to_owned(), json!(top_labels));
+    data.insert("top_tenants_by_rate".to_owned(), json!(top_tenants_by_rate));
+    data.insert(
+        "top_products_by_rate".to_owned(),
+        json!(top_products_by_rate),
+    );
+    data.insert("top_metrics_by_rate".to_owned(), json!(top_metrics_by_rate));
+    data.insert("top_labels_by_rate".to_owned(), json!(top_labels_by_rate));
     data.insert(
         "churn_attribution".to_owned(),
         json!({
@@ -3843,8 +5698,19 @@ mod tests {
         assert!(msg.contains("active_series"), "{msg}");
         assert!(msg.contains("max_active_series=100"), "{msg}");
         assert!(msg.contains("product \"acme:payments\""), "{msg}");
-        assert!(msg.contains("payments_total(10)"), "{msg}");
-        assert!(msg.contains("pod(10 vals, 100.0% churn)"), "{msg}");
+        assert!(msg.contains("top_metrics=[] (confirmed=0)"), "{msg}");
+        assert!(
+            msg.contains("rejected_batch_metrics=[payments_total(10)]"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("rejected_batch_changing_labels=[pod(10 vals)]"),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("% churn"),
+            "cold-start rejected batch must never fabricate churn %: {msg}"
+        );
         assert!(!msg.contains("999"), "must redact raw ScopeId: {msg}");
         assert!(!msg.contains("env("), "static label must not appear: {msg}");
     }
@@ -4724,5 +6590,1189 @@ mod tests {
             }],
         );
         assert_eq!(hits, vec![vec![true, false]]);
+    }
+
+    #[test]
+    fn w8_a_independent_rate_top_n_before_truncation_all_four_dims() {
+        // 15 legacy tenants (48..62 active, 0 new) + 3 hot products (red:checkout 7 new,
+        // red:edge 10 new, blue:private 3 new). At limit=15 and limit=1, active top_* stays
+        // backwards-compatible while top_*_by_rate must independently return the highest-rate
+        // sources BEFORE truncation across all 4 dimensions.
+        let mut active_schemas = Vec::new();
+        let mut active_by_scope_total = BTreeMap::new();
+        let mut scope_names = BTreeMap::new();
+        let mut churn_scopes = Vec::new();
+
+        for i in 0u32..15 {
+            let sid = 10 + i;
+            let cnt = 48 + u64::from(i);
+            scope_names.insert(sid, format!("old{i:02}:legacy"));
+            active_by_scope_total.insert(sid, cnt);
+            active_schemas.push(ActiveSchemaSnapshot {
+                scope_id: sid,
+                metric: format!("legacy_gauge_{i:02}"),
+                labels: vec![format!("legacy{i:02}")],
+                active_series: cnt,
+            });
+        }
+
+        // Hot new sources with far lower active counts than the 15 legacy tenants.
+        scope_names.insert(100, "red:checkout".to_owned());
+        scope_names.insert(101, "red:edge".to_owned());
+        scope_names.insert(102, "blue:private".to_owned());
+        active_by_scope_total.insert(100, 22);
+        active_by_scope_total.insert(101, 12);
+        active_by_scope_total.insert(102, 9);
+        active_schemas.push(ActiveSchemaSnapshot {
+            scope_id: 100,
+            metric: "hits".to_owned(),
+            labels: vec!["env".to_owned(), "pod".to_owned(), "instance".to_owned()],
+            active_series: 22,
+        });
+        active_schemas.push(ActiveSchemaSnapshot {
+            scope_id: 101,
+            metric: "hits".to_owned(),
+            labels: vec!["env".to_owned(), "instance".to_owned()],
+            active_series: 12,
+        });
+        active_schemas.push(ActiveSchemaSnapshot {
+            scope_id: 102,
+            metric: "private_metric".to_owned(),
+            labels: vec!["env".to_owned(), "secretkey".to_owned()],
+            active_series: 9,
+        });
+
+        let mut env_sk_10 = ValueSketch::default();
+        env_sk_10.insert_bytes(b"steady");
+        let mut inst_sk_10 = ValueSketch::default();
+        for i in 0..10 {
+            inst_sk_10.insert_bytes(format!("new{i}").as_bytes());
+        }
+        let mut pod_sk_7 = ValueSketch::default();
+        for i in 0..7 {
+            pod_sk_7.insert_bytes(format!("r{i}").as_bytes());
+        }
+        let mut sec_sk_3 = ValueSketch::default();
+        for i in 0..3 {
+            sec_sk_3.insert_bytes(format!("s{i}").as_bytes());
+        }
+        churn_scopes.push(ScopeChurnSnapshot {
+            scope_id: 100,
+            new_series: 7,
+            overflow_new_series: 0,
+            metrics: vec![MetricChurnSnapshot {
+                metric: "hits".to_owned(),
+                new_series: 7,
+                label_values: BTreeMap::from([
+                    ("env".to_owned(), env_sk_10.clone()),
+                    ("pod".to_owned(), pod_sk_7.clone()),
+                ]),
+            }],
+            labels: vec![
+                LabelChurnSnapshot {
+                    label: "env".to_owned(),
+                    new_series: 7,
+                    values: env_sk_10.clone(),
+                },
+                LabelChurnSnapshot {
+                    label: "pod".to_owned(),
+                    new_series: 7,
+                    values: pod_sk_7,
+                },
+            ],
+        });
+        churn_scopes.push(ScopeChurnSnapshot {
+            scope_id: 101,
+            new_series: 10,
+            overflow_new_series: 0,
+            metrics: vec![MetricChurnSnapshot {
+                metric: "hits".to_owned(),
+                new_series: 10,
+                label_values: BTreeMap::from([
+                    ("env".to_owned(), env_sk_10.clone()),
+                    ("instance".to_owned(), inst_sk_10.clone()),
+                ]),
+            }],
+            labels: vec![
+                LabelChurnSnapshot {
+                    label: "env".to_owned(),
+                    new_series: 10,
+                    values: env_sk_10.clone(),
+                },
+                LabelChurnSnapshot {
+                    label: "instance".to_owned(),
+                    new_series: 10,
+                    values: inst_sk_10,
+                },
+            ],
+        });
+        churn_scopes.push(ScopeChurnSnapshot {
+            scope_id: 102,
+            new_series: 3,
+            overflow_new_series: 0,
+            metrics: vec![MetricChurnSnapshot {
+                metric: "private_metric".to_owned(),
+                new_series: 3,
+                label_values: BTreeMap::from([
+                    ("env".to_owned(), env_sk_10.clone()),
+                    ("secretkey".to_owned(), sec_sk_3.clone()),
+                ]),
+            }],
+            labels: vec![
+                LabelChurnSnapshot {
+                    label: "env".to_owned(),
+                    new_series: 3,
+                    values: env_sk_10,
+                },
+                LabelChurnSnapshot {
+                    label: "secretkey".to_owned(),
+                    new_series: 3,
+                    values: sec_sk_3,
+                },
+            ],
+        });
+
+        let snap = NodeGovernanceSnapshot {
+            enabled: true,
+            wall_ms: 1_766_168_400_000,
+            active_by_scope_total,
+            active_schemas,
+            churn_scopes,
+            ..Default::default()
+        };
+        let report15 = aggregate_cluster_governance(
+            &[snap.clone()],
+            &scope_names,
+            &CardinalityConfig::default(),
+            QuotaLimits::default(),
+            15,
+            300,
+            false,
+        );
+        let data15 = &report15["data"];
+        // Active Top-15 stays backwards compatible (all 15 legacy tenants, 0 new).
+        assert_eq!(data15["top_tenants"].as_array().unwrap().len(), 15);
+        assert_eq!(
+            data15["top_tenants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["new_series"].as_u64().unwrap())
+                .sum::<u64>(),
+            0
+        );
+        // Independent rate Top-15 computed BEFORE truncation finds red (17), red:edge (10), hits (10), env (20).
+        let rate_tenants = data15["top_tenants_by_rate"]
+            .as_array()
+            .expect("top_tenants_by_rate must exist");
+        assert_eq!(rate_tenants[0]["tenant"], "red");
+        assert_eq!(rate_tenants[0]["new_series"], 17);
+        assert_eq!(rate_tenants[1]["tenant"], "blue");
+        assert_eq!(rate_tenants[1]["new_series"], 3);
+
+        let rate_products = data15["top_products_by_rate"]
+            .as_array()
+            .expect("top_products_by_rate must exist");
+        assert_eq!(rate_products[0]["product"], "red:edge");
+        assert_eq!(rate_products[0]["new_series"], 10);
+        assert_eq!(rate_products[1]["product"], "red:checkout");
+        assert_eq!(rate_products[1]["new_series"], 7);
+        assert_eq!(rate_products[2]["product"], "blue:private");
+        assert_eq!(rate_products[2]["new_series"], 3);
+
+        let rate_metrics = data15["top_metrics_by_rate"]
+            .as_array()
+            .expect("top_metrics_by_rate must exist");
+        assert_eq!(rate_metrics[0]["product"], "red:edge");
+        assert_eq!(rate_metrics[0]["metric"], "hits");
+        assert_eq!(rate_metrics[0]["new_series"], 10);
+
+        let rate_labels = data15["top_labels_by_rate"]
+            .as_array()
+            .expect("top_labels_by_rate must exist");
+        assert_eq!(rate_labels[0]["label"], "env");
+        assert_eq!(rate_labels[0]["new_series"], 20);
+        assert_eq!(rate_labels[1]["label"], "instance");
+        assert_eq!(rate_labels[1]["new_series"], 10);
+
+        // Minimal limit=1 case: Top-1 rate still surfaces the true #1 in all 4 dims!
+        let report1 = aggregate_cluster_governance(
+            &[snap],
+            &scope_names,
+            &CardinalityConfig::default(),
+            QuotaLimits::default(),
+            1,
+            60,
+            false,
+        );
+        let data1 = &report1["data"];
+        assert_eq!(data1["top_tenants_by_rate"][0]["tenant"], "red");
+        assert_eq!(data1["top_products_by_rate"][0]["product"], "red:edge");
+        assert_eq!(data1["top_metrics_by_rate"][0]["metric"], "hits");
+        assert_eq!(data1["top_labels_by_rate"][0]["label"], "env");
+    }
+
+    #[test]
+    fn w8_b_429_uses_confirmed_contributions_only_and_swaps_83_33_vs_16_67() {
+        let now_ms = 1_766_168_000_000i64;
+        for (pay_n, task_n, first_lbl, second_lbl, first_m, second_m) in [
+            (10usize, 2usize, "pod", "instance", "pay", "task"),
+            (2usize, 10usize, "instance", "pod", "task", "pay"),
+        ] {
+            let mut gov = GovernanceState::new(true);
+            let scope = ScopeId(42);
+            for i in 0..pay_n {
+                let p = pack(&[
+                    ("__name__", "pay"),
+                    ("pod", &i.to_string()),
+                    ("env", "prod"),
+                ]);
+                let sid = gov.registry.intern_from_packed(scope, &p);
+                gov.registry.add_active(scope, sid, 1);
+                gov.churn
+                    .record_new_series_packed(&mut gov.registry, now_ms, scope, &p);
+            }
+            for i in 0..task_n {
+                let p = pack(&[
+                    ("__name__", "task"),
+                    ("instance", &i.to_string()),
+                    ("env", "prod"),
+                ]);
+                let sid = gov.registry.intern_from_packed(scope, &p);
+                gov.registry.add_active(scope, sid, 1);
+                gov.churn
+                    .record_new_series_packed(&mut gov.registry, now_ms, scope, &p);
+            }
+            let rejected = pack(&[
+                ("__name__", "pay"),
+                ("pod", &pay_n.to_string()),
+                ("env", "prod"),
+            ]);
+            let msg = gov.explain_quota_exceeded(
+                scope,
+                "q:check",
+                None,
+                QuotaDimension::ActiveSeries,
+                12,
+                13,
+                QuotaLimits {
+                    max_active_series: 12,
+                    ..QuotaLimits::default()
+                },
+                None,
+                &[rejected.as_slice()],
+                now_ms,
+            );
+            // Must NOT mix the rejected 13th write into confirmed metrics or labels!
+            assert!(
+                msg.contains(&format!("top_metrics=[{first_m}(10), {second_m}(2)]")),
+                "confirmed top_metrics must not include rejected batch: {msg}"
+            );
+            assert!(
+                !msg.contains("50.0%"),
+                "must never fabricate equal 50.0% shares: {msg}"
+            );
+            assert!(
+                !msg.contains("env("),
+                "constant env must never appear: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("{first_lbl}(10 vals, 10/12 = 83.33%")),
+                "expected {first_lbl} at 83.33%: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("{second_lbl}(2 vals, 2/12 = 16.67%")),
+                "expected {second_lbl} at 16.67%: {msg}"
+            );
+            let pos_first = msg.find(&format!("{first_lbl}(")).unwrap();
+            let pos_second = msg.find(&format!("{second_lbl}(")).unwrap();
+            assert!(
+                pos_first < pos_second,
+                "higher contributor {first_lbl} must precede {second_lbl}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn w8_coverage_distinguishes_open_minute_from_real_gaps_and_84s_complete() {
+        let cut_ms = 1_766_168_430_000i64; // exact :30s into minute 1_766_168_400_000
+        let mature_since = cut_ms - 7_200_000; // running 2 hours continuously
+        let fresh_since = cut_ms - 90_000; // started 90s ago (real history gap for 5m/15m/60m)
+
+        let v2_snap =
+            |cont_since: i64, incomplete_scopes: Option<Vec<u32>>| NodeGovernanceSnapshot {
+                enabled: true,
+                wall_ms: cut_ms,
+                accepted_version: Some(GOVERNANCE_RPC_PROTOCOL_V2),
+                cut_ms: Some(cut_ms),
+                continuous_since_ms: Some(cont_since),
+                exact_incomplete_scopes: incomplete_scopes,
+                ..Default::default()
+            };
+        let clean_report = GovernanceCollectionReport::default();
+
+        // 1. 84s window at :30s past minute with mature history: 90s >= 84s -> complete!
+        let (_, cov84) = build_cluster_exact_attribution_and_coverage(
+            &[v2_snap(mature_since, None)],
+            &clean_report,
+            84,
+            cut_ms,
+        );
+        let j84 = serde_json::to_value(&cov84).unwrap();
+        assert_eq!(j84["window_complete"], true);
+        assert_eq!(j84["baseline_complete"], true);
+        assert_eq!(j84["history_complete"], true);
+        assert_eq!(j84["current_minute_in_progress"], false);
+        assert_eq!(j84["coverage_status"], "complete");
+
+        // 2. Whole-minute 5m/15m/60m on mature cluster: window_complete stays false (NOT forced!),
+        //    but history_complete=true, current_minute_in_progress=true, status="current_minute_in_progress".
+        for win in [300u64, 900, 3600] {
+            let (_, cov) = build_cluster_exact_attribution_and_coverage(
+                &[v2_snap(mature_since, None)],
+                &clean_report,
+                win,
+                cut_ms,
+            );
+            let j = serde_json::to_value(&cov).unwrap();
+            assert_eq!(
+                j["window_complete"], false,
+                "win={win}: must not force complete"
+            );
+            assert_eq!(j["baseline_complete"], true, "win={win}");
+            assert_eq!(j["history_complete"], true, "win={win}");
+            assert_eq!(j["current_minute_in_progress"], true, "win={win}");
+            assert_eq!(
+                j["coverage_status"], "current_minute_in_progress",
+                "win={win}"
+            );
+        }
+
+        // 3. Real startup/restart gap: continuous_since_ms > bucket_start_ms -> history_gap!
+        let (_, cov_gap) = build_cluster_exact_attribution_and_coverage(
+            &[v2_snap(fresh_since, None)],
+            &clean_report,
+            300,
+            cut_ms,
+        );
+        let j_gap = serde_json::to_value(&cov_gap).unwrap();
+        assert_eq!(j_gap["window_complete"], false);
+        assert_eq!(j_gap["baseline_complete"], false);
+        assert_eq!(j_gap["history_complete"], false);
+        assert_eq!(j_gap["current_minute_in_progress"], false);
+        assert_eq!(j_gap["coverage_status"], "history_gap");
+
+        // 4. Real baseline incomplete (page-budget overflow): history_complete=true, baseline_complete=false!
+        let (_, cov_base) = build_cluster_exact_attribution_and_coverage(
+            &[v2_snap(mature_since, Some(vec![2]))],
+            &clean_report,
+            300,
+            cut_ms,
+        );
+        let j_base = serde_json::to_value(&cov_base).unwrap();
+        assert_eq!(j_base["history_complete"], true);
+        assert_eq!(j_base["baseline_complete"], false);
+        assert_eq!(j_base["coverage_status"], "baseline_incomplete");
+
+        // 5. Partial node failure: partial_nodes!
+        let partial_report = GovernanceCollectionReport {
+            partial: true,
+            failed_nodes: 1,
+            ..Default::default()
+        };
+        let (_, cov_part) = build_cluster_exact_attribution_and_coverage(
+            &[v2_snap(mature_since, None)],
+            &partial_report,
+            300,
+            cut_ms,
+        );
+        let j_part = serde_json::to_value(&cov_part).unwrap();
+        assert_eq!(j_part["history_complete"], false);
+        assert_eq!(j_part["baseline_complete"], false);
+        assert_eq!(j_part["coverage_status"], "partial_nodes");
+    }
+
+    #[test]
+    fn w8_b_429_single_metric_skew_onlypod_must_not_equal_split_and_declares_local_scope() {
+        // Reproduces exact `skew.py` `q:onlypod` counterexample:
+        // Minute 0 baseline: traffic{pod=p0,instance=i0,env=fixed} and {pod=p1,instance=i1,env=fixed}.
+        // Minute 1 rotate:   traffic{pod=newp0,instance=i0,env=fixed} and {pod=newp1,instance=i1,env=fixed}.
+        // Minute 15 reject:  baseline slid out of 15m window; ONLY `pod` actually changed,
+        //                    while `instance` reused `{i0, i1}` from baseline.
+        // Without exact baseline-relative attribution, 429 must NEVER equal-split `instance` 50/50
+        // as confirmed truth, and must explicitly declare `attribution_scope=local_node(`.
+        let mut gov = GovernanceState::new(true);
+        let scope = ScopeId(77);
+        let t0 = 1_766_160_000_000i64;
+        let t1 = t0 + 60_000;
+        let t15 = t0 + 15 * 60_000 + 4_000;
+
+        for (p, inst) in [("p0", "i0"), ("p1", "i1")] {
+            let packed = pack(&[
+                ("__name__", "traffic"),
+                ("pod", p),
+                ("instance", inst),
+                ("env", "fixed"),
+            ]);
+            let sid = gov.registry.intern_from_packed(scope, &packed);
+            gov.registry.add_active(scope, sid, 1);
+            gov.churn
+                .record_new_series_packed(&mut gov.registry, t0, scope, &packed);
+        }
+        for (p, inst) in [("newp0", "i0"), ("newp1", "i1")] {
+            let packed = pack(&[
+                ("__name__", "traffic"),
+                ("pod", p),
+                ("instance", inst),
+                ("env", "fixed"),
+            ]);
+            let sid = gov.registry.intern_from_packed(scope, &packed);
+            gov.registry.add_active(scope, sid, 1);
+            gov.churn
+                .record_new_series_packed(&mut gov.registry, t1, scope, &packed);
+        }
+
+        let rejected = pack(&[("__name__", "rejected_only"), ("zz", "redacted")]);
+        let msg = gov.explain_quota_exceeded(
+            scope,
+            "q:onlypod",
+            None,
+            QuotaDimension::ActiveSeries,
+            4,
+            5,
+            QuotaLimits {
+                max_active_series: 4,
+                ..QuotaLimits::default()
+            },
+            None,
+            &[rejected.as_slice()],
+            t15,
+        );
+        assert!(
+            msg.contains("attribution_scope=local_node("),
+            "429 must explicitly declare local node scope, window, and denominator: {msg}"
+        );
+        assert!(
+            !msg.contains("instance(2 vals, 1/2 = 50.00% confirmed_15m)"),
+            "429 must NEVER equal-split unchanged `instance` as 50.00% confirmed_15m: {msg}"
+        );
+        assert!(
+            !msg.contains("rejected_only") && !msg.contains("redacted"),
+            "rejected batch must never leak into confirmed 429: {msg}"
+        );
+    }
+
+    #[test]
+    fn w8_b_429_exact_local_attribution_covers_all_seven_skew_cases_and_incomplete_guards() {
+        let scope = ScopeId(88);
+        let t0 = 1_766_160_000_000i64;
+        let t15 = t0 + 15 * 60_000 + 4_000;
+        let bucket_start_ms = governance_window_start_ms((t15 / 1000) * 1000, 15 * 60 * 1000);
+        let continuous_since_ms = t0; // continuous across baseline -> Established
+
+        let make_tuple = |p: &str, inst: &str| SeriesLabelTuple {
+            scope_id: scope.0,
+            metric: "traffic".to_owned(),
+            labels: vec![
+                ("env".to_owned(), b"fixed".to_vec()),
+                ("instance".to_owned(), inst.as_bytes().to_vec()),
+                ("pod".to_owned(), p.as_bytes().to_vec()),
+            ],
+        };
+        let mut base = MetricBaselineSummary::default();
+        base.add_series_labels(&make_tuple("p0", "i0").labels);
+        base.add_series_labels(&make_tuple("p1", "i1").labels);
+        let baselines = BTreeMap::from([((scope.0, "traffic".to_owned()), base)]);
+
+        // All 7 skew cases: (name, pod_new, inst_new, dim, want_pod_pct, want_inst_pct)
+        type SkewCase<'a> = (
+            &'a str,
+            usize,
+            usize,
+            QuotaDimension,
+            Option<&'a str>,
+            Option<&'a str>,
+        );
+        let cases: &[SkewCase<'_>] = &[
+            (
+                "q:onlypod",
+                2,
+                0,
+                QuotaDimension::ActiveSeries,
+                Some("pod(2 vals, 2/2 = 100.00% confirmed_15m)"),
+                None,
+            ),
+            (
+                "q:onlyinstance",
+                0,
+                2,
+                QuotaDimension::ActiveSeries,
+                None,
+                Some("instance(2 vals, 2/2 = 100.00% confirmed_15m)"),
+            ),
+            (
+                "q:morepod",
+                10,
+                2,
+                QuotaDimension::ActiveSeries,
+                Some("pod(10 vals, 10/12 = 83.33% confirmed_15m)"),
+                Some("instance(2 vals, 2/12 = 16.67% confirmed_15m)"),
+            ),
+            (
+                "q:moreinstance",
+                2,
+                10,
+                QuotaDimension::ActiveSeries,
+                Some("pod(2 vals, 2/12 = 16.67% confirmed_15m)"),
+                Some("instance(10 vals, 10/12 = 83.33% confirmed_15m)"),
+            ),
+            (
+                "q:rate",
+                10,
+                2,
+                QuotaDimension::NewSeriesRate,
+                Some("pod(10 vals, 10/12 = 83.33% confirmed_15m)"),
+                Some("instance(2 vals, 2/12 = 16.67% confirmed_15m)"),
+            ),
+            (
+                "q:even",
+                2,
+                2,
+                QuotaDimension::ActiveSeries,
+                Some("pod(2 vals, 2/4 = 50.00% confirmed_15m)"),
+                Some("instance(2 vals, 2/4 = 50.00% confirmed_15m)"),
+            ),
+            ("q:aged", 0, 0, QuotaDimension::ActiveSeries, None, None),
+        ];
+
+        for &(route, a, b, dim, want_pod, want_inst) in cases {
+            let mut created = Vec::new();
+            for j in 0..a {
+                created.push(make_tuple(&format!("newp{j}"), &format!("i{}", j % 2)));
+            }
+            for j in 0..b {
+                created.push(make_tuple(&format!("p{}", j % 2), &format!("newi{j}")));
+            }
+            let local = compute_local_scope_15m_attribution(
+                scope,
+                &baselines,
+                &created,
+                continuous_since_ms,
+                bucket_start_ms,
+                false,
+                false,
+                false,
+                true,
+            );
+            assert_eq!(local.incomplete_reason, None, "{route}");
+            let mut gov = GovernanceState::new(true);
+            let sid = gov.registry.intern_from_packed(
+                scope,
+                &pack(&[
+                    ("__name__", "traffic"),
+                    ("pod", "p0"),
+                    ("instance", "i0"),
+                    ("env", "fixed"),
+                ]),
+            );
+            gov.registry.add_active(scope, sid, (2 + a + b) as u64);
+            let msg = gov.explain_quota_exceeded_exact(
+                scope,
+                route,
+                None,
+                dim,
+                (2 + a + b) as u64,
+                (3 + a + b) as u64,
+                QuotaLimits {
+                    max_active_series: (2 + a + b) as u64,
+                    ..QuotaLimits::default()
+                },
+                None,
+                None,
+                &[],
+                t15,
+                Some(2),
+                Some(&local),
+            );
+            assert!(
+                msg.contains(&format!(
+                    "attribution_scope=local_node(node-2, primary_tablets, window=15m, confirmed_15m={})",
+                    a + b
+                )),
+                "{route}: {msg}"
+            );
+            let want_metric_count = if dim == QuotaDimension::NewSeriesRate {
+                a + b
+            } else {
+                2 + a + b
+            };
+            assert!(
+                msg.contains(&format!("top_metrics=[traffic({want_metric_count})]")),
+                "{route}: {msg}"
+            );
+            if let Some(p) = want_pod {
+                assert!(msg.contains(p), "{route}: expected {p} in {msg}");
+            } else {
+                assert!(!msg.contains("pod("), "{route}: unexpected pod in {msg}");
+            }
+            if let Some(i) = want_inst {
+                assert!(msg.contains(i), "{route}: expected {i} in {msg}");
+            } else {
+                assert!(
+                    !msg.contains("instance("),
+                    "{route}: unexpected instance in {msg}"
+                );
+            }
+            assert!(
+                !msg.contains("env("),
+                "{route}: constant env must not appear: {msg}"
+            );
+            if a + b == 0 {
+                assert!(msg.contains("confirmed_15m=0"), "{route}: {msg}");
+            }
+        }
+
+        // Incomplete / restart / budget overflow / decode overflow guards must NEVER fabricate shares.
+        let created2 = vec![make_tuple("newp0", "i0"), make_tuple("newp1", "i1")];
+        let restart_gap = compute_local_scope_15m_attribution(
+            scope,
+            &baselines,
+            &created2,
+            t15 - 30_000, // restarted 30s ago with recovered pre-existing baseline!
+            bucket_start_ms,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(restart_gap.incomplete_reason, Some("history_gap"));
+        assert!(restart_gap.by_label.is_empty());
+
+        let budget_ovf = compute_local_scope_15m_attribution(
+            scope,
+            &baselines,
+            &created2,
+            continuous_since_ms,
+            bucket_start_ms,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(budget_ovf.incomplete_reason, Some("budget_overflow"));
+        assert!(budget_ovf.by_label.is_empty());
+
+        let decode_ovf = compute_local_scope_15m_attribution(
+            scope,
+            &baselines,
+            &created2,
+            continuous_since_ms,
+            bucket_start_ms,
+            false,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(decode_ovf.incomplete_reason, Some("decode_budget_exceeded"));
+        assert!(decode_ovf.by_label.is_empty());
+    }
+
+    #[test]
+    fn w8_d2_snapshot_cache_multi_reader_and_linear_paging_timing() {
+        let created: Vec<SeriesLabelTuple> = (0..4_000usize)
+            .map(|i| SeriesLabelTuple {
+                scope_id: 2,
+                metric: "traffic0".to_owned(),
+                labels: vec![("pod0".to_owned(), format!("{i}").into_bytes())],
+            })
+            .collect();
+        let scope_hash = compute_scope_filter_hash(Some(&[2]));
+        let cut_ms = 1_766_168_400_000i64;
+        let cont_since = cut_ms - 1_200_000;
+        let expires_at = cut_ms + GOVERNANCE_SNAPSHOT_TTL_MS;
+        let t0 = std::time::Instant::now();
+        let pages = slice_governance_v2_pages(
+            NodeGovernanceSnapshot {
+                enabled: true,
+                wall_ms: cut_ms,
+                active_by_scope_total: BTreeMap::from([(2, 4_000)]),
+                ..Default::default()
+            },
+            BTreeMap::new(),
+            created,
+            Vec::new(),
+            cut_ms,
+            cont_since,
+            901,
+            scope_hash,
+            900_000,
+            expires_at,
+            Some(128 * 1024),
+        )
+        .expect("slicing 4k tuples under 128 KiB must succeed");
+        let elapsed_ms = t0.elapsed().as_millis();
+        eprintln!(
+            "w8_d2_timing_4k_tuples pages={} elapsed_ms={elapsed_ms}",
+            pages.len()
+        );
+        assert!(pages.len() >= 2, "must span multiple pages");
+
+        // Multi-reader safety: reader 1 reaching the last page must NOT delete the snapshot
+        // for reader 2 before TTL expiry.
+        let mut cache = GovernanceSnapshotCache::default();
+        cache.insert(
+            901,
+            scope_hash,
+            900_000,
+            cut_ms,
+            expires_at,
+            pages.clone(),
+            BTreeMap::new(),
+            cut_ms,
+        );
+        let mut cur = pages[0].next_cursor.clone();
+        while let Some(c) = cur {
+            let p = cache
+                .get_page(&c, scope_hash, 900_000, Some(cut_ms), cut_ms + 50)
+                .expect("reader 1 must read all pages");
+            cur = p.next_cursor;
+        }
+        let first_cur = pages[0].next_cursor.clone().expect("cursor 1");
+        let r2 = cache.get_page(&first_cur, scope_hash, 900_000, Some(cut_ms), cut_ms + 60);
+        assert!(
+            r2.is_ok(),
+            "reader 2 must still fetch page 1 before TTL after reader 1 finished: {r2:?}"
+        );
+    }
+
+    #[test]
+    fn w8_d2_linear_paging_100001_constant_factor_exact_merge_cancel_and_limits() {
+        let count = 100_001usize;
+        let created: Vec<SeriesLabelTuple> = (0..count)
+            .map(|i| SeriesLabelTuple {
+                scope_id: 2,
+                metric: "traffic0".to_owned(),
+                labels: vec![("pod0".to_owned(), format!("{i}").into_bytes())],
+            })
+            .collect();
+        let scope_hash = compute_scope_filter_hash(Some(&[2]));
+        let cut_ms = 1_766_168_400_000i64;
+        let cont_since = cut_ms - 1_200_000;
+        let expires_at = cut_ms + GOVERNANCE_SNAPSHOT_TTL_MS;
+        let t0 = std::time::Instant::now();
+        let (pages, total_wire_bytes, total_encoded_bytes) = slice_governance_v2_pages_cancellable(
+            NodeGovernanceSnapshot {
+                enabled: true,
+                wall_ms: cut_ms,
+                active_by_scope_total: BTreeMap::from([(2, count as u64)]),
+                ..Default::default()
+            },
+            BTreeMap::new(),
+            created.clone(),
+            Vec::new(),
+            cut_ms,
+            cont_since,
+            902,
+            scope_hash,
+            900_000,
+            expires_at,
+            Some(GOVERNANCE_RPC_TARGET_PAGE_BYTES),
+            &mut || false,
+        )
+        .expect("100001 linear slicing must succeed");
+        let elapsed_ms = t0.elapsed().as_millis();
+        eprintln!(
+            "w8_d2_linear_100001 pages={} wire_bytes={} encoded_bytes={} ratio={:.2}x elapsed_ms={elapsed_ms}",
+            pages.len(),
+            total_wire_bytes,
+            total_encoded_bytes,
+            total_encoded_bytes as f64 / total_wire_bytes.max(1) as f64
+        );
+        assert!(pages.len() >= 2 && pages.len() <= MAX_GOVERNANCE_PAGES_PER_NODE);
+        assert!(
+            total_encoded_bytes <= total_wire_bytes.saturating_mul(3),
+            "encoding must be linear O(N): encoded={total_encoded_bytes}, wire={total_wire_bytes}"
+        );
+
+        // Verify exact frame budget on every page and exact lossless merge vs unpaginated oracle.
+        let mut merged_created = Vec::with_capacity(count);
+        for (idx, p) in pages.iter().enumerate() {
+            let wire_len = serde_json::to_vec(p).expect("encode").len();
+            assert!(
+                wire_len + GOVERNANCE_RESULT_ENVELOPE_BYTES <= GOVERNANCE_RPC_TARGET_PAGE_BYTES,
+                "page {idx} wire_len={wire_len} exceeded 1 MiB target"
+            );
+            if idx + 1 < pages.len() {
+                assert_eq!(p.next_cursor.as_ref().expect("cursor").page_index, idx + 1);
+            } else {
+                assert!(p.next_cursor.is_none());
+            }
+            if let Some(c) = &p.exact_created_page {
+                merged_created.extend(c.iter().cloned());
+            }
+        }
+        assert_eq!(merged_created.len(), count);
+        assert_eq!(merged_created, created);
+
+        // Cooperative cancel mid-slicing must abort promptly.
+        let mut checks = 0usize;
+        let aborted = slice_governance_v2_pages_cancellable(
+            NodeGovernanceSnapshot {
+                enabled: true,
+                wall_ms: cut_ms,
+                ..Default::default()
+            },
+            BTreeMap::new(),
+            created.iter().take(10_000).cloned().collect(),
+            Vec::new(),
+            cut_ms,
+            cont_since,
+            903,
+            scope_hash,
+            900_000,
+            expires_at,
+            Some(64 * 1024),
+            &mut || {
+                checks += 1;
+                checks >= 3
+            },
+        );
+        assert!(aborted.is_err(), "cancelled slicing must abort");
+
+        // > 64 page ceiling must fail explicitly rather than truncating silently.
+        let too_many_pages = slice_governance_v2_pages_cancellable(
+            NodeGovernanceSnapshot {
+                enabled: true,
+                wall_ms: cut_ms,
+                ..Default::default()
+            },
+            BTreeMap::new(),
+            created.iter().take(6_000).cloned().collect(),
+            Vec::new(),
+            cut_ms,
+            cont_since,
+            904,
+            scope_hash,
+            900_000,
+            expires_at,
+            Some(4 * 1024),
+            &mut || false,
+        );
+        assert!(
+            too_many_pages
+                .as_ref()
+                .is_err_and(|e| e.contains("maximum page count")),
+            "must reject > 64 pages cleanly: {too_many_pages:?}"
+        );
+
+        // Cache insert_with_size must fail closed when exceeding GOVERNANCE_SNAPSHOT_CACHE_MAX_BYTES.
+        let mut cache = GovernanceSnapshotCache::default();
+        let over = cache.insert_with_size(
+            905,
+            scope_hash,
+            900_000,
+            cut_ms,
+            expires_at,
+            pages,
+            BTreeMap::new(),
+            GOVERNANCE_SNAPSHOT_CACHE_MAX_BYTES + 1,
+            cut_ms,
+        );
+        assert!(
+            over.is_err(),
+            "oversized snapshot must fail closed before returning orphan cursor"
+        );
+    }
+
+    #[test]
+    fn w8_d4_bounded_exact_100001_200001_mixed_baseline_and_tiny_workspace_oracle_parity() {
+        use hourwing_tablet_contract::{
+            CanonicalLabel, Epoch, OriginSeq, SeriesDef, SlotId, SlotRange, TabletSeq,
+        };
+
+        let scope = ScopeId(2);
+        let t15 = 1_766_168_400_000i64;
+        let bucket_start_ms = governance_window_start_ms(t15, 15 * 60 * 1000);
+        let cont_since = bucket_start_ms - 60_000;
+
+        let add_bit = |map: &mut BTreeMap<(TabletId, u64), u64>, tid: TabletId, sid: SeriesId| {
+            let blk = sid.0 >> 6;
+            let bit = 1u64 << (sid.0 & 63);
+            *map.entry((tid, blk)).or_default() |= bit;
+        };
+
+        // 1. Scale boundary: 99_999, 100_000, 100_001, 100_002, 200_001 initial IDs MUST ALL
+        //    produce exact 100.00% attribution with ZERO `decode_budget_exceeded` degradation!
+        let mut dir_big =
+            ReplicaSeriesDirectory::new(TabletId(1), SlotRange::new(0, 4095).unwrap());
+        let mut all_created = BTreeMap::new();
+        for i in 1..=200_001u64 {
+            let sid = SeriesId::encode(SlotId(0), i).expect("encode sid");
+            let def = SeriesDef::new(
+                scope,
+                sid,
+                vec![
+                    CanonicalLabel::new("__name__", "traffic0").unwrap(),
+                    CanonicalLabel::new("env", "steady").unwrap(),
+                    CanonicalLabel::new("pod0", format!("{i}")).unwrap(),
+                ],
+                OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+            )
+            .unwrap();
+            dir_big.apply_series_def(def).unwrap();
+            add_bit(&mut all_created, TabletId(1), sid);
+
+            if matches!(i, 99_999 | 100_000 | 100_001 | 100_002 | 200_001) {
+                let dirs = BTreeMap::from([(TabletId(1), Arc::new(dir_big.clone()))]);
+                let blocks = ScopeWindowBlocks {
+                    baseline_blocks: BTreeMap::new(),
+                    created_blocks: all_created.clone(),
+                    budget_incomplete: false,
+                };
+                let t0 = std::time::Instant::now();
+                let res = compute_local_scope_15m_attribution_bounded(
+                    &blocks,
+                    &dirs,
+                    cont_since,
+                    bucket_start_ms,
+                    false,
+                    true,
+                    DEFAULT_429_WORKSPACE_BYTES,
+                    &mut || false,
+                )
+                .expect("bounded exact must not abort");
+                eprintln!(
+                    "w8_d4_initial_exact n={i} elapsed_ms={} by_label={:?}",
+                    t0.elapsed().as_millis(),
+                    res.by_label
+                );
+                assert_eq!(res.incomplete_reason, None, "n={i} must be exact");
+                assert_eq!(res.confirmed_15m_total, i);
+                assert_eq!(res.metric_new_counts.get("traffic0").copied(), Some(i));
+                assert_eq!(res.by_label.get("pod0").copied(), Some((i, i)));
+                assert!(!res.by_label.contains_key("env"));
+            }
+        }
+
+        // 2. Mixed baseline + created crossing 100k: 100_000 baseline + 2 new pod0 -> exact 2/2 = 100%!
+        let mut base_100k = BTreeMap::new();
+        for i in 1..=100_000u64 {
+            let sid = SeriesId::encode(SlotId(0), i).unwrap();
+            add_bit(&mut base_100k, TabletId(1), sid);
+        }
+        let mut new_2 = BTreeMap::new();
+        for i in 100_001..=100_002u64 {
+            let sid = SeriesId::encode(SlotId(0), i).unwrap();
+            add_bit(&mut new_2, TabletId(1), sid);
+        }
+        let dirs_big = BTreeMap::from([(TabletId(1), Arc::new(dir_big))]);
+        let mixed_res = compute_local_scope_15m_attribution_bounded(
+            &ScopeWindowBlocks {
+                baseline_blocks: base_100k,
+                created_blocks: new_2,
+                budget_incomplete: false,
+            },
+            &dirs_big,
+            cont_since,
+            bucket_start_ms,
+            false,
+            true,
+            DEFAULT_429_WORKSPACE_BYTES,
+            &mut || false,
+        )
+        .expect("mixed 100k+2");
+        assert_eq!(mixed_res.incomplete_reason, None);
+        assert_eq!(mixed_res.confirmed_15m_total, 2);
+        assert_eq!(mixed_res.by_label.get("pod0").copied(), Some((2, 2)));
+        assert!(!mixed_res.by_label.contains_key("env"));
+
+        // 3. Differential Oracle Parity under TINY workspace (512 B forcing BOTH baseline semi-join
+        //    AND cursor-window distinct paging!) vs `compute_local_scope_15m_attribution` Oracle:
+        //    covers multi-shard, 1/2/3-way largest-remainder ties, mandatory absent vs optional absent,
+        //    recombination, 26th label changing, long values & Unicode, same label across metrics.
+        let mut dir1 = ReplicaSeriesDirectory::new(TabletId(1), SlotRange::new(0, 4095).unwrap());
+        let mut dir2 = ReplicaSeriesDirectory::new(TabletId(2), SlotRange::new(0, 4095).unwrap());
+        let mut b_blocks = BTreeMap::new();
+        let mut c_blocks = BTreeMap::new();
+        let mut oracle_baselines: BTreeMap<(u32, String), MetricBaselineSummary> = BTreeMap::new();
+        let mut oracle_created: Vec<SeriesLabelTuple> = Vec::new();
+        let mut next_local = 1u64;
+
+        let mut push_series = |tid: TabletId, is_base: bool, mut pairs: Vec<(&str, String)>| {
+            pairs.sort_by_key(|(k, _)| *k);
+            let sid = SeriesId::encode(SlotId(0), next_local).unwrap();
+            next_local += 1;
+            let labels: Vec<CanonicalLabel> = pairs
+                .iter()
+                .map(|(k, v)| CanonicalLabel::new(*k, v.as_str()).unwrap())
+                .collect();
+            let def = SeriesDef::new(
+                scope,
+                sid,
+                labels,
+                OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+            )
+            .unwrap();
+            if tid == TabletId(1) {
+                dir1.apply_series_def(def).unwrap();
+            } else {
+                dir2.apply_series_def(def).unwrap();
+            }
+            let dir_ref = if tid == TabletId(1) { &dir1 } else { &dir2 };
+            let tuple = SeriesLabelTuple::from_directory(scope.0, dir_ref, sid).unwrap();
+            if is_base {
+                add_bit(&mut b_blocks, tid, sid);
+                oracle_baselines
+                    .entry((scope.0, tuple.metric.clone()))
+                    .or_default()
+                    .add_series_labels(&tuple.labels);
+            } else {
+                add_bit(&mut c_blocks, tid, sid);
+                oracle_created.push(tuple);
+            }
+        };
+
+        // Metric A (established, multi-shard): baseline has mandatory `env`, `pod`, `inst`, plus optional `opt`.
+        for i in 0..8usize {
+            let mut row = vec![
+                ("__name__", "metric_a".to_owned()),
+                ("env", "prod".to_owned()),
+                ("pod", format!("p{i}")),
+                ("inst", format!("i{}", i % 3)),
+            ];
+            if i % 2 == 0 {
+                row.push(("opt", format!("o{i}")));
+            }
+            push_series(
+                if i % 2 == 0 { TabletId(1) } else { TabletId(2) },
+                true,
+                row,
+            );
+        }
+        // Recombination (existing p0 + existing i2, both in baseline)
+        push_series(
+            TabletId(1),
+            false,
+            vec![
+                ("__name__", "metric_a".to_owned()),
+                ("env", "prod".to_owned()),
+                ("pod", "p0".to_owned()),
+                ("inst", "i2".to_owned()),
+            ],
+        );
+        // 2-way tie (pod + inst both new, same value across shard 1 & shard 2 to verify cross-shard dedup)
+        for tid in [TabletId(1), TabletId(2)] {
+            push_series(
+                tid,
+                false,
+                vec![
+                    ("__name__", "metric_a".to_owned()),
+                    ("env", "prod".to_owned()),
+                    ("pod", "new_pod_unicode_🔥".to_owned()),
+                    ("inst", "new_inst_long_value_0123456789abcdef".to_owned()),
+                ],
+            );
+        }
+        // 3-way tie (pod + inst + mandatory `env` absent!)
+        push_series(
+            TabletId(2),
+            false,
+            vec![
+                ("__name__", "metric_a".to_owned()),
+                ("pod", "p_three".to_owned()),
+                ("inst", "i_three".to_owned()),
+            ],
+        );
+        // Metric B (initial, 26 labels where ONLY label z25 changes!)
+        for v in ["v0", "v1", "v2"] {
+            let mut row = vec![("__name__", "metric_b".to_owned())];
+            for k in 0..25 {
+                row.push((
+                    Box::leak(format!("lbl_{k:02}").into_boxed_str()),
+                    "const".to_owned(),
+                ));
+            }
+            row.push(("z25", v.to_owned()));
+            push_series(TabletId(1), false, row);
+        }
+
+        let oracle = compute_local_scope_15m_attribution(
+            scope,
+            &oracle_baselines,
+            &oracle_created,
+            cont_since,
+            bucket_start_ms,
+            false,
+            false,
+            false,
+            true,
+        );
+        let dirs_multi =
+            BTreeMap::from([(TabletId(1), Arc::new(dir1)), (TabletId(2), Arc::new(dir2))]);
+        let blocks_multi = ScopeWindowBlocks {
+            baseline_blocks: b_blocks,
+            created_blocks: c_blocks,
+            budget_incomplete: false,
+        };
+        for budget in [DEFAULT_429_WORKSPACE_BYTES, 512usize] {
+            let got = compute_local_scope_15m_attribution_bounded(
+                &blocks_multi,
+                &dirs_multi,
+                cont_since,
+                bucket_start_ms,
+                false,
+                true,
+                budget,
+                &mut || false,
+            )
+            .expect("bounded exact must succeed");
+            assert_eq!(
+                got, oracle,
+                "bounded aggregator at workspace={budget} diverged from exact Oracle"
+            );
+        }
+
+        // 4. Honest incomplete guards preserved (history_gap, budget_overflow, missing_directory).
+        let gap = compute_local_scope_15m_attribution_bounded(
+            &blocks_multi,
+            &dirs_multi,
+            bucket_start_ms + 30_000,
+            bucket_start_ms,
+            false,
+            true,
+            512,
+            &mut || false,
+        )
+        .unwrap();
+        assert_eq!(gap.incomplete_reason, Some("history_gap"));
+        assert!(gap.by_label.is_empty());
+
+        let mut ovf_blocks = blocks_multi.clone();
+        ovf_blocks.budget_incomplete = true;
+        let ovf = compute_local_scope_15m_attribution_bounded(
+            &ovf_blocks,
+            &dirs_multi,
+            cont_since,
+            bucket_start_ms,
+            false,
+            true,
+            512,
+            &mut || false,
+        )
+        .unwrap();
+        assert_eq!(ovf.incomplete_reason, Some("budget_overflow"));
+
+        let missing = compute_local_scope_15m_attribution_bounded(
+            &blocks_multi,
+            &dirs_multi,
+            cont_since,
+            bucket_start_ms,
+            true,
+            true,
+            512,
+            &mut || false,
+        )
+        .unwrap();
+        assert_eq!(missing.incomplete_reason, Some("missing_directory"));
     }
 }

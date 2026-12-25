@@ -394,6 +394,9 @@ impl ProductNode {
                     options.memory.read_slots(),
                 ),
                 cardinality: RwLock::new(cardinality),
+                governance_snapshot_cache: Mutex::default(),
+                local_429_cache: Mutex::default(),
+                quota_explain: Default::default(),
                 maintenance: Mutex::default(),
                 maintenance_backlog: Default::default(),
                 maintenance_gate: Default::default(),
@@ -560,19 +563,29 @@ impl ProductNode {
                                 .map_err(|e| e.to_string())
                             })
                             .await?,
-                        peer_rpc::CARDINALITY_STATUS => scheduler
-                            .run_control(move || {
-                                let parsed: Result<
-                                    crate::runtime::product::cardinality::governance::CardinalityStatusRpcRequest,
-                                    String,
-                                > = crate::control_plane::socket::parse(&body);
-                                let resp =
-                                    parsed.and_then(|req| runtime.local_cardinality_governance(req));
-                                peer_rpc::reply(resp)
-                                    .map(bytes::Bytes::from)
-                                    .map_err(|e| e.to_string())
-                            })
-                            .await?,
+                        peer_rpc::CARDINALITY_STATUS => {
+                            let cancel = body.cancel();
+                            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+                            let cancel_for_work = cancel.clone();
+                            scheduler
+                                .run_governance(cancel, Some(deadline), move || {
+                                    let parsed: Result<
+                                        crate::runtime::product::cardinality::governance::CardinalityStatusRpcRequest,
+                                        String,
+                                    > = crate::control_plane::socket::parse(&body);
+                                    let resp = parsed.and_then(|req| {
+                                        runtime.local_cardinality_governance_with_cancel(
+                                            req,
+                                            cancel_for_work.as_deref(),
+                                            Some(deadline),
+                                        )
+                                    });
+                                    peer_rpc::reply(resp)
+                                        .map(bytes::Bytes::from)
+                                        .map_err(|e| e.to_string())
+                                })
+                                .await?
+                        }
                         peer_rpc::BACKUP_SNAPSHOT => scheduler
                             .run_backup(move || {
                                 runtime
@@ -941,6 +954,9 @@ impl GatewayNode {
                     options.memory.read_slots(),
                 ),
                 cardinality: RwLock::new(cardinality),
+                governance_snapshot_cache: Mutex::default(),
+                local_429_cache: Mutex::default(),
+                quota_explain: Default::default(),
                 maintenance: Mutex::default(),
                 maintenance_backlog: Default::default(),
                 maintenance_gate: Default::default(),

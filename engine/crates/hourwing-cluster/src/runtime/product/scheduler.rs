@@ -36,6 +36,8 @@ use tokio::sync::oneshot;
 const CANCEL_WAIT_STEP: Duration = Duration::from_millis(25);
 
 const CONTROL_WORKERS: usize = 2;
+const GOVERNANCE_WORKERS: usize = 2;
+const GOVERNANCE_MAX_QUEUED: usize = 4;
 const REPLICATION_WORKERS: usize = 4;
 const WAL_DECODE_WORKERS: usize = 2;
 const MAINTENANCE_WORKERS: usize = 2;
@@ -142,6 +144,61 @@ impl LanePool {
             let mut state = self.inner.state.lock();
             if state.closed {
                 return Err("storage scheduler closed".into());
+            }
+            state.jobs.push_back(job);
+            self.inner.wake.notify_one();
+        }
+        rx.await
+            .map_err(|_| "storage scheduler worker cancelled".to_owned())?
+            .map_err(|e| e.to_owned())
+    }
+
+    async fn run_cancellable<T, F>(
+        &self,
+        cancel: Option<Arc<StreamCancel>>,
+        deadline: Option<Instant>,
+        max_queued: usize,
+        cancelled_before_run: Option<Arc<AtomicU64>>,
+        work: F,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled())
+            || deadline.is_some_and(|d| Instant::now() >= d)
+        {
+            if let Some(counter) = &cancelled_before_run {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            return Err("peer RPC deadline exceeded".to_owned());
+        }
+        self.ensure_started();
+        self.executed.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        let cancel_worker = cancel;
+        let counter_worker = cancelled_before_run;
+        let job: BoxedTask = Box::new(move || {
+            if tx.is_closed()
+                || cancel_worker.as_ref().is_some_and(|c| c.is_cancelled())
+                || deadline.is_some_and(|d| Instant::now() >= d)
+            {
+                if let Some(counter) = counter_worker {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = tx.send(Err("peer RPC deadline exceeded"));
+                return;
+            }
+            let result = catch_unwind(AssertUnwindSafe(work)).map_err(|_| "storage worker panic");
+            let _ = tx.send(result);
+        });
+        {
+            let mut state = self.inner.state.lock();
+            if state.closed {
+                return Err("storage scheduler closed".into());
+            }
+            if state.jobs.len() >= max_queued {
+                return Err("peer busy: lane is full".into());
             }
             state.jobs.push_back(job);
             self.inner.wake.notify_one();
@@ -708,6 +765,8 @@ impl StorageReadQueue {
 /// heartbeat, replication, WAL decode, maintenance, and weighted fair reads.
 pub(crate) struct StorageScheduler {
     control: LanePool,
+    governance: LanePool,
+    governance_cancelled_before_run: Arc<AtomicU64>,
     replication: LanePool,
     wal_decode: LanePool,
     read_workers: LanePool,
@@ -722,6 +781,8 @@ impl StorageScheduler {
         let read_capacity = read_slots.clamp(1, 16);
         Arc::new(Self {
             control: LanePool::new("ctrl", CONTROL_WORKERS),
+            governance: LanePool::new("gov", GOVERNANCE_WORKERS),
+            governance_cancelled_before_run: Arc::new(AtomicU64::new(0)),
             replication: LanePool::new("repl", REPLICATION_WORKERS),
             wal_decode: LanePool::new("wal", WAL_DECODE_WORKERS),
             read_workers: LanePool::new("read", read_capacity.max(2)),
@@ -738,6 +799,36 @@ impl StorageScheduler {
         F: FnOnce() -> T + Send + 'static,
     {
         self.control.run(work).await
+    }
+
+    /// Runs read-only cardinality governance RPC 34 work on a dedicated bounded
+    /// worker lane so heavy snapshot builds never block control-plane heartbeats,
+    /// routing refreshes, or lease renewals. Cancelled or expired queued jobs are
+    /// skipped before starting.
+    pub(crate) async fn run_governance<T, F>(
+        &self,
+        cancel: Option<Arc<StreamCancel>>,
+        deadline: Option<Instant>,
+        work: F,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        self.governance
+            .run_cancellable(
+                cancel,
+                deadline,
+                GOVERNANCE_MAX_QUEUED,
+                Some(Arc::clone(&self.governance_cancelled_before_run)),
+                work,
+            )
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn governance_cancelled_before_run_count(&self) -> u64 {
+        self.governance_cancelled_before_run.load(Ordering::Relaxed)
     }
 
     pub(crate) async fn run_replication<T, F>(&self, work: F) -> Result<T, String>
@@ -876,6 +967,8 @@ impl Default for StorageScheduler {
     fn default() -> Self {
         Self {
             control: LanePool::new("ctrl", CONTROL_WORKERS),
+            governance: LanePool::new("gov", GOVERNANCE_WORKERS),
+            governance_cancelled_before_run: Arc::new(AtomicU64::new(0)),
             replication: LanePool::new("repl", REPLICATION_WORKERS),
             wal_decode: LanePool::new("wal", WAL_DECODE_WORKERS),
             read_workers: LanePool::new("read", 4),
@@ -1157,6 +1250,84 @@ mod tests {
         release.wait();
         for h in holders {
             h.await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w8_d1_governance_lane_isolation_cancel_before_run_and_bounded_queue() {
+        let sched = StorageScheduler::new(2);
+        let release = Arc::new(Barrier::new(GOVERNANCE_WORKERS + 1));
+        let mut holders = Vec::new();
+        for _ in 0..GOVERNANCE_WORKERS {
+            let s = Arc::clone(&sched);
+            let b = Arc::clone(&release);
+            holders.push(tokio::spawn(async move {
+                s.run_governance(None, None, move || {
+                    b.wait();
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // 1. Control (heartbeats/routing) and replication MUST NOT stall behind saturated governance workers.
+        let started = Instant::now();
+        let (ctrl, repl) =
+            tokio::join!(sched.run_control(|| 11u32), sched.run_replication(|| 12u32));
+        assert_eq!(ctrl.unwrap(), 11);
+        assert_eq!(repl.unwrap(), 12);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "control/replication stalled behind saturated governance lane: {:?}",
+            started.elapsed()
+        );
+
+        // 2. A queued governance job cancelled BEFORE dequeue must never execute its closure.
+        let ran_cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_tok = StreamCancel::new();
+        let s_cancel = Arc::clone(&sched);
+        let c_clone = Arc::clone(&cancel_tok);
+        let ran_flag = Arc::clone(&ran_cancelled);
+        let queued_cancelled = tokio::spawn(async move {
+            s_cancel
+                .run_governance(Some(c_clone), None, move || {
+                    ran_flag.store(true, Ordering::SeqCst);
+                })
+                .await
+        });
+
+        // 3. Fill remaining queue slots and verify bounded queue rejects overflow with busy.
+        let mut extra_handles = Vec::new();
+        for _ in 1..GOVERNANCE_MAX_QUEUED {
+            let s = Arc::clone(&sched);
+            extra_handles.push(tokio::spawn(async move {
+                s.run_governance(None, None, || 1u8).await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let overflow = sched.run_governance(None, None, || 1u8).await;
+        assert!(
+            overflow.as_ref().is_err_and(|e| e.contains("busy")),
+            "expected bounded governance queue backpressure, got {overflow:?}"
+        );
+
+        // Trigger cancellation before releasing workers.
+        cancel_tok.trigger();
+        release.wait();
+
+        for h in holders {
+            h.await.unwrap();
+        }
+        let cancelled_res = queued_cancelled.await.unwrap();
+        assert!(cancelled_res.is_err(), "cancelled queued job must fail");
+        assert!(
+            !ran_cancelled.load(Ordering::SeqCst),
+            "cancelled queued governance job must never start"
+        );
+        assert!(sched.governance_cancelled_before_run_count() >= 1);
+        for h in extra_handles {
+            assert_eq!(h.await.unwrap().unwrap(), 1u8);
         }
     }
 }

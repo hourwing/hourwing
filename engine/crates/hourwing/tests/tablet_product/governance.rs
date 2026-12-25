@@ -1138,3 +1138,274 @@ fn w8_s12_cluster_wide_product_and_namespace_hard_ceiling_concurrent_barrier() {
     );
     assert!(hard_cap_active <= 50 && nslim_active <= 50);
 }
+
+#[test]
+fn w8_rc6_fix_rate_top_n_429_confirmed_shares_and_coverage_status() {
+    let temp = tempfile::tempdir().unwrap();
+    let (nodes, _, _) = start_storage_cluster(
+        temp.path(),
+        json!({
+            "cluster": "w8-rc6-fix",
+            "route_key_shared_k": {
+                "q:check": 1,
+                "q:control": 1,
+                "old:stable": 1,
+                "new:hot": 1
+            },
+            "cardinality_quotas": {
+                "scopes": {
+                    "q:check": {
+                        "max_active_series": 12,
+                        "new_series_burst": 1000,
+                        "max_new_series_per_hour": 1000
+                    },
+                    "q:control": {
+                        "max_active_series": 12,
+                        "new_series_burst": 1000,
+                        "max_new_series_per_hour": 1000
+                    }
+                }
+            }
+        }),
+        3,
+        16,
+    );
+    wait_for_ready_ingresses(&nodes);
+
+    for route in ["/r/q:check", "/r/q:control", "/r/old:stable", "/r/new:hot"] {
+        eventually("RouteKey registration", || {
+            match push(&nodes[0], route, &[]) {
+                Ok((503, _)) | Err(_) => None,
+                Ok((status, body)) => {
+                    assert_eq!(status, 204, "{route}: {}", String::from_utf8_lossy(&body));
+                    Some(())
+                }
+            }
+        });
+    }
+
+    let now_ms = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+
+    // W8(b) reverse-control 10:2 vs 2:10 on single-shard scopes: confirmed-only 429 shares must
+    // swap 83.33% and 16.67%, exclude constant env, and never mix the rejected 13th series.
+    for (route, pay_n, task_n, hi_lbl, lo_lbl, hi_m, lo_m) in [
+        (
+            "/r/q:check",
+            10usize,
+            2usize,
+            "pod",
+            "instance",
+            "pay",
+            "task",
+        ),
+        (
+            "/r/q:control",
+            2usize,
+            10usize,
+            "instance",
+            "pod",
+            "task",
+            "pay",
+        ),
+    ] {
+        let mut rows = Vec::new();
+        for i in 0..pay_n {
+            rows.push((
+                vec![
+                    ("__name__", "pay".to_owned()),
+                    ("pod", i.to_string()),
+                    ("env", "prod".to_owned()),
+                ],
+                now_ms,
+                1.0,
+            ));
+        }
+        for i in 0..task_n {
+            rows.push((
+                vec![
+                    ("__name__", "task".to_owned()),
+                    ("instance", i.to_string()),
+                    ("env", "prod".to_owned()),
+                ],
+                now_ms,
+                1.0,
+            ));
+        }
+        let (st, body) = push_labeled(&nodes[0], route, &rows).unwrap();
+        assert_eq!(st, 204, "{route}: {}", String::from_utf8_lossy(&body));
+
+        let extra = vec![(
+            vec![
+                ("__name__", "pay".to_owned()),
+                ("pod", pay_n.to_string()),
+                ("env", "prod".to_owned()),
+            ],
+            now_ms,
+            1.0,
+        )];
+        let (st429, body429) = push_labeled(&nodes[2], route, &extra).unwrap();
+        let msg = String::from_utf8_lossy(&body429);
+        assert_eq!(st429, 429, "{route}: {msg}");
+        assert!(
+            msg.contains(&format!("top_metrics=[{hi_m}(10), {lo_m}(2)]")),
+            "{route}: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("{hi_lbl}(10 vals, 10/12 = 83.33%")),
+            "{route}: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("{lo_lbl}(2 vals, 2/12 = 16.67%")),
+            "{route}: {msg}"
+        );
+        assert!(!msg.contains("50.0%"), "{route}: {msg}");
+        assert!(!msg.contains("env("), "{route}: {msg}");
+    }
+
+    // W8(a) independent rate Top-N + sort=new_series_rate + invalid sort 400 + coverage_status.
+    let (st, body) = nodes[1]
+        .http(
+            "GET",
+            "/api/v1/status/cardinality?window=5m&limit=1&sort=new_series_rate",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    let data = &payload["data"];
+    assert_eq!(data["sort"], "new_series_rate");
+    assert_eq!(data["top_tenants_by_rate"][0]["tenant"], "q");
+    assert_eq!(data["top_tenants"][0]["tenant"], "q");
+    assert_eq!(data["top_products_by_rate"].as_array().unwrap().len(), 1);
+    assert_eq!(data["top_metrics_by_rate"].as_array().unwrap().len(), 1);
+    assert_eq!(data["top_labels_by_rate"].as_array().unwrap().len(), 1);
+
+    // Freshly booted cluster on 5m window MUST report real history_gap (NOT force complete).
+    let cov = &data["coverage"];
+    assert_eq!(cov["window_complete"], false);
+    assert_eq!(cov["history_complete"], false);
+    assert_eq!(cov["coverage_status"], "history_gap");
+
+    // Invalid sort parameter returns HTTP 400 bad_data.
+    let (st_bad, _) = nodes[0]
+        .http(
+            "GET",
+            "/api/v1/status/cardinality?window=5m&sort=invalid",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(st_bad, 400);
+}
+
+#[test]
+fn w8_b_429_declares_rejecting_storage_node_scope_even_when_forwarded() {
+    let temp = tempfile::tempdir().unwrap();
+    let (nodes, _, _) = start_storage_cluster(
+        temp.path(),
+        json!({
+            "cluster": "w8-429-local-scope",
+            "route_key_shared_k": {
+                "q:loc": 1
+            },
+            "cardinality_quotas": {
+                "scopes": {
+                    "q:loc": {
+                        "max_active_series": 2,
+                        "new_series_burst": 100,
+                        "max_new_series_per_hour": 100
+                    }
+                }
+            }
+        }),
+        3,
+        16,
+    );
+    wait_for_ready_ingresses(&nodes);
+    eventually("RouteKey registration", || {
+        match push(&nodes[0], "/r/q:loc", &[]) {
+            Ok((503, _)) | Err(_) => None,
+            Ok((status, body)) => {
+                assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+                Some(())
+            }
+        }
+    });
+
+    let now_ms = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let base = vec![
+        (
+            vec![
+                ("__name__", "traffic".to_owned()),
+                ("pod", "p0".to_owned()),
+                ("env", "fixed".to_owned()),
+            ],
+            now_ms,
+            1.0,
+        ),
+        (
+            vec![
+                ("__name__", "traffic".to_owned()),
+                ("pod", "p1".to_owned()),
+                ("env", "fixed".to_owned()),
+            ],
+            now_ms,
+            1.0,
+        ),
+    ];
+    let (st, body) = push_labeled(&nodes[0], "/r/q:loc", &base).unwrap();
+    assert_eq!(st, 204, "{}", String::from_utf8_lossy(&body));
+
+    // Reject from ALL 3 ingress nodes: every response must report the EXACT SAME rejecting
+    // storage primary node ID (never confused with the forwarding ingress node ID!).
+    let extra = vec![(
+        vec![
+            ("__name__", "rejected_only".to_owned()),
+            ("zz", "redacted".to_owned()),
+        ],
+        now_ms,
+        1.0,
+    )];
+    let mut scopes_seen = Vec::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        let (st429, body429) = push_labeled(node, "/r/q:loc", &extra).unwrap();
+        let msg = String::from_utf8_lossy(&body429).into_owned();
+        assert_eq!(st429, 429, "ingress {}: {msg}", idx + 1);
+        assert!(
+            msg.contains("attribution_scope=local_node(node-"),
+            "ingress {}: must declare rejecting storage node scope: {msg}",
+            idx + 1
+        );
+        assert!(
+            msg.contains("primary_tablets, window=15m, confirmed_15m=2)"),
+            "ingress {}: must declare window and denominator: {msg}",
+            idx + 1
+        );
+        assert!(
+            msg.contains("pod(2 vals, 2/2 = 100.00% confirmed_15m)"),
+            "ingress {}: {msg}",
+            idx + 1
+        );
+        assert!(
+            !msg.contains("rejected_only") && !msg.contains("redacted") && !msg.contains("env("),
+            "ingress {}: leak: {msg}",
+            idx + 1
+        );
+        let start = msg.find("attribution_scope=local_node(").unwrap();
+        let end = msg[start..].find(')').unwrap() + start + 1;
+        scopes_seen.push(msg[start..end].to_owned());
+    }
+    assert_eq!(scopes_seen[0], scopes_seen[1]);
+    assert_eq!(scopes_seen[1], scopes_seen[2]);
+}

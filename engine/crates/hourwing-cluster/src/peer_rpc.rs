@@ -134,6 +134,10 @@ const CANCEL_POLL_STEP: Duration = Duration::from_millis(25);
 // Optional membership checks only help during the primary's short preflight.
 const KNOWN_SERIES_TIMEOUT: Duration = Duration::from_millis(250);
 const KNOWN_SERIES_SLOTS: usize = 2;
+/// Dedicated inbound admission slots & byte budget for read-only governance RPC 34
+/// so heavy cardinality snapshots never compete with control/heartbeat permits or bytes.
+const GOVERNANCE_SLOTS: usize = 4;
+const GOVERNANCE_BYTES: usize = 2 << 20;
 const KEEPALIVE: Keepalive = Keepalive {
     interval: Duration::from_secs(1),
     timeout: Duration::from_secs(8),
@@ -1765,6 +1769,8 @@ struct Server {
     replicas: Arc<Semaphore>,
     backfills: Arc<Semaphore>,
     known_series: Arc<Semaphore>,
+    governance: Arc<Semaphore>,
+    governance_bytes: Arc<Semaphore>,
     reads: Arc<Semaphore>,
     read_waiters: Arc<Semaphore>,
     raft_bytes: Arc<Semaphore>,
@@ -1917,6 +1923,8 @@ impl Server {
             replicas: semaphore(limits.replicas),
             backfills: semaphore(2),
             known_series: semaphore(KNOWN_SERIES_SLOTS),
+            governance: semaphore(GOVERNANCE_SLOTS),
+            governance_bytes: semaphore(GOVERNANCE_BYTES),
             reads: semaphore(limits.reads),
             read_waiters: semaphore(limits.read_waiters),
             raft_bytes: semaphore(limits.raft_bytes),
@@ -2132,6 +2140,8 @@ impl Server {
         // reserves its memory later, before its body is sent.
         let budget = if needs_grant(method) {
             None
+        } else if method == CARDINALITY_STATUS {
+            Some(&self.governance_bytes)
         } else if is_raft_method(method) {
             Some(&self.raft_bytes)
         } else if is_control_method(method) {
@@ -2154,6 +2164,7 @@ impl Server {
             BACKFILL => Gate::Permit(try_permit(&self.backfills)?),
             REPLICATE => Gate::Permit(try_permit(&self.replicas)?),
             KNOWN_SERIES => Gate::Permit(try_permit(&self.known_series)?),
+            CARDINALITY_STATUS => Gate::Permit(try_permit(&self.governance)?),
             READ | READ_PARTIAL_RATE | READ_WINDOW_NODE => match Arc::clone(&self.reads)
                 .try_acquire_owned()
             {
@@ -2202,6 +2213,8 @@ impl StreamTask {
             self.primary().await
         } else if method == KNOWN_SERIES {
             self.known_series().await
+        } else if method == CARDINALITY_STATUS {
+            self.governance().await
         } else if is_control_method(method) {
             self.control().await
         } else {
@@ -2242,6 +2255,59 @@ impl StreamTask {
             Some((server.handle)(sender, method, body).await)
         };
         deadline_outcome(tokio::time::timeout_at(accepted + limit, work).await)
+    }
+
+    /// Runs governance RPC 34 with dedicated admission permits, byte credit, and cooperative
+    /// cancellation (`StreamCancel`) so it never contends with `control` heartbeats or routing.
+    async fn governance(self) -> Option<Reply> {
+        let Self {
+            server,
+            sender,
+            accepted,
+            gate,
+            credit,
+            body,
+            stream_cancel,
+            ..
+        } = self;
+        let deadline = accepted + TIMEOUT;
+        let cancel_on_timeout = Arc::clone(&stream_cancel);
+        let work = async move {
+            let bytes = tokio::select! {
+                biased;
+                () = stream_cancel.cancelled() => return None,
+                res = body => res.ok()?,
+            };
+            if tokio::time::Instant::now() >= deadline || stream_cancel.is_cancelled() {
+                return Some(Err("peer RPC deadline exceeded".into()));
+            }
+            let cancel_for_task = Arc::clone(&stream_cancel);
+            // Keep `gate` and `credit` owned by the spawned task until the blocking worker
+            // actually exits, while signalling `stream_cancel` on timeout/client-cancel.
+            let task = tokio::spawn(async move {
+                let _gate = gate;
+                if tokio::time::Instant::now() >= deadline || cancel_for_task.is_cancelled() {
+                    return Err("peer RPC deadline exceeded".into());
+                }
+                let body = PeerBody {
+                    bytes,
+                    _held: [credit, None],
+                    cancel: Some(cancel_for_task),
+                };
+                (server.handle)(sender, CARDINALITY_STATUS, body).await
+            });
+            Some(
+                task.await
+                    .unwrap_or_else(|_| Err("peer RPC handler failed".into())),
+            )
+        };
+        match tokio::time::timeout_at(deadline, work).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                cancel_on_timeout.trigger();
+                Some(Err("peer RPC deadline exceeded".into()))
+            }
+        }
     }
 
     // Share the data byte budget but use only the two dedicated execution
@@ -3882,5 +3948,127 @@ mod tests {
         .unwrap();
         assert_eq!(ok, (99u8, 0));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn w8_d1_governance_rpc34_isolated_permits_cancel_and_control_liveness() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(AtomicU32::new(0));
+        let saw_cancel = Arc::new(AtomicU32::new(0));
+        let release_ref = Arc::clone(&release);
+        let entered_ref = Arc::clone(&entered);
+        let saw_cancel_ref = Arc::clone(&saw_cancel);
+
+        let handler: Handler = Arc::new(move |_, method, body| {
+            let release_h = Arc::clone(&release_ref);
+            let entered_h = Arc::clone(&entered_ref);
+            let saw_cancel_h = Arc::clone(&saw_cancel_ref);
+            Box::pin(async move {
+                if method == CARDINALITY_STATUS {
+                    let cancel = body
+                        .cancel()
+                        .expect("CARDINALITY_STATUS must receive StreamCancel token");
+                    entered_h.fetch_add(1, Ordering::SeqCst);
+                    tokio::select! {
+                        () = cancel.cancelled() => {
+                            saw_cancel_h.fetch_add(1, Ordering::SeqCst);
+                            return Err("governance cancelled".into());
+                        }
+                        () = release_h.notified() => {}
+                    }
+                    return Ok(reply(Ok(34u8)).unwrap().into());
+                }
+                Ok(reply(Ok(method)).unwrap().into())
+            })
+        });
+
+        let server = Arc::new(Server::new(
+            handler,
+            PeerDirectory::default(),
+            TEST_LIMITS,
+            Arc::new(AtomicU64::new(0)),
+        ));
+        let (out, mut replies) = mpsc::unbounded_channel();
+        let conn = Arc::new(Conn {
+            out,
+            running: Mutex::default(),
+        });
+        let now = tokio::time::Instant::now();
+
+        // 1. Saturate all GOVERNANCE_SLOTS with blocked RPC 34 requests.
+        for s in 1..=(GOVERNANCE_SLOTS as u32) {
+            let r = server
+                .admit(&conn, s, 1, CARDINALITY_STATUS, 2, now)
+                .expect("governance slot must admit");
+            r.deliver.unwrap().send(vec![b'{', b'}']).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while entered.load(Ordering::SeqCst) < GOVERNANCE_SLOTS as u32 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("all governance slots entered");
+
+        // 2. An extra RPC 34 must fail fast with busy (dedicated governance semaphore; deliver is None).
+        let extra = server.admit(&conn, 100, 1, CARDINALITY_STATUS, 2, now);
+        assert!(
+            extra.and_then(|r| r.deliver).is_none(),
+            "5th governance RPC must be rejected busy"
+        );
+        let Some(Out::Message {
+            stream: 100, body, ..
+        }) = timeout(TIMEOUT, replies.recv()).await.unwrap()
+        else {
+            panic!("expected busy reply for stream 100");
+        };
+        assert!(decode_reply::<u8>(&body)
+            .unwrap_err()
+            .to_string()
+            .contains("busy"));
+
+        // 3. Control-plane HEARTBEAT and ROUTING MUST proceed immediately without contention.
+        for (stream, method) in [(200u32, HEARTBEAT), (201u32, ROUTING)] {
+            let r = server
+                .admit(&conn, stream, 1, method, 2, now)
+                .expect("control method must admit while governance is saturated");
+            r.deliver.unwrap().send(vec![b'{', b'}']).unwrap();
+            let Some(Out::Message {
+                stream: got_s,
+                body,
+                ..
+            }) = timeout(Duration::from_millis(500), replies.recv())
+                .await
+                .unwrap()
+            else {
+                panic!("expected reply for control stream {stream}");
+            };
+            assert_eq!(got_s, stream);
+            assert_eq!(decode_reply::<u8>(&body).unwrap(), method);
+        }
+
+        // 4. Cancelling stream 1 must propagate StreamCancel into the running handler and free its slot.
+        let removed = conn.running.lock().remove(&1);
+        drop(removed);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while saw_cancel.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("governance handler must observe StreamCancel promptly");
+
+        // 5. Release remaining governance handlers cleanly.
+        release.notify_waiters();
+        let mut completed = 0usize;
+        while completed < GOVERNANCE_SLOTS - 1 {
+            let Some(Out::Message { body, .. }) = timeout(TIMEOUT, replies.recv()).await.unwrap()
+            else {
+                panic!("expected governance completion reply");
+            };
+            assert_eq!(decode_reply::<u8>(&body).unwrap(), 34u8);
+            completed += 1;
+        }
+        assert_eq!(server.governance.available_permits(), GOVERNANCE_SLOTS);
     }
 }
