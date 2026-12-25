@@ -2898,16 +2898,17 @@ impl ClusterRuntime {
         from: NodeId,
         batch: Vec<ReplicateWrite>,
     ) -> Result<Vec<DurableReplica>, ClusterHttpError> {
+        let (id, node) = self.product_node()?;
+        // A zero-frame REPLICATE tests the authenticated Data lane only.
+        // It produces no receipt and consumes no disk. A critical source
+        // must still answer a reverse probe so it can be evacuated.
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
         if self.local_disk_critical() {
             return Err(ClusterHttpError::unavailable(
                 "storage node disk usage exceeded critical watermark",
             ));
-        }
-        let (id, node) = self.product_node()?;
-        // A zero-frame REPLICATE tests the authenticated Data lane only.
-        // It has no receipt and must never wait for a routing refresh or WAL.
-        if batch.is_empty() {
-            return Ok(Vec::new());
         }
         // The placement of an epoch never changes, so a cached snapshot that shows the epoch
         // can confirm it. A snapshot older than a frame's epoch is refreshed once.

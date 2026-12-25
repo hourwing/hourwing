@@ -91,14 +91,7 @@ pub(super) struct Paths {
 }
 
 impl Paths {
-    pub(super) fn add(
-        &mut self,
-        term: u64,
-        version: u64,
-        t: &CpTabletRecord,
-        target: u64,
-        both: bool,
-    ) {
+    fn add(&mut self, term: u64, version: u64, t: &CpTabletRecord, target: u64, both: bool) {
         for reverse in [false, true].into_iter().take(if both { 2 } else { 1 }) {
             let (source, target) = if reverse {
                 (target, t.primary)
@@ -161,7 +154,7 @@ impl Checked {
             && (!both || valid((target, t.primary, true)))
     }
 
-    pub(super) fn fresh(&self) -> bool {
+    fn fresh(&self) -> bool {
         self.expires.is_some_and(|end| Instant::now() < end)
     }
 
@@ -189,6 +182,9 @@ impl socket::SocketControlPlane {
     // their normal STATUS. Absence of a proof never counts as success.
     pub(crate) fn data_status(&self, peer: u64, body: &[u8]) -> Option<serde_json::Value> {
         let req: Status = serde_json::from_slice(body).ok()?;
+        if req.data_probe.is_none() && req.data_failures.is_empty() {
+            return None;
+        }
         if !req.data_failures.is_empty() && self.voter.is_raft_leader() {
             let state = self.voter.store.inner.read();
             for m in req.data_failures {
@@ -248,9 +244,10 @@ impl socket::SocketControlPlane {
         if !current() {
             return None;
         }
-        let (instance, connection) = self.rpc.warm_data(path.target,PROBE).inspect_err(|error| {
-            tracing::debug!(source=path.source,target=path.target,%error,"Data preflight failed");
-        }).ok()?;
+        let (instance, connection) = self.rpc.warm_data(path.target, PROBE)
+            .inspect_err(|error| {
+                tracing::debug!(source = path.source, target = path.target, %error, "Data preflight failed");
+            }).ok()?;
         tracing::debug!(
             source = path.source,
             target = path.target,
@@ -290,7 +287,7 @@ impl socket::SocketControlPlane {
 
     // Re-challenge after all initial dials. Any loss, restart, replacement
     // link or new placement invalidates that direction. Never cache across passes.
-    pub(super) fn check_paths(&self, mut paths: Paths) -> Checked {
+    fn check_paths(&self, mut paths: Paths) -> Checked {
         let end = Instant::now() + PASS;
         let mut first = BTreeMap::new();
         for (key, q) in &paths.requests {
@@ -378,7 +375,14 @@ impl socket::SocketControlPlane {
                 if !up.contains(&t.primary) || !t.secondary.is_some_and(|n| up.contains(&n)) {
                     continue;
                 }
-                if pending.get(key) == Some(&Member::from(t)) {
+                // Joining a learner has its own durable, resumable placement
+                // intent. Its interrupted copy must still fail closed until
+                // recovery or ordinary failure detection replaces the member.
+                let joining = c
+                    .expansion
+                    .as_ref()
+                    .is_some_and(|p| !p.is_rebalance() && p.includes(t.tablet_id));
+                if !joining && pending.get(key) == Some(&Member::from(t)) {
                     paths.failures.insert(t.into());
                     for &n in &up {
                         if n != t.primary && Some(n) != t.secondary {
