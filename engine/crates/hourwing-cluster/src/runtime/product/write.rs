@@ -2380,7 +2380,15 @@ impl ClusterRuntime {
                 let receipts = encoded.and_then(|frame| {
                     replica_calls += 1;
                     let _rpc = crate::latency::REPLICA_RPC.timer();
-                    rpc.call_frame::<Vec<DurableReplica>>(peer.0, frame)
+                    // Decode application errors separately. A failed DNS lookup
+                    // can have ErrorKind::Other just like a remote rejection.
+                    let bytes = rpc.call_frame_bytes(peer.0, frame).inspect_err(|_| {
+                        for f in &frames {
+                            rpc.failures
+                                .record(f.group.0, f.tablet.0, f.epoch.0, id.0, peer.0);
+                        }
+                    })?;
+                    peer_rpc::decode_reply::<Vec<DurableReplica>>(&bytes)
                 });
                 let receipts = match receipts {
                     Ok(receipts) if receipts.len() == frames.len() => Ok(receipts),

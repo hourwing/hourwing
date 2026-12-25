@@ -554,6 +554,9 @@ impl ProductNode {
                             .await?,
                         peer_rpc::STATUS => scheduler
                             .run_control(move || {
+                                if let Some(reply) = control.data_status(peer, &body) {
+                                    return peer_rpc::reply(Ok(reply)).map(bytes::Bytes::from).map_err(|e| e.to_string());
+                                }
                                 peer_rpc::reply(Ok(serde_json::json!({
                                     "raft": control.status(),
                                     "storage": runtime.product_storage_status(),

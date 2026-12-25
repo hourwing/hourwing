@@ -642,6 +642,7 @@ impl CpReplicatedCatalog {
             vol,
             now,
             timing,
+            None,
         )
     }
 
@@ -658,6 +659,7 @@ impl CpReplicatedCatalog {
         vol: &LeaderVolatileMemory,
         now: MonoInstant,
         timing: LeaseTimingConfig,
+        evidence: Option<&reachability::Checked>,
     ) -> (Vec<CpFailover>, Vec<(u64, String)>) {
         // Single-node mode: the only storage node holds the only replica of every tablet.
         if self.storage_nodes.len() < 2 {
@@ -708,6 +710,9 @@ impl CpReplicatedCatalog {
                     t.retained_donors.contains_key(n),
                 )
             });
+            let reachable = |target| {
+                evidence.is_none_or(|proof| proof.allows(vol.observed_leader_term, self, t, target))
+            };
             let spare = spares.first().copied();
             let installed = |n: u64| vol.installed.get(&(tid, NodeId(n))) == Some(&Epoch(t.epoch));
             let change = |new_primary: u64,
@@ -768,7 +773,8 @@ impl CpReplicatedCatalog {
                         .expansion
                         .as_ref()
                         .is_some_and(|plan| plan.needs_handoff(t))
-                    && secondary.is_some_and(|sec| !eligible_new_targets.contains(&sec));
+                    && secondary
+                        .is_some_and(|sec| !eligible_new_targets.contains(&sec) || !reachable(sec));
                 let promote = if planned_handoff_target_degraded {
                     false
                 } else {
@@ -871,6 +877,14 @@ impl CpReplicatedCatalog {
                     // The incomplete primary first copies from its donors.
                     None => {}
                 }
+            } else if evidence.is_some_and(|proof| proof.failed(t)) {
+                // A transport failure is a hint, never a durability claim. Use
+                // the same cut, donor and epoch validation as ordinary repair.
+                if installed(t.primary) && t.primary_is_verified_through_committed() {
+                    if let Some(n) = spares.into_iter().find(|&n| reachable(n)) {
+                        changes.push(change(t.primary, Some(n), t.secondary, t.primary));
+                    }
+                }
             } else if !t.secondary_caught_up
                 && !t.backfill_started
                 && t.primary_is_verified_through_committed()
@@ -888,6 +902,7 @@ impl CpReplicatedCatalog {
                         && eligible_new_targets.contains(&d.node_id)
                         && d.node_id != t.primary
                         && Some(d.node_id) != t.secondary
+                        && reachable(d.node_id)
                 });
                 if let Some(d) = returning.filter(|_| installed(t.primary)) {
                     changes.push(change(t.primary, Some(d.node_id), t.secondary, t.primary));
@@ -896,6 +911,7 @@ impl CpReplicatedCatalog {
                 copies_left > 0
                     && eligible_new_targets.contains(&plan.node)
                     && plan.needs_copy(t)
+                    && reachable(plan.node)
                     && installed(t.primary)
                     && t.secondary.is_some_and(installed)
             }) {
@@ -941,6 +957,7 @@ impl socket::SocketControlPlane {
     /// active pair no longer needs.
     pub(crate) fn plan_tablet_repairs(&self) -> Result<(), ControlPlaneError> {
         let v = &self.voter;
+        let checked = self.repair_paths();
         if !v.is_raft_leader() {
             return Ok(());
         }
@@ -984,6 +1001,7 @@ impl socket::SocketControlPlane {
                     &vol,
                     now,
                     timing,
+                    Some(&checked),
                 )
             } else {
                 (Vec::new(), Vec::new())
@@ -1908,6 +1926,67 @@ mod tests {
         );
     }
 
+    fn checked_plan(c: &CpReplicatedCatalog, proof: &reachability::Checked) -> Vec<CpFailover> {
+        let mut vol = LeaderVolatileMemory::new();
+        for t in c.tablets.values() {
+            for node in [Some(t.primary), t.secondary].into_iter().flatten() {
+                vol.installed
+                    .insert((TabletId(t.tablet_id), NodeId(node)), Epoch(t.epoch));
+            }
+        }
+        let up = BTreeSet::from([1, 2, 3]);
+        c.plan_reconfigurations_with_targets(
+            &up,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &up,
+            &vol,
+            MonoInstant(1),
+            LeaseTimingConfig::default(),
+            Some(proof),
+        )
+        .0
+    }
+
+    #[test]
+    fn data_preflight_guards_return_and_post_decision_repair_never_reverts_epoch() {
+        let mut c = catalog();
+        let changes = plan(&c, &[1, 3], &[], &LeaderVolatileMemory::new(), 1);
+        apply(&mut c, changes);
+        let t = &c.tablets[&(0, 1)];
+        assert_eq!((t.epoch, t.secondary), (2, Some(3)));
+        assert!(t.retained_donors.contains_key(&2));
+        assert!(checked_plan(&c, &Default::default()).is_empty());
+        let old = reachability::Checked::test_path(&c, t, 2, false, false);
+        let changes = checked_plan(&c, &old);
+        assert_eq!(apply(&mut c, changes), vec![Some(3)]);
+        let t = &c.tablets[&(0, 1)];
+        assert_eq!(t.secondary, Some(2));
+        assert!(checked_plan(&c, &old).is_empty());
+        let broken = reachability::Checked::test_path(&c, t, 3, false, true);
+        let changes = checked_plan(&c, &broken);
+        assert_eq!(changes[0].new_secondary, Some(3));
+        assert_eq!(apply(&mut c, changes), vec![Some(4)]);
+        assert!(checked_plan(&c, &broken).is_empty());
+    }
+
+    #[test]
+    fn data_preflight_requires_both_directions_before_planned_primary_copy() {
+        let mut c = catalog();
+        c.expansion = Some(StorageExpansion {
+            node: 3,
+            primaries: BTreeSet::from([1]),
+            secondaries: BTreeSet::new(),
+        });
+        let t = &c.tablets[&(0, 1)];
+        let one = reachability::Checked::test_path(&c, t, 3, false, false);
+        assert!(checked_plan(&c, &one).is_empty());
+        let both = reachability::Checked::test_path(&c, t, 3, true, false);
+        assert_eq!(checked_plan(&c, &both).len(), 1);
+        c.catalog_version += 1;
+        assert!(checked_plan(&c, &both).is_empty());
+    }
+
     fn applied(term: u64, node_id: u64, index: u64) -> CpLogId {
         CpLogId::new(
             openraft::impls::leader_id_adv::LeaderId { term, node_id },
@@ -2508,6 +2587,7 @@ mod tests {
             &vol,
             now,
             timing,
+            None,
         );
         assert!(stuck.is_empty(), "{stuck:?}");
         let t1_failover = changes
@@ -2531,6 +2611,7 @@ mod tests {
             &vol,
             now,
             timing,
+            None,
         );
         let t2_failover = changes_t2
             .iter()
@@ -2559,6 +2640,7 @@ mod tests {
             &vol,
             now,
             timing,
+            None,
         );
         assert!(
             !ret_changes.iter().any(|c| c.tablet_id == 1),
@@ -2573,6 +2655,7 @@ mod tests {
             &vol,
             now,
             timing,
+            None,
         );
         let t1_return = ret_changes_ok
             .iter()

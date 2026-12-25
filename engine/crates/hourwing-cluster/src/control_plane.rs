@@ -33,6 +33,7 @@ mod rebalance;
 pub use disk_watermarks::{DiskWatermarkConfig, DiskWatermarkLevel};
 pub use expansion::StorageExpansion;
 pub(crate) use rebalance::RebalanceCandidate;
+pub(crate) mod reachability;
 pub(crate) mod repair;
 pub(crate) mod slow_disk;
 pub(crate) mod socket;

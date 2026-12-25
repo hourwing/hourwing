@@ -828,7 +828,6 @@ impl socket::SocketControlPlane {
         expected: RebalanceCandidate,
         loads: &BTreeMap<u64, u64>,
     ) -> Result<(), String> {
-        let _planning = self.planning.lock();
         let now = self.voter.clock.now();
         let (majority, term, silence) = self.voter.refresh_quorum_contact(now);
         if !majority
@@ -838,7 +837,7 @@ impl socket::SocketControlPlane {
         {
             return Ok(());
         }
-        let (plan, reason) = {
+        let (plan, reason, paths) = {
             let vol = self.voter.volatile.lock();
             let state = self.voter.store.inner.read();
             let catalog = &state.catalog;
@@ -855,8 +854,19 @@ impl socket::SocketControlPlane {
             ) else {
                 return Ok(());
             };
-            (transfer.select(catalog, loads), reason)
+            let plan = transfer.select(catalog, loads);
+            let paths = reachability::Paths::for_plan(catalog, term, &plan);
+            (plan, reason, paths)
         };
+        if !reason.is_urgent() && !self.plan_reachable(paths) {
+            return Ok(());
+        }
+        let Some(_planning) = self.planning.try_lock() else {
+            return Ok(());
+        };
+        if self.ready_for_rebalance() != Some(expected) {
+            return Ok(());
+        }
         let description = (plan.node, plan.primaries.len(), plan.secondaries.len());
         let reply = self
             .voter

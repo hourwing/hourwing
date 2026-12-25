@@ -731,6 +731,7 @@ pub(crate) async fn planning_loop(
             biased;
             _ = &mut stopping => return,
             _ = control.handoff_ready.notified() => true,
+            _ = control.peer_rpc().failures.ready.notified() => true,
             _ = tokio::time::sleep_until(schedule.next().into()) => false,
             _ = control.handoff_pending.notified() => {
                 schedule.pending(Instant::now());
@@ -950,7 +951,7 @@ impl ClusterRuntime {
             .filter(|a| a.handoff)
             .map(|a| (a.tablet, a.epoch))
             .collect();
-        if !handoffs.is_empty() {
+        if !handoffs.is_empty() && control.handoff_reachable(&handoffs) {
             let revoked =
                 self.revoke_matching_leases(|tablet, epoch| handoffs.contains(&(tablet, epoch)));
             // A replacement leader may issue another challenge in response

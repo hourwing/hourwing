@@ -423,12 +423,14 @@ pub(crate) struct PeerRpc {
     reconfiguring: Arc<Mutex<Option<Instant>>>,
     tls: Arc<PeerTls>,
     mux: Arc<Mux>,
+    pub(crate) failures: Arc<crate::control_plane::reachability::Failures>,
 }
 
 /// The client connections of one process and the small runtime that drives them.
 struct Mux {
     state: Mutex<MuxState>,
     keepalive: Keepalive,
+    instance: u128,
     opened: AtomicU64,
     // Completed coordinator reads only. Includes both bodies, not framing,
     // TLS, abandoned attempts or replication. Shared by clones of this mux.
@@ -447,6 +449,10 @@ impl Mux {
         Self {
             state: Mutex::new(MuxState::default()),
             keepalive,
+            instance: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
             opened: AtomicU64::new(0),
             read_bytes: Default::default(),
             read_cancelled_before_dispatch: Arc::new(AtomicU64::new(0)),
@@ -536,6 +542,7 @@ impl PeerRpc {
             peers,
             tls,
             mux: Arc::new(Mux::new(KEEPALIVE)),
+            failures: Default::default(),
         }
     }
 
@@ -857,6 +864,18 @@ impl PeerRpc {
             .map(|v| v.load(Ordering::Relaxed))
     }
 
+    /// A proof names a process and one live Data link. Never let a reconnect
+    /// between selecting the lane and reading the reply inherit the old proof.
+    pub(crate) fn warm_data(&self, target: u64, timeout: Duration) -> io::Result<(u128, u64)> {
+        let link = self.link(target, Lane::Data)?;
+        let receipts: Vec<serde_json::Value> =
+            self.call_with_timeout(target, REPLICATE, &[] as &[u8], timeout)?;
+        if !receipts.is_empty() || !link.shared.is_alive() {
+            return Err(lost());
+        }
+        Ok((self.mux.instance, link.generation))
+    }
+
     /// Opens a stream on the live connection of the method's lane.
     fn start(
         &self,
@@ -903,8 +922,9 @@ impl PeerRpc {
                 handle
             }
         };
-        self.mux.opened.fetch_add(1, Ordering::Relaxed);
+        let generation = self.mux.opened.fetch_add(1, Ordering::Relaxed) + 1;
         let link = Link::spawn(
+            generation,
             &handle,
             addr,
             target,
@@ -1055,6 +1075,7 @@ struct Pending {
 
 /// One client connection to a peer, multiplexing the streams of one lane.
 struct Link {
+    generation: u64,
     shared: Arc<LinkShared>,
     out: mpsc::UnboundedSender<Out>,
 }
@@ -1073,6 +1094,7 @@ struct LinkState {
 
 impl Link {
     fn spawn(
+        generation: u64,
         runtime: &tokio::runtime::Handle,
         addr: PeerAddr,
         target: u64,
@@ -1100,7 +1122,11 @@ impl Link {
             out.clone(),
             rx,
         ));
-        Arc::new(Self { shared, out })
+        Arc::new(Self {
+            generation,
+            shared,
+            out,
+        })
     }
 
     /// Registers a stream and queues its request; hands the waiter back once the link closed.
@@ -2772,6 +2798,41 @@ mod tests {
         .await
         .unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn data_preflight_uses_the_replication_lane_and_rejects_a_lost_link() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) = pair(addr);
+        drop(listener);
+        tokio::task::spawn_blocking({
+            let client = client.clone();
+            move || assert!(client.warm_data(2, TIMEOUT).is_err())
+        })
+        .await
+        .unwrap();
+        let serve = tokio::spawn(server.serve(
+            TcpListener::bind(addr).await.unwrap(),
+            |_, method, body| async move {
+                assert_eq!(method, REPLICATE);
+                assert_eq!(&*body, b"[]");
+                reply(Ok(Vec::<u8>::new())).map_err(|e| e.to_string())
+            },
+        ));
+        tokio::task::spawn_blocking(move || {
+            let first = client.warm_data(2, TIMEOUT).unwrap();
+            let _: Vec<u8> = client.call_raw(2, REPLICATE, b"[]").unwrap();
+            assert_eq!(client.warm_data(2, TIMEOUT).unwrap(), first);
+            assert_eq!(client.links_opened(), 2);
+            client.link(2, Lane::Data).unwrap().shared.fail(&lost());
+            let next = client.warm_data(2, TIMEOUT).unwrap();
+            assert_eq!(next.0, first.0);
+            assert_ne!(next.1, first.1);
+        })
+        .await
+        .unwrap();
+        serve.abort();
     }
 
     #[tokio::test]
