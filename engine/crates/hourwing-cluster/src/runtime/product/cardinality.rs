@@ -752,6 +752,50 @@ impl PrimaryCardinality {
             .snapshot(self.wall_ms, window_ms, &self.active_by_scope, scope_filter)
     }
 
+    #[inline]
+    pub(in crate::runtime) fn can_capture_governance_read_only(&self) -> bool {
+        let now = self.current_wall_ms();
+        let release_wall_ms = self.a1_state.effective_release_wall_ms(now);
+        let now_min = now.div_euclid(EXPIRY_BUCKET_MS);
+        self.next_expiry > release_wall_ms && !self.governance.churn.needs_prune(now_min)
+    }
+
+    /// Read-only compact snapshot + block capture (runs under `cardinality.read()` without blocking writers).
+    #[allow(clippy::type_complexity)]
+    pub(in crate::runtime) fn capture_compact_governance_read_only(
+        &self,
+        window_ms: i64,
+        window_start_ms: i64,
+        window_end_ms: i64,
+        include_exact: bool,
+        include_metric_label_sketches: bool,
+        scope_filter: Option<&BTreeSet<ScopeId>>,
+    ) -> (
+        governance::NodeGovernanceSnapshot,
+        BTreeMap<ScopeId, governance::ScopeWindowBlocks>,
+        BTreeMap<ScopeId, Vec<governance::CompactMetricAttributionEntry>>,
+        i64,
+    ) {
+        let wall_ms = self.current_wall_ms();
+        let summary = self.governance.snapshot_read_only(
+            wall_ms,
+            window_ms,
+            &self.active_by_scope,
+            scope_filter,
+            include_metric_label_sketches,
+        );
+        if !summary.enabled || !include_exact {
+            return (summary, BTreeMap::new(), BTreeMap::new(), wall_ms);
+        }
+        let (blocks, fast, cont_since) = self.reconstruct_window_compact_capture_read_only(
+            wall_ms,
+            window_start_ms,
+            window_end_ms,
+            scope_filter,
+        );
+        (summary, blocks, fast, cont_since)
+    }
+
     pub(super) fn recover(&mut self, pool: &PersistentTabletPool<RealFs, SystemMonoClock>) {
         self.recover_selected(pool, |_| true);
     }
@@ -931,7 +975,7 @@ impl PrimaryCardinality {
             let current = self
                 .tablets
                 .get(&tablet)
-                .and_then(|shard| shard.identities.get(&item.series_id).copied());
+                .and_then(|shard| shard.identities.get(&item.series_id));
             let Some(stamp) = current else {
                 continue;
             };
@@ -1195,6 +1239,7 @@ impl PrimaryCardinality {
         self.mark_active_internal(id, scope, expiry, schema_id, true);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn mark_active_with_schema_in_group(
         &mut self,
         id: Identity,
@@ -1280,7 +1325,7 @@ impl PrimaryCardinality {
                     // whereas `Some(0)` means resolution was attempted and hit real table overflow.
                     if schema_id.is_none() && stored_sid == 0 {
                         shard.pending_schema_backfill.insert(id);
-                    } else if stored_sid != 0 {
+                    } else if stored_sid != 0 && !shard.pending_schema_backfill.is_empty() {
                         shard.pending_schema_backfill.remove(id);
                     }
                 }
@@ -1361,6 +1406,94 @@ impl PrimaryCardinality {
         (sets, continuous_since_ms)
     }
 
+    /// Reconstructs compact block-level bitmasks (`ScopeWindowBlocks`) and optional O(metrics*labels)
+    /// fast-path initial summaries for scopes with empty local baseline, without expanding `Vec<SeriesId>`.
+    #[allow(clippy::type_complexity)]
+    pub(in crate::runtime) fn reconstruct_window_compact_capture_read_only(
+        &self,
+        wall_ms: i64,
+        window_start_ms: i64,
+        window_end_ms: i64,
+        scope_filter: Option<&BTreeSet<ScopeId>>,
+    ) -> (
+        BTreeMap<ScopeId, governance::ScopeWindowBlocks>,
+        BTreeMap<ScopeId, Vec<governance::CompactMetricAttributionEntry>>,
+        i64,
+    ) {
+        let mut current_active: BTreeMap<(TabletId, ScopeId, u64), u64> = BTreeMap::new();
+        let mut continuous_since_ms = self.started_at_ms;
+        for (&tablet_id, shard) in &self.tablets {
+            if let Some(ts) = shard.continuous_since_ms {
+                continuous_since_ms = continuous_since_ms.max(ts);
+            }
+            shard.identities.visit_scope_blocks(|scope, block, mask| {
+                if scope_filter.is_none_or(|f| f.contains(&scope)) {
+                    *current_active.entry((tablet_id, scope, block)).or_default() |= mask;
+                }
+            });
+        }
+        let s_min = window_start_ms.div_euclid(EXPIRY_BUCKET_MS);
+        let t_min = window_end_ms
+            .saturating_sub(1)
+            .max(window_start_ms)
+            .div_euclid(EXPIRY_BUCKET_MS);
+        let now_min = wall_ms.div_euclid(EXPIRY_BUCKET_MS);
+        let scope_blocks = self.governance.minute_log.reconstruct_window_blocks(
+            &current_active,
+            s_min,
+            t_min,
+            now_min,
+            scope_filter,
+        );
+
+        let mut fast_initial = BTreeMap::new();
+        for (&scope, blocks) in &scope_blocks {
+            if blocks.baseline_blocks.is_empty() && !blocks.budget_incomplete {
+                let expected = blocks.created_count();
+                if let Some(entries) = self.governance.churn.try_extract_compact_initial_metrics(
+                    &self.governance.registry,
+                    scope,
+                    s_min,
+                    t_min,
+                    expected,
+                ) {
+                    fast_initial.insert(scope, entries);
+                }
+            }
+        }
+        (scope_blocks, fast_initial, continuous_since_ms)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(in crate::runtime) fn capture_compact_governance_mut(
+        &mut self,
+        window_ms: i64,
+        window_start_ms: i64,
+        window_end_ms: i64,
+        include_exact: bool,
+        include_metric_label_sketches: bool,
+        scope_filter: Option<&BTreeSet<ScopeId>>,
+    ) -> (
+        governance::NodeGovernanceSnapshot,
+        BTreeMap<ScopeId, governance::ScopeWindowBlocks>,
+        BTreeMap<ScopeId, Vec<governance::CompactMetricAttributionEntry>>,
+        i64,
+    ) {
+        self.expire();
+        let now_minute = self.wall_ms.div_euclid(EXPIRY_BUCKET_MS);
+        self.governance
+            .churn
+            .prune(now_minute, &mut self.governance.registry);
+        self.capture_compact_governance_read_only(
+            window_ms,
+            window_start_ms,
+            window_end_ms,
+            include_exact,
+            include_metric_label_sketches,
+            scope_filter,
+        )
+    }
+
     pub(in crate::runtime) fn for_tablet(&self, tablet: TabletId) -> TabletCardinality<'_> {
         TabletCardinality {
             tablet,
@@ -1380,12 +1513,14 @@ pub(in crate::runtime) struct TabletCardinality<'a> {
 }
 
 impl TabletCardinality<'_> {
+    #[allow(dead_code)]
     #[inline]
     pub(in crate::runtime) fn governance_enabled(&self) -> bool {
         self.governance_enabled
     }
 
     /// Returns `true` when `id` is not currently active or has unknown (`0`) schema.
+    #[allow(dead_code)]
     #[inline]
     pub(in crate::runtime) fn needs_schema_lookup(&self, id: SeriesId) -> bool {
         if !self.governance_enabled {
@@ -1423,25 +1558,42 @@ impl TabletCardinality<'_> {
                 .is_some_and(|(&min_expiry, _)| expiry <= min_expiry)
     }
 
+    #[inline]
+    pub(in crate::runtime) fn change_with_schema_need(
+        &self,
+        id: SeriesId,
+        new: bool,
+        ts: i64,
+    ) -> Option<(SeriesChange, bool)> {
+        let expiry = expiry_of(ts);
+        let stamp = (expiry > self.wall_ms)
+            .then(|| self.active.and_then(|shard| shard.identities.get(&id)))
+            .flatten();
+        let active_until =
+            (expiry > self.wall_ms && stamp.is_none_or(|st| expiry > st.expiry)).then_some(expiry);
+        if !(new || active_until.is_some()) {
+            return None;
+        }
+        let need_schema = self.governance_enabled && stamp.is_none_or(|st| st.schema_id == 0);
+        Some((
+            SeriesChange {
+                id: (self.tablet, id),
+                new,
+                active_until,
+                label_span: None,
+            },
+            need_schema,
+        ))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::runtime) fn change(
         &self,
         id: SeriesId,
         new: bool,
         ts: i64,
     ) -> Option<SeriesChange> {
-        let expiry = expiry_of(ts);
-        let active_until = (expiry > self.wall_ms
-            && self
-                .active
-                .and_then(|shard| shard.identities.get(&id))
-                .is_none_or(|stamp| expiry > stamp.expiry))
-        .then_some(expiry);
-        (new || active_until.is_some()).then_some(SeriesChange {
-            id: (self.tablet, id),
-            new,
-            active_until,
-            label_span: None,
-        })
+        self.change_with_schema_need(id, new, ts).map(|(c, _)| c)
     }
 }
 
@@ -2319,7 +2471,33 @@ impl CardinalityGroup {
         let cur_bucket = wall_ms.div_euclid(EXPIRY_BUCKET_MS);
         if gov_enabled {
             state.governance.minute_log.prune(cur_bucket);
+            state
+                .governance
+                .churn
+                .prune(cur_bucket, &mut state.governance.registry);
         }
+        let mut bumped_attr_version = false;
+        let mut batch_full_hits: u64 = 0;
+        // Coalesce consecutive 64-ID minute_log updates within the same `(tablet, block)`.
+        let mut pending_log: Option<(TabletId, u64, u64, u64)> = None;
+        // Coalesce `shard.schemas` + `registry.add_active` increments across the sub-batch.
+        const PENDING_SCHEMA_CAP: usize = 16;
+        let mut pending_schemas: [(u32, u64); PENDING_SCHEMA_CAP] = [(0, 0); PENDING_SCHEMA_CAP];
+        let mut pending_schemas_len: usize = 0;
+        let mut pending_schema_tablet: Option<TabletId> = None;
+
+        let has_any_fresh_new = gov_enabled
+            && merged
+                .iter()
+                .any(|(id, is_new, _, _)| *is_new && self.new.contains(id));
+        let (gov_registry, gov_hot_cache, mut gov_scope_bucket, gov_overflow_min, gov_minute_log) =
+            state
+                .governance
+                .begin_settled_batch(scope, cur_bucket, has_any_fresh_new);
+
+        let started_at_ms = state.started_at_ms;
+        let state_wall_ms = state.wall_ms;
+
         for (id, is_new, active_until, label_span) in merged {
             let is_fresh_new = is_new && self.new.remove(&id);
             new_settled += u64::from(is_fresh_new);
@@ -2328,38 +2506,225 @@ impl CardinalityGroup {
             let packed = label_span.and_then(|(start, len)| {
                 label_arena.get(start as usize..start as usize + len as usize)
             });
-            let schema_id = if gov_enabled && active_until.is_some() {
-                packed.map(|bytes| state.governance.registry.intern_from_packed(scope, bytes))
+
+            let mut delta_bit = 0u64;
+            let created_bit = if is_fresh_new && gov_enabled {
+                bumped_attr_version = true;
+                blocks::split(id.1).1
             } else {
-                None
+                0
             };
-            if is_fresh_new && gov_enabled {
-                let (blk, bit) = blocks::split(id.1);
-                state
-                    .governance
-                    .minute_log
-                    .record_created(id.0, scope, cur_bucket, blk, bit);
-                state.bump_scope_attr_version(scope);
+
+            if let Some(expiry) = active_until.filter(|&exp| exp > state_wall_ms) {
+                if pending_schema_tablet.is_some_and(|pt| pt != id.0) && pending_schemas_len > 0 {
+                    if let Some(pt) = pending_schema_tablet {
+                        if let Some(prev_shard) = state.tablets.get_mut(&pt) {
+                            for &(sid, cnt) in &pending_schemas[..pending_schemas_len] {
+                                *prev_shard.schemas.entry((scope, sid)).or_default() += cnt;
+                                gov_registry.add_active(scope, sid, cnt);
+                            }
+                        }
+                    }
+                    pending_schemas_len = 0;
+                }
+                let tablet_generation = state.tablet_generations.get(&id.0).copied().unwrap_or(0);
+                let shard = state.tablets.entry(id.0).or_insert_with(|| ActiveTablet {
+                    tablet_generation,
+                    continuous_since_ms: Some(started_at_ms.min(state_wall_ms)),
+                    ..ActiveTablet::default()
+                });
+                shard.scope_group = scope_group;
+                let target = ShardTarget {
+                    scope_group,
+                    tablet_id: id.0,
+                };
+                let mut resolved_schema: Option<u32> = None;
+                let (key, update) =
+                    shard
+                        .identities
+                        .mark_with_lazy_schema(id.1, scope, expiry, |existing_stamp| {
+                            if !gov_enabled {
+                                return None;
+                            }
+                            let need_schema = existing_stamp.is_none_or(|st| st.schema_id == 0);
+                            if let Some(bytes) = packed {
+                                let sid =
+                                    governance::GovernanceState::record_settled_series_in_batch(
+                                        gov_registry,
+                                        gov_hot_cache,
+                                        gov_scope_bucket.as_deref_mut(),
+                                        gov_overflow_min,
+                                        scope,
+                                        cur_bucket,
+                                        bytes,
+                                        need_schema,
+                                        is_fresh_new,
+                                        &mut batch_full_hits,
+                                    );
+                                resolved_schema = sid;
+                                sid
+                            } else {
+                                None
+                            }
+                        });
+                let mut changed = true;
+                match update {
+                    Update::Unchanged => {
+                        changed = false;
+                    }
+                    Update::Added {
+                        schema_id: stored_sid,
+                    } => {
+                        let mut released_held: i64 = 0;
+                        if let Some(held_scope) = shard.held_expiry.remove(&id.1) {
+                            subtract(&mut shard.held_expiry_by_scope, held_scope, 1);
+                            subtract(&mut state.held_expiry_by_scope, held_scope, 1);
+                            if held_scope == scope {
+                                released_held = -1;
+                            } else {
+                                PrimaryCardinality::adjust_shard_active(
+                                    &mut state.shard_ledger,
+                                    &state.scope_to_namespace,
+                                    target,
+                                    held_scope,
+                                    0,
+                                    -1,
+                                );
+                            }
+                        }
+                        *shard.scopes.entry(scope).or_default() += 1;
+                        *state.active_by_scope.entry(scope).or_default() += 1;
+                        PrimaryCardinality::adjust_shard_active(
+                            &mut state.shard_ledger,
+                            &state.scope_to_namespace,
+                            target,
+                            scope,
+                            1,
+                            released_held,
+                        );
+                        if gov_enabled {
+                            pending_schema_tablet = Some(id.0);
+                            let mut found = false;
+                            for entry in &mut pending_schemas[..pending_schemas_len] {
+                                if entry.0 == stored_sid {
+                                    entry.1 += 1;
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if !found {
+                                if pending_schemas_len < PENDING_SCHEMA_CAP {
+                                    pending_schemas[pending_schemas_len] = (stored_sid, 1);
+                                    pending_schemas_len += 1;
+                                } else {
+                                    *shard.schemas.entry((scope, stored_sid)).or_default() += 1;
+                                    gov_registry.add_active(scope, stored_sid, 1);
+                                }
+                            }
+                            delta_bit = blocks::split(id.1).1;
+                            if resolved_schema.is_none() && stored_sid == 0 {
+                                shard.pending_schema_backfill.insert(id.1);
+                            } else if stored_sid != 0 && !shard.pending_schema_backfill.is_empty() {
+                                shard.pending_schema_backfill.remove(id.1);
+                            }
+                        }
+                        state.total += 1;
+                        bumped_attr_version = true;
+                    }
+                    Update::Extended {
+                        remove_deadline,
+                        upgraded_schema,
+                    } => {
+                        if let Some(new_sid) = upgraded_schema {
+                            if gov_enabled {
+                                if !shard.pending_schema_backfill.is_empty() {
+                                    shard.pending_schema_backfill.remove(id.1);
+                                }
+                                subtract_schema(&mut shard.schemas, (scope, 0), 1);
+                                *shard.schemas.entry((scope, new_sid)).or_default() += 1;
+                                gov_registry.sub_active(scope, 0, 1);
+                                gov_registry.add_active(scope, new_sid, 1);
+                            }
+                        }
+                        if let Some(old) = remove_deadline {
+                            if let Some(bucket) = shard.expiry.get_mut(&old) {
+                                shard.expiry_buffers -= bucket.allocation_size();
+                                let empty = bucket.remove(key);
+                                shard.expiry_buffers += bucket.allocation_size();
+                                if empty {
+                                    shard.expiry.remove(&old);
+                                }
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    state.next_expiry = state.next_expiry.min(expiry);
+                    let due = shard.expiry.entry(expiry).or_default();
+                    shard.expiry_buffers -= due.allocation_size();
+                    due.insert(key);
+                    shard.expiry_buffers += due.allocation_size();
+                    state.generation = state.generation.wrapping_add(1);
+                }
+            } else if gov_enabled && is_fresh_new {
                 if let Some(bytes) = packed {
-                    state.governance.churn.record_new_series_packed(
-                        &mut state.governance.registry,
-                        wall_ms,
+                    governance::GovernanceState::record_settled_series_in_batch(
+                        gov_registry,
+                        gov_hot_cache,
+                        gov_scope_bucket.as_deref_mut(),
+                        gov_overflow_min,
                         scope,
+                        cur_bucket,
                         bytes,
+                        false,
+                        true,
+                        &mut batch_full_hits,
                     );
                 }
             }
-            if let Some(expiry) = active_until {
-                if expiry > state.wall_ms {
-                    state.mark_active_with_schema_in_group(
-                        id,
-                        scope_group,
-                        scope,
-                        expiry,
-                        schema_id,
-                    );
+
+            if gov_enabled && (delta_bit | created_bit) != 0 {
+                let (blk, _) = blocks::split(id.1);
+                match pending_log {
+                    Some((pt, pblk, ref mut pd, ref mut pc)) if pt == id.0 && pblk == blk => {
+                        *pd ^= delta_bit;
+                        *pc |= created_bit;
+                    }
+                    Some((pt, pblk, pd, pc)) => {
+                        gov_minute_log.record_block_masks(pt, scope, cur_bucket, pblk, pd, pc);
+                        pending_log = Some((id.0, blk, delta_bit, created_bit));
+                    }
+                    None => {
+                        pending_log = Some((id.0, blk, delta_bit, created_bit));
+                    }
                 }
             }
+        }
+
+        if pending_schemas_len > 0 {
+            if let Some(pt) = pending_schema_tablet {
+                if let Some(shard) = state.tablets.get_mut(&pt) {
+                    for &(sid, cnt) in &pending_schemas[..pending_schemas_len] {
+                        *shard.schemas.entry((scope, sid)).or_default() += cnt;
+                        gov_registry.add_active(scope, sid, cnt);
+                    }
+                }
+            }
+        }
+        if batch_full_hits > 0 {
+            if let Some(sb) = gov_scope_bucket {
+                governance::GovernanceState::flush_settled_batch_counts_in_bucket(
+                    sb,
+                    gov_hot_cache,
+                    batch_full_hits,
+                );
+            }
+        }
+        if let Some((pt, pblk, pd, pc)) = pending_log {
+            gov_minute_log.record_block_masks(pt, scope, cur_bucket, pblk, pd, pc);
+        }
+        if bumped_attr_version {
+            state.bump_scope_attr_version(scope);
         }
 
         let target = ShardTarget {

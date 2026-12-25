@@ -100,6 +100,7 @@ impl<T: Copy> LabelScratch<T> {
 }
 
 /// Distinguishes real user metric names (even literally named `"__other__"`) from internal bucket overflow.
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum MetricKey {
     Named(Box<str>),
@@ -260,21 +261,44 @@ impl ValueSketch {
     }
 }
 
-type PackedSplit<'a> = std::slice::Split<'a, u8, fn(&u8) -> bool>;
+/// Zero-allocation raw-byte iterator over `name 0xFF value 0xFF ...` packed canonical labels.
+/// Uses direct `position(|&b| b == 0xff)` (auto-vectorizable, zero indirect fn-pointer calls).
+pub(crate) struct PackedLabelBytesIter<'a> {
+    rest: &'a [u8],
+}
 
-/// Zero-allocation iterator over `name 0xFF value 0xFF ...` packed canonical labels.
+impl<'a> PackedLabelBytesIter<'a> {
+    #[inline]
+    pub(crate) fn new(packed: &'a [u8]) -> Self {
+        Self { rest: packed }
+    }
+}
+
+impl<'a> Iterator for PackedLabelBytesIter<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let k_end = self.rest.iter().position(|&b| b == 0xff)?;
+        let k = &self.rest[..k_end];
+        let after_k = &self.rest[k_end + 1..];
+        let v_end = after_k.iter().position(|&b| b == 0xff)?;
+        let v = &after_k[..v_end];
+        self.rest = &after_k[v_end + 1..];
+        Some((k, v))
+    }
+}
+
+/// Zero-allocation UTF-8 iterator over `name 0xFF value 0xFF ...` packed canonical labels.
 pub(crate) struct PackedLabelsIter<'a> {
-    parts: Option<PackedSplit<'a>>,
+    inner: PackedLabelBytesIter<'a>,
 }
 
 impl<'a> PackedLabelsIter<'a> {
     #[inline]
     pub(crate) fn new(packed: &'a [u8]) -> Self {
-        let split_fn: fn(&u8) -> bool = |b| *b == 0xff;
         Self {
-            parts: packed
-                .strip_suffix(&[0xff])
-                .map(|body| body.split(split_fn)),
+            inner: PackedLabelBytesIter::new(packed),
         }
     }
 }
@@ -284,10 +308,8 @@ impl<'a> Iterator for PackedLabelsIter<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let parts = self.parts.as_mut()?;
         loop {
-            let k = parts.next()?;
-            let v = parts.next()?;
+            let (k, v) = self.inner.next()?;
             if let (Ok(name), Ok(value)) = (std::str::from_utf8(k), std::str::from_utf8(v)) {
                 return Some((name, value));
             }
@@ -347,6 +369,7 @@ pub(crate) struct SchemaRegistry {
     live_schemas_by_tenant: FastHashMap<TenantQuotaKey, usize>,
     zero_ref_schemas: usize,
     touch_seq: u64,
+    recycle_epoch: u64,
     overflow_active_by_scope: FastHashMap<ScopeId, u64>,
 }
 
@@ -365,6 +388,7 @@ impl Default for SchemaRegistry {
             live_schemas_by_tenant: FastHashMap::new(),
             zero_ref_schemas: 0,
             touch_seq: 0,
+            recycle_epoch: 0,
             overflow_active_by_scope: FastHashMap::new(),
         }
     }
@@ -519,6 +543,9 @@ impl SchemaRegistry {
                 reclaimed += 1;
             }
         }
+        if reclaimed > 0 {
+            self.recycle_epoch = self.recycle_epoch.wrapping_add(1);
+        }
         reclaimed
     }
 
@@ -598,12 +625,9 @@ impl SchemaRegistry {
         Some(id)
     }
 
+    #[inline]
     fn intern_label_name_for_scope(&mut self, scope: ScopeId, name: &str) -> Option<u32> {
         if let Some(&id) = self.label_name_ids.get(name) {
-            let seq = self.next_seq();
-            if let Some(entry) = self.label_names.get_mut(&id) {
-                entry.last_touched_seq = seq;
-            }
             return Some(id);
         }
         let owner = self.tenant_key(scope);
@@ -641,14 +665,15 @@ impl SchemaRegistry {
         h
     }
 
+    #[inline]
     fn lookup_existing_schema(
-        &mut self,
+        &self,
         scope: ScopeId,
         metric: &str,
         label_ids: &[u32],
         hash: u64,
     ) -> Option<u32> {
-        let found = self.schema_buckets.get(&hash).and_then(|candidates| {
+        self.schema_buckets.get(&hash).and_then(|candidates| {
             candidates.iter().copied().find(|&sid| {
                 self.schemas.get(&sid).is_some_and(|s| {
                     s.scope == scope
@@ -656,12 +681,7 @@ impl SchemaRegistry {
                         && s.label_ids.as_ref() == label_ids
                 })
             })
-        })?;
-        let seq = self.next_seq();
-        if let Some(s) = self.schemas.get_mut(&found) {
-            s.last_touched_seq = seq;
-        }
-        Some(found)
+        })
     }
 
     /// Atomic whole-row intern: prechecks all missing label names and schema quota BEFORE
@@ -857,10 +877,119 @@ impl SchemaRegistry {
     }
 }
 
+const SMALL_LABEL_MAP_CAP: usize = 64;
+
+/// Inline-first label-ID map: O(1) positional-hint lookup with zero hashing for <= 64 labels,
+/// spilling transparently to `FastHashMap<u32, V>` for wide metrics (> 64 labels).
+enum LabelIdMap<V> {
+    Small(Vec<(u32, V)>),
+    Large(FastHashMap<u32, V>),
+}
+
+impl<V> Default for LabelIdMap<V> {
+    #[inline]
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl<V> LabelIdMap<V> {
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= SMALL_LABEL_MAP_CAP {
+            Self::Small(Vec::with_capacity(cap))
+        } else {
+            Self::Large(FastHashMap::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    fn get_mut_hint(&mut self, key: u32, hint: usize) -> Option<&mut V> {
+        match self {
+            Self::Small(vec) => {
+                if vec.get(hint).is_some_and(|(k, _)| *k == key) {
+                    return Some(&mut vec[hint].1);
+                }
+                for (k, v) in vec.iter_mut() {
+                    if *k == key {
+                        return Some(v);
+                    }
+                }
+                None
+            }
+            Self::Large(map) => map.get_mut(&key),
+        }
+    }
+
+    fn insert(&mut self, key: u32, value: V) {
+        match self {
+            Self::Small(vec) => {
+                for (k, v) in vec.iter_mut() {
+                    if *k == key {
+                        *v = value;
+                        return;
+                    }
+                }
+                if vec.len() < SMALL_LABEL_MAP_CAP {
+                    vec.push((key, value));
+                    return;
+                }
+                let mut map = FastHashMap::with_capacity(vec.len() * 2);
+                for (k, v) in std::mem::take(vec) {
+                    map.insert(k, v);
+                }
+                map.insert(key, value);
+                *self = Self::Large(map);
+            }
+            Self::Large(map) => {
+                map.insert(key, value);
+            }
+        }
+    }
+
+    fn allocation_size(&self) -> usize {
+        match self {
+            Self::Small(vec) => vec.capacity() * size_of::<(u32, V)>(),
+            Self::Large(map) => map.allocation_size(),
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(u32, &V)) {
+        match self {
+            Self::Small(vec) => {
+                for (k, v) in vec {
+                    f(*k, v);
+                }
+            }
+            Self::Large(map) => {
+                for (&k, v) in map {
+                    f(k, v);
+                }
+            }
+        }
+    }
+
+    fn try_for_each<E>(&self, mut f: impl FnMut(u32, &V) -> Result<(), E>) -> Result<(), E> {
+        match self {
+            Self::Small(vec) => {
+                for (k, v) in vec {
+                    f(*k, v)?;
+                }
+            }
+            Self::Large(map) => {
+                for (&k, v) in map {
+                    f(k, v)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct MetricChurnBucket {
     new_series: u64,
-    label_values: FastHashMap<u32, ValueSketch>,
+    label_values: LabelIdMap<ValueSketch>,
 }
 
 #[derive(Default)]
@@ -870,11 +999,13 @@ struct LabelChurnBucket {
 }
 
 #[derive(Default)]
-struct ScopeChurnBucket {
+pub(crate) struct ScopeChurnBucket {
     new_series: u64,
     overflow_new_series: u64,
-    by_metric: FastHashMap<MetricKey, MetricChurnBucket>,
-    by_label: FastHashMap<u32, LabelChurnBucket>,
+    named_metrics: Vec<(Box<str>, MetricChurnBucket)>,
+    named_metric_index: FastHashMap<Box<str>, usize>,
+    overflow_metric: Option<MetricChurnBucket>,
+    by_label: LabelIdMap<LabelChurnBucket>,
 }
 
 #[derive(Default)]
@@ -885,23 +1016,31 @@ struct ChurnBucket {
 #[derive(Default)]
 pub(crate) struct ChurnWindowTracker {
     buckets: BTreeMap<i64, ChurnBucket>,
+    /// Latest minute bucket where a scope dropped any label due to label-table or contract cap.
+    label_overflow_minute: FastHashMap<ScopeId, i64>,
+    prune_epoch: u64,
 }
 
 impl ChurnWindowTracker {
-    fn prune(&mut self, now_minute: i64, registry: &mut SchemaRegistry) {
+    #[inline]
+    pub(crate) fn needs_prune(&self, now_minute: i64) -> bool {
+        let min_keep = now_minute.saturating_sub(MAX_CHURN_BUCKETS);
+        self.buckets
+            .first_key_value()
+            .is_some_and(|(&m, _)| m < min_keep)
+    }
+
+    pub(crate) fn prune(&mut self, now_minute: i64, registry: &mut SchemaRegistry) {
         let min_keep = now_minute.saturating_sub(MAX_CHURN_BUCKETS);
         let mut dropped_any = false;
         while let Some((&m, _)) = self.buckets.first_key_value() {
             if m < min_keep {
                 if let Some((_, bucket)) = self.buckets.pop_first() {
                     for sb in bucket.by_scope.values() {
-                        for &lid in sb.by_label.keys() {
-                            registry.dec_churn_ref(lid);
-                        }
-                        for mb in sb.by_metric.values() {
-                            for &lid in mb.label_values.keys() {
-                                registry.dec_churn_ref(lid);
-                            }
+                        sb.by_label.for_each(|lid, _| registry.dec_churn_ref(lid));
+                        for (_, mb) in &sb.named_metrics {
+                            mb.label_values
+                                .for_each(|lid, _| registry.dec_churn_ref(lid));
                         }
                     }
                     dropped_any = true;
@@ -910,11 +1049,113 @@ impl ChurnWindowTracker {
                 break;
             }
         }
+        self.label_overflow_minute.retain(|_, &mut m| m >= min_keep);
         if dropped_any {
+            self.prune_epoch = self.prune_epoch.wrapping_add(1);
             registry.recycle_zero_ref(64);
         }
     }
 
+    #[inline]
+    fn record_preparsed(
+        &mut self,
+        registry: &mut SchemaRegistry,
+        minute: i64,
+        scope: ScopeId,
+        metric: &str,
+        label_pairs: &[(u32, u64)],
+        label_overflowed: bool,
+    ) {
+        if label_overflowed {
+            let entry = self.label_overflow_minute.entry(scope).or_insert(minute);
+            if minute > *entry {
+                *entry = minute;
+            }
+        }
+        let bucket = self.buckets.entry(minute).or_default();
+        let scope_bucket = bucket.by_scope.entry(scope).or_default();
+
+        Self::record_into_scope_bucket(scope_bucket, registry, metric, label_pairs, 0, 0);
+    }
+
+    #[inline]
+    fn record_into_scope_bucket(
+        scope_bucket: &mut ScopeChurnBucket,
+        registry: &mut SchemaRegistry,
+        metric: &str,
+        label_pairs: &[(u32, u64)],
+        metric_skip_mask: u64,
+        by_label_skip_mask: u64,
+    ) -> Option<usize> {
+        scope_bucket.new_series += 1;
+
+        // Zero-allocation metric lookup on hit via `Borrow<str>`, returning direct Vec index.
+        let bucket_idx = if let Some(&idx) = scope_bucket.named_metric_index.get(metric) {
+            let metric_entry = &mut scope_bucket.named_metrics[idx].1;
+            metric_entry.new_series += 1;
+            for (hint, &(lid, vhash)) in label_pairs.iter().enumerate() {
+                if hint < 64 && (metric_skip_mask & (1u64 << hint)) != 0 {
+                    continue;
+                }
+                if let Some(sketch) = metric_entry.label_values.get_mut_hint(lid, hint) {
+                    sketch.insert_hash(vhash);
+                } else {
+                    let mut sketch = ValueSketch::default();
+                    sketch.insert_hash(vhash);
+                    metric_entry.label_values.insert(lid, sketch);
+                    registry.inc_churn_ref(lid);
+                }
+            }
+            Some(idx)
+        } else if scope_bucket.named_metrics.len() < MAX_CHURN_METRICS_PER_SCOPE_BUCKET {
+            let mut metric_entry = MetricChurnBucket {
+                new_series: 1,
+                label_values: LabelIdMap::with_capacity(label_pairs.len()),
+            };
+            for (hint, &(lid, vhash)) in label_pairs.iter().enumerate() {
+                if let Some(sketch) = metric_entry.label_values.get_mut_hint(lid, hint) {
+                    sketch.insert_hash(vhash);
+                } else {
+                    let mut sketch = ValueSketch::default();
+                    sketch.insert_hash(vhash);
+                    metric_entry.label_values.insert(lid, sketch);
+                    registry.inc_churn_ref(lid);
+                }
+            }
+            let idx = scope_bucket.named_metrics.len();
+            let boxed: Box<str> = metric.into();
+            scope_bucket.named_metric_index.insert(boxed.clone(), idx);
+            scope_bucket.named_metrics.push((boxed, metric_entry));
+            Some(idx)
+        } else {
+            scope_bucket.overflow_new_series += 1;
+            let ovf = scope_bucket
+                .overflow_metric
+                .get_or_insert_with(MetricChurnBucket::default);
+            ovf.new_series += 1;
+            None
+        };
+
+        for (hint, &(lid, vhash)) in label_pairs.iter().enumerate() {
+            if let Some(lbl) = scope_bucket.by_label.get_mut_hint(lid, hint) {
+                lbl.new_series += 1;
+                if !(hint < 64 && (by_label_skip_mask & (1u64 << hint)) != 0) {
+                    lbl.values.insert_hash(vhash);
+                }
+            } else {
+                let mut lbl = LabelChurnBucket {
+                    new_series: 1,
+                    values: ValueSketch::default(),
+                };
+                lbl.values.insert_hash(vhash);
+                scope_bucket.by_label.insert(lid, lbl);
+                registry.inc_churn_ref(lid);
+            }
+        }
+        bucket_idx
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn record_new_series_packed(
         &mut self,
         registry: &mut SchemaRegistry,
@@ -926,87 +1167,122 @@ impl ChurnWindowTracker {
         self.prune(minute, registry);
         let mut metric = UNKNOWN_METRIC;
         let mut label_pairs: LabelScratch<(u32, u64)> = LabelScratch::new((0, 0));
+        let mut label_overflowed = false;
         for (name, value) in PackedLabelsIter::new(packed) {
             if name == "__name__" {
                 metric = value;
             } else if let Some(lid) = registry.intern_label_name_for_scope(scope, name) {
                 if !label_pairs.push((lid, deterministic_hash64(value.as_bytes()))) {
+                    label_overflowed = true;
                     break;
                 }
-            }
-        }
-        let bucket = self.buckets.entry(minute).or_default();
-        let scope_bucket = bucket.by_scope.entry(scope).or_default();
-        scope_bucket.new_series += 1;
-
-        let named_key = MetricKey::Named(metric.into());
-        let is_existing_named = scope_bucket.by_metric.contains_key(&named_key);
-        let named_count = scope_bucket
-            .by_metric
-            .keys()
-            .filter(|k| matches!(k, MetricKey::Named(_)))
-            .count();
-        let metric_key = if is_existing_named || named_count < MAX_CHURN_METRICS_PER_SCOPE_BUCKET {
-            named_key
-        } else {
-            scope_bucket.overflow_new_series += 1;
-            MetricKey::Overflow
-        };
-        let metric_entry = scope_bucket
-            .by_metric
-            .entry(metric_key.clone())
-            .or_default();
-        metric_entry.new_series += 1;
-        // Overflow metrics are never attributed together as one fake metric.
-        if matches!(metric_key, MetricKey::Named(_)) {
-            for &(lid, vhash) in label_pairs.as_slice() {
-                if let Some(sketch) = metric_entry.label_values.get_mut(&lid) {
-                    sketch.insert_hash(vhash);
-                } else {
-                    let mut sketch = ValueSketch::default();
-                    sketch.insert_hash(vhash);
-                    metric_entry.label_values.insert(lid, sketch);
-                    registry.inc_churn_ref(lid);
-                }
-            }
-        }
-
-        for &(lid, vhash) in label_pairs.as_slice() {
-            if let Some(lbl) = scope_bucket.by_label.get_mut(&lid) {
-                lbl.new_series += 1;
-                lbl.values.insert_hash(vhash);
             } else {
-                let mut lbl = LabelChurnBucket {
-                    new_series: 1,
-                    values: ValueSketch::default(),
-                };
-                lbl.values.insert_hash(vhash);
-                scope_bucket.by_label.insert(lid, lbl);
-                registry.inc_churn_ref(lid);
+                label_overflowed = true;
             }
         }
+        self.record_preparsed(
+            registry,
+            minute,
+            scope,
+            metric,
+            label_pairs.as_slice(),
+            label_overflowed,
+        );
     }
 
     pub(crate) fn approx_bytes(&self) -> usize {
         let mut total = 0usize;
         for bucket in self.buckets.values() {
             for sb in bucket.by_scope.values() {
-                total += sb.by_metric.allocation_size() + sb.by_label.allocation_size();
-                for (key, mb) in &sb.by_metric {
-                    if let MetricKey::Named(name) = key {
-                        total += name.len();
-                    }
+                total += sb.named_metrics.capacity()
+                    * std::mem::size_of::<(Box<str>, MetricChurnBucket)>()
+                    + sb.named_metric_index.allocation_size()
+                    + sb.by_label.allocation_size();
+                for (name, mb) in &sb.named_metrics {
+                    total += name.len();
                     total += mb.label_values.allocation_size();
-                    for sk in mb.label_values.values() {
-                        total += sk.approx_bytes();
-                    }
+                    mb.label_values.for_each(|_, sk| total += sk.approx_bytes());
                 }
-                for lb in sb.by_label.values() {
-                    total += lb.values.approx_bytes();
-                }
+                sb.by_label
+                    .for_each(|_, lb| total += lb.values.approx_bytes());
             }
         }
         total
+    }
+
+    /// O(metrics * labels) fast-path extractor for scopes with empty local baseline.
+    /// Returns `Some(entries)` ONLY when `churn.buckets` over `s_min..=t_min` has zero metric
+    /// overflow, zero label intern overflow, and exact series-count equality with `expected_created`.
+    pub(crate) fn try_extract_compact_initial_metrics(
+        &self,
+        registry: &SchemaRegistry,
+        scope: ScopeId,
+        s_min: i64,
+        t_min: i64,
+        expected_created: u64,
+    ) -> Option<Vec<CompactMetricAttributionEntry>> {
+        if expected_created == 0 {
+            return Some(Vec::new());
+        }
+        if self
+            .label_overflow_minute
+            .get(&scope)
+            .is_some_and(|&m| m >= s_min)
+        {
+            return None;
+        }
+        let mut total_new = 0u64;
+        let mut merged: BTreeMap<String, (u64, BTreeMap<String, ValueSketch>)> = BTreeMap::new();
+        for (_, bucket) in self.buckets.range(s_min..=t_min) {
+            let Some(sb) = bucket.by_scope.get(&scope) else {
+                continue;
+            };
+            if sb.overflow_new_series > 0 || sb.overflow_metric.is_some() {
+                return None;
+            }
+            total_new = total_new.saturating_add(sb.new_series);
+            for (mname, mb) in &sb.named_metrics {
+                if mb.new_series == 0 {
+                    continue;
+                }
+                let (cnt, lmap) = merged
+                    .entry(mname.to_string())
+                    .or_insert_with(|| (0, BTreeMap::new()));
+                *cnt = cnt.saturating_add(mb.new_series);
+                mb.label_values
+                    .try_for_each(|lid, sk| {
+                        let lname = registry.label_name(lid).ok_or(())?;
+                        lmap.entry(lname.to_owned()).or_default().merge(sk);
+                        Ok::<(), ()>(())
+                    })
+                    .ok()?;
+            }
+        }
+        if total_new != expected_created {
+            return None;
+        }
+        let out = merged
+            .into_iter()
+            .map(|(metric, (created_series_count, lmap))| {
+                let labels = lmap
+                    .into_iter()
+                    .map(|(label, sk)| CompactLabelSummary {
+                        label,
+                        created_values: Some(CompactValueSketch::from(&sk)),
+                        ..CompactLabelSummary::default()
+                    })
+                    .collect();
+                CompactMetricAttributionEntry {
+                    scope_id: scope.0,
+                    metric,
+                    baseline_series_count: 0,
+                    created_series_count,
+                    labels,
+                    local_combo_counts: Vec::new(),
+                }
+            })
+            .collect();
+        Some(out)
     }
 }
 
@@ -1290,6 +1566,7 @@ impl MinuteDeltaLog {
     }
 
     #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn record_created(
         &mut self,
         tablet: TabletId,
@@ -1299,6 +1576,19 @@ impl MinuteDeltaLog {
         mask: u64,
     ) {
         self.update_block(tablet, scope, minute, block, 0, mask);
+    }
+
+    #[inline]
+    pub(crate) fn record_block_masks(
+        &mut self,
+        tablet: TabletId,
+        scope: ScopeId,
+        minute: i64,
+        block: u64,
+        delta_xor: u64,
+        created_or: u64,
+    ) {
+        self.update_block(tablet, scope, minute, block, delta_xor, created_or);
     }
 
     /// Reconstructs exact active-at-`S` baseline IDs and `[S, T)` created IDs by starting from
@@ -1436,6 +1726,69 @@ impl MinuteDeltaLog {
     }
 }
 
+impl MinuteDeltaLog {
+    /// Reconstructs compact block-level bitmasks for all matching scopes without expanding
+    /// `Vec<SeriesId>` (O(blocks) memory and lock time).
+    pub(crate) fn reconstruct_window_blocks(
+        &self,
+        current_active: &BTreeMap<(TabletId, ScopeId, u64), u64>,
+        s_min: i64,
+        t_min: i64,
+        now_min: i64,
+        scope_filter: Option<&BTreeSet<ScopeId>>,
+    ) -> BTreeMap<ScopeId, ScopeWindowBlocks> {
+        let allowed = |s: ScopeId| scope_filter.is_none_or(|f| f.contains(&s));
+        let mut out: BTreeMap<ScopeId, ScopeWindowBlocks> = BTreeMap::new();
+
+        for (&(tid, scope, block), &mask) in current_active {
+            if mask != 0 && allowed(scope) {
+                out.entry(scope)
+                    .or_default()
+                    .baseline_blocks
+                    .insert((tid, block), mask);
+            }
+        }
+
+        let delta_end = t_min.max(now_min);
+        if s_min <= delta_end {
+            for (&minute, map) in self.buckets.range(s_min..=delta_end) {
+                for (&(tid, scope), sb) in map {
+                    if !allowed(scope) {
+                        continue;
+                    }
+                    let entry_blocks = out.entry(scope).or_default();
+                    for entry in sb.blocks.values() {
+                        if entry.delta != 0 {
+                            let m = entry_blocks
+                                .baseline_blocks
+                                .entry((tid, entry.block))
+                                .or_default();
+                            *m ^= entry.delta;
+                        }
+                        if minute <= t_min && entry.created != 0 {
+                            let c = entry_blocks
+                                .created_blocks
+                                .entry((tid, entry.block))
+                                .or_default();
+                            *c |= entry.created;
+                        }
+                    }
+                }
+            }
+        }
+
+        out.retain(|&scope, blocks| {
+            blocks.baseline_blocks.retain(|_, mask| *mask != 0);
+            blocks.created_blocks.retain(|_, mask| *mask != 0);
+            blocks.budget_incomplete = self.budget.has_overflow_in_window(scope, s_min);
+            !blocks.baseline_blocks.is_empty()
+                || !blocks.created_blocks.is_empty()
+                || blocks.budget_incomplete
+        });
+        out
+    }
+}
+
 /// Compact block-level bitmask snapshot for one scope over `[S, T)` — O(blocks), zero `Vec<SeriesId>`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ScopeWindowBlocks {
@@ -1454,6 +1807,17 @@ impl ScopeWindowBlocks {
             out.insert(tid);
         }
         out
+    }
+
+    pub(crate) fn created_count(&self) -> u64 {
+        self.created_blocks
+            .values()
+            .map(|&mask| u64::from(mask.count_ones()))
+            .sum()
+    }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        (self.baseline_blocks.len() + self.created_blocks.len()).saturating_mul(48)
     }
 }
 
@@ -1741,12 +2105,65 @@ pub(crate) fn attribute_metric_exact(
     out
 }
 
+const HOT_METRIC_CACHE_SLOTS: usize = 64;
+
+struct HotLabelSlot {
+    name: Box<[u8]>,
+    val: Box<[u8]>,
+    lid: u32,
+    vhash: u64,
+}
+
+struct HotMetricSlot {
+    scope: ScopeId,
+    metric_bytes: Box<[u8]>,
+    metric_str: Box<str>,
+    schema_id: u32,
+    minute: i64,
+    seen_static_mask: u64,
+    bucket_idx: usize,
+}
+
+/// Persistent zero-stack-memset hot-path cache on `GovernanceState` for `settle_with_labels`.
+/// Eliminates repeated label-name lookups, static-value FNV-1a hashing, schema sorting, and
+/// per-series static `ValueSketch`/`by_label` loops across sub-batches and interleaved metrics.
+#[derive(Default)]
+pub(crate) struct GovernanceHotCache {
+    registry_epoch: u64,
+    prune_epoch: u64,
+    label_slots: Vec<HotLabelSlot>,
+    sorted_lids: Vec<u32>,
+    by_label_scope: ScopeId,
+    by_label_minute: i64,
+    by_label_static_mask: u64,
+    metrics: Vec<HotMetricSlot>,
+    // Reusable scratch buffers (zero per-series stack memset & zero heap alloc after warmup).
+    scratch_changed: Vec<(usize, u32, u64)>,
+    scratch_pairs: Vec<(u32, u64)>,
+    scratch_ids: Vec<u32>,
+}
+
+impl GovernanceHotCache {
+    #[inline]
+    fn sync_epochs(&mut self, reg_epoch: u64, prune_epoch: u64) {
+        if self.registry_epoch != reg_epoch || self.prune_epoch != prune_epoch {
+            self.registry_epoch = reg_epoch;
+            self.prune_epoch = prune_epoch;
+            self.label_slots.clear();
+            self.sorted_lids.clear();
+            self.by_label_static_mask = 0;
+            self.metrics.clear();
+        }
+    }
+}
+
 pub(crate) struct GovernanceState {
     pub enabled: bool,
     pub registry: SchemaRegistry,
     pub churn: ChurnWindowTracker,
     pub minute_log: MinuteDeltaLog,
     pub quota_rejections: u64,
+    hot_cache: GovernanceHotCache,
 }
 
 /// Default bounded workspace memory budget (8 MiB) for one off-lock local 429 exact attribution.
@@ -2624,6 +3041,7 @@ impl GovernanceState {
             churn: ChurnWindowTracker::default(),
             minute_log: MinuteDeltaLog::default(),
             quota_rejections: 0,
+            hot_cache: GovernanceHotCache::default(),
         }
     }
 
@@ -2635,6 +3053,417 @@ impl GovernanceState {
             churn: ChurnWindowTracker::default(),
             minute_log: MinuteDeltaLog::with_budget(GovernancePageBudget::new(memory_target_bytes)),
             quota_rejections: 0,
+            hot_cache: GovernanceHotCache::default(),
+        }
+    }
+
+    /// Hoists epoch sync and `(minute, scope)` `ScopeChurnBucket` lookup ONCE per `settle_with_labels` batch,
+    /// returning disjoint mutable references to all governance sub-components needed in the inner loop.
+    #[inline]
+    pub(crate) fn begin_settled_batch(
+        &mut self,
+        scope: ScopeId,
+        minute: i64,
+        need_bucket: bool,
+    ) -> (
+        &mut SchemaRegistry,
+        &mut GovernanceHotCache,
+        Option<&mut ScopeChurnBucket>,
+        &mut FastHashMap<ScopeId, i64>,
+        &mut MinuteDeltaLog,
+    ) {
+        self.hot_cache
+            .sync_epochs(self.registry.recycle_epoch, self.churn.prune_epoch);
+        let scope_bucket = if need_bucket {
+            Some(
+                self.churn
+                    .buckets
+                    .entry(minute)
+                    .or_default()
+                    .by_scope
+                    .entry(scope)
+                    .or_default(),
+            )
+        } else {
+            None
+        };
+        (
+            &mut self.registry,
+            &mut self.hot_cache,
+            scope_bucket,
+            &mut self.churn.label_overflow_minute,
+            &mut self.minute_log,
+        )
+    }
+
+    /// Zero-BTreeMap, zero-HashMap(scope), zero-metric-string-hash hot path called per series inside
+    /// `settle_with_labels` using references hoisted by `begin_settled_batch`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_settled_series_in_batch(
+        registry: &mut SchemaRegistry,
+        hot_cache: &mut GovernanceHotCache,
+        scope_bucket: Option<&mut ScopeChurnBucket>,
+        label_overflow_minute: &mut FastHashMap<ScopeId, i64>,
+        scope: ScopeId,
+        minute: i64,
+        packed: &[u8],
+        need_schema: bool,
+        record_churn: bool,
+        batch_full_hits: &mut u64,
+    ) -> Option<u32> {
+        if !need_schema && !record_churn {
+            return None;
+        }
+
+        // Ultra-fast path: persistent `label_slots` already populated!
+        let n_slots = hot_cache.label_slots.len();
+        if n_slots > 0 && n_slots <= MAX_STACK_LABELS {
+            let mut metric_bytes: &[u8] = UNKNOWN_METRIC.as_bytes();
+            let mut pos = 0usize;
+            let mut matched = true;
+            let mut same_val_mask = 0u64;
+            hot_cache.scratch_changed.clear();
+
+            for (k_bytes, v_bytes) in PackedLabelBytesIter::new(packed) {
+                if k_bytes == b"__name__" {
+                    metric_bytes = v_bytes;
+                    continue;
+                }
+                if pos < n_slots {
+                    let slot = &hot_cache.label_slots[pos];
+                    if slot.name.as_ref() == k_bytes {
+                        if slot.val.as_ref() == v_bytes {
+                            same_val_mask |= 1u64 << pos;
+                        } else if record_churn {
+                            let h = deterministic_hash64(v_bytes);
+                            hot_cache.scratch_changed.push((pos, slot.lid, h));
+                        }
+                        pos += 1;
+                        continue;
+                    }
+                }
+                matched = false;
+                break;
+            }
+
+            if matched && pos == n_slots {
+                // Find cached `(scope, metric_bytes)` slot (<= 64 entries, typically 5..10).
+                let mut m_idx: Option<usize> = None;
+                for (i, m) in hot_cache.metrics.iter().enumerate() {
+                    if m.scope == scope && m.metric_bytes.as_ref() == metric_bytes {
+                        m_idx = Some(i);
+                        break;
+                    }
+                }
+
+                // Resolve schema_id on hit in O(1)!
+                let schema_id = if need_schema {
+                    if let Some(i) = m_idx {
+                        let sid = hot_cache.metrics[i].schema_id;
+                        if sid != 0 {
+                            Some(sid)
+                        } else {
+                            let s = registry.intern_from_packed(scope, packed);
+                            hot_cache.metrics[i].schema_id = s;
+                            Some(s)
+                        }
+                    } else {
+                        let m_str = std::str::from_utf8(metric_bytes).unwrap_or(UNKNOWN_METRIC);
+                        let hash =
+                            SchemaRegistry::schema_hash(scope, m_str, &hot_cache.sorted_lids);
+                        let sid = registry
+                            .lookup_existing_schema(scope, m_str, &hot_cache.sorted_lids, hash)
+                            .unwrap_or_else(|| registry.intern_from_packed(scope, packed));
+                        Some(sid)
+                    }
+                } else {
+                    None
+                };
+
+                if !record_churn {
+                    return schema_id;
+                }
+                let Some(scope_bucket) = scope_bucket else {
+                    return schema_id;
+                };
+
+                // Check if this metric already has ALL `same_val_mask` static hashes inserted for `minute`,
+                // AND `by_label` already has ALL `same_val_mask` static hashes inserted for `(scope, minute)`!
+                let by_lbl_ready = hot_cache.by_label_scope == scope
+                    && hot_cache.by_label_minute == minute
+                    && (hot_cache.by_label_static_mask & same_val_mask) == same_val_mask;
+                let metric_ready = m_idx.is_some_and(|i| {
+                    let m = &hot_cache.metrics[i];
+                    m.minute == minute && (m.seen_static_mask & same_val_mask) == same_val_mask
+                });
+
+                if let Some(i) = m_idx.filter(|_| by_lbl_ready && metric_ready) {
+                    let b_idx = hot_cache.metrics[i].bucket_idx;
+                    scope_bucket.new_series += 1;
+                    if let Some((_, metric_entry)) = scope_bucket.named_metrics.get_mut(b_idx) {
+                        metric_entry.new_series += 1;
+                        for &(hint, lid, vhash) in &hot_cache.scratch_changed {
+                            if let Some(sk) = metric_entry.label_values.get_mut_hint(lid, hint) {
+                                sk.insert_hash(vhash);
+                            } else {
+                                let mut sk = ValueSketch::default();
+                                sk.insert_hash(vhash);
+                                metric_entry.label_values.insert(lid, sk);
+                                registry.inc_churn_ref(lid);
+                            }
+                        }
+                    } else if let Some(ovf) = &mut scope_bucket.overflow_metric {
+                        scope_bucket.overflow_new_series += 1;
+                        ovf.new_series += 1;
+                    }
+                    // ONLY update changing labels' ValueSketches in `by_label`; batch ALL `new_series` adds!
+                    for &(hint, lid, vhash) in &hot_cache.scratch_changed {
+                        if let Some(lbl) = scope_bucket.by_label.get_mut_hint(lid, hint) {
+                            lbl.values.insert_hash(vhash);
+                        } else {
+                            let mut lbl = LabelChurnBucket {
+                                new_series: 0,
+                                values: ValueSketch::default(),
+                            };
+                            lbl.values.insert_hash(vhash);
+                            scope_bucket.by_label.insert(lid, lbl);
+                            registry.inc_churn_ref(lid);
+                        }
+                    }
+                    *batch_full_hits += 1;
+                    return schema_id;
+                }
+
+                // First time seeing this metric (or new minute/scope) with matching label names:
+                // build `scratch_pairs` using cached static `vhash`es + `scratch_changed` and seed cache!
+                hot_cache.scratch_pairs.clear();
+                let mut ch_idx = 0usize;
+                for (p, slot) in hot_cache.label_slots.iter().enumerate() {
+                    if (same_val_mask & (1u64 << p)) != 0 {
+                        hot_cache.scratch_pairs.push((slot.lid, slot.vhash));
+                    } else {
+                        let (_, lid, h) = hot_cache.scratch_changed[ch_idx];
+                        ch_idx += 1;
+                        hot_cache.scratch_pairs.push((lid, h));
+                    }
+                }
+                let m_str_owned: Option<Box<str>> = if m_idx.is_none() {
+                    Some(
+                        std::str::from_utf8(metric_bytes)
+                            .unwrap_or(UNKNOWN_METRIC)
+                            .into(),
+                    )
+                } else {
+                    None
+                };
+                let metric_ref: &str = match m_idx {
+                    Some(i) => &hot_cache.metrics[i].metric_str,
+                    None => m_str_owned.as_deref().unwrap_or(UNKNOWN_METRIC),
+                };
+                let b_idx = ChurnWindowTracker::record_into_scope_bucket(
+                    scope_bucket,
+                    registry,
+                    metric_ref,
+                    &hot_cache.scratch_pairs,
+                    0,
+                    0,
+                )
+                .unwrap_or(usize::MAX);
+                if hot_cache.by_label_scope == scope && hot_cache.by_label_minute == minute {
+                    hot_cache.by_label_static_mask |= same_val_mask;
+                } else {
+                    hot_cache.by_label_scope = scope;
+                    hot_cache.by_label_minute = minute;
+                    hot_cache.by_label_static_mask = same_val_mask;
+                }
+                if let Some(i) = m_idx {
+                    let slot = &mut hot_cache.metrics[i];
+                    if slot.minute == minute {
+                        slot.seen_static_mask |= same_val_mask;
+                    } else {
+                        slot.minute = minute;
+                        slot.seen_static_mask = same_val_mask;
+                    }
+                    slot.bucket_idx = b_idx;
+                    if let Some(sid) = schema_id {
+                        if slot.schema_id == 0 {
+                            slot.schema_id = sid;
+                        }
+                    }
+                } else if hot_cache.metrics.len() < HOT_METRIC_CACHE_SLOTS {
+                    hot_cache.metrics.push(HotMetricSlot {
+                        scope,
+                        metric_bytes: metric_bytes.into(),
+                        metric_str: m_str_owned.unwrap_or_else(|| UNKNOWN_METRIC.into()),
+                        schema_id: schema_id.unwrap_or(0),
+                        minute,
+                        seen_static_mask: same_val_mask,
+                        bucket_idx: b_idx,
+                    });
+                }
+                return schema_id;
+            }
+        }
+
+        // General / cold-seed path (runs on first series or non-matching label schema).
+        let mut metric_bytes: &[u8] = UNKNOWN_METRIC.as_bytes();
+        let mut metric = UNKNOWN_METRIC;
+        hot_cache.scratch_pairs.clear();
+        hot_cache.scratch_ids.clear();
+        let mut missing_any_label = false;
+        let mut label_overflowed = false;
+        let seed_slots = hot_cache.label_slots.is_empty() && record_churn;
+
+        for (k_bytes, v_bytes) in PackedLabelBytesIter::new(packed) {
+            if k_bytes == b"__name__" {
+                metric_bytes = v_bytes;
+                if let Ok(m) = std::str::from_utf8(v_bytes) {
+                    metric = m;
+                }
+                continue;
+            }
+            let Ok(name) = std::str::from_utf8(k_bytes) else {
+                continue;
+            };
+            let lid = if let Some(&id) = registry.label_name_ids.get(name) {
+                Some(id)
+            } else {
+                missing_any_label = true;
+                if record_churn {
+                    registry.intern_label_name_for_scope(scope, name)
+                } else {
+                    None
+                }
+            };
+            if let Some(id) = lid {
+                if need_schema {
+                    if hot_cache.scratch_ids.len() < MAX_CONTRACT_LABELS {
+                        hot_cache.scratch_ids.push(id);
+                    } else {
+                        missing_any_label = true;
+                    }
+                }
+                if record_churn {
+                    if hot_cache.scratch_pairs.len() < MAX_CONTRACT_LABELS {
+                        let h = deterministic_hash64(v_bytes);
+                        hot_cache.scratch_pairs.push((id, h));
+                    } else {
+                        label_overflowed = true;
+                    }
+                }
+            } else {
+                missing_any_label = true;
+                if record_churn {
+                    label_overflowed = true;
+                }
+            }
+        }
+
+        let schema_id = if need_schema {
+            if !missing_any_label {
+                hot_cache.scratch_ids.sort_unstable();
+                hot_cache.scratch_ids.dedup();
+                let hash = SchemaRegistry::schema_hash(scope, metric, &hot_cache.scratch_ids);
+                let sid = registry
+                    .lookup_existing_schema(scope, metric, &hot_cache.scratch_ids, hash)
+                    .unwrap_or_else(|| registry.intern_from_packed(scope, packed));
+                Some(sid)
+            } else {
+                Some(registry.intern_from_packed(scope, packed))
+            }
+        } else {
+            None
+        };
+
+        if record_churn {
+            if label_overflowed {
+                let entry = label_overflow_minute.entry(scope).or_insert(minute);
+                if minute > *entry {
+                    *entry = minute;
+                }
+            }
+            if let Some(scope_bucket) = scope_bucket {
+                let b_idx = ChurnWindowTracker::record_into_scope_bucket(
+                    scope_bucket,
+                    registry,
+                    metric,
+                    &hot_cache.scratch_pairs,
+                    0,
+                    0,
+                )
+                .unwrap_or(usize::MAX);
+                // Seed persistent `label_slots` once from the first clean series (<= 64 labels).
+                if seed_slots
+                    && !label_overflowed
+                    && !hot_cache.scratch_pairs.is_empty()
+                    && hot_cache.scratch_pairs.len() <= MAX_STACK_LABELS
+                {
+                    let mut pair_idx = 0usize;
+                    let mut ok = true;
+                    for (k_bytes, v_bytes) in PackedLabelBytesIter::new(packed) {
+                        if k_bytes == b"__name__" {
+                            continue;
+                        }
+                        if let Some(&(lid, vhash)) = hot_cache.scratch_pairs.get(pair_idx) {
+                            hot_cache.label_slots.push(HotLabelSlot {
+                                name: k_bytes.into(),
+                                val: v_bytes.into(),
+                                lid,
+                                vhash,
+                            });
+                            pair_idx += 1;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && pair_idx == hot_cache.scratch_pairs.len() {
+                        let mut lids: Vec<u32> =
+                            hot_cache.label_slots.iter().map(|s| s.lid).collect();
+                        lids.sort_unstable();
+                        lids.dedup();
+                        hot_cache.sorted_lids = lids;
+                        let all_bits = if pair_idx == 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << pair_idx) - 1
+                        };
+                        hot_cache.by_label_scope = scope;
+                        hot_cache.by_label_minute = minute;
+                        hot_cache.by_label_static_mask = all_bits;
+                        hot_cache.metrics.push(HotMetricSlot {
+                            scope,
+                            metric_bytes: metric_bytes.into(),
+                            metric_str: metric.into(),
+                            schema_id: schema_id.unwrap_or(0),
+                            minute,
+                            seen_static_mask: all_bits,
+                            bucket_idx: b_idx,
+                        });
+                    } else {
+                        hot_cache.label_slots.clear();
+                    }
+                }
+            }
+        }
+        schema_id
+    }
+
+    /// Flushes deferred `by_label[pos].new_series += batch_full_hits` directly on the hoisted `ScopeChurnBucket`.
+    #[inline]
+    pub(crate) fn flush_settled_batch_counts_in_bucket(
+        scope_bucket: &mut ScopeChurnBucket,
+        hot_cache: &GovernanceHotCache,
+        batch_full_hits: u64,
+    ) {
+        if batch_full_hits == 0 {
+            return;
+        }
+        for (hint, slot) in hot_cache.label_slots.iter().enumerate() {
+            if let Some(lbl) = scope_bucket.by_label.get_mut_hint(slot.lid, hint) {
+                lbl.new_series += batch_full_hits;
+            }
         }
     }
 
@@ -2647,6 +3476,18 @@ impl GovernanceState {
     ) -> NodeGovernanceSnapshot {
         let now_minute = wall_ms.div_euclid(CHURN_BUCKET_MS);
         self.churn.prune(now_minute, &mut self.registry);
+        self.snapshot_read_only(wall_ms, window_ms, active_by_scope, scope_filter, true)
+    }
+
+    pub(crate) fn snapshot_read_only(
+        &self,
+        wall_ms: i64,
+        window_ms: i64,
+        active_by_scope: &FastHashMap<ScopeId, u64>,
+        scope_filter: Option<&BTreeSet<ScopeId>>,
+        include_metric_label_sketches: bool,
+    ) -> NodeGovernanceSnapshot {
+        let now_minute = wall_ms.div_euclid(CHURN_BUCKET_MS);
         let allowed = |s: ScopeId| scope_filter.is_none_or(|set| set.contains(&s));
 
         let active_by_scope_total: BTreeMap<u32, u64> = active_by_scope
@@ -2707,22 +3548,21 @@ impl GovernanceState {
                 });
                 entry.new_series += sb.new_series;
                 entry.overflow_new_series += sb.overflow_new_series;
-                for (metric_key, mb) in &sb.by_metric {
-                    let MetricKey::Named(metric) = metric_key else {
-                        continue;
-                    };
+                for (metric, mb) in &sb.named_metrics {
                     let (m_new, m_lbls) = entry
                         .metrics
                         .entry(metric.to_string())
                         .or_insert_with(|| (0, BTreeMap::new()));
                     *m_new += mb.new_series;
-                    for (&lid, sk) in &mb.label_values {
-                        if let Some(lname) = self.registry.label_name(lid) {
-                            m_lbls.entry(lname.to_owned()).or_default().merge(sk);
-                        }
+                    if include_metric_label_sketches {
+                        mb.label_values.for_each(|lid, sk| {
+                            if let Some(lname) = self.registry.label_name(lid) {
+                                m_lbls.entry(lname.to_owned()).or_default().merge(sk);
+                            }
+                        });
                     }
                 }
-                for (&lid, lb) in &sb.by_label {
+                sb.by_label.for_each(|lid, lb| {
                     if let Some(lname) = self.registry.label_name(lid) {
                         let (l_new, l_sk) = entry
                             .labels
@@ -2731,7 +3571,7 @@ impl GovernanceState {
                         *l_new += lb.new_series;
                         l_sk.merge(&lb.values);
                     }
-                }
+                });
             }
         }
 
@@ -2927,30 +3767,28 @@ impl GovernanceState {
                 confirmed_15m_total = confirmed_15m_total.saturating_add(sb.new_series);
                 confirmed_15m_overflow =
                     confirmed_15m_overflow.saturating_add(sb.overflow_new_series);
-                for (m_key, mb) in &sb.by_metric {
-                    if let MetricKey::Named(m) = m_key {
-                        if dimension == QuotaDimension::NewSeriesRate {
-                            *metric_counts.entry(m.to_string()).or_default() += mb.new_series;
-                        }
-                        let (m_new, lmap) = confirmed_by_metric
-                            .entry(m.to_string())
-                            .or_insert_with(|| (0, BTreeMap::new()));
-                        *m_new = m_new.saturating_add(mb.new_series);
-                        for (&lid, sk) in &mb.label_values {
-                            if let Some(lname) = self.registry.label_name(lid) {
-                                lmap.entry(lname.to_owned()).or_default().merge(sk);
-                            }
-                        }
+                for (m, mb) in &sb.named_metrics {
+                    if dimension == QuotaDimension::NewSeriesRate {
+                        *metric_counts.entry(m.to_string()).or_default() += mb.new_series;
                     }
+                    let (m_new, lmap) = confirmed_by_metric
+                        .entry(m.to_string())
+                        .or_insert_with(|| (0, BTreeMap::new()));
+                    *m_new = m_new.saturating_add(mb.new_series);
+                    mb.label_values.for_each(|lid, sk| {
+                        if let Some(lname) = self.registry.label_name(lid) {
+                            lmap.entry(lname.to_owned()).or_default().merge(sk);
+                        }
+                    });
                 }
-                for (&lid, lb) in &sb.by_label {
+                sb.by_label.for_each(|lid, lb| {
                     if let Some(lname) = self.registry.label_name(lid) {
                         confirmed_label_distinct
                             .entry(lname.to_owned())
                             .or_default()
                             .merge(&lb.values);
                     }
-                }
+                });
             }
         }
 
@@ -3255,12 +4093,9 @@ impl GovernanceState {
         for (_, bucket) in self.churn.buckets.range(min_minute..=now_minute) {
             if let Some(sb) = bucket.by_scope.get(&scope) {
                 fallback_15m_total = fallback_15m_total.saturating_add(sb.new_series);
-                for (m_key, mb) in &sb.by_metric {
-                    if let MetricKey::Named(m) = m_key {
-                        if mb.new_series > 0 {
-                            *fallback_15m_metrics.entry(m.to_string()).or_default() +=
-                                mb.new_series;
-                        }
+                for (m, mb) in &sb.named_metrics {
+                    if mb.new_series > 0 {
+                        *fallback_15m_metrics.entry(m.to_string()).or_default() += mb.new_series;
                     }
                 }
             }
@@ -3562,6 +4397,1316 @@ const GOVERNANCE_SNAPSHOT_CACHE_MAX_ENTRIES: usize = 4;
 const GOVERNANCE_SNAPSHOT_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const GOVERNANCE_SNAPSHOT_TTL_MS: i64 = 10_000;
 
+const COMPACT_BASELINE_EXACT_CAP: usize = 512;
+const COMPACT_BASELINE_MERGED_EXACT_CAP: usize = 1024;
+const COMPACT_BLOOM_DEFAULT_BITS: u32 = 131_072; // 16 KiB raw (~21.8 KiB base64)
+const COMPACT_BLOOM_MIN_BITS: u32 = 4096;
+const COMPACT_BLOOM_K: u8 = 7;
+pub(crate) const COMPACT_REFINE_BATCH_BUDGET_BYTES: usize = 48 * 1024;
+
+#[inline]
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+#[inline]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for c in &mut chunks {
+        let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+        out.push(B64_ENC[((n >> 18) & 63) as usize] as char);
+        out.push(B64_ENC[((n >> 12) & 63) as usize] as char);
+        out.push(B64_ENC[((n >> 6) & 63) as usize] as char);
+        out.push(B64_ENC[(n & 63) as usize] as char);
+    }
+    match chunks.remainder() {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            out.push(B64_ENC[((n >> 18) & 63) as usize] as char);
+            out.push(B64_ENC[((n >> 12) & 63) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(B64_ENC[((n >> 18) & 63) as usize] as char);
+            out.push(B64_ENC[((n >> 12) & 63) as usize] as char);
+            out.push(B64_ENC[((n >> 6) & 63) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if chunk[3] != b'=' {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            let c = val(chunk[2])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2])?;
+            let d = val(chunk[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Some(out)
+}
+
+/// Base64-compact wire encoding for [`ValueSketch`] (256 B HLL -> 344 B JSON string instead of ~750 B array).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "k", content = "v")]
+pub(crate) enum CompactValueSketch {
+    #[serde(rename = "e")]
+    Exact(Vec<u64>),
+    #[serde(rename = "h")]
+    Hll(String),
+}
+
+impl Default for CompactValueSketch {
+    fn default() -> Self {
+        Self::Exact(Vec::new())
+    }
+}
+
+impl From<&ValueSketch> for CompactValueSketch {
+    fn from(sk: &ValueSketch) -> Self {
+        match sk {
+            ValueSketch::Exact(hashes) => Self::Exact(hashes.clone()),
+            ValueSketch::Hll(regs) => Self::Hll(base64_encode(regs)),
+        }
+    }
+}
+
+impl CompactValueSketch {
+    pub(crate) fn to_value_sketch(&self) -> ValueSketch {
+        match self {
+            Self::Exact(hashes) => ValueSketch::Exact(hashes.clone()),
+            Self::Hll(b64) => match base64_decode(b64) {
+                Some(regs) if regs.len() == HLL_REGISTERS => ValueSketch::Hll(regs),
+                _ => ValueSketch::default(),
+            },
+        }
+    }
+}
+
+#[inline]
+fn bloom_insert(bitset: &mut [u8], bits: u32, k: u8, h: u64) {
+    let mask = (bits as usize) - 1;
+    let h2 = h.rotate_right(32).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    for i in 0..k {
+        let idx = (h.wrapping_add(u64::from(i).wrapping_mul(h2)) as usize) & mask;
+        bitset[idx >> 3] |= 1u8 << (idx & 7);
+    }
+}
+
+#[inline]
+fn bloom_contains(bitset: &[u8], bits: u32, k: u8, h: u64) -> bool {
+    if bits == 0 || !bits.is_power_of_two() || bitset.len() != (bits as usize) / 8 {
+        return false;
+    }
+    let mask = (bits as usize) - 1;
+    let h2 = h.rotate_right(32).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    for i in 0..k {
+        let idx = (h.wrapping_add(u64::from(i).wrapping_mul(h2)) as usize) & mask;
+        if (bitset[idx >> 3] & (1u8 << (idx & 7))) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn fold_bloom_bitset(src: &[u8], src_bits: u32, dst_bits: u32) -> Vec<u8> {
+    if src_bits <= dst_bits || !dst_bits.is_power_of_two() {
+        return src.to_vec();
+    }
+    let dst_bytes = (dst_bits as usize) / 8;
+    let mut dst = vec![0u8; dst_bytes];
+    for (i, &byte) in src.iter().enumerate() {
+        dst[i & (dst_bytes - 1)] |= byte;
+    }
+    dst
+}
+
+/// Compact wire filter representing a label's baseline value set on a storage node or cluster.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "k", content = "v")]
+pub(crate) enum CompactBaselineFilter {
+    /// Base64-encoded sorted little-endian `u64` hashes (exact, zero false positives).
+    #[serde(rename = "h")]
+    ExactHashes(String),
+    /// Compact power-of-two Bloom filter (zero false negatives; bitwise-OR mergeable across nodes).
+    #[serde(rename = "b")]
+    Bloom { k: u8, bits: u32, data: String },
+}
+
+#[derive(Clone, Debug)]
+enum CompactBaselineFilterBuilder {
+    Exact(BTreeSet<u64>),
+    Bloom { k: u8, bits: u32, bitset: Vec<u8> },
+}
+
+impl CompactBaselineFilterBuilder {
+    fn from_hash_set(hashes: &hashbrown::HashSet<u64>, exact_cap: usize, bloom_bits: u32) -> Self {
+        if hashes.len() <= exact_cap {
+            Self::Exact(hashes.iter().copied().collect())
+        } else {
+            let bits = bloom_bits.max(COMPACT_BLOOM_MIN_BITS);
+            let mut bitset = vec![0u8; (bits as usize) / 8];
+            for &h in hashes {
+                bloom_insert(&mut bitset, bits, COMPACT_BLOOM_K, h);
+            }
+            Self::Bloom {
+                k: COMPACT_BLOOM_K,
+                bits,
+                bitset,
+            }
+        }
+    }
+
+    fn from_wire(wire: &CompactBaselineFilter) -> Option<Self> {
+        match wire {
+            CompactBaselineFilter::ExactHashes(b64) => {
+                let raw = base64_decode(b64)?;
+                if raw.len() % 8 != 0 {
+                    return None;
+                }
+                let mut set = BTreeSet::new();
+                for chunk in raw.chunks_exact(8) {
+                    set.insert(u64::from_le_bytes(chunk.try_into().ok()?));
+                }
+                Some(Self::Exact(set))
+            }
+            CompactBaselineFilter::Bloom { k, bits, data } => {
+                if *bits == 0 || !bits.is_power_of_two() || *k == 0 {
+                    return None;
+                }
+                let bitset = base64_decode(data)?;
+                if bitset.len() != (*bits as usize) / 8 {
+                    return None;
+                }
+                Some(Self::Bloom {
+                    k: *k,
+                    bits: *bits,
+                    bitset,
+                })
+            }
+        }
+    }
+
+    fn to_wire(&self) -> CompactBaselineFilter {
+        match self {
+            Self::Exact(set) => {
+                let mut raw = Vec::with_capacity(set.len() * 8);
+                for &h in set {
+                    raw.extend_from_slice(&h.to_le_bytes());
+                }
+                CompactBaselineFilter::ExactHashes(base64_encode(&raw))
+            }
+            Self::Bloom { k, bits, bitset } => CompactBaselineFilter::Bloom {
+                k: *k,
+                bits: *bits,
+                data: base64_encode(bitset),
+            },
+        }
+    }
+
+    fn fold_bloom_to(&mut self, max_bits: u32) {
+        if let Self::Bloom { bits, bitset, .. } = self {
+            if *bits > max_bits && max_bits.is_power_of_two() {
+                *bitset = fold_bloom_bitset(bitset, *bits, max_bits);
+                *bits = max_bits;
+            }
+        }
+    }
+
+    fn upgrade_to_bloom(&mut self, target_bits: u32, target_k: u8) {
+        if let Self::Exact(set) = self {
+            let bits = target_bits.max(COMPACT_BLOOM_MIN_BITS);
+            let mut bitset = vec![0u8; (bits as usize) / 8];
+            for &h in set.iter() {
+                bloom_insert(&mut bitset, bits, target_k, h);
+            }
+            *self = Self::Bloom {
+                k: target_k,
+                bits,
+                bitset,
+            };
+        }
+    }
+
+    fn merge(&mut self, other: &Self, exact_cap: usize) {
+        match other {
+            Self::Exact(other_set) => match self {
+                Self::Exact(my_set) => {
+                    my_set.extend(other_set.iter().copied());
+                    if my_set.len() > exact_cap {
+                        self.upgrade_to_bloom(COMPACT_BLOOM_DEFAULT_BITS, COMPACT_BLOOM_K);
+                    }
+                }
+                Self::Bloom { k, bits, bitset } => {
+                    for &h in other_set {
+                        bloom_insert(bitset, *bits, *k, h);
+                    }
+                }
+            },
+            Self::Bloom {
+                k: ok,
+                bits: obits,
+                bitset: obitset,
+            } => {
+                if matches!(self, Self::Exact(_)) {
+                    self.upgrade_to_bloom(*obits, *ok);
+                }
+                if let Self::Bloom { bits, bitset, .. } = self {
+                    let common_bits = (*bits).min(*obits);
+                    if *bits > common_bits {
+                        *bitset = fold_bloom_bitset(bitset, *bits, common_bits);
+                        *bits = common_bits;
+                    }
+                    if *obits > common_bits {
+                        let folded = fold_bloom_bitset(obitset, *obits, common_bits);
+                        for (dst, &src) in bitset.iter_mut().zip(folded.iter()) {
+                            *dst |= src;
+                        }
+                    } else {
+                        for (dst, &src) in bitset.iter_mut().zip(obitset.iter()) {
+                            *dst |= src;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn contains_hash(&self, h: u64) -> bool {
+        match self {
+            Self::Exact(set) => set.contains(&h),
+            Self::Bloom { k, bits, bitset } => bloom_contains(bitset, *bits, *k, h),
+        }
+    }
+
+    fn is_exact_subset_of(&self, superset: &Self) -> bool {
+        match (self, superset) {
+            (Self::Exact(a), Self::Exact(b)) => a.is_subset(b),
+            _ => false,
+        }
+    }
+}
+
+/// Compact per-label summary within one `(scope_id, metric)` on one storage node.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CompactLabelSummary {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub baseline_series_with_label: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_filter: Option<CompactBaselineFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_values: Option<CompactValueSketch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_new_values: Option<CompactValueSketch>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_absent_changed: bool,
+}
+
+/// Compact per-`(scope_id, metric)` attribution summary for one storage node.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CompactMetricAttributionEntry {
+    pub scope_id: u32,
+    pub metric: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub baseline_series_count: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub created_series_count: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<CompactLabelSummary>,
+    /// Aggregated `(sorted_label_indices, count)` combos relative to local (or refined global) baseline.
+    /// Empty index vec `[]` records recombination count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_combo_counts: Vec<(Vec<u16>, u64)>,
+}
+
+/// One label's merged global baseline filter passed in a Round-2 cross-primary refinement query.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CompactLabelBaselineRef {
+    pub label: String,
+    pub filter: CompactBaselineFilter,
+}
+
+/// Round-2 refinement request for one `(scope_id, metric)` whose global baseline spans multiple primaries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CompactMetricRefineQuery {
+    pub scope_id: u32,
+    pub metric: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub global_mandatory_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baseline_filters: Vec<CompactLabelBaselineRef>,
+}
+
+/// Round-2 refined exact attribution combos for one `(scope_id, metric)` on one storage node.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CompactMetricRefineResult {
+    pub scope_id: u32,
+    pub metric: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub combo_counts: Vec<(Vec<u16>, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_values: Vec<Option<CompactValueSketch>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absent_changed: Vec<u16>,
+}
+
+/// Zero-allocation streaming scan helper that visits one series' labels into reusable buffers.
+fn visit_series_into_scratch(
+    dir: &ReplicaSeriesDirectory,
+    sid: SeriesId,
+    buf: &mut Vec<u8>,
+    spans: &mut Vec<(usize, usize, usize, usize)>,
+) -> Option<Option<(usize, usize)>> {
+    buf.clear();
+    spans.clear();
+    let mut metric_span: Option<(usize, usize)> = None;
+    let found = dir.visit_labels(sid, |k, v| {
+        if k == "__name__" {
+            let s = buf.len();
+            buf.extend_from_slice(v.as_bytes());
+            metric_span = Some((s, buf.len()));
+        } else {
+            let ks = buf.len();
+            buf.extend_from_slice(k.as_bytes());
+            let ke = buf.len();
+            let vs = buf.len();
+            buf.extend_from_slice(v.as_bytes());
+            let ve = buf.len();
+            spans.push((ks, ke, vs, ve));
+        }
+        true
+    });
+    if !found {
+        return None;
+    }
+    Some(metric_span)
+}
+
+#[derive(Default)]
+struct StreamingMetricState {
+    label_names: Vec<String>,
+    label_ids: FastHashMap<Box<str>, u16>,
+    baseline_series_count: u64,
+    baseline_series_with_label: Vec<u64>,
+    baseline_hashes: Vec<hashbrown::HashSet<u64>>,
+    created_series_count: u64,
+    created_values: Vec<ValueSketch>,
+    local_new_values: Vec<Option<ValueSketch>>,
+    local_absent_changed: Vec<bool>,
+    local_combo_counts: BTreeMap<Vec<u16>, u64>,
+}
+
+impl StreamingMetricState {
+    #[inline]
+    fn intern_label(&mut self, name: &str) -> u16 {
+        if let Some(&id) = self.label_ids.get(name) {
+            return id;
+        }
+        let id = u16::try_from(self.label_names.len()).unwrap_or(u16::MAX);
+        let owned: Box<str> = name.into();
+        self.label_ids.insert(owned, id);
+        self.label_names.push(name.to_owned());
+        self.baseline_series_with_label.push(0);
+        self.baseline_hashes.push(hashbrown::HashSet::new());
+        self.created_values.push(ValueSketch::default());
+        self.local_new_values.push(None);
+        self.local_absent_changed.push(false);
+        id
+    }
+
+    fn into_compact_entry(self, scope_id: u32, metric: String) -> CompactMetricAttributionEntry {
+        let n_labels = self.label_names.len();
+        let mut order: Vec<usize> = (0..n_labels).collect();
+        order.sort_by(|&a, &b| self.label_names[a].cmp(&self.label_names[b]));
+        let mut old_to_new = vec![0u16; n_labels];
+        for (new_idx, &old_idx) in order.iter().enumerate() {
+            old_to_new[old_idx] = new_idx as u16;
+        }
+
+        // Count how many labels exceed exact hash cap so one metric's Bloom filters stay bounded.
+        let large_labels = self
+            .baseline_hashes
+            .iter()
+            .filter(|set| set.len() > COMPACT_BASELINE_EXACT_CAP)
+            .count();
+        let bloom_bits = if large_labels <= 2 {
+            COMPACT_BLOOM_DEFAULT_BITS
+        } else {
+            let div = large_labels.next_power_of_two() as u32;
+            (COMPACT_BLOOM_DEFAULT_BITS / (div / 2).max(1)).max(COMPACT_BLOOM_MIN_BITS)
+        };
+
+        let mut labels = Vec::with_capacity(n_labels);
+        for &old_idx in &order {
+            let b_cnt = self.baseline_series_with_label[old_idx];
+            let baseline_filter = if b_cnt > 0 && !self.baseline_hashes[old_idx].is_empty() {
+                Some(
+                    CompactBaselineFilterBuilder::from_hash_set(
+                        &self.baseline_hashes[old_idx],
+                        COMPACT_BASELINE_EXACT_CAP,
+                        bloom_bits,
+                    )
+                    .to_wire(),
+                )
+            } else {
+                None
+            };
+            let created_values = if self.created_series_count > 0 {
+                let sk = &self.created_values[old_idx];
+                if sk.estimate() > 0 {
+                    Some(CompactValueSketch::from(sk))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let local_new_values = self.local_new_values[old_idx]
+                .as_ref()
+                .map(CompactValueSketch::from);
+            labels.push(CompactLabelSummary {
+                label: self.label_names[old_idx].clone(),
+                baseline_series_with_label: b_cnt,
+                baseline_filter,
+                created_values,
+                local_new_values,
+                local_absent_changed: self.local_absent_changed[old_idx],
+            });
+        }
+
+        let mut remapped_combos: BTreeMap<Vec<u16>, u64> = BTreeMap::new();
+        for (combo, count) in self.local_combo_counts {
+            let mut mapped: Vec<u16> = combo
+                .into_iter()
+                .map(|old| old_to_new[old as usize])
+                .collect();
+            mapped.sort_unstable();
+            mapped.dedup();
+            *remapped_combos.entry(mapped).or_default() += count;
+        }
+
+        CompactMetricAttributionEntry {
+            scope_id,
+            metric,
+            baseline_series_count: self.baseline_series_count,
+            created_series_count: self.created_series_count,
+            labels,
+            local_combo_counts: remapped_combos.into_iter().collect(),
+        }
+    }
+}
+
+/// Builds compact per-metric attribution entries for one scope via zero-`SeriesLabelTuple`-allocation
+/// streaming over `ReplicaSeriesDirectory`. Returns `(entries, missing_dir_or_series)`.
+pub(crate) fn build_compact_metrics_for_scope_streaming(
+    scope: ScopeId,
+    blocks: &ScopeWindowBlocks,
+    dirs: &BTreeMap<TabletId, Arc<ReplicaSeriesDirectory>>,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> Result<(Vec<CompactMetricAttributionEntry>, bool), String> {
+    let mut metrics: FastHashMap<Box<str>, StreamingMetricState> = FastHashMap::new();
+    let mut scratch_buf: Vec<u8> = Vec::with_capacity(512);
+    let mut scratch_spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(32);
+    let mut missing = false;
+    let mut step = 0usize;
+
+    // Pass 1: baseline_blocks (skipped entirely when empty).
+    for (tid, sid) in iter_block_ids(&blocks.baseline_blocks) {
+        if step & 0xff == 0 && should_abort() {
+            return Err("peer RPC deadline exceeded".to_owned());
+        }
+        step += 1;
+        let Some(dir) = dirs.get(&tid) else {
+            missing = true;
+            continue;
+        };
+        let Some(metric_span) =
+            visit_series_into_scratch(dir, sid, &mut scratch_buf, &mut scratch_spans)
+        else {
+            missing = true;
+            continue;
+        };
+        let metric_str = match metric_span {
+            Some((s, e)) => std::str::from_utf8(&scratch_buf[s..e]).unwrap_or(UNKNOWN_METRIC),
+            None => UNKNOWN_METRIC,
+        };
+        let state = if let Some(existing) = metrics.get_mut(metric_str) {
+            existing
+        } else {
+            metrics
+                .entry(metric_str.into())
+                .or_insert_with(StreamingMetricState::default)
+        };
+        state.baseline_series_count = state.baseline_series_count.saturating_add(1);
+        for &(ks, ke, vs, ve) in &scratch_spans {
+            if let Ok(k) = std::str::from_utf8(&scratch_buf[ks..ke]) {
+                let lid = state.intern_label(k) as usize;
+                state.baseline_series_with_label[lid] =
+                    state.baseline_series_with_label[lid].saturating_add(1);
+                let h = deterministic_hash64(&scratch_buf[vs..ve]);
+                state.baseline_hashes[lid].insert(h);
+            }
+        }
+    }
+
+    // Precompute locally mandatory label indices per metric that has baseline > 0.
+    let mut mandatory_by_metric: FastHashMap<Box<str>, Vec<u16>> = FastHashMap::new();
+    for (mname, st) in &metrics {
+        if st.baseline_series_count > 0 {
+            let req: Vec<u16> = st
+                .baseline_series_with_label
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &cnt)| (cnt == st.baseline_series_count).then_some(idx as u16))
+                .collect();
+            if !req.is_empty() {
+                mandatory_by_metric.insert(mname.clone(), req);
+            }
+        }
+    }
+
+    // Pass 2: created_blocks (zero per-series heap allocations).
+    let mut changed_buf: Vec<u16> = Vec::with_capacity(16);
+    let mut seen_lids: Vec<u16> = Vec::with_capacity(32);
+    for (tid, sid) in iter_block_ids(&blocks.created_blocks) {
+        if step & 0xff == 0 && should_abort() {
+            return Err("peer RPC deadline exceeded".to_owned());
+        }
+        step += 1;
+        let Some(dir) = dirs.get(&tid) else {
+            missing = true;
+            continue;
+        };
+        let Some(metric_span) =
+            visit_series_into_scratch(dir, sid, &mut scratch_buf, &mut scratch_spans)
+        else {
+            missing = true;
+            continue;
+        };
+        let metric_str = match metric_span {
+            Some((s, e)) => std::str::from_utf8(&scratch_buf[s..e]).unwrap_or(UNKNOWN_METRIC),
+            None => UNKNOWN_METRIC,
+        };
+        let state = if let Some(existing) = metrics.get_mut(metric_str) {
+            existing
+        } else {
+            metrics
+                .entry(metric_str.into())
+                .or_insert_with(StreamingMetricState::default)
+        };
+        state.created_series_count = state.created_series_count.saturating_add(1);
+        let has_local_baseline = state.baseline_series_count > 0;
+        changed_buf.clear();
+        seen_lids.clear();
+
+        for &(ks, ke, vs, ve) in &scratch_spans {
+            if let Ok(k) = std::str::from_utf8(&scratch_buf[ks..ke]) {
+                let lid = state.intern_label(k);
+                let idx = lid as usize;
+                let h = deterministic_hash64(&scratch_buf[vs..ve]);
+                state.created_values[idx].insert_hash(h);
+                if has_local_baseline {
+                    seen_lids.push(lid);
+                    if !state.baseline_hashes[idx].contains(&h) {
+                        changed_buf.push(lid);
+                        state.local_new_values[idx]
+                            .get_or_insert_with(ValueSketch::default)
+                            .insert_hash(h);
+                    }
+                }
+            }
+        }
+        if has_local_baseline {
+            if let Some(req) = mandatory_by_metric.get(metric_str) {
+                for &req_lid in req {
+                    if !seen_lids.contains(&req_lid) {
+                        changed_buf.push(req_lid);
+                        state.local_absent_changed[req_lid as usize] = true;
+                    }
+                }
+            }
+            changed_buf.sort_unstable();
+            changed_buf.dedup();
+            if let Some(cnt) = state.local_combo_counts.get_mut(&changed_buf) {
+                *cnt = cnt.saturating_add(1);
+            } else {
+                state.local_combo_counts.insert(changed_buf.clone(), 1);
+            }
+        }
+    }
+
+    let mut out: Vec<CompactMetricAttributionEntry> = metrics
+        .into_iter()
+        .map(|(m, st)| st.into_compact_entry(scope.0, m.into_string()))
+        .collect();
+    out.sort_by(|a, b| a.metric.cmp(&b.metric));
+    Ok((out, missing))
+}
+
+/// Round-2 cross-primary refinement over cached `ScopeWindowBlocks` + `ReplicaSeriesDirectory`.
+/// Evaluates each requested `(scope_id, metric)` against the cluster-merged baseline filters
+/// and global mandatory labels without touching `cardinality` lock.
+pub(crate) fn refine_compact_metrics_from_blocks(
+    scope_blocks: &BTreeMap<ScopeId, ScopeWindowBlocks>,
+    dirs: &BTreeMap<TabletId, Arc<ReplicaSeriesDirectory>>,
+    queries: &[CompactMetricRefineQuery],
+    should_abort: &mut dyn FnMut() -> bool,
+) -> Result<Vec<CompactMetricRefineResult>, String> {
+    struct RefineState {
+        scope_id: u32,
+        metric: String,
+        label_names: Vec<String>,
+        label_ids: FastHashMap<Box<str>, u16>,
+        filters: Vec<Option<CompactBaselineFilterBuilder>>,
+        mandatory: Vec<u16>,
+        combo_counts: BTreeMap<Vec<u16>, u64>,
+        new_values: Vec<Option<ValueSketch>>,
+        absent_changed: Vec<bool>,
+    }
+
+    impl RefineState {
+        fn new(q: &CompactMetricRefineQuery) -> Result<Self, String> {
+            let mut label_names: Vec<String> = Vec::new();
+            let mut label_ids: FastHashMap<Box<str>, u16> = FastHashMap::new();
+            let mut filters: Vec<Option<CompactBaselineFilterBuilder>> = Vec::new();
+            let mut add = |name: &str| -> u16 {
+                if let Some(&id) = label_ids.get(name) {
+                    return id;
+                }
+                let id = label_names.len() as u16;
+                label_ids.insert(name.into(), id);
+                label_names.push(name.to_owned());
+                id
+            };
+            let mut parsed_filters = Vec::with_capacity(q.baseline_filters.len());
+            for r in &q.baseline_filters {
+                let id = add(&r.label) as usize;
+                let parsed = CompactBaselineFilterBuilder::from_wire(&r.filter)
+                    .ok_or_else(|| "invalid compact baseline filter".to_owned())?;
+                parsed_filters.push((id, parsed));
+            }
+            let mut mandatory = Vec::with_capacity(q.global_mandatory_labels.len());
+            for m in &q.global_mandatory_labels {
+                mandatory.push(add(m));
+            }
+            filters.resize_with(label_names.len(), || None);
+            for (id, parsed) in parsed_filters {
+                filters[id] = Some(parsed);
+            }
+            mandatory.sort_unstable();
+            mandatory.dedup();
+            let n = label_names.len();
+            Ok(Self {
+                scope_id: q.scope_id,
+                metric: q.metric.clone(),
+                label_names,
+                label_ids,
+                filters,
+                mandatory,
+                combo_counts: BTreeMap::new(),
+                new_values: vec![None; n],
+                absent_changed: vec![false; n],
+            })
+        }
+
+        fn intern(&mut self, name: &str) -> u16 {
+            if let Some(&id) = self.label_ids.get(name) {
+                return id;
+            }
+            let id = self.label_names.len() as u16;
+            self.label_ids.insert(name.into(), id);
+            self.label_names.push(name.to_owned());
+            self.filters.push(None);
+            self.new_values.push(None);
+            self.absent_changed.push(false);
+            id
+        }
+
+        fn into_result(self) -> CompactMetricRefineResult {
+            let new_values = self
+                .new_values
+                .iter()
+                .map(|opt| opt.as_ref().map(CompactValueSketch::from))
+                .collect();
+            let absent_changed = self
+                .absent_changed
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &b)| b.then_some(i as u16))
+                .collect();
+            CompactMetricRefineResult {
+                scope_id: self.scope_id,
+                metric: self.metric,
+                labels: self.label_names,
+                combo_counts: self.combo_counts.into_iter().collect(),
+                new_values,
+                absent_changed,
+            }
+        }
+    }
+
+    // Group queries by scope so we scan each scope's created_blocks at most once.
+    let mut by_scope: BTreeMap<ScopeId, FastHashMap<Box<str>, RefineState>> = BTreeMap::new();
+    for q in queries {
+        let st = RefineState::new(q)?;
+        by_scope
+            .entry(ScopeId(q.scope_id))
+            .or_default()
+            .insert(q.metric.as_str().into(), st);
+    }
+
+    let mut scratch_buf: Vec<u8> = Vec::with_capacity(512);
+    let mut scratch_spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(32);
+    let mut changed_buf: Vec<u16> = Vec::with_capacity(16);
+    let mut seen_lids: Vec<u16> = Vec::with_capacity(32);
+    let mut step = 0usize;
+
+    for (scope, metric_states) in &mut by_scope {
+        let Some(blocks) = scope_blocks.get(scope) else {
+            continue;
+        };
+        for (tid, sid) in iter_block_ids(&blocks.created_blocks) {
+            if step & 0xff == 0 && should_abort() {
+                return Err("peer RPC deadline exceeded".to_owned());
+            }
+            step += 1;
+            let Some(dir) = dirs.get(&tid) else {
+                return Err("missing directory during compact refinement".to_owned());
+            };
+            let Some(metric_span) =
+                visit_series_into_scratch(dir, sid, &mut scratch_buf, &mut scratch_spans)
+            else {
+                return Err("missing series during compact refinement".to_owned());
+            };
+            let metric_str = match metric_span {
+                Some((s, e)) => std::str::from_utf8(&scratch_buf[s..e]).unwrap_or(UNKNOWN_METRIC),
+                None => UNKNOWN_METRIC,
+            };
+            let Some(st) = metric_states.get_mut(metric_str) else {
+                continue;
+            };
+            changed_buf.clear();
+            seen_lids.clear();
+            for &(ks, ke, vs, ve) in &scratch_spans {
+                if let Ok(k) = std::str::from_utf8(&scratch_buf[ks..ke]) {
+                    let lid = st.intern(k);
+                    let idx = lid as usize;
+                    seen_lids.push(lid);
+                    let h = deterministic_hash64(&scratch_buf[vs..ve]);
+                    let in_base = st.filters[idx].as_ref().is_some_and(|f| f.contains_hash(h));
+                    if !in_base {
+                        changed_buf.push(lid);
+                        st.new_values[idx]
+                            .get_or_insert_with(ValueSketch::default)
+                            .insert_hash(h);
+                    }
+                }
+            }
+            for &req_lid in &st.mandatory {
+                if !seen_lids.contains(&req_lid) {
+                    changed_buf.push(req_lid);
+                    st.absent_changed[req_lid as usize] = true;
+                }
+            }
+            changed_buf.sort_unstable();
+            changed_buf.dedup();
+            if let Some(cnt) = st.combo_counts.get_mut(&changed_buf) {
+                *cnt = cnt.saturating_add(1);
+            } else {
+                st.combo_counts.insert(changed_buf.clone(), 1);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(queries.len());
+    for (_, metric_states) in by_scope {
+        for (_, st) in metric_states {
+            out.push(st.into_result());
+        }
+    }
+    out.sort_by(|a, b| {
+        a.scope_id
+            .cmp(&b.scope_id)
+            .then_with(|| a.metric.cmp(&b.metric))
+    });
+    Ok(out)
+}
+
+/// Converts a legacy v2 peer's `exact_baseline_page` + `exact_created_page` into compact entries
+/// for seamless mixed-version aggregation alongside compact peers.
+pub(crate) fn compact_entries_from_legacy_snapshot(
+    snap: &NodeGovernanceSnapshot,
+) -> Vec<CompactMetricAttributionEntry> {
+    let mut states: BTreeMap<(u32, String), StreamingMetricState> = BTreeMap::new();
+    if let Some(entries) = &snap.exact_baseline_page {
+        for entry in entries {
+            let st = states
+                .entry((entry.scope_id, entry.metric.clone()))
+                .or_default();
+            st.baseline_series_count = st
+                .baseline_series_count
+                .saturating_add(entry.summary.baseline_series_count);
+            for (lname, lv) in &entry.summary.label_values {
+                let lid = st.intern_label(lname) as usize;
+                st.baseline_series_with_label[lid] =
+                    st.baseline_series_with_label[lid].saturating_add(lv.series_with_label);
+                for v in &lv.values {
+                    st.baseline_hashes[lid].insert(deterministic_hash64(v));
+                }
+            }
+        }
+    }
+    if let Some(tuples) = &snap.exact_created_page {
+        let mut mandatory_cache: BTreeMap<(u32, String), Vec<u16>> = BTreeMap::new();
+        for (key, st) in &states {
+            if st.baseline_series_count > 0 {
+                let req: Vec<u16> = st
+                    .baseline_series_with_label
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &c)| (c == st.baseline_series_count).then_some(i as u16))
+                    .collect();
+                mandatory_cache.insert(key.clone(), req);
+            }
+        }
+        let mut changed = Vec::new();
+        let mut seen = Vec::new();
+        for tuple in tuples {
+            let key = (tuple.scope_id, tuple.metric.clone());
+            let st = states.entry(key.clone()).or_default();
+            st.created_series_count = st.created_series_count.saturating_add(1);
+            let has_base = st.baseline_series_count > 0;
+            changed.clear();
+            seen.clear();
+            for (k, v) in &tuple.labels {
+                let lid = st.intern_label(k);
+                let idx = lid as usize;
+                let h = deterministic_hash64(v);
+                st.created_values[idx].insert_hash(h);
+                if has_base {
+                    seen.push(lid);
+                    if !st.baseline_hashes[idx].contains(&h) {
+                        changed.push(lid);
+                        st.local_new_values[idx]
+                            .get_or_insert_with(ValueSketch::default)
+                            .insert_hash(h);
+                    }
+                }
+            }
+            if has_base {
+                if let Some(req) = mandatory_cache.get(&key) {
+                    for &req_lid in req {
+                        if !seen.contains(&req_lid) {
+                            changed.push(req_lid);
+                            st.local_absent_changed[req_lid as usize] = true;
+                        }
+                    }
+                }
+                changed.sort_unstable();
+                changed.dedup();
+                *st.local_combo_counts.entry(changed.clone()).or_default() += 1;
+            }
+        }
+    }
+    states
+        .into_iter()
+        .map(|((scope_id, metric), st)| st.into_compact_entry(scope_id, metric))
+        .collect()
+}
+
+/// Evaluates Round-2 refinement in-memory for a legacy v2 peer whose raw `exact_created_page`
+/// tuples were already received on the coordinator (mixed-version cluster support).
+pub(crate) fn refine_legacy_tuples_with_queries(
+    tuples: &[SeriesLabelTuple],
+    queries: &[CompactMetricRefineQuery],
+) -> Result<Vec<CompactMetricRefineResult>, String> {
+    let mut out = Vec::with_capacity(queries.len());
+    for q in queries {
+        let mut label_names: Vec<String> = Vec::new();
+        let mut label_ids: FastHashMap<Box<str>, u16> = FastHashMap::new();
+        let mut filters: Vec<Option<CompactBaselineFilterBuilder>> = Vec::new();
+        let mut add = |name: &str| -> u16 {
+            if let Some(&id) = label_ids.get(name) {
+                return id;
+            }
+            let id = label_names.len() as u16;
+            label_ids.insert(name.into(), id);
+            label_names.push(name.to_owned());
+            id
+        };
+        let mut parsed_filters = Vec::with_capacity(q.baseline_filters.len());
+        for r in &q.baseline_filters {
+            let id = add(&r.label) as usize;
+            let parsed = CompactBaselineFilterBuilder::from_wire(&r.filter)
+                .ok_or_else(|| "invalid compact baseline filter".to_owned())?;
+            parsed_filters.push((id, parsed));
+        }
+        let mut mandatory: Vec<u16> = q.global_mandatory_labels.iter().map(|m| add(m)).collect();
+        filters.resize_with(label_names.len(), || None);
+        for (id, parsed) in parsed_filters {
+            filters[id] = Some(parsed);
+        }
+        mandatory.sort_unstable();
+        mandatory.dedup();
+        let mut new_values: Vec<Option<ValueSketch>> = vec![None; label_names.len()];
+        let mut absent_changed: Vec<bool> = vec![false; label_names.len()];
+        let mut combo_counts: BTreeMap<Vec<u16>, u64> = BTreeMap::new();
+
+        for tuple in tuples {
+            if tuple.scope_id != q.scope_id || tuple.metric != q.metric {
+                continue;
+            }
+            let mut changed = Vec::new();
+            let mut seen = Vec::new();
+            for (k, v) in &tuple.labels {
+                let lid = if let Some(&id) = label_ids.get(k.as_str()) {
+                    id
+                } else {
+                    let id = label_names.len() as u16;
+                    label_ids.insert(k.as_str().into(), id);
+                    label_names.push(k.clone());
+                    filters.push(None);
+                    new_values.push(None);
+                    absent_changed.push(false);
+                    id
+                };
+                let idx = lid as usize;
+                seen.push(lid);
+                let h = deterministic_hash64(v);
+                if !filters[idx].as_ref().is_some_and(|f| f.contains_hash(h)) {
+                    changed.push(lid);
+                    new_values[idx]
+                        .get_or_insert_with(ValueSketch::default)
+                        .insert_hash(h);
+                }
+            }
+            for &req_lid in &mandatory {
+                if !seen.contains(&req_lid) {
+                    changed.push(req_lid);
+                    absent_changed[req_lid as usize] = true;
+                }
+            }
+            changed.sort_unstable();
+            changed.dedup();
+            *combo_counts.entry(changed).or_default() += 1;
+        }
+        out.push(CompactMetricRefineResult {
+            scope_id: q.scope_id,
+            metric: q.metric.clone(),
+            labels: label_names,
+            combo_counts: combo_counts.into_iter().collect(),
+            new_values: new_values
+                .iter()
+                .map(|o| o.as_ref().map(CompactValueSketch::from))
+                .collect(),
+            absent_changed: absent_changed
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &b)| b.then_some(i as u16))
+                .collect(),
+        });
+    }
+    Ok(out)
+}
+
+/// Applies Round-2 refined attribution results back onto one node's `exact_compact_metrics`.
+pub(crate) fn apply_compact_refine_results(
+    entries: &mut [CompactMetricAttributionEntry],
+    results: &[CompactMetricRefineResult],
+) {
+    for res in results {
+        let Some(entry) = entries
+            .iter_mut()
+            .find(|e| e.scope_id == res.scope_id && e.metric == res.metric)
+        else {
+            continue;
+        };
+        let mut label_to_idx: FastHashMap<String, u16> = entry
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (l.label.clone(), i as u16))
+            .collect();
+        for l in &mut entry.labels {
+            l.local_new_values = None;
+            l.local_absent_changed = false;
+        }
+        let mut res_to_entry: Vec<u16> = Vec::with_capacity(res.labels.len());
+        for lname in &res.labels {
+            let idx = if let Some(&existing) = label_to_idx.get(lname) {
+                existing
+            } else {
+                let next = entry.labels.len() as u16;
+                entry.labels.push(CompactLabelSummary {
+                    label: lname.clone(),
+                    ..CompactLabelSummary::default()
+                });
+                label_to_idx.insert(lname.clone(), next);
+                next
+            };
+            res_to_entry.push(idx);
+        }
+        for (i, nv) in res.new_values.iter().enumerate() {
+            if let (Some(sk), Some(&dst)) = (nv, res_to_entry.get(i)) {
+                entry.labels[dst as usize].local_new_values = Some(sk.clone());
+            }
+        }
+        for &abs_idx in &res.absent_changed {
+            if let Some(&dst) = res_to_entry.get(abs_idx as usize) {
+                entry.labels[dst as usize].local_absent_changed = true;
+            }
+        }
+        let mut remapped: BTreeMap<Vec<u16>, u64> = BTreeMap::new();
+        for (combo, count) in &res.combo_counts {
+            let mut mapped: Vec<u16> = combo
+                .iter()
+                .filter_map(|&idx| res_to_entry.get(idx as usize).copied())
+                .collect();
+            mapped.sort_unstable();
+            mapped.dedup();
+            *remapped.entry(mapped).or_default() += *count;
+        }
+        entry.local_combo_counts = remapped.into_iter().collect();
+    }
+}
+
+/// Plans per-snapshot Round-2 cross-primary refinement queries ONLY for `(scope, metric)` entries
+/// with established multi-primary baselines where a node's local baseline is not already globally complete.
+/// Returns `BTreeMap<snapshot_index, Vec<CompactMetricRefineQuery>>`.
+pub(crate) fn plan_compact_refinement(
+    snapshots: &[NodeGovernanceSnapshot],
+    window_secs: u64,
+    cut_ms: i64,
+) -> BTreeMap<usize, Vec<CompactMetricRefineQuery>> {
+    let window_ms = (window_secs as i64).saturating_mul(1000);
+    let bucket_start_ms = governance_window_start_ms(cut_ms, window_ms);
+    let continuous_since_ms = snapshots.iter().filter_map(|s| s.continuous_since_ms).max();
+    if continuous_since_ms.is_none_or(|c| c > bucket_start_ms) {
+        return BTreeMap::new();
+    }
+
+    let mut incomplete_scopes: BTreeSet<u32> = BTreeSet::new();
+    for snap in snapshots {
+        if let Some(inc) = &snap.exact_incomplete_scopes {
+            incomplete_scopes.extend(inc.iter().copied());
+        }
+    }
+
+    // Group entries per `(scope_id, metric)` across snapshots.
+    let mut by_metric: BTreeMap<(u32, String), Vec<(usize, &CompactMetricAttributionEntry)>> =
+        BTreeMap::new();
+    for (snap_idx, snap) in snapshots.iter().enumerate() {
+        if let Some(entries) = &snap.exact_compact_metrics {
+            for e in entries {
+                if incomplete_scopes.contains(&e.scope_id) {
+                    continue;
+                }
+                by_metric
+                    .entry((e.scope_id, e.metric.clone()))
+                    .or_default()
+                    .push((snap_idx, e));
+            }
+        }
+    }
+
+    let mut plan: BTreeMap<usize, Vec<CompactMetricRefineQuery>> = BTreeMap::new();
+    for ((scope_id, metric), node_entries) in by_metric {
+        let total_baseline: u64 = node_entries
+            .iter()
+            .map(|(_, e)| e.baseline_series_count)
+            .sum();
+        let total_created: u64 = node_entries
+            .iter()
+            .map(|(_, e)| e.created_series_count)
+            .sum();
+        if total_baseline == 0 || total_created == 0 {
+            continue;
+        }
+
+        // Compute global mandatory labels and global merged baseline filters.
+        let mut label_base_counts: BTreeMap<String, u64> = BTreeMap::new();
+        let mut global_filters: BTreeMap<String, CompactBaselineFilterBuilder> = BTreeMap::new();
+        for (_, e) in &node_entries {
+            if e.baseline_series_count == 0 {
+                continue;
+            }
+            for l in &e.labels {
+                if l.baseline_series_with_label > 0 {
+                    *label_base_counts.entry(l.label.clone()).or_default() +=
+                        l.baseline_series_with_label;
+                }
+                if let Some(wire) = &l.baseline_filter {
+                    if let Some(parsed) = CompactBaselineFilterBuilder::from_wire(wire) {
+                        global_filters
+                            .entry(l.label.clone())
+                            .and_modify(|dst| {
+                                dst.merge(&parsed, COMPACT_BASELINE_MERGED_EXACT_CAP);
+                            })
+                            .or_insert(parsed);
+                    }
+                }
+            }
+        }
+        let global_mandatory: BTreeSet<String> = label_base_counts
+            .iter()
+            .filter_map(|(k, &cnt)| (cnt == total_baseline).then_some(k.clone()))
+            .collect();
+
+        // Check if any Bloom filters need folding so one query always fits under 48 KiB.
+        let bloom_cnt = global_filters
+            .values()
+            .filter(|f| matches!(f, CompactBaselineFilterBuilder::Bloom { .. }))
+            .count();
+        if bloom_cnt >= 2 {
+            // Keep total base64 Bloom payload for one metric <= 32 KiB.
+            let max_bits_per_bloom = (196_608u32 / (bloom_cnt as u32))
+                .next_power_of_two()
+                .clamp(COMPACT_BLOOM_MIN_BITS, COMPACT_BLOOM_DEFAULT_BITS);
+            // Round down to power of two <= budget.
+            let target_bits = if (max_bits_per_bloom as usize / 8) * bloom_cnt > 24 * 1024 {
+                (max_bits_per_bloom / 2).max(COMPACT_BLOOM_MIN_BITS)
+            } else {
+                max_bits_per_bloom
+            };
+            for f in global_filters.values_mut() {
+                f.fold_bloom_to(target_bits);
+            }
+        }
+
+        let mut wire_filters: Option<Vec<CompactLabelBaselineRef>> = None;
+        for (snap_idx, e) in &node_entries {
+            if e.created_series_count == 0 {
+                continue;
+            }
+            // Fast skip 1: this node owns 100% of the metric's baseline.
+            if e.baseline_series_count == total_baseline {
+                continue;
+            }
+            // Fast skip 2: local baseline already covers 100% of global mandatory labels and
+            // every global exact baseline value set.
+            let local_covered = if e.baseline_series_count > 0 {
+                let local_mandatory: BTreeSet<&str> = e
+                    .labels
+                    .iter()
+                    .filter(|l| l.baseline_series_with_label == e.baseline_series_count)
+                    .map(|l| l.label.as_str())
+                    .collect();
+                let mandatory_matches = local_mandatory.len() == global_mandatory.len()
+                    && global_mandatory
+                        .iter()
+                        .all(|m| local_mandatory.contains(m.as_str()));
+                if !mandatory_matches {
+                    false
+                } else {
+                    global_filters.iter().all(|(lname, gf)| {
+                        e.labels
+                            .iter()
+                            .find(|l| l.label == *lname)
+                            .and_then(|l| l.baseline_filter.as_ref())
+                            .and_then(CompactBaselineFilterBuilder::from_wire)
+                            .is_some_and(|lf| gf.is_exact_subset_of(&lf))
+                    })
+                }
+            } else {
+                false
+            };
+            if local_covered {
+                continue;
+            }
+            let filters_vec = wire_filters.get_or_insert_with(|| {
+                global_filters
+                    .iter()
+                    .map(|(label, f)| CompactLabelBaselineRef {
+                        label: label.clone(),
+                        filter: f.to_wire(),
+                    })
+                    .collect()
+            });
+            plan.entry(*snap_idx)
+                .or_default()
+                .push(CompactMetricRefineQuery {
+                    scope_id,
+                    metric: metric.clone(),
+                    global_mandatory_labels: global_mandatory.iter().cloned().collect(),
+                    baseline_filters: filters_vec.clone(),
+                });
+        }
+    }
+    plan
+}
+
+/// Splits Round-2 refinement queries into bounded batches each fitting within `max_batch_bytes`
+/// so every RPC 34 request stays strictly below the 64 KiB request frame limit.
+pub(crate) fn chunk_compact_refine_queries(
+    queries: Vec<CompactMetricRefineQuery>,
+    max_batch_bytes: usize,
+) -> Result<Vec<Vec<CompactMetricRefineQuery>>, String> {
+    let limit = max_batch_bytes.max(4 * 1024);
+    let mut batches: Vec<Vec<CompactMetricRefineQuery>> = Vec::new();
+    let mut cur: Vec<CompactMetricRefineQuery> = Vec::new();
+    let mut cur_bytes = 0usize;
+    let mut dummy = 0usize;
+    for q in queries {
+        let q_len = json_encoded_len(&q, &mut dummy)?.saturating_add(2);
+        if !cur.is_empty() && cur_bytes.saturating_add(q_len) > limit {
+            batches.push(std::mem::take(&mut cur));
+            cur_bytes = 0;
+        }
+        cur.push(q);
+        cur_bytes = cur_bytes.saturating_add(q_len);
+    }
+    if !cur.is_empty() {
+        batches.push(cur);
+    }
+    Ok(batches)
+}
+
 /// Projection mode for negotiated v2 RPC 34 (`CARDINALITY_STATUS`) requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3753,6 +5898,7 @@ pub(crate) struct CachedGovernanceSnapshot {
     approx_bytes: usize,
     pages: Vec<NodeGovernanceSnapshot>,
     baselines: BTreeMap<(u32, String), MetricBaselineSummary>,
+    compact_blocks: Option<Arc<BTreeMap<ScopeId, ScopeWindowBlocks>>>,
 }
 
 /// Bounded ephemeral cache for lock-free v2 RPC 34 pagination and cross-primary baseline lookups.
@@ -3864,9 +6010,68 @@ impl GovernanceSnapshotCache {
                 approx_bytes,
                 pages,
                 baselines,
+                compact_blocks: None,
             },
         );
         Ok(evicted)
+    }
+
+    /// Inserts a compact v2 snapshot (with optional lightweight `ScopeWindowBlocks` for Round-2
+    /// cross-primary refinement) while strictly enforcing `GOVERNANCE_SNAPSHOT_CACHE_MAX_BYTES`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_compact_with_size(
+        &mut self,
+        snapshot_id: u64,
+        scope_filter_hash: u64,
+        window_ms: i64,
+        cut_ms: i64,
+        expires_at_ms: i64,
+        pages: Vec<NodeGovernanceSnapshot>,
+        compact_blocks: Option<Arc<BTreeMap<ScopeId, ScopeWindowBlocks>>>,
+        approx_bytes: usize,
+        now_ms: i64,
+    ) -> Result<Vec<CachedGovernanceSnapshot>, String> {
+        let mut evicted = self.insert_with_size(
+            snapshot_id,
+            scope_filter_hash,
+            window_ms,
+            cut_ms,
+            expires_at_ms,
+            pages,
+            BTreeMap::new(),
+            approx_bytes,
+            now_ms,
+        )?;
+        if let Some(entry) = self.entries.get_mut(&snapshot_id) {
+            entry.compact_blocks = compact_blocks;
+        }
+        evicted.shrink_to_fit();
+        Ok(evicted)
+    }
+
+    pub(crate) fn get_compact_blocks(
+        &mut self,
+        snapshot_id: u64,
+        expected_scope_hash: u64,
+        expected_window_ms: i64,
+        expected_cut_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<Arc<BTreeMap<ScopeId, ScopeWindowBlocks>>, String> {
+        self.prune_expired(now_ms);
+        let Some(entry) = self.entries.get(&snapshot_id) else {
+            return Err("governance compact snapshot expired or unknown".to_owned());
+        };
+        if entry.scope_filter_hash != expected_scope_hash
+            || entry.window_ms != expected_window_ms
+            || expected_cut_ms.is_some_and(|c| c != entry.cut_ms)
+            || now_ms > entry.expires_at_ms
+        {
+            return Err("governance compact snapshot unauthorized or mismatched".to_owned());
+        }
+        entry
+            .compact_blocks
+            .clone()
+            .ok_or_else(|| "governance snapshot missing compact blocks".to_owned())
     }
 
     /// Validates cursor authorization, window, cut, and expiry, then returns the requested page.
@@ -4298,6 +6503,207 @@ pub(crate) fn slice_governance_v2_pages_cancellable(
     Ok((pages, total_wire_bytes, total_encoded_bytes))
 }
 
+/// Linear single-pass compact v2 governance page slicer. Packs `active_schemas`, `churn_scopes`,
+/// and `exact_compact_metrics` strictly within `requested_byte_budget` (default 1 MiB, hard < 8 MiB).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn slice_governance_compact_pages_cancellable(
+    mut base_summary: NodeGovernanceSnapshot,
+    compact_metrics: Vec<CompactMetricAttributionEntry>,
+    incomplete_scopes: Vec<u32>,
+    cut_ms: i64,
+    continuous_since_ms: i64,
+    snapshot_id: u64,
+    scope_filter_hash: u64,
+    window_ms: i64,
+    expires_at_ms: i64,
+    requested_byte_budget: Option<usize>,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> Result<(Vec<NodeGovernanceSnapshot>, usize, usize), String> {
+    let hard_cap = GOVERNANCE_RPC_HARD_MAX_BYTES - GOVERNANCE_RPC_SAFETY_MARGIN_BYTES;
+    let budget = requested_byte_budget
+        .unwrap_or(GOVERNANCE_RPC_TARGET_PAGE_BYTES)
+        .clamp(4 * 1024, hard_cap);
+    let mut total_encoded_bytes = 0usize;
+
+    let check_abort = |step: usize, abort: &mut dyn FnMut() -> bool| -> Result<(), String> {
+        if step & 0xff == 0 && abort() {
+            return Err("peer RPC deadline exceeded".to_owned());
+        }
+        Ok(())
+    };
+
+    let sample_cursor = GovernancePageCursor {
+        snapshot_id,
+        scope_filter_hash,
+        window_ms,
+        cut_ms,
+        page_index: MAX_GOVERNANCE_PAGES_PER_NODE,
+        expires_at_ms,
+    };
+    let cursor_overhead =
+        15usize.saturating_add(json_encoded_len(&sample_cursor, &mut total_encoded_bytes)?);
+    let page_limit = budget.saturating_sub(cursor_overhead + GOVERNANCE_RESULT_ENVELOPE_BYTES);
+
+    let extra_active_schemas = std::mem::take(&mut base_summary.active_schemas);
+    let extra_churn_scopes = std::mem::take(&mut base_summary.churn_scopes);
+    base_summary.accepted_version = Some(GOVERNANCE_RPC_PROTOCOL_V2);
+    base_summary.cut_ms = Some(cut_ms);
+    base_summary.continuous_since_ms = Some(continuous_since_ms);
+    base_summary.snapshot_id = Some(snapshot_id);
+    base_summary.exact_compact_metrics = Some(Vec::new());
+    base_summary.exact_incomplete_scopes =
+        (!incomplete_scopes.is_empty()).then_some(incomplete_scopes);
+
+    let base_enabled = base_summary.enabled;
+    let base_wall_ms = base_summary.wall_ms;
+    let make_continuation = || NodeGovernanceSnapshot {
+        enabled: base_enabled,
+        wall_ms: base_wall_ms,
+        accepted_version: Some(GOVERNANCE_RPC_PROTOCOL_V2),
+        cut_ms: Some(cut_ms),
+        continuous_since_ms: Some(continuous_since_ms),
+        snapshot_id: Some(snapshot_id),
+        ..NodeGovernanceSnapshot::default()
+    };
+
+    let mut cur_len = json_encoded_len(&base_summary, &mut total_encoded_bytes)?;
+    if cur_len > page_limit {
+        return Err("governance compact base summary exceeds page byte budget".to_owned());
+    }
+    let cont_base_len = json_encoded_len(&make_continuation(), &mut total_encoded_bytes)?;
+    if cont_base_len > page_limit {
+        return Err("governance compact base summary exceeds page byte budget".to_owned());
+    }
+
+    let mut pages: Vec<NodeGovernanceSnapshot> = vec![base_summary];
+    let mut step = 0usize;
+
+    let open_next_page = |pages: &mut Vec<NodeGovernanceSnapshot>,
+                          item_cost_on_empty: usize,
+                          oversize_err: &str|
+     -> Result<usize, String> {
+        if cont_base_len.saturating_add(item_cost_on_empty) > page_limit {
+            return Err(oversize_err.to_owned());
+        }
+        if pages.len() >= MAX_GOVERNANCE_PAGES_PER_NODE {
+            return Err("governance response exceeds maximum page count".to_owned());
+        }
+        pages.push(make_continuation());
+        Ok(cont_base_len.saturating_add(item_cost_on_empty))
+    };
+
+    for item in extra_active_schemas {
+        check_abort(step, should_abort)?;
+        step += 1;
+        let item_len = json_encoded_len(&item, &mut total_encoded_bytes)?;
+        let cur = pages.last_mut().expect("non-empty pages");
+        let delta = if cur.active_schemas.is_empty() {
+            item_len
+        } else {
+            item_len.saturating_add(1)
+        };
+        if cur_len.saturating_add(delta) <= page_limit {
+            cur.active_schemas.push(item);
+            cur_len = cur_len.saturating_add(delta);
+        } else {
+            cur_len = open_next_page(
+                &mut pages,
+                item_len,
+                "single active_schema entry exceeds page byte budget",
+            )?;
+            pages
+                .last_mut()
+                .expect("non-empty pages")
+                .active_schemas
+                .push(item);
+        }
+    }
+
+    for item in extra_churn_scopes {
+        check_abort(step, should_abort)?;
+        step += 1;
+        let item_len = json_encoded_len(&item, &mut total_encoded_bytes)?;
+        let cur = pages.last_mut().expect("non-empty pages");
+        let delta = if cur.churn_scopes.is_empty() {
+            item_len
+        } else {
+            item_len.saturating_add(1)
+        };
+        if cur_len.saturating_add(delta) <= page_limit {
+            cur.churn_scopes.push(item);
+            cur_len = cur_len.saturating_add(delta);
+        } else {
+            cur_len = open_next_page(
+                &mut pages,
+                item_len,
+                "single churn_scope entry exceeds page byte budget",
+            )?;
+            pages
+                .last_mut()
+                .expect("non-empty pages")
+                .churn_scopes
+                .push(item);
+        }
+    }
+
+    // `,"exact_compact_metrics":[` + `]` = 27 bytes when first added on a continuation page.
+    const COMPACT_FIELD_OPEN_BYTES: usize = 27;
+    for item in compact_metrics {
+        check_abort(step, should_abort)?;
+        step += 1;
+        let item_len = json_encoded_len(&item, &mut total_encoded_bytes)?;
+        let cur = pages.last_mut().expect("non-empty pages");
+        let delta = match &cur.exact_compact_metrics {
+            None => COMPACT_FIELD_OPEN_BYTES.saturating_add(item_len),
+            Some(v) if v.is_empty() => item_len,
+            Some(_) => item_len.saturating_add(1),
+        };
+        if cur_len.saturating_add(delta) <= page_limit {
+            cur.exact_compact_metrics
+                .get_or_insert_with(Vec::new)
+                .push(item);
+            cur_len = cur_len.saturating_add(delta);
+        } else {
+            cur_len = open_next_page(
+                &mut pages,
+                COMPACT_FIELD_OPEN_BYTES.saturating_add(item_len),
+                "single compact metric entry exceeds page byte budget",
+            )?;
+            pages
+                .last_mut()
+                .expect("non-empty pages")
+                .exact_compact_metrics = Some(vec![item]);
+        }
+    }
+
+    let total_pages = pages.len();
+    let mut total_wire_bytes = 0usize;
+    for (idx, page) in pages.iter_mut().enumerate() {
+        check_abort(idx, should_abort)?;
+        if idx + 1 < total_pages {
+            page.next_cursor = Some(GovernancePageCursor {
+                snapshot_id,
+                scope_filter_hash,
+                window_ms,
+                cut_ms,
+                page_index: idx + 1,
+                expires_at_ms,
+            });
+        }
+        let actual_len = json_encoded_len(page, &mut total_encoded_bytes)?;
+        if actual_len.saturating_add(GOVERNANCE_RESULT_ENVELOPE_BYTES) > budget
+            || actual_len.saturating_add(GOVERNANCE_RESULT_ENVELOPE_BYTES) > hard_cap
+        {
+            return Err(format!(
+                "sealed compact governance page {idx} wire size {actual_len} exceeds page byte budget {budget}"
+            ));
+        }
+        total_wire_bytes = total_wire_bytes.saturating_add(actual_len);
+    }
+
+    Ok((pages, total_wire_bytes, total_encoded_bytes))
+}
+
 /// Computes S4 cluster coverage and cross-primary exact attribution from collected node snapshots.
 pub(crate) fn build_cluster_exact_attribution_and_coverage(
     snapshots: &[NodeGovernanceSnapshot],
@@ -4315,29 +6721,12 @@ pub(crate) fn build_cluster_exact_attribution_and_coverage(
     let continuous_since_ms = snapshots.iter().filter_map(|s| s.continuous_since_ms).max();
 
     let mut budget_incomplete_scopes: BTreeSet<u32> = BTreeSet::new();
-    let mut merged_baselines: BTreeMap<(u32, String), MetricBaselineSummary> = BTreeMap::new();
-    let mut created_by_metric: BTreeMap<(u32, String), Vec<SeriesLabelTuple>> = BTreeMap::new();
+    let any_compact = all_v2 && snapshots.iter().any(|s| s.exact_compact_metrics.is_some());
 
     if all_v2 {
         for snap in snapshots {
             if let Some(inc) = &snap.exact_incomplete_scopes {
                 budget_incomplete_scopes.extend(inc.iter().copied());
-            }
-            if let Some(entries) = &snap.exact_baseline_page {
-                for entry in entries {
-                    merged_baselines
-                        .entry((entry.scope_id, entry.metric.clone()))
-                        .or_default()
-                        .merge(&entry.summary);
-                }
-            }
-            if let Some(tuples) = &snap.exact_created_page {
-                for tuple in tuples {
-                    created_by_metric
-                        .entry((tuple.scope_id, tuple.metric.clone()))
-                        .or_default()
-                        .push(tuple.clone());
-                }
             }
         }
     }
@@ -4362,6 +6751,190 @@ pub(crate) fn build_cluster_exact_attribution_and_coverage(
         return (None, coverage);
     }
 
+    if any_compact {
+        let mut owned_legacy: Vec<Vec<CompactMetricAttributionEntry>> = Vec::new();
+        for snap in snapshots {
+            if snap.exact_compact_metrics.is_none() {
+                owned_legacy.push(compact_entries_from_legacy_snapshot(snap));
+            }
+        }
+        let mut by_metric: BTreeMap<(u32, String), Vec<&CompactMetricAttributionEntry>> =
+            BTreeMap::new();
+        let mut legacy_idx = 0usize;
+        for snap in snapshots {
+            let entries: &[CompactMetricAttributionEntry] = match &snap.exact_compact_metrics {
+                Some(v) => v.as_slice(),
+                None => {
+                    let s = owned_legacy[legacy_idx].as_slice();
+                    legacy_idx += 1;
+                    s
+                }
+            };
+            for e in entries {
+                by_metric
+                    .entry((e.scope_id, e.metric.clone()))
+                    .or_default()
+                    .push(e);
+            }
+        }
+
+        let mut exact = ExactClusterAttribution::default();
+        for ((scope_id, metric), entries) in by_metric {
+            let total_new: u64 = entries.iter().map(|e| e.created_series_count).sum();
+            if total_new == 0 {
+                continue;
+            }
+            let total_baseline: u64 = entries.iter().map(|e| e.baseline_series_count).sum();
+            let scope_complete = !report.partial
+                && !any_missing_node
+                && !budget_incomplete_scopes.contains(&scope_id)
+                && continuous_since_ms.is_some_and(|c| c <= bucket_start_ms);
+            let effective_complete = scope_complete
+                || (!report.partial
+                    && !any_missing_node
+                    && !budget_incomplete_scopes.contains(&scope_id)
+                    && total_baseline == 0);
+
+            let mut out = ExactMetricAttribution {
+                total_new,
+                ..ExactMetricAttribution::default()
+            };
+            if !effective_complete {
+                out.baseline_kind = BaselineKind::Incomplete;
+                out.incomplete = total_new;
+                exact.metrics.insert((scope_id, metric), out);
+                continue;
+            }
+
+            if total_baseline == 0 {
+                out.baseline_kind = BaselineKind::Initial;
+                out.initial_new = total_new;
+                let mut merged_sketches: BTreeMap<String, ValueSketch> = BTreeMap::new();
+                for e in &entries {
+                    for l in &e.labels {
+                        if let Some(csk) = &l.created_values {
+                            let sk = csk.to_value_sketch();
+                            merged_sketches
+                                .entry(l.label.clone())
+                                .or_default()
+                                .merge(&sk);
+                        }
+                    }
+                }
+                let mut multi_labels: Vec<(String, u64)> = Vec::new();
+                for (lname, sk) in merged_sketches {
+                    let cnt = sk.estimate();
+                    out.distinct_new_values_by_label.insert(lname.clone(), cnt);
+                    if cnt > 1 {
+                        multi_labels.push((lname, 1));
+                    }
+                }
+                if !multi_labels.is_empty() {
+                    for (lname, share) in distribute_proportional(total_new, &multi_labels) {
+                        if share > 0 {
+                            out.initial_distribution.insert(lname, share);
+                        }
+                    }
+                }
+                exact.metrics.insert((scope_id, metric), out);
+                continue;
+            }
+
+            // Established baseline across primaries: sum global `(combo, count)` before proportional split.
+            out.baseline_kind = BaselineKind::Established;
+            let mut global_combos: BTreeMap<Vec<String>, u64> = BTreeMap::new();
+            let mut new_val_sketches: BTreeMap<String, ValueSketch> = BTreeMap::new();
+            let mut absent_labels: BTreeSet<String> = BTreeSet::new();
+            for e in &entries {
+                if e.created_series_count == 0 {
+                    continue;
+                }
+                for l in &e.labels {
+                    if let Some(csk) = &l.local_new_values {
+                        let sk = csk.to_value_sketch();
+                        new_val_sketches
+                            .entry(l.label.clone())
+                            .or_default()
+                            .merge(&sk);
+                    }
+                    if l.local_absent_changed {
+                        absent_labels.insert(l.label.clone());
+                    }
+                }
+                for (idx_combo, count) in &e.local_combo_counts {
+                    let count = *count;
+                    if count == 0 {
+                        continue;
+                    }
+                    if idx_combo.is_empty() {
+                        out.recombination = out.recombination.saturating_add(count);
+                    } else {
+                        let mut names: Vec<String> = idx_combo
+                            .iter()
+                            .filter_map(|&idx| e.labels.get(idx as usize).map(|l| l.label.clone()))
+                            .collect();
+                        names.sort_unstable();
+                        names.dedup();
+                        if names.is_empty() {
+                            out.recombination = out.recombination.saturating_add(count);
+                        } else {
+                            if names.len() >= 2 {
+                                for l in &names {
+                                    *out.co_change_series_by_label.entry(l.clone()).or_default() +=
+                                        count;
+                                }
+                            }
+                            *global_combos.entry(names).or_default() += count;
+                        }
+                    }
+                }
+            }
+
+            for (combo, count) in global_combos {
+                let weights: Vec<(String, u64)> = combo.into_iter().map(|l| (l, 1)).collect();
+                for (lname, votes) in distribute_proportional(count, &weights) {
+                    if votes > 0 {
+                        *out.by_label_churn.entry(lname).or_default() += votes;
+                        out.attributed_churn = out.attributed_churn.saturating_add(votes);
+                    }
+                }
+            }
+            for (lname, sk) in new_val_sketches {
+                let extra_absent = u64::from(absent_labels.contains(&lname));
+                out.distinct_new_values_by_label
+                    .insert(lname, sk.estimate().saturating_add(extra_absent));
+            }
+            for lname in absent_labels {
+                out.distinct_new_values_by_label.entry(lname).or_insert(1);
+            }
+            debug_assert_eq!(out.attributed_churn + out.recombination, out.total_new);
+            exact.metrics.insert((scope_id, metric), out);
+        }
+        return (Some(exact), coverage);
+    }
+
+    // Legacy v2 path (all peers returned raw `exact_baseline_page` + `exact_created_page`).
+    let mut merged_baselines: BTreeMap<(u32, String), MetricBaselineSummary> = BTreeMap::new();
+    let mut created_by_metric: BTreeMap<(u32, String), Vec<SeriesLabelTuple>> = BTreeMap::new();
+    for snap in snapshots {
+        if let Some(entries) = &snap.exact_baseline_page {
+            for entry in entries {
+                merged_baselines
+                    .entry((entry.scope_id, entry.metric.clone()))
+                    .or_default()
+                    .merge(&entry.summary);
+            }
+        }
+        if let Some(tuples) = &snap.exact_created_page {
+            for tuple in tuples {
+                created_by_metric
+                    .entry((tuple.scope_id, tuple.metric.clone()))
+                    .or_default()
+                    .push(tuple.clone());
+            }
+        }
+    }
+
     let mut exact = ExactClusterAttribution::default();
     let mut all_keys: BTreeSet<(u32, String)> = merged_baselines.keys().cloned().collect();
     all_keys.extend(created_by_metric.keys().cloned());
@@ -4377,10 +6950,6 @@ pub(crate) fn build_cluster_exact_attribution_and_coverage(
             && !any_missing_node
             && !budget_incomplete_scopes.contains(&scope_id)
             && continuous_since_ms.is_some_and(|c| c <= bucket_start_ms);
-        // When a brand-new cluster has 0 pre-existing baseline series AND started cleanly
-        // with no missing nodes/overflow (every primary started empty), treat as Initial;
-        // if history before `bucket_start_ms` is unknown because a node restarted with existing
-        // disk state or a peer is missing, `scope_complete` is false -> Incomplete (no D-1!).
         let has_baseline = merged_baselines
             .get(&(scope_id, metric.clone()))
             .is_some_and(|b| b.baseline_series_count > 0);
@@ -4436,6 +7005,12 @@ pub(crate) struct NodeGovernanceSnapshot {
     /// Batch baseline existence check results (`GovernanceProjection::BaselineLookup`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_query_hits: Option<Vec<Vec<bool>>>,
+    /// Internal-only compact per-metric attribution summaries (replaces raw tuples in compact mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_compact_metrics: Option<Vec<CompactMetricAttributionEntry>>,
+    /// Internal-only Round-2 cross-primary refined attribution results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_refine_results: Option<Vec<CompactMetricRefineResult>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -4458,6 +7033,12 @@ pub(crate) struct CardinalityStatusRpcRequest {
     pub snapshot_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_queries: Option<Vec<BaselineValueQuery>>,
+    /// Enables compact aggregated attribution transfer (ignored by legacy v2 peers for safe fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_mode: Option<bool>,
+    /// Optional Round-2 cross-primary refinement queries for established multi-primary baselines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_refine_queries: Option<Vec<CompactMetricRefineQuery>>,
 }
 
 fn tenant_of(route_key: &str) -> String {
@@ -4673,6 +7254,12 @@ pub(crate) fn filter_snapshot_scopes(
     if let Some(inc) = &mut snap.exact_incomplete_scopes {
         inc.retain(|sid| scope_filter.contains(&ScopeId(*sid)));
     }
+    if let Some(compact) = &mut snap.exact_compact_metrics {
+        compact.retain(|e| scope_filter.contains(&ScopeId(e.scope_id)));
+    }
+    if let Some(refined) = &mut snap.compact_refine_results {
+        refined.retain(|r| scope_filter.contains(&ScopeId(r.scope_id)));
+    }
 }
 
 /// Aggregates primary governance snapshots across all storage nodes into the public
@@ -4838,6 +7425,22 @@ pub(crate) fn aggregate_cluster_governance_exact_sorted(
                     .or_insert_with(|| (0, ValueSketch::default()));
                 *g_cnt += l.new_series;
                 g_sk.merge(&l.values);
+            }
+        }
+        if exact_attribution.is_none() {
+            if let Some(compact_entries) = &snap.exact_compact_metrics {
+                for ce in compact_entries {
+                    if let Some((_, lmap)) =
+                        new_by_metric.get_mut(&(ce.scope_id, ce.metric.clone()))
+                    {
+                        for l in &ce.labels {
+                            if let Some(csk) = &l.created_values {
+                                let sk = csk.to_value_sketch();
+                                lmap.entry(l.label.clone()).or_default().merge(&sk);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -7774,5 +10377,562 @@ mod tests {
         )
         .unwrap();
         assert_eq!(missing.incomplete_reason, Some("missing_directory"));
+    }
+
+    #[test]
+    fn w8_compact_rpc34_205k_15_label_high_churn_stays_sub_mib_single_page_and_zero_partial() {
+        use hourwing_tablet_contract::{
+            CanonicalLabel, Epoch, OriginSeq, SeriesDef, SlotId, SlotRange, TabletSeq,
+        };
+
+        let scope = ScopeId(2);
+        let cut_ms = 1_766_168_400_000i64;
+        let cont_since = cut_ms - 60_000; // brand-new cluster (Initial mode, matches churn_20pct_20k)
+        let expires_at = cut_ms + GOVERNANCE_SNAPSHOT_TTL_MS;
+        let scope_hash = compute_scope_filter_hash(None);
+
+        let mut dir = ReplicaSeriesDirectory::new(TabletId(1), SlotRange::new(0, 4095).unwrap());
+        let mut created_blocks: BTreeMap<(TabletId, u64), u64> = BTreeMap::new();
+        let total_series = 205_000u64;
+
+        for i in 1..=total_series {
+            let sid = SeriesId::encode(SlotId(0), i).expect("encode sid");
+            let metric = format!("metric_{}", i % 10);
+            let mut labels = Vec::with_capacity(16);
+            labels.push(CanonicalLabel::new("__name__", metric).unwrap());
+            for s in 0..13 {
+                labels.push(
+                    CanonicalLabel::new(format!("static_{s:02}"), format!("val_{s:02}")).unwrap(),
+                );
+            }
+            labels.push(CanonicalLabel::new("pod", format!("pod-churn-{i:06}")).unwrap());
+            labels.push(
+                CanonicalLabel::new(
+                    "instance",
+                    format!("10.{}.{}.{}:8080", (i >> 16) & 255, (i >> 8) & 255, i & 255),
+                )
+                .unwrap(),
+            );
+            labels.sort_by(|a, b| a.name.cmp(&b.name));
+            let def = SeriesDef::new(
+                scope,
+                sid,
+                labels,
+                OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+            )
+            .unwrap();
+            dir.apply_series_def(def).unwrap();
+            let blk = sid.0 >> 6;
+            let bit = 1u64 << (sid.0 & 63);
+            *created_blocks.entry((TabletId(1), blk)).or_default() |= bit;
+        }
+
+        let dirs = BTreeMap::from([(TabletId(1), Arc::new(dir))]);
+        let blocks = ScopeWindowBlocks {
+            baseline_blocks: BTreeMap::new(),
+            created_blocks,
+            budget_incomplete: false,
+        };
+        let t0 = std::time::Instant::now();
+        let (compact_entries, missing) =
+            build_compact_metrics_for_scope_streaming(scope, &blocks, &dirs, &mut || false)
+                .expect("compact streaming build must succeed");
+        let build_ms = t0.elapsed().as_millis();
+        assert!(!missing);
+        assert_eq!(compact_entries.len(), 10);
+
+        let (pages, total_wire_bytes, _) = slice_governance_compact_pages_cancellable(
+            NodeGovernanceSnapshot {
+                enabled: true,
+                wall_ms: cut_ms,
+                active_by_scope_total: BTreeMap::from([(scope.0, total_series)]),
+                ..Default::default()
+            },
+            compact_entries,
+            Vec::new(),
+            cut_ms,
+            cont_since,
+            1001,
+            scope_hash,
+            900_000,
+            expires_at,
+            Some(GOVERNANCE_RPC_TARGET_PAGE_BYTES),
+            &mut || false,
+        )
+        .expect("compact paging must succeed for 205k 15-label series");
+        eprintln!(
+            "w8_compact_205k_15lbl build_ms={build_ms} pages={} wire_bytes={} blocks_bytes={}",
+            pages.len(),
+            total_wire_bytes,
+            blocks.approx_bytes()
+        );
+        assert_eq!(
+            pages.len(),
+            1,
+            "205k 15-label series must fit in 1 single page"
+        );
+        assert!(
+            total_wire_bytes < 100 * 1024,
+            "expected sub-100 KiB payload for 205k 15-label series (down from 72 MiB), got {total_wire_bytes} B"
+        );
+
+        let mut cache = GovernanceSnapshotCache::default();
+        let blocks_map = Arc::new(BTreeMap::from([(scope, blocks.clone())]));
+        let cache_bytes = total_wire_bytes.saturating_add(blocks.approx_bytes());
+        assert!(
+            cache_bytes < GOVERNANCE_SNAPSHOT_CACHE_MAX_BYTES / 16,
+            "cache footprint {cache_bytes} must be far under 16 MiB budget"
+        );
+        cache
+            .insert_compact_with_size(
+                1001,
+                scope_hash,
+                900_000,
+                cut_ms,
+                expires_at,
+                pages.clone(),
+                Some(blocks_map),
+                cache_bytes,
+                cut_ms,
+            )
+            .expect("compact snapshot must fit comfortably in snapshot cache");
+
+        // Aggregate across 3 identical-scale nodes (615k total series) -> partial=false & exact attribution!
+        let snaps = vec![pages[0].clone(), pages[0].clone(), pages[0].clone()];
+        let report = GovernanceCollectionReport {
+            total_nodes: 3,
+            complete_nodes: 3,
+            ..Default::default()
+        };
+        let (exact_opt, coverage) =
+            build_cluster_exact_attribution_and_coverage(&snaps, &report, 900, cut_ms);
+        assert_ne!(coverage.coverage_status, "partial_nodes");
+        let exact = exact_opt.expect("compact exact attribution");
+        let total_attr: u64 = exact.metrics.values().map(|m| m.initial_new).sum();
+        assert_eq!(total_attr, total_series * 3);
+        for attr in exact.metrics.values() {
+            assert_eq!(attr.baseline_kind, BaselineKind::Initial);
+            assert_eq!(attr.incomplete, 0);
+            let attributed_keys: BTreeSet<&str> = attr
+                .initial_distribution
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                attributed_keys,
+                BTreeSet::from(["instance", "pod"]),
+                "only changing labels pod/instance may be attributed; static_00..12 must be 0"
+            );
+        }
+    }
+
+    #[test]
+    fn w8_compact_rpc34_cross_primary_established_baseline_refine_and_oracle_parity() {
+        use hourwing_tablet_contract::{
+            CanonicalLabel, Epoch, OriginSeq, SeriesDef, SlotId, SlotRange, TabletSeq,
+        };
+
+        let scope = ScopeId(2);
+        let cut_ms = 1_766_168_400_000i64;
+        let cont_since = cut_ms - 1_200_000; // continuous across 15m window
+
+        let mut dir_a = ReplicaSeriesDirectory::new(TabletId(1), SlotRange::new(0, 4095).unwrap());
+        let mut dir_b = ReplicaSeriesDirectory::new(TabletId(2), SlotRange::new(0, 4095).unwrap());
+        let mut blocks_a = ScopeWindowBlocks::default();
+        let mut blocks_b = ScopeWindowBlocks::default();
+        let mut oracle_base: BTreeMap<(u32, String), MetricBaselineSummary> = BTreeMap::new();
+        let mut oracle_created: Vec<SeriesLabelTuple> = Vec::new();
+        let mut next_id = 1u64;
+
+        let mut add = |on_a: bool, is_base: bool, mut pairs: Vec<(&str, &str)>| {
+            pairs.sort_by_key(|(k, _)| *k);
+            let sid = SeriesId::encode(SlotId(0), next_id).unwrap();
+            next_id += 1;
+            let labels: Vec<CanonicalLabel> = pairs
+                .iter()
+                .map(|(k, v)| CanonicalLabel::new(*k, *v).unwrap())
+                .collect();
+            let def = SeriesDef::new(
+                scope,
+                sid,
+                labels,
+                OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+            )
+            .unwrap();
+            let tid = if on_a { TabletId(1) } else { TabletId(2) };
+            let blk = sid.0 >> 6;
+            let bit = 1u64 << (sid.0 & 63);
+            let tuple = if on_a {
+                dir_a.apply_series_def(def).unwrap();
+                let t = SeriesLabelTuple::from_directory(scope.0, &dir_a, sid).unwrap();
+                if is_base {
+                    *blocks_a.baseline_blocks.entry((tid, blk)).or_default() |= bit;
+                } else {
+                    *blocks_a.created_blocks.entry((tid, blk)).or_default() |= bit;
+                }
+                t
+            } else {
+                dir_b.apply_series_def(def).unwrap();
+                let t = SeriesLabelTuple::from_directory(scope.0, &dir_b, sid).unwrap();
+                if is_base {
+                    *blocks_b.baseline_blocks.entry((tid, blk)).or_default() |= bit;
+                } else {
+                    *blocks_b.created_blocks.entry((tid, blk)).or_default() |= bit;
+                }
+                t
+            };
+            if is_base {
+                oracle_base
+                    .entry((scope.0, tuple.metric.clone()))
+                    .or_default()
+                    .add_series_labels(&tuple.labels);
+            } else {
+                oracle_created.push(tuple);
+            }
+        };
+
+        // 1. Cross-primary baseline union (Primary A has ALL baseline; Primary B has 0 baseline + 60 created).
+        for l in 0..12 {
+            let le = Box::leak(format!("0.{l:02}").into_boxed_str());
+            for p in 0..5 {
+                let path = Box::leak(format!("/p{p}").into_boxed_str());
+                add(
+                    true,
+                    true,
+                    vec![
+                        ("__name__", "http_dur"),
+                        ("env", "prod"),
+                        ("le", le),
+                        ("path", path),
+                        ("pod", "pod-old"),
+                    ],
+                );
+                add(
+                    false,
+                    false,
+                    vec![
+                        ("__name__", "http_dur"),
+                        ("env", "prod"),
+                        ("le", le),
+                        ("path", path),
+                        ("pod", "pod-new-1"),
+                    ],
+                );
+            }
+        }
+        // Recombination + co-change + ABSENT vs "" on Primary B for `http_dur`.
+        add(
+            false,
+            false,
+            vec![
+                ("__name__", "http_dur"),
+                ("env", "prod"),
+                ("le", "0.00"),
+                ("path", "/p1"),
+                ("pod", "pod-old"),
+            ],
+        );
+        add(
+            false,
+            false,
+            vec![
+                ("__name__", "http_dur"),
+                ("env", "prod"),
+                ("le", "0.00"),
+                ("path", "/p1"),
+            ], // mandatory `pod` ABSENT!
+        );
+        add(
+            false,
+            false,
+            vec![
+                ("__name__", "http_dur"),
+                ("env", "prod"),
+                ("le", "0.00"),
+                ("path", "/p-new"),
+                ("pod", "pod-co-1"),
+            ], // 2-way co-change (path + pod)
+        );
+        add(
+            false,
+            false,
+            vec![
+                ("__name__", "http_dur"),
+                ("env", "prod"),
+                ("le", "0.00"),
+                ("path", "/p-new"),
+                ("pod", "pod-co-2"),
+            ], // 2-way co-change (path + pod)
+        );
+
+        // 2. Cross-node Initial metric: Node A has region="us-east", env="prod"; Node B has region="us-west", env="prod".
+        //    Globally `region` has 2 values (changing!) while `env` has 1 value (static -> 0!).
+        add(
+            true,
+            false,
+            vec![
+                ("__name__", "cross_init"),
+                ("env", "prod"),
+                ("region", "us-east"),
+            ],
+        );
+        add(
+            false,
+            false,
+            vec![
+                ("__name__", "cross_init"),
+                ("env", "prod"),
+                ("region", "us-west"),
+            ],
+        );
+
+        let dirs_a = BTreeMap::from([(TabletId(1), Arc::new(dir_a))]);
+        let dirs_b = BTreeMap::from([(TabletId(2), Arc::new(dir_b))]);
+        let (entries_a, miss_a) =
+            build_compact_metrics_for_scope_streaming(scope, &blocks_a, &dirs_a, &mut || false)
+                .unwrap();
+        let (entries_b, miss_b) =
+            build_compact_metrics_for_scope_streaming(scope, &blocks_b, &dirs_b, &mut || false)
+                .unwrap();
+        assert!(!miss_a && !miss_b);
+
+        let mut snaps = vec![
+            NodeGovernanceSnapshot {
+                enabled: true,
+                wall_ms: cut_ms,
+                accepted_version: Some(GOVERNANCE_RPC_PROTOCOL_V2),
+                cut_ms: Some(cut_ms),
+                continuous_since_ms: Some(cont_since),
+                exact_compact_metrics: Some(entries_a),
+                ..Default::default()
+            },
+            NodeGovernanceSnapshot {
+                enabled: true,
+                wall_ms: cut_ms,
+                accepted_version: Some(GOVERNANCE_RPC_PROTOCOL_V2),
+                cut_ms: Some(cut_ms),
+                continuous_since_ms: Some(cont_since),
+                exact_compact_metrics: Some(entries_b),
+                ..Default::default()
+            },
+        ];
+
+        // Plan and execute Round-2 refinement (ONLY node B needs refinement for `http_dur`, NOT `cross_init`).
+        let plan = plan_compact_refinement(&snaps, 900, cut_ms);
+        assert!(
+            !plan.contains_key(&0),
+            "node A had no created series for http_dur"
+        );
+        let b_queries = plan.get(&1).expect("node B must be refined for http_dur");
+        assert_eq!(b_queries.len(), 1);
+        assert_eq!(b_queries[0].metric, "http_dur");
+
+        let b_blocks_map = BTreeMap::from([(scope, blocks_b)]);
+        let refined_b =
+            refine_compact_metrics_from_blocks(&b_blocks_map, &dirs_b, b_queries, &mut || false)
+                .unwrap();
+        apply_compact_refine_results(snaps[1].exact_compact_metrics.as_mut().unwrap(), &refined_b);
+
+        let report = GovernanceCollectionReport {
+            total_nodes: 2,
+            complete_nodes: 2,
+            ..Default::default()
+        };
+        let (exact_compact_opt, cov) =
+            build_cluster_exact_attribution_and_coverage(&snaps, &report, 900, cut_ms);
+        assert!(cov.baseline_complete);
+        let exact_compact = exact_compact_opt.unwrap();
+
+        // Compare against exact raw-tuple oracle!
+        let http_tuples: Vec<SeriesLabelTuple> = oracle_created
+            .iter()
+            .filter(|t| t.metric == "http_dur")
+            .cloned()
+            .collect();
+        let oracle_http = attribute_metric_exact(
+            oracle_base.get(&(scope.0, "http_dur".to_owned())),
+            true,
+            &http_tuples,
+        );
+        let got_http = exact_compact
+            .metrics
+            .get(&(scope.0, "http_dur".to_owned()))
+            .unwrap();
+        assert_eq!(got_http.baseline_kind, BaselineKind::Established);
+        assert_eq!(got_http.total_new, oracle_http.total_new);
+        assert_eq!(got_http.recombination, oracle_http.recombination);
+        assert_eq!(got_http.attributed_churn, oracle_http.attributed_churn);
+        assert_eq!(got_http.by_label_churn, oracle_http.by_label_churn);
+        assert_eq!(
+            got_http.distinct_new_values_by_label,
+            oracle_http.distinct_new_values_by_label
+        );
+        assert_eq!(got_http.by_label_churn.get("pod"), Some(&62));
+        assert_eq!(got_http.by_label_churn.get("path"), Some(&1));
+        assert_eq!(got_http.co_change_series_by_label.get("pod"), Some(&2));
+        assert_eq!(got_http.co_change_series_by_label.get("path"), Some(&2));
+        assert_eq!(got_http.recombination, 1);
+        assert_eq!(got_http.by_label_churn.len(), 2);
+
+        // Cross-node Initial metric: ONLY `region` attributed, `env` == 0!
+        let got_init = exact_compact
+            .metrics
+            .get(&(scope.0, "cross_init".to_owned()))
+            .unwrap();
+        assert_eq!(got_init.baseline_kind, BaselineKind::Initial);
+        assert_eq!(got_init.initial_distribution.get("region"), Some(&2));
+        assert_eq!(got_init.initial_distribution.get("env"), None);
+    }
+
+    #[test]
+    fn w8_compact_rpc34_mixed_version_compatibility_v1_legacy_v2_and_compact() {
+        let cut_ms = 1_766_168_400_000i64;
+        let cont_since = cut_ms - 1_200_000;
+
+        // 1. Old v2 peer without `compact_mode` field ignores new optional request fields cleanly.
+        #[derive(Deserialize)]
+        struct LegacyV2Request {
+            window_ms: i64,
+            protocol_version: Option<u16>,
+            projection: Option<GovernanceProjection>,
+        }
+        let new_req = CardinalityStatusRpcRequest {
+            window_ms: 900_000,
+            scopes: Some(vec![2]),
+            protocol_version: Some(GOVERNANCE_RPC_PROTOCOL_V2),
+            cut_ms: Some(cut_ms),
+            projection: Some(GovernanceProjection::ExactAttributionPage),
+            compact_mode: Some(true),
+            ..Default::default()
+        };
+        let wire = serde_json::to_string(&new_req).unwrap();
+        let parsed_by_old_v2: LegacyV2Request = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed_by_old_v2.window_ms, 900_000);
+        assert_eq!(
+            parsed_by_old_v2.protocol_version,
+            Some(GOVERNANCE_RPC_PROTOCOL_V2)
+        );
+        assert_eq!(
+            parsed_by_old_v2.projection,
+            Some(GovernanceProjection::ExactAttributionPage)
+        );
+
+        // 2. Mixed cluster: Node 1 is NEW (compact), Node 2 is OLD v2 (raw baseline + tuples).
+        let mut legacy_base = MetricBaselineSummary::default();
+        legacy_base.add_series_labels(&[
+            ("env".to_owned(), b"prod".to_vec()),
+            ("pod".to_owned(), b"pod-old".to_vec()),
+        ]);
+        let legacy_snap = NodeGovernanceSnapshot {
+            enabled: true,
+            wall_ms: cut_ms,
+            accepted_version: Some(GOVERNANCE_RPC_PROTOCOL_V2),
+            cut_ms: Some(cut_ms),
+            continuous_since_ms: Some(cont_since),
+            exact_baseline_page: Some(vec![MetricBaselinePageEntry {
+                scope_id: 2,
+                metric: "mixed_m".to_owned(),
+                summary: legacy_base,
+            }]),
+            exact_created_page: Some(vec![SeriesLabelTuple {
+                scope_id: 2,
+                metric: "mixed_m".to_owned(),
+                labels: vec![
+                    ("env".to_owned(), b"prod".to_vec()),
+                    ("pod".to_owned(), b"pod-new-legacy".to_vec()),
+                ],
+            }]),
+            ..Default::default()
+        };
+
+        let mut env_sk = ValueSketch::default();
+        env_sk.insert_bytes(b"prod");
+        let mut pod_sk = ValueSketch::default();
+        pod_sk.insert_bytes(b"pod-new-compact");
+        let mut compact_snap = NodeGovernanceSnapshot {
+            enabled: true,
+            wall_ms: cut_ms,
+            accepted_version: Some(GOVERNANCE_RPC_PROTOCOL_V2),
+            cut_ms: Some(cut_ms),
+            continuous_since_ms: Some(cont_since),
+            exact_compact_metrics: Some(vec![CompactMetricAttributionEntry {
+                scope_id: 2,
+                metric: "mixed_m".to_owned(),
+                baseline_series_count: 0,
+                created_series_count: 1,
+                labels: vec![
+                    CompactLabelSummary {
+                        label: "env".to_owned(),
+                        created_values: Some(CompactValueSketch::from(&env_sk)),
+                        ..Default::default()
+                    },
+                    CompactLabelSummary {
+                        label: "pod".to_owned(),
+                        created_values: Some(CompactValueSketch::from(&pod_sk)),
+                        ..Default::default()
+                    },
+                ],
+                local_combo_counts: Vec::new(),
+            }]),
+            ..Default::default()
+        };
+
+        // Simulate coordinator converting legacy snapshot + refining compact snapshot.
+        let mut snaps = vec![compact_snap.clone(), legacy_snap.clone()];
+        snaps[1].exact_compact_metrics = Some(compact_entries_from_legacy_snapshot(&snaps[1]));
+        let plan = plan_compact_refinement(&snaps, 900, cut_ms);
+        let q0 = plan
+            .get(&0)
+            .expect("compact node must refine against legacy baseline");
+        let compact_ref = refine_legacy_tuples_with_queries(
+            &[SeriesLabelTuple {
+                scope_id: 2,
+                metric: "mixed_m".to_owned(),
+                labels: vec![
+                    ("env".to_owned(), b"prod".to_vec()),
+                    ("pod".to_owned(), b"pod-new-compact".to_vec()),
+                ],
+            }],
+            q0,
+        )
+        .unwrap();
+        apply_compact_refine_results(
+            snaps[0].exact_compact_metrics.as_mut().unwrap(),
+            &compact_ref,
+        );
+        let report = GovernanceCollectionReport {
+            total_nodes: 2,
+            complete_nodes: 2,
+            ..Default::default()
+        };
+        let (exact_opt, cov) =
+            build_cluster_exact_attribution_and_coverage(&snaps, &report, 900, cut_ms);
+        assert!(cov.baseline_complete);
+        let attr = exact_opt
+            .unwrap()
+            .metrics
+            .get(&(2, "mixed_m".to_owned()))
+            .cloned()
+            .unwrap();
+        assert_eq!(attr.total_new, 2);
+        assert_eq!(attr.by_label_churn.get("pod"), Some(&2));
+        assert_eq!(attr.by_label_churn.get("env"), None);
+
+        // 3. Mixed v1 + compact peer falls back safely without panicking or fabricating exact attribution.
+        compact_snap.accepted_version = Some(GOVERNANCE_RPC_PROTOCOL_V2);
+        let v1_snap = NodeGovernanceSnapshot {
+            enabled: true,
+            wall_ms: cut_ms,
+            accepted_version: None,
+            ..Default::default()
+        };
+        let (v1_exact, v1_cov) = build_cluster_exact_attribution_and_coverage(
+            &[compact_snap, v1_snap],
+            &report,
+            900,
+            cut_ms,
+        );
+        assert!(v1_exact.is_none());
+        assert!(!v1_cov.baseline_complete);
     }
 }

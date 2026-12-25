@@ -4061,10 +4061,10 @@ impl ClusterRuntime {
                                 flat_samples.push((series_id, smp.timestamp_ms, smp.value));
                             });
                             if let Some(view) = &cardinality {
-                                if let Some(mut change) = view.change(series_id, false, latest) {
-                                    if view.governance_enabled()
-                                        && view.needs_schema_lookup(series_id)
-                                    {
+                                if let Some((mut change, need_schema)) =
+                                    view.change_with_schema_need(series_id, false, latest)
+                                {
+                                    if need_schema {
                                         change = change
                                             .with_label_span(series.label_start, series.label_len);
                                     }
@@ -4148,11 +4148,10 @@ impl ClusterRuntime {
                             flat_samples.push((series_id, smp.timestamp_ms, smp.value));
                         });
                         if let Some(view) = &cardinality {
-                            if let Some(mut change) = view.change(series_id, is_new, latest) {
-                                if is_new
-                                    || (view.governance_enabled()
-                                        && view.needs_schema_lookup(series_id))
-                                {
+                            if let Some((mut change, need_schema)) =
+                                view.change_with_schema_need(series_id, is_new, latest)
+                            {
+                                if is_new || need_schema {
                                     change = change
                                         .with_label_span(series.label_start, series.label_len);
                                 }
