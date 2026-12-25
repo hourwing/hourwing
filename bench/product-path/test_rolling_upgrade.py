@@ -98,6 +98,12 @@ class PlacementTests(unittest.TestCase):
 
 
 class VerdictTests(unittest.TestCase):
+    def test_strict_unrounded_limit(self):
+        result = passing()
+        for duration, passes in [(0.9999, True), (1.0, False)]:
+            result['overall'] = probe.phase([(0, duration, 503, 'lost')], 0, 2, 0)
+            self.assertEqual(not probe.failures(result), passes)
+
     def test_a_clean_run_passes(self):
         self.assertEqual(probe.failures(passing()), [])
 

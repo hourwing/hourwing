@@ -29,13 +29,16 @@ copies of every tablet must agree. WORK/rolling-upgrade.json records for every s
   whether it kept the prefixes of its replicas and copied only the missing tail.
 
 It also keeps 0.5-second buckets of acknowledged and attempted writes. The exit status is nonzero
-when a refusal burst anywhere in the run exceeds --max-burst (default one second, the planned
+when a refusal burst anywhere in the run reaches --max-burst (default one second, the planned
 restart bound in ROADMAP.md), a process does not exit cleanly, a step does not end within
 --timeout, the audit reports copied history or missing evidence, the final placement is uneven,
 or the acknowledgement or replica check fails. All processes share one host, disk and kernel.
+With --gateway a separate stateless gateway handles all writes. writes.jsonl records monotonic
+and UTC nanoseconds, writer, sequence, sample timestamp, HTTP status and full base64 response body.
 WORK holds generated credentials. Do not publish it.
 """
 import argparse
+import base64
 import hashlib
 import importlib.util
 import json
@@ -91,7 +94,7 @@ def phase(records, low, high, origin):
         'refused': sum(count for *_, count in found),
         'bursts': [[round(start - origin, 2), round(end - origin, 2), count]
                    for start, end, count in found],
-        'longest_burst_s': round(max((end - start for start, end, _ in found), default=0.0), 2),
+        'longest_burst_s': max((end - start for start, end, _ in found), default=0.0),
         'longest_without_ack_s': round(max(b - a for a, b in zip(edges, edges[1:])), 2),
         'slowest_write_s': round(max((end - start for start, end, _, _ in rows), default=0.0), 2),
         'errors': errors,
@@ -131,13 +134,13 @@ def failures(result):
             longest = step.get(key, {}).get('longest_burst_s')
             if longest is None:
                 found.append(f'{name}: no {key} measurement')
-            elif longest > result['max_burst_s']:
+            elif longest >= result['max_burst_s']:
                 found.append(f'{name}: {key} refusals lasted {longest} s')
         found += [f'{name}: {issue}' for issue in step.get('audit', {}).get('issues', ['no audit'])]
     if len(result['steps']) < len(result['nodes']):
         found.append('not every process was replaced')
     longest = result.get('overall', {}).get('longest_burst_s')
-    if longest is None or longest > result['max_burst_s']:
+    if longest is None or longest >= result['max_burst_s']:
         found.append(f'refusals lasted {longest} s in the whole run')
     final = result.get('final', {})
     if final.get('error'):
@@ -149,6 +152,8 @@ def failures(result):
         found.append(f'acknowledgement check failed: {ledger}')
     if final.get('pairs') != TABLETS:
         found.append(f"replica check failed: {final.get('pairs')}")
+    if result.get('gateway') and result.get('gateway_exit') != 0:
+        found.append('gateway did not exit cleanly')
     if result.get('shutdown_error'):
         found.append(f"shutdown: {result['shutdown_error']}")
     return found
@@ -161,6 +166,7 @@ class Writers:
         self.ports = ports
         self.avoided = frozenset()
         self.records = []
+        self.raw = []
         self.acknowledged = set()
         self.base_s = int(time.time()) - 7200
         self.origin = None
@@ -192,12 +198,18 @@ class Writers:
             node = rotation[(k + seq) % len(rotation)]
             labels = {'__name__': METRIC, 'w': str(k), 's': str(seq % TABLETS)}
             body = write_payload([(labels, self.base_s + seq, float(seq))])
-            started = time.monotonic()
+            utc_start, start_ns = time.time_ns(), time.monotonic_ns()
+            started = start_ns / 1e9
             try:
                 code, reply = ql.post(self.ports[node], API + '/write', body, timeout=15)
             except OSError as error:
                 code, reply = -1, f'connection error: {type(error).__name__}'.encode()
-            ended = time.monotonic()
+            end_ns, utc_end = time.monotonic_ns(), time.time_ns()
+            ended = end_ns / 1e9
+            self.raw.append(dict(writer=k, seq=seq, timestamp_s=self.base_s + seq,
+                                 start_ns=start_ns, end_ns=end_ns, utc_start_ns=utc_start,
+                                 utc_end_ns=utc_end, status=code,
+                                 body_b64=base64.b64encode(reply).decode('ascii')))
             if code == 204:
                 self.acknowledged.add((k, seq))
                 error = None
@@ -442,6 +454,8 @@ def main():
     parser.add_argument('old', type=Path, metavar='FROM')
     parser.add_argument('new', type=Path, metavar='TO')
     parser.add_argument('work', type=Path, metavar='WORK')
+    parser.add_argument('--gateway', action='store_true',
+                        help='send writes through a separate gateway running FROM')
     parser.add_argument('--down', type=float, default=1.0,
                         help='seconds between the exit and the restart (default 1)')
     parser.add_argument('--drain', type=float, default=1.0,
@@ -466,7 +480,10 @@ def main():
     cluster = ql.Cluster(work, old, 2)
     nodes = sorted(cluster.http)
     result['nodes'] = nodes
-    writers = Writers(cluster.http)
+    gateway = None
+    port = ql.free_ports(1)[0] if args.gateway else None
+    writers = Writers({0: port} if args.gateway else cluster.http)
+    result['gateway'] = args.gateway
     windows = []
     try:
         cluster.start(True, 'boot')
@@ -474,6 +491,22 @@ def main():
                                     lambda data, counts: covered(data) and even(counts))
         if settled is None:
             raise RuntimeError('the new cluster did not settle')
+        if args.gateway:
+            with open(work / 'gateway.log', 'ab') as log:
+                gateway = subprocess.Popen(
+                    [str(old), '--role', 'gateway', '--tablet-config', str(work / 'cluster.json'),
+                     '--peer-tls-dir', str(work / 'tls/gateway'), '--threads', '2',
+                     '--listen', f'127.0.0.1:{port}'], stdout=log, stderr=log)
+            deadline = time.monotonic() + 30
+            while gateway.poll() is None and time.monotonic() < deadline:
+                try:
+                    if ql.get(port, '/-/ready', timeout=1)[0] == 200:
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.1)
+            else:
+                raise RuntimeError('gateway did not become ready')
         writers.start()
         time.sleep(10)
         remaining = list(nodes)
@@ -494,11 +527,18 @@ def main():
         result['final'] = {'error': f'{type(error).__name__}: {error}'}
     finally:
         writers.stop()
+        if gateway is not None and gateway.poll() is None:
+            gateway.terminate()
+            result['gateway_exit'], _ = ql.reap(gateway, timeout=60)
         try:
             cluster.stop()
         except (OSError, RuntimeError) as error:
             result['shutdown_error'] = str(error)
 
+    with (work / 'writes.jsonl').open('w') as out:
+        for row in sorted(writers.raw, key=lambda r: r['start_ns']):
+            print(json.dumps(row), file=out)
+    result['windows'] = windows
     records = sorted(writers.records)
     for step, (removed, launched, ended, signaled) in zip(result['steps'], windows):
         step['departure'] = phase(records, removed, launched, signaled)
