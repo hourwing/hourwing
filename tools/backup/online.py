@@ -30,7 +30,9 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -510,7 +512,60 @@ def verify_payload_against_complete(
     )
 
 
-def validate_v2_inspections(receipt: dict, inspections_by_node: dict[int, dict]) -> None:
+def _peer_addresses(value: object, label: str) -> dict[str, str]:
+    """Compare PeerAddr identities without resolving names or consulting live peers."""
+    offline.require(isinstance(value, dict) and len(value) <= 6, f"invalid {label} address map")
+    error = f"invalid peer address in {label}"
+    peers = {}
+    for nid, addr in value.items():
+        offline.require(isinstance(addr, str), error)
+        host, _, port = addr.rpartition(":")
+        port = port.lstrip("0")
+        offline.require(re.fullmatch(r"[0-9]{1,5}", port) and int(port) <= 65535, error)
+        try:
+            if host.startswith("[") and host.endswith("]"):
+                host = f"[{ipaddress.IPv6Address(host[1:-1])}]"
+            elif host.rsplit(".", 1)[-1].isdigit():
+                host = str(ipaddress.IPv4Address(host))
+            else:
+                offline.require(len(host) <= 253 and all(
+                    re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", part)
+                    for part in host.split(".")
+                ), error)
+                host = host.lower()
+        except ipaddress.AddressValueError:
+            raise offline.BackupError(error) from None
+        peers[nid] = f"{host}:{port}"
+    return peers
+
+
+def parse_v2_cluster_config(raw: bytes, receipt: dict) -> dict:
+    cfg = parse_json_strict(raw, "cluster.json")
+    offline.require(isinstance(cfg, dict), "cluster.json must be a JSON object")
+    offline.require(cfg.get("cluster") == receipt["cluster"], "cluster.json cluster differs from receipt")
+    tablets = cfg.get("tablets")
+    offline.require(is_strict_int(tablets), "invalid cluster.json tablets")
+    peers = _peer_addresses(cfg.get("peers"), "cluster.json peers")
+    joins = _peer_addresses(cfg.get("join_peers", {}), "cluster.json join_peers")
+    total = len(peers) + len(joins)
+    if receipt["rf"] == 1:
+        offline.require(len(peers) == 1 and not joins, "invalid single-node cluster.json peers or join_peers")
+    else:
+        offline.require(len(peers) >= 3 and total <= 6, "invalid cluster.json peer count")
+    offline.require(
+        set(peers) == {str(i) for i in range(1, len(peers) + 1)}
+        and set(joins) == {str(i) for i in range(len(peers) + 1, total + 1)}
+        and (total <= 3 or total <= tablets)
+        and len(set(peers.values()) | set(joins.values())) == total,
+        "invalid cluster.json peers or join_peers topology",
+    )
+    # Removed IDs remain in the immutable genesis and append-only join directory.
+    missing = [n for n in receipt["cut_point"]["active_node_ids"] if str(n) not in peers and str(n) not in joins]
+    offline.require(not missing, f"cluster.json peers and join_peers missing active nodes {missing}")
+    return dict(cfg, peers=peers, join_peers=joins)
+
+
+def validate_v2_inspections(receipt: dict, inspections_by_node: dict[int, dict], config: dict) -> None:
     nodes = validate_v2_receipt(receipt)
     expected_node_ids = [n["node_id"] for n in nodes]
     offline.require(
@@ -518,7 +573,6 @@ def validate_v2_inspections(receipt: dict, inspections_by_node: dict[int, dict])
         "inspected node set differs from receipt active nodes",
     )
     ref_expected_tablets = None
-    ref_genesis = None
     primaries: dict[tuple[int, int], tuple[int, dict]] = {}
     secondaries: dict[tuple[int, int], tuple[int, dict]] = {}
 
@@ -527,6 +581,11 @@ def validate_v2_inspections(receipt: dict, inspections_by_node: dict[int, dict])
         ins = inspections_by_node[nid]
         offline.require(ins.get("node_id") == nid, f"backup-inspect node_id mismatch for node-{nid}")
         offline.require(ins.get("cluster_name") == receipt["cluster"], f"cluster_name mismatch on node-{nid}")
+        offline.require(ins.get("tablets") == config["tablets"], f"cluster.json tablets mismatch on node-{nid}")
+        offline.require(
+            _peer_addresses(ins.get("genesis_peers"), "genesis_peers") == config["peers"],
+            f"cluster.json peers differ from genesis_peers on node-{nid}",
+        )
         offline.require(ins.get("rf") == receipt["rf"], f"rf mismatch on node-{nid}")
         offline.require(ins.get("cut_point") == receipt["cut_point"], f"cut_point K mismatch on node-{nid}")
         offline.require(
@@ -544,15 +603,10 @@ def validate_v2_inspections(receipt: dict, inspections_by_node: dict[int, dict])
         )
         if ref_expected_tablets is None:
             ref_expected_tablets = ins["expected_tablets"]
-            ref_genesis = ins["genesis_peers"]
         else:
             offline.require(
                 ins["expected_tablets"] == ref_expected_tablets,
                 f"expected_tablets differs on node-{nid}",
-            )
-            offline.require(
-                ins["genesis_peers"] == ref_genesis,
-                f"genesis_peers differs on node-{nid}",
             )
 
         for t in ins["actual_tablets"]:
@@ -765,12 +819,10 @@ def verify_v2_bundle(
             set(os.listdir(data_fd)) == expected_data_entries,
             "unexpected or missing entries in V2 bundle data/ (private TLS trees are forbidden)",
         )
-        # Validate cluster.json is strict JSON without duplicate keys.
-        cluster_cfg = parse_json_strict(
-            read_regular_bytes(data_fd, "cluster.json", private=True),
-            "data/cluster.json",
+        cluster_cfg = parse_v2_cluster_config(
+            read_regular_bytes(data_fd, "cluster.json", private=True), receipt,
         )
-        offline.require(isinstance(cluster_cfg, dict), "data/cluster.json must be a JSON object")
+        joins = sorted(cluster_cfg["join_peers"].items())
 
         inspections: dict[int, dict] = {}
         with offline.directory(data_fd, "proofs", private=True) as proofs_fd:
@@ -785,9 +837,16 @@ def verify_v2_bundle(
                 complete_doc = validate_node_complete_manifest(complete_bytes, receipt, node_entry)
                 with offline.directory(data_fd, f"node-{nid}", private=True) as node_fd:
                     verify_payload_against_complete(node_fd, complete_doc, allow_hardlinks=False)
+                    if "tablet-joins.json" in os.listdir(node_fd):
+                        # PeerExpansion::install requires each persisted directory to be a prefix.
+                        saved = _peer_addresses(offline.metadata(node_fd, "tablet-joins.json"), "tablet-joins.json")
+                        offline.require(
+                            saved == dict(joins[:len(saved)]),
+                            f"cluster.json join_peers conflict with tablet-joins.json on node-{nid}",
+                        )
                 inspections[nid] = run_backup_inspect(hourwing_bin, bundle_path / "data" / f"node-{nid}")
 
-        validate_v2_inspections(receipt, inspections)
+        validate_v2_inspections(receipt, inspections, cluster_cfg)
         result = inventory_online(
             data_fd, format_version=FORMAT_V2, compare=manifest, private=True
         )
@@ -1017,8 +1076,7 @@ def assemble_v2_bundle(
     )
     offline.require(not config_path.is_symlink() and config_path.is_file(), "invalid --config file")
     cfg_bytes = read_regular_bytes(None, config_path, allow_hardlinks=True)
-    cfg_doc = parse_json_strict(cfg_bytes, str(config_path))
-    offline.require(isinstance(cfg_doc, dict), "--config must be a JSON object")
+    parse_v2_cluster_config(cfg_bytes, receipt)
     if tls_dir is not None:
         # Public-only TLS fingerprint verification (NEVER copies private keys into V2 bundle).
         offline.require(not tls_dir.is_symlink() and tls_dir.is_dir(), "invalid --tls-dir")
@@ -1028,16 +1086,15 @@ def assemble_v2_bundle(
     check_no_alias_or_nesting(inputs, backup_path)
 
     # Pre-validate all source directories before staging.
-    validated_complete: dict[int, tuple[bytes, dict]] = {}
+    validated_complete: dict[int, bytes] = {}
     for node_entry in nodes:
         nid = node_entry["node_id"]
-        validated_complete[nid] = _validate_source_node_snapshot_dir(
+        validated_complete[nid], _ = _validate_source_node_snapshot_dir(
             node_dirs[nid], receipt, node_entry
         )
 
     anchor = node_dirs[expected_ids[0]].resolve(strict=True)
     with offline.staging(anchor, backup_path) as bundle_fd:
-        # Resolve the staging directory path via /proc or parent staging dir for backup-inspect.
         with offline.directory(bundle_fd, "data", create=True) as data_fd:
             with offline.regular(data_fd, "cut-receipt.json", create=True) as out:
                 out.write(receipt_bytes)
@@ -1046,9 +1103,8 @@ def assemble_v2_bundle(
             with offline.directory(data_fd, "proofs", create=True) as proofs_fd:
                 for node_entry in nodes:
                     nid = node_entry["node_id"]
-                    complete_bytes, complete_doc = validated_complete[nid]
                     with offline.regular(proofs_fd, f"node-{nid}.json", create=True) as pout:
-                        pout.write(complete_bytes)
+                        pout.write(validated_complete[nid])
                     src_resolved = node_dirs[nid].resolve(strict=True)
                     with offline.directory(None, src_resolved) as src_snap, \
                             offline.directory(src_snap, "payload") as src_payload, \
@@ -1059,23 +1115,20 @@ def assemble_v2_bundle(
                             require_private=False,
                             allow_hardlinks=True,
                         )
-                    with offline.directory(data_fd, f"node-{nid}", private=True) as check_node:
-                        verify_payload_against_complete(check_node, complete_doc, allow_hardlinks=False)
         with offline.regular(bundle_fd, "manifest.jsonl", create=True) as manifest_out, \
                 offline.directory(bundle_fd, "data", private=True) as data_fd:
             checksum, files, total_bytes = inventory_online(
                 data_fd, format_version=FORMAT_V2, write=manifest_out, private=True
             )
 
-    # Full V2 verification (including hourwing backup-inspect) on published bundle.
-    # If backup-inspect fails, remove the newly published directory so no invalid bundle remains.
-    published = backup_path.resolve(strict=True)
-    try:
-        with offline.directory(None, published, private=True) as pub_fd:
-            verify_v2_bundle(published, pub_fd, checksum, hourwing_bin=hourwing_bin)
-    except Exception:
-        shutil.rmtree(published, ignore_errors=True)
-        raise
+        # backup-inspect needs a path. Verify the private stage before staging() publishes it.
+        if sys.platform == "darwin":
+            raw_path = fcntl.fcntl(bundle_fd, fcntl.F_GETPATH, bytes(1024))
+            stage = Path(os.fsdecode(raw_path.split(b"\0", 1)[0]))
+        else:
+            stage = Path(os.readlink(f"/proc/self/fd/{bundle_fd}"))
+        offline.require(os.path.samefile(stage, bundle_fd), "backup staging directory changed")
+        verify_v2_bundle(stage, bundle_fd, checksum, hourwing_bin=hourwing_bin)
     return receipt["cut_id"], checksum, files, total_bytes
 
 

@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -151,12 +153,12 @@ def _make_v2_manifest_and_catalog(store_dir: Path) -> None:
     os.chmod(manifest_path, 0o600)
 
 
-def _make_node_snapshot(node_dir: Path, node_id: int) -> None:
+def _make_node_snapshot(node_dir: Path, node_id: int, manifest: dict | None = None) -> None:
     node_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     (node_dir / "tablet-enrolled").write_bytes(b"hourwing-tablet-v1\n")
     os.chmod(node_dir / "tablet-enrolled", 0o600)
     (node_dir / "tablet-identity.json").write_text(
-        json.dumps({"format": 1, "node": node_id, "manifest": {"cluster": "t"}}),
+        json.dumps({"format": 1, "node": node_id, "manifest": manifest or {"cluster": "t"}}),
         encoding="utf-8",
     )
     os.chmod(node_dir / "tablet-identity.json", 0o600)
@@ -176,8 +178,12 @@ def _make_node_snapshot(node_dir: Path, node_id: int) -> None:
     _make_v2_manifest_and_catalog(node_dir / f"node-{node_id}")
 
 
-def _make_v2_fixture(root: Path, *, cut_id: str = "cut-v2-01") -> tuple[Path, str, dict, dict[int, Path], Path]:
-    """Create a complete 3-node V2 source snapshot fixture + matching receipt + fake inspect oracle."""
+def _make_v2_fixture(
+    root: Path, *, cut_id: str = "cut-v2-01", active_ids: tuple[int, ...] = (1, 2, 3),
+) -> tuple[Path, str, dict, dict[int, Path], Path]:
+    """Create V2 source snapshots and a matching receipt, retaining retired peer IDs."""
+    genesis = {"cluster": "t", "tablets": 8, "peers": {str(i): f"127.0.0.1:{9300+i}" for i in (1, 2, 3)}}
+    joins = {str(i): f"127.0.0.1:{9300+i}" for i in range(4, max(active_ids) + 1)}
     attempt = "a" * 32
     ca_sha = "1" * 64
     cut_point = {
@@ -188,29 +194,30 @@ def _make_v2_fixture(root: Path, *, cut_id: str = "cut-v2-01") -> tuple[Path, st
         "membership_log_id": {"term": 1, "node_id": 1, "index": 1},
         "membership_digest": "3" * 64,
         "catalog_digest": "4" * 64,
-        "active_node_ids": [1, 2, 3],
+        "active_node_ids": list(active_ids),
         "topology_digest": "5" * 64,
     }
     cut_point_sha = "6" * 64
     expected_tablets_sha = "7" * 64
-    spki_map = {"1": "a" * 64, "2": "b" * 64, "3": "c" * 64}
-    nonces = {1: "11" * 16, 2: "22" * 16, 3: "33" * 16}
+    spki_map = {str(i): f"{i+9:x}" * 64 for i in active_ids}
 
     snap_dirs: dict[int, Path] = {}
     receipt_nodes: list[dict] = []
     meta_by_node = {
         1: {"routes": [], "metadata_by_scope": {"10": {"m_a": [{"kind": "counter", "help": "h1", "unit": ""}]}}},
         2: {"routes": [], "metadata_by_scope": {"10": {"m_b": [{"kind": "gauge", "help": "h2", "unit": "s"}]}}},
-        3: None,
     }
-    for nid in (1, 2, 3):
+    for nid in active_ids:
         sdir = root / f"src-node-{nid}"
         sdir.mkdir(mode=0o700)
         payload = sdir / "payload"
-        _make_node_snapshot(payload, nid)
+        _make_node_snapshot(payload, nid, genesis)
+        if joins:
+            (payload / "tablet-joins.json").write_text(json.dumps(joins), encoding="utf-8")
+            os.chmod(payload / "tablet-joins.json", 0o600)
         has_meta = False
         meta_sha = None
-        if meta_by_node[nid] is not None:
+        if nid in meta_by_node:
             meta_bytes = (json.dumps(meta_by_node[nid], sort_keys=True) + "\n").encode("utf-8")
             mp = payload / "cluster_meta.json"
             mp.write_bytes(meta_bytes)
@@ -223,7 +230,7 @@ def _make_v2_fixture(root: Path, *, cut_id: str = "cut-v2-01") -> tuple[Path, st
             "cut_id": cut_id,
             "attempt": attempt,
             "node_id": nid,
-            "nonce": nonces[nid],
+            "nonce": str(nid) * 32,
             "coordinator_node_id": 1,
             "created_at_ms": 1000,
         }
@@ -245,7 +252,7 @@ def _make_v2_fixture(root: Path, *, cut_id: str = "cut-v2-01") -> tuple[Path, st
             "cut_id": cut_id,
             "attempt": attempt,
             "node_id": nid,
-            "owner_nonce": nonces[nid],
+            "owner_nonce": owner["nonce"],
             "generation": 1,
             "cut_point": cut_point,
             "cut_point_sha256": cut_point_sha,
@@ -273,7 +280,7 @@ def _make_v2_fixture(root: Path, *, cut_id: str = "cut-v2-01") -> tuple[Path, st
                 "snapshot_dir": str(sdir),
                 "generation": 1,
                 "cut_point_sha256": cut_point_sha,
-                "owner": {"node_id": nid, "nonce": nonces[nid]},
+                "owner": {"node_id": nid, "nonce": owner["nonce"]},
                 "complete_sha256": online.sha256_bytes(complete_bytes),
                 "files": len(files),
                 "bytes": total_bytes,
@@ -309,7 +316,8 @@ def _make_v2_fixture(root: Path, *, cut_id: str = "cut-v2-01") -> tuple[Path, st
     receipt_path.write_bytes(receipt_bytes)
     os.chmod(receipt_path, 0o600)
     cfg_path = root / "cluster.json"
-    cfg_path.write_text('{"cluster":"t","tablets":1}\n', encoding="utf-8")
+    config = dict(genesis, join_peers=joins) if joins else genesis
+    cfg_path.write_text(json.dumps(config) + "\n", encoding="utf-8")
     os.chmod(cfg_path, 0o600)
     return receipt_path, online.sha256_bytes(receipt_bytes), receipt, snap_dirs, cfg_path
 
@@ -362,7 +370,7 @@ def _fake_inspect_for(receipt: dict):
             "format": online.INSPECT_FORMAT_V2,
             "node_id": nid,
             "cluster_name": receipt["cluster"],
-            "tablets": 1,
+            "tablets": 8,
             "rf": receipt["rf"],
             "genesis_peers": {"1": "127.0.0.1:9301", "2": "127.0.0.1:9302", "3": "127.0.0.1:9303"},
             "cut_point": receipt["cut_point"],
@@ -579,6 +587,82 @@ class OnlineBackupTests(unittest.TestCase):
                     online.main(["verify", "--backup", str(bundle), "--sha256", checksum, "--hourwing-bin", str(fake_bin)]),
                     0,
                 )
+
+    def test_v2_six_node_exports_reject_stale_config_before_publish_and_on_verify(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, sha, receipt, sources, config = _make_v2_fixture(root, active_ids=(1, 2, 3, 4, 5, 6))
+            proof = ["--receipt", str(path), "--receipt-sha256", sha]
+            assemble = ["assemble", *proof, "--hourwing-bin", sys.executable]
+            for nid, source in sources.items():
+                export = root / f"export-{nid}"
+                self.assertEqual(online.main([
+                    "export-node", *proof, "--node", str(nid), "--snapshot", str(source), "--out", str(export),
+                ]), 0)
+                assemble.extend(["--node-dir", f"{nid}={export}"])
+
+            good = root / "good"
+            full = json.loads(config.read_bytes())
+            stale = {k: v for k, v in full.items() if k != "join_peers"}
+            with mock.patch.object(online, "run_backup_inspect", side_effect=_fake_inspect_for(receipt)):
+                self.assertEqual(online.main([*assemble, "--config", str(config), "--backup", str(good)]), 0)
+                digest = json.loads((good / "manifest.jsonl").read_bytes().splitlines()[-1])["sha256"]
+                verify = ["verify", "--hourwing-bin", sys.executable]
+                self.assertEqual(online.main([*verify, "--backup", str(good), "--sha256", digest]), 0)
+
+                for label, bad in (
+                    ("stale", stale),
+                    ("missing-peers", {k: v for k, v in full.items() if k != "peers"}),
+                    ("cluster", dict(full, cluster="other")),
+                    ("tablets", dict(full, tablets=16)),
+                    ("founder", dict(full, peers={**full["peers"], "2": "127.0.0.1:9992"})),
+                    ("joined", dict(full, join_peers={**full["join_peers"], "6": "127.0.0.1:9996"})),
+                    ("overlap", dict(full, join_peers={**full["join_peers"], "3": "127.0.0.1:9993"})),
+                    ("duplicate-address", dict(full, join_peers={**full["join_peers"], "6": full["peers"]["1"]})),
+                ):
+                    bad_config = root / f"{label}.json"
+                    bad_config.write_text(json.dumps(bad), encoding="utf-8")
+                    out = root / f"out-{label}"
+                    with self.subTest(command="assemble", config=label), \
+                            mock.patch.object(offline, "publish", wraps=offline.publish) as publish:
+                        self.assertEqual(online.main([*assemble, "--config", str(bad_config), "--backup", str(out)]), 1)
+                        publish.assert_not_called()
+                        self.assertFalse(out.exists())
+                        self.assertFalse(list(root.glob(".hourwing-offline-*")))
+
+                    # Reproduce a bundle written by the old assembler, with its own matching D.
+                    with self.subTest(command="verify", config=label):
+                        old = root / f"old-{label}"
+                        shutil.copytree(good, old)
+                        (old / "data/cluster.json").write_bytes(bad_config.read_bytes())
+                        with offline.directory(None, old / "data", private=True) as data, \
+                                (old / "manifest.jsonl").open("wb") as manifest:
+                            old_digest, _, _ = online.inventory_online(
+                                data, format_version=online.FORMAT_V2, write=manifest,
+                            )
+                        before = {p: p.read_bytes() for p in old.rglob("*") if p.is_file()}
+                        with mock.patch("sys.stderr", new_callable=io.StringIO) as error:
+                            result = online.main([*verify, "--backup", str(old), "--sha256", old_digest])
+                        self.assertEqual(result, 1)
+                        self.assertIn("cluster.json", error.getvalue())
+                        self.assertEqual(before, {p: p.read_bytes() for p in old.rglob("*") if p.is_file()})
+
+    def test_v2_retains_removed_founding_and_joined_peers_in_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, sha, receipt, sources, config = _make_v2_fixture(root, active_ids=(1, 2, 4, 6))
+            bundle = root / "bundle"
+            with mock.patch.object(online, "run_backup_inspect", side_effect=_fake_inspect_for(receipt)):
+                _, digest, _, _ = online.assemble_v2_bundle(
+                    receipt_path=path, receipt_sha256=sha, node_dirs=sources, config_path=config,
+                    backup_path=bundle, hourwing_bin=Path(sys.executable),
+                )
+                self.assertEqual(online.main([
+                    "verify", "--backup", str(bundle), "--sha256", digest, "--hourwing-bin", sys.executable,
+                ]), 0)
+            self.assertEqual((bundle / "data/cluster.json").read_bytes(), config.read_bytes())
+            self.assertFalse((bundle / "data/node-3").exists())
+            self.assertFalse((bundle / "data/node-5").exists())
 
     def test_v2_rejects_malicious_inputs_dup_keys_bool_int_traversal_and_swapped_nodes(self):
         # Duplicate JSON key rejected.
