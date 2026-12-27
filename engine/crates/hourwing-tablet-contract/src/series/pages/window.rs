@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Bound the bytes a probe or merge brings into the process. Each merge
-//! input owns one small read buffer. Bucket probes use a stack buffer, even
-//! for a long collision chain. Neither keeps a borrowed row across refills.
+//! input owns one small read buffer. Cold probes coalesce bounded buckets
+//! and scan longer collision chains in fixed-size windows.
 use super::*;
 
 const WINDOW: usize = 64 << 10;
+const INLINE_BUCKET: usize = 512;
+const MAX_BUCKET_READ: usize = 16 << 10;
 
 impl Slab {
     pub(super) fn copy_at(&self, offset: usize, dst: &mut [u8]) {
@@ -68,6 +70,8 @@ impl<'a, B: AsMut<[u8]> + AsRef<[u8]>> Window<'a, B> {
             let dst = self.buffer.as_mut();
             let count = self.remaining.len().min(dst.len());
             self.slab.copy_at(self.remaining.start, &mut dst[..count]);
+            #[cfg(test)]
+            tests::WINDOW_READS.set(tests::WINDOW_READS.get() + 1);
             self.ready = 0..count;
         }
         &self.buffer.as_ref()[self.ready.clone()]
@@ -133,7 +137,15 @@ impl Run {
             }
             return None;
         }
-        let mut cursor = Window::new(&self.data, range, [0u8; 512]);
+        // Read up to 512 short rows in one pass. Keep small buckets and
+        // unbounded collision chains on the stack.
+        let len = if range.len() <= MAX_BUCKET_READ {
+            range.len()
+        } else {
+            INLINE_BUCKET
+        };
+        let mut buffer = smallvec::SmallVec::<[u8; INLINE_BUCKET]>::from_elem(0, len);
+        let mut cursor = Window::new(&self.data, range, buffer.as_mut_slice());
         while !cursor.is_empty() {
             let bytes = cursor.head();
             let n = width(bytes);
@@ -153,15 +165,17 @@ mod tests {
     use super::*;
     use hourwing_faultfs::{Fs, RealFs};
 
-    #[test]
-    fn mixed_width_rows_and_collisions_cross_refills_without_pinning_the_run() {
+    thread_local! {
+        pub(super) static WINDOW_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn collision_run(rows: u64, widths: &[(u64, usize)]) -> (Run, PageFile) {
         let tmp = std::env::temp_dir();
         let mut file = RealFs::default().page_writer(&tmp).unwrap().unwrap();
         file.append(b"prefix").unwrap();
         let start = file.position();
-        let rows = 7001;
         for i in 0..rows {
-            let (flag, len) = [(SHORT, 4), (MEDIUM, 5), (0, 6)][i as usize % 3];
+            let (flag, len) = widths[i as usize % widths.len()];
             write_words(&mut file, &[7, flag | i, 0, 0, 0, 0][..len]).unwrap();
         }
         let end = file.position();
@@ -180,23 +194,58 @@ mod tests {
             sealed_slabs: 0,
             sealed_slab_bytes: 0,
         };
+        (run, image)
+    }
+
+    #[test]
+    fn cold_bucket_probes_read_bounded_buckets_once_without_pinning() {
+        for (rows, targets) in [
+            (16, [0, 15, 16]),
+            (18, [15, 16, 17]),
+            (17, [15, 16, 17]),
+            (512, [0, 511, 512]),
+        ] {
+            let (run, image) = collision_run(rows, &[(SHORT, 4)]);
+            let reads = targets.map(|target| {
+                WINDOW_READS.set(0);
+                let hit = run.find(7, frozen_width, |row| {
+                    let id = word(row, 8) & !WIDTH_TAG;
+                    (id == target).then_some(id)
+                });
+                assert_eq!(hit, (target < rows).then_some(target));
+                WINDOW_READS.get()
+            });
+            assert_eq!(reads, [1; 3], "{rows} short rows, targets {targets:?}");
+            assert_eq!(image.try_is_touched(), Some(false));
+        }
+    }
+
+    #[test]
+    fn mixed_width_rows_and_collisions_cross_refills_without_pinning_the_run() {
+        let rows = 7001;
+        let (run, image) = collision_run(rows, &[(SHORT, 4), (MEDIUM, 5), (0, 6)]);
         let ids = run
             .data
             .stream()
             .rows(frozen_width, |bytes| word(bytes, 8) & !WIDTH_TAG);
         assert!(ids.eq(0..rows));
+        WINDOW_READS.set(0);
         let hit = run.find(7, frozen_width, |row| {
             let id = word(row, 8) & !WIDTH_TAG;
             (id == rows - 1).then_some(id)
         });
         assert_eq!(hit, Some(rows - 1));
+        assert!(WINDOW_READS.get() > 1);
         assert_eq!(run.find(9, frozen_width, |_| Some(())), None);
-        let mut out = RealFs::default().page_writer(&tmp).unwrap().unwrap();
+        let mut out = RealFs::default()
+            .page_writer(&std::env::temp_dir())
+            .unwrap()
+            .unwrap();
         run.data
             .append_range(&mut out, 3..run.data.len() - 7, &mut Vec::new())
             .unwrap();
         let copy = out.seal().unwrap();
         assert_eq!(image.try_is_touched(), Some(false));
-        assert_eq!(copy.as_ref(), &image.as_ref()[start + 3..end - 7]);
+        assert_eq!(copy.as_ref(), &run.data[3..run.data.len() - 7]);
     }
 }
