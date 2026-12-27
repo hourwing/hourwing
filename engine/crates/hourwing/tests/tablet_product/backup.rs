@@ -1381,20 +1381,103 @@ fn v2_backup_succeeds_after_rolling_restart_and_expansion() {
     write_batch(&gateway, TIME_MS + 1_000, 2.0);
     nodes[2].start(&config, false);
     wait_for_ready_ingresses(&nodes);
-    wait_for_dual_coverage(&nodes[0], "dual coverage after rolling restart");
+    wait_for_backup_replicas(&nodes, "dual coverage after rolling restart");
 
     // V2 backup must succeed after rolling restart catch-up (regression for stale backfill_started).
     cut_and_cleanup_via_gateway(&gateway, "after-rolling-restart", 3);
 
     // 2. Online 3 -> 4 expansion, wait for convergence & dual coverage, then take V2 backup.
-    expand_cluster_to_four(root, &tls, &config, &mut nodes);
+    expand_to_four_until_ready(root, &tls, &config, &mut nodes);
     write_batch(&gateway, TIME_MS + 2_000, 3.0);
+    wait_for_backup_replicas(&nodes, "dual coverage after 3->4 expansion");
 
     // V2 backup must succeed after 3->4 expansion catch-up across all 4 storage nodes.
     cut_and_cleanup_via_gateway(&gateway, "after-expansion-4", 4);
 }
 
+// Retiring a donor in Raft can precede reclaiming its local copy. V2 captures the
+// entire storage table, so check all nodes against one stable catalog before the cut.
+fn wait_for_backup_replicas(nodes: &[Node], label: &str) {
+    use hourwing_cluster::control_plane::CpReplicatedCatalog;
+
+    let storage_nodes = nodes
+        .iter()
+        .map(|n| (n.id, true))
+        .collect::<BTreeMap<_, _>>();
+    eventually(label, || {
+        let before = raft_disk_state(&nodes[0]);
+        let catalog: CpReplicatedCatalog =
+            serde_json::from_value(before["catalog"].clone()).unwrap();
+        if catalog.expansion.is_some()
+            || catalog.storage_nodes != storage_nodes
+            || before["catalog"]["tablets"].as_array()?.len() != 8
+            || !catalog.tablets.values().all(|t| {
+                t.primary_is_verified_through_committed()
+                    && t.secondary_is_verified_through_committed()
+                    && t.retained_donors.is_empty()
+                    && t.active_migration.is_none()
+                    && t.epoch == t.allocated_epoch
+            })
+        {
+            return None;
+        }
+
+        let mut local = BTreeMap::new();
+        for node in nodes {
+            let status = node.status().ok()?;
+            if status["raft"]["catalog_version"] != catalog.catalog_version
+                || status["storage"]["node"] != node.id
+            {
+                return None;
+            }
+            for replica in status["storage"]["tablets"].as_array()? {
+                let key = (node.id, replica["tablet"].as_u64()?);
+                assert!(
+                    local.insert(key, replica.clone()).is_none(),
+                    "duplicate tablet on node-{}: {replica}",
+                    node.id
+                );
+            }
+        }
+        if raft_disk_state(&nodes[0])["catalog"] != before["catalog"] {
+            return None;
+        }
+
+        for id in 1..=8 {
+            let t = catalog.tablets.get(&(0, id))?;
+            let primary = local.remove(&(t.primary, id))?;
+            let secondary = local.remove(&(t.secondary?, id))?;
+            let seq = primary["committed"].as_u64()?;
+            for (role, replica) in [("Primary", primary), ("Secondary", secondary)] {
+                if replica["role"] != role
+                    || replica["epoch"] != t.epoch
+                    || replica["committed"] != seq
+                    || replica["durable"] != seq
+                    || replica["checkpoint_cut"].as_u64()? > seq
+                    || seq < t.committed_seq
+                {
+                    return None;
+                }
+            }
+        }
+
+        for (&(node, id), replica) in &local {
+            assert!(
+                (1..=8).contains(&id) && replica["role"] == "RetainedSource",
+                "unexpected tablet on node-{node}: {replica}"
+            );
+            eprintln!("{label}: waiting for reclamation on node-{node}: {replica}");
+        }
+        local.is_empty().then_some(())
+    });
+}
+
 fn expand_cluster_to_four(root: &Path, tls: &Path, config: &Path, nodes: &mut Vec<Node>) {
+    expand_to_four_until_ready(root, tls, config, nodes);
+    wait_for_dual_coverage(&nodes[0], "dual coverage after 3->4 expansion");
+}
+
+fn expand_to_four_until_ready(root: &Path, tls: &Path, config: &Path, nodes: &mut Vec<Node>) {
     issue_for_nodes(&root.join("hourwing-test-server"), tls, 4);
     let dir4 = root.join("process-4");
     fs::create_dir(&dir4).unwrap();
@@ -1433,7 +1516,6 @@ fn expand_cluster_to_four(root: &Path, tls: &Path, config: &Path, nodes: &mut Ve
         thread::sleep(Duration::from_millis(150));
     }
     wait_for_ready_ingresses(nodes);
-    wait_for_dual_coverage(&nodes[0], "dual coverage after 3->4 expansion");
 }
 
 fn post_raw_backup(addr: SocketAddr, path: &str, body: &[u8]) -> std::io::Result<(u16, Vec<u8>)> {
