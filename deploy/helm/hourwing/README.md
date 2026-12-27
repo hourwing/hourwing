@@ -13,17 +13,19 @@ This chart runs a Hourwing cluster on Kubernetes: three to six storage nodes in 
 
 ## Install
 
-1. Create the peer TLS Secret. Storage nodes and gateways prove their identity to each other with certificates from a cluster CA. The script runs `hourwing cert` and stores the identities of nodes 1 to 6 and the gateway, but not the CA key:
+1. Use the native archive matching the chart's Hourwing version and the operator host's OS and architecture. The chart and container image omit the helper and backup scripts. Verify the archive against `SHA256SUMS`, enter the extracted root, and check `./hourwing --version`. Use a POSIX shell with `kubectl` configured for the target cluster and an existing `monitoring` namespace.
+
+   Create the peer TLS Secret. Storage nodes and gateways prove their identity to each other with certificates from a cluster CA. The script runs `hourwing cert` and stores the identities of nodes 1 to 6 and the gateway, but not the CA key:
 
    ```bash
-   deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring
+   HOURWING=./hourwing ./deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring
    ```
 
    Keep the `ca.key` it prints offline. It is needed only to issue replacement identities.
 
 2. Choose how clients authenticate. Either store a [`tokens.json`](../../../docs/configuration.md#strict-mode-require_route_key-true--tokensjson) with bearer tokens and route grants in a Secret (`kubectl create secret generic hourwing-tokens --from-file=tokens.json`) and set `auth.existingSecret=hourwing-tokens`, or set `auth.allowAnonymous=true` on a network where every client is trusted.
 
-3. Install from a checkout, or replace `deploy/helm/hourwing` with `oci://ghcr.io/hourwing/charts/hourwing --version <release>` to use a published chart:
+3. The command below assumes a source checkout. From the native archive directory, replace `deploy/helm/hourwing` with `oci://ghcr.io/hourwing/charts/hourwing --version <release>` to use a published chart:
 
    ```bash
    helm install hourwing deploy/helm/hourwing --namespace monitoring \

@@ -63,7 +63,7 @@ jobs:
       - name: Check the binary's release
         shell: bash
         run: |
-          reported="$("engine/target/${{ matrix.target }}/release/hourwing" --version)"
+          reported="$("${CARGO_TARGET_DIR:-engine/target}/${{ matrix.target }}/release/hourwing" --version)"
           echo "${reported}"
           if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             case "${reported}" in
@@ -82,14 +82,29 @@ jobs:
             TAG="${INPUT_TAG}"
           fi
           STAGE="hourwing-${TAG}-${{ matrix.target }}"
-          mkdir -p "dist/${STAGE}"
-          cp "engine/target/${{ matrix.target }}/release/hourwing" "dist/${STAGE}/hourwing"
+          mkdir -p dist
+          mkdir "dist/${STAGE}"
+          mkdir -p "dist/${STAGE}/tools/backup" "dist/${STAGE}/deploy/helm"
+          install -m 0644 tools/backup/online.py tools/backup/offline.py "dist/${STAGE}/tools/backup/"
+          install -m 0755 deploy/helm/create-peer-tls-secret.sh "dist/${STAGE}/deploy/helm/"
+          install -m 0755 "${CARGO_TARGET_DIR:-engine/target}/${{ matrix.target }}/release/hourwing" "dist/${STAGE}/hourwing"
           # Keep the symbol table, so panics still name functions, but drop the DWARF line tables.
           if [ "${RUNNER_OS}" = "Linux" ]; then strip --strip-debug "dist/${STAGE}/hourwing"; fi
           cp LICENSE README.md CHANGELOG.md "dist/${STAGE}/"
-          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           if command -v sha256sum >/dev/null; then SUM="sha256sum"; else SUM="shasum -a 256"; fi
           (cd dist && ${SUM} "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+
+      - name: Check the archived tools
+        shell: bash
+        run: |
+          check="$(mktemp -d)"
+          tar -xzf dist/*.tar.gz -C "${check}" --strip-components=1
+          test -x "${check}/hourwing"
+          test -x "${check}/deploy/helm/create-peer-tls-secret.sh"
+          for tool in tools/backup/online.py tools/backup/offline.py deploy/helm/create-peer-tls-secret.sh; do
+            cmp "${tool}" "${check}/${tool}"
+          done
 
       - name: Upload release asset
         uses: actions/upload-artifact@v4
@@ -122,20 +137,10 @@ jobs:
         working-directory: dist
         run: sha256sum *.tar.gz *.tgz > SHA256SUMS
 
-      # Release pages do not resolve repository-relative links, so they point at the tag.
-      # Validate non-empty release notes BEFORE pushing the Helm chart or creating the Release.
-      - name: Take the release notes from CHANGELOG.md
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          blob="https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}"
-          awk -v heading="## [${version}]" '
-            /^## \[/ { if (found) exit; if (index($0, heading) == 1) { found = 1; next } }
-            found { print }
-          ' CHANGELOG.md | sed -E "s#\]\(([A-Za-z0-9_.-]+(/[^)]*)?)\)#](${blob}/\1)#g" > RELEASE_NOTES.md
-          if ! grep -q '[^[:space:]]' RELEASE_NOTES.md; then
-            echo "::error::CHANGELOG.md has no release notes section for ## [${version}]"
-            exit 1
-          fi
+      - name: Download the validated release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: validated-notes
 
       - name: Install Helm
         uses: azure/setup-helm@v4
@@ -152,7 +157,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           body_path: RELEASE_NOTES.md
-          generate_release_notes: true
           files: |
             dist/*.tar.gz
             dist/*.tgz
@@ -230,6 +234,21 @@ jobs:
             echo "::error::Chart.yaml has version ${chart} and appVersion ${app}, but the tag is ${GITHUB_REF_NAME}"
             exit 1
           fi
+
+      # build-image already waits for chart, including before the first GHCR digest push.
+      - name: Validate the tag's release notes
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 -B tools/test_release_notes.py
+          python3 -B tools/release_notes.py "${GITHUB_REF_NAME}" "${GITHUB_REPOSITORY}" < CHANGELOG.md > RELEASE_NOTES.md
+
+      - name: Save the validated release notes
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: validated-notes
+          path: RELEASE_NOTES.md
+          if-no-files-found: error
 
       - name: Lint and package the chart
         run: |

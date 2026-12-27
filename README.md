@@ -167,6 +167,11 @@ Offered load was fixed at 40,000 samples/s. Each stage had fewer than 100 reques
 
 Tagged releases (`v*.*.*`) publish archives for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` with `SHA256SUMS` on [GitHub Releases](https://github.com/hourwing/hourwing/releases), and a `linux/amd64` and `linux/arm64` image at `ghcr.io/hourwing/hourwing:<version>` (see [`.github/workflows/release.yml`](.github/workflows/release.yml)). The Linux archives need glibc 2.31 or later: RHEL 9, Amazon Linux 2023, Debian 11 and Ubuntu 20.04 qualify. Run `hourwing --version` to check a binary before a [rolling upgrade](docs/compatibility.md).
 
+Verify the archive against `SHA256SUMS` and run `./hourwing --version` from its extracted root. Image and Helm users also need the native archive for the **same Hourwing version and the OS and architecture of the host running the tools**. The image and chart omit these scripts.
+
+- Keep `tools/backup/online.py` and `offline.py` together. Both use Python 3.9+ and the standard library. [Online V2](docs/online-backup.md) restore also needs the OpenSSL CLI. For example, verify a bundle with `python3 -B tools/backup/online.py verify --hourwing-bin "$PWD/hourwing" --backup "$BUNDLE" --sha256 "$D"` using the independently saved digest. Use [offline backup](docs/offline-backup.md) only on a stopped managed host.
+- The [peer TLS helper](deploy/helm/hourwing/README.md) needs a POSIX shell and configured `kubectl`. Run `HOURWING=./hourwing ./deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring` from the extracted root for the target namespace. Keep the CA key offline.
+
 ### Kubernetes
 
 The [Helm chart](deploy/helm/hourwing/README.md) runs three to six storage nodes in a StatefulSet and optional gateways in a Deployment. Peers find each other by the DNS names of their pods, so pods can be rescheduled. Raising `storage.replicas` adds storage nodes online. Each release also publishes the chart, at `oci://ghcr.io/hourwing/charts/hourwing`. To try it on one machine, follow the [kind test](deploy/helm/test/README.md).

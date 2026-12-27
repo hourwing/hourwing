@@ -4,7 +4,17 @@ All notable changes to Hourwing will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] — v0.1.0 Pre-Release
+## [Unreleased]
+
+## [0.1.0]
+
+**Developer preview for single-host evaluation.** Use `hourwing start` for a local three-node cluster with two replicas per tablet. Both replicas share the host. In `--single-node` mode there is only one copy. Independent-host recovery and performance remain unverified.
+
+- Ingest Prometheus Remote Write or OTLP metrics and query them with PromQL. See the [write acknowledgements and failure responses](README.md).
+- Native archives include the [online V2](docs/online-backup.md) and [offline](docs/offline-backup.md) backup tools and the [Helm peer TLS helper](deploy/helm/hourwing/README.md). Image and chart users need the matching native archive for the operator host. V2 restore requires isolation and a fresh CA.
+- Keep development snapshots on one revision. Back up before changing builds and review [upgrade and rollback limits](docs/compatibility.md).
+
+## Development history before 0.1.0
 
 ### Removed
 - **Whole-tablet rebuild**: The product runtime no longer freezes a tablet, exports it into memory and copies it whole after a node failure. Its `REBUILD_CHUNK` and `REBUILD_INSTALLED` peer RPCs and the rebuild receipt are gone; manifests written by earlier builds with a receipt still open.

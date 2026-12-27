@@ -42,57 +42,68 @@ All backup endpoints are blocked under tenant-scoped `/r/<tenant>/...` paths (`4
 
 V2 backup bundles (`format: "hourwing-online-v2"`) **never carry TLS private keys or `ca.key`** and never automatically read `auth_tokens_file`. Record the independent receipt digest `R` and bundle digest `D` in separate trusted storage.
 
+### Run from the extracted native archive
+
+On each tool host, verify the native archive against `SHA256SUMS` and enter its root. Match the deployment's exact Hourwing version and the tool host's OS and architecture. Image and Helm users need this archive too. Keep `tools/backup/online.py` and its import `offline.py` together. Both use Python 3.9+ with the standard library. Restore also needs `openssl` (`x509`, `pkey`, `verify`) on PATH. Run as the data owner with private staging directories and atomic no-replace rename support (Linux with `/proc/self/fd` and `renameat2`, or macOS with `renameatx_np`).
+
+```bash
+umask 077
+./hourwing --version
+python3 -B tools/backup/online.py --help
+```
+
+Set `W` to a private work directory outside the archive and data tree. Use a regular file containing the deployed `cluster.json` as `CFG`. Bind each inspection to the packaged binary below. For a managed `./hourwing start --dir "$LIVE"` cluster, use `$LIVE/state/cluster.json` and snapshot root `$LIVE/state`. Where snapshots live on separate volumes, run `export-node` with access to each node's own volume and its `backups-v2/<cut_id>` directory. HTTP access alone cannot export the files.
+
 ### Multi-Host Workflow
 
 ```bash
 # 1. Trigger cut on any node or gateway; save cut receipt and record R (receipt_sha256)
-python3 tools/backup/online.py cut \
+python3 -B tools/backup/online.py cut \
   --url "$URL" --bearer-token-file "$TOKEN" \
   --cut-id nightly-01 --receipt "$W/cut.json"
 
 # 2. On each storage host i, verify owner.json, complete.json (against R), and payload hashes
-python3 tools/backup/online.py export-node \
+python3 -B tools/backup/online.py export-node \
   --receipt "$W/cut.json" --receipt-sha256 "$R" \
   --node "$i" --snapshot "$SNAP" --out "$W/export-$i"
 
 # 3. Transfer each export-$i directory over your approved encrypted channel to the assembly host
-python3 tools/backup/online.py assemble \
+python3 -B tools/backup/online.py assemble \
   --receipt "$W/cut.json" --receipt-sha256 "$R" \
   --node-dir "1=$A" --node-dir "2=$B" --node-dir "3=$C" \
   --config "$CFG" --backup "$W/bundle" \
-  [--hourwing-bin /usr/local/bin/hourwing]
+  --hourwing-bin "$PWD/hourwing"
 
+# Save the sha256 printed by assemble separately as D.
 # 4. Verify the assembled V2 bundle offline (runs read-only `hourwing backup-inspect` on every node)
-python3 tools/backup/online.py verify \
+python3 -B tools/backup/online.py verify \
   --backup "$W/bundle" --sha256 "$D" \
-  [--hourwing-bin /usr/local/bin/hourwing]
+  --hourwing-bin "$PWD/hourwing"
 
 # 5. Clean up temporary per-node snapshots ONLY after bundle publish & verification pass
-python3 tools/backup/online.py cleanup \
+python3 -B tools/backup/online.py cleanup \
   --url "$URL" --bearer-token-file "$TOKEN" \
   --receipt "$W/cut.json" --receipt-sha256 "$R" \
-  --backup "$W/bundle" --sha256 "$D"
+  --backup "$W/bundle" --sha256 "$D" --hourwing-bin "$PWD/hourwing"
 ```
 
 ### Single-Host Convenience Command
 
 ```bash
-python3 tools/backup/online.py create \
+python3 -B tools/backup/online.py create \
   --url http://127.0.0.1:9201 \
-  --config /etc/hourwing/cluster.json \
-  --backup /var/backups/hourwing/2026-12-22-online \
-  --snapshot-root /var/lib/hourwing \
-  [--hourwing-bin /usr/local/bin/hourwing] \
-  [--bearer-token-file /etc/hourwing/admin.token] \
-  [--keep-node-snapshots]
+  --config "$LIVE/state/cluster.json" \
+  --backup "$W/bundle" \
+  --snapshot-root "$LIVE/state" \
+  --hourwing-bin "$PWD/hourwing"
 ```
 
-`create` runs `cut -> assemble -> verify -> cleanup`. Cleanup runs **only** after the bundle is atomically published and re-verified; if cleanup fails on any node, the published bundle is preserved and the error is reported with retry instructions.
+For strict auth add `--bearer-token-file "$TOKEN"`. Add `--keep-node-snapshots` to defer cleanup. By default `create` runs `cut -> assemble -> verify -> cleanup`. Cleanup runs **only** after the bundle is atomically published and re-verified; if cleanup fails on any node, the published bundle is preserved and the error is reported with retry instructions.
 
 ### Read-Only Node Inspection
 
 ```bash
-hourwing backup-inspect --node-dir /path/to/bundle/data/node-1
+./hourwing backup-inspect --node-dir /path/to/bundle/data/node-1
 ```
 
 Validates `tablet-enrolled`, `tablet-identity.json`, `raft-state.json` (emitting cut point `K` and expected tablets), V1/V2 `MANIFEST`, live catalog packs, L0/L1 part checksums, and WAL frame CRCs without writing to disk, acquiring locks, or truncating torn tails.
@@ -108,27 +119,29 @@ Restoring a live backup under the source cluster's peer CA risks accidental cros
 
 ```bash
 # Issue a fresh independent CA on a protected host (new empty directory; keep ca.key offline)
-hourwing cert --out "$NEW_CA" --nodes 3
+./hourwing cert --out "$NEW_CA" --nodes 3
 
 # Full restore (merges founding peers' cluster_meta.json offline into derived-metadata-manifest.json)
-python3 tools/backup/online.py restore \
+python3 -B tools/backup/online.py restore --hourwing-bin "$PWD/hourwing" \
   --backup "$W/bundle" --sha256 "$D" \
   --out "$W/recovered" \
   --isolation isolated-network \
   --new-tls-dir "$NEW_CA"
 
 # Or single-node restore on target host i (verifies the entire bundle, publishes ONLY node-i & its own TLS)
-python3 tools/backup/online.py restore \
+python3 -B tools/backup/online.py restore --hourwing-bin "$PWD/hourwing" \
   --backup "$W/bundle" --sha256 "$D" \
   --node "$i" --out "$W/recovered-$i" \
   --isolation source-stopped \
   --new-tls-dir "$NEW_CA/node-$i"
 ```
 
+`source-stopped` records your confirmation. First stop the original supervisor and all children, prevent automatic restarts, and check that the peer and client listeners are closed. Issue the replacement CA in a fresh directory. The output is a set of node directories, so do **not** use `hourwing start --dir` on it.
+
 Start each restored storage node **without** `--tablet-bootstrap`, pointing `--peer-tls-dir` at its restored `tls/node-<i>` directory (which contains only `ca.pem`, `cert.pem`, `key.pem`, and optional `crl.pem`—never `ca.key` or another node's private key). Never boot removed node IDs. If `require_route_key: true`, provision `auth_tokens_file` separately through your secret manager.
 
 ```bash
-hourwing \
+./hourwing \
   --tablet-cluster-dir "$W/recovered/node-1" \
   --tablet-config "$W/recovered/cluster.json" \
   --peer-tls-dir "$W/recovered/tls/node-1" \

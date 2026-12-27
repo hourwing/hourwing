@@ -109,4 +109,6 @@ To keep the option to roll back for longer, leave at least one storage node on t
 
 ## How It Is Tested
 
+On a version tag, the workflow requires one non-empty matching `## [X.Y.Z]` section in [CHANGELOG.md](../CHANGELOG.md) before pushing any image digest, chart or GitHub Release. The Release uses those validated notes. Manual runs only build and check artifacts. With no earlier release, the rolling check replaces the build with itself.
+
 Nothing is published until the new release passes the rolling-upgrade gate in [`release.yml`](../.github/workflows/release.yml). The gate starts a three-process cluster on the newest earlier release and replaces one process at a time with the new binary under continuous writes: `SIGTERM`, an outage of 1 s in one run and 10 s in another, then a restart on the same disk. It fails if a burst of refused writes lasts more than one second, a returning node copies history it already holds, primary and secondary counts differ by more than one after a step, or an acknowledged write is missing ([probe](../bench/product-path/README.md#rolling-upgrade-gate-rolling-upgradepy), [report](evidence/2026-12-13-rolling-upgrade.md)). CI runs the 10-second case from the newest release on every change. All three processes share one host, so the gate checks the protocol and the formats, not the network or separate disks.

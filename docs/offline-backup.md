@@ -24,7 +24,12 @@ writers, including processes running as the same user.
 Allow room for a full uncompressed copy per operation, including sparse files
 at their logical size. There is no hard linking or deduplication.
 
-Use a dedicated shell in the repository root. Set `HOST_DIR` to the original managed
+Use a dedicated shell in the verified native archive root for this host and build.
+Check `./hourwing --version` and use `./hourwing` for the CLI commands below.
+The package includes `tools/backup/offline.py` alongside `online.py`. For live
+clusters or separate volumes, see [online V2](online-backup.md).
+
+Set `HOST_DIR` to the original managed
 directory, `BACKUP_DIR` and `RESTORE_DIR` to two **new** sibling paths outside
 it, and `EVIDENCE` to a new private directory for the drill. Use existing,
 protected parents. Keep the paths disjoint. Set `GATEWAY` to the saved loopback
@@ -42,7 +47,7 @@ HTTP URL, normally `http://127.0.0.1:9201`.
 set -euC
 umask 077
 mkdir -m 700 "${EVIDENCE:?choose a fresh evidence directory}"
-hourwing status --url "$GATEWAY" --json > "$EVIDENCE/before-status.json"
+./hourwing status --url "$GATEWAY" --json > "$EVIDENCE/before-status.json"
 sample_digest() {
     curl -q --noproxy '*' -fsSG "$GATEWAY/r/$TENANT/api/v1/query" \
         --data-urlencode "query=$METRIC" --data-urlencode "time=$AT" |
@@ -94,7 +99,7 @@ python3 -B tools/backup/offline.py verify --backup "$BACKUP_DIR" --sha256 "$DIGE
 ```
 
 For a backup without a drill, restart the original with
-`hourwing start --dir "$HOST_DIR"`, check its health and resume ingestion.
+`./hourwing start --dir "$HOST_DIR"`, check its health and resume ingestion.
 For a restore, keep the original stopped and fenced from clients.
 
 ## Restore and check the data
@@ -105,12 +110,12 @@ python3 -B tools/backup/offline.py restore --stopped \
 ```
 
 Only after a successful restore, start the **restored** directory in another
-terminal with `hourwing start --dir "$RESTORE_DIR"`. Starting an absent directory
+terminal with `./hourwing start --dir "$RESTORE_DIR"`. Starting an absent directory
 could initialize a new cluster. Wait for `Hourwing ready` and run the checks
 in the original shell.
 
 ```sh
-hourwing status --url "$GATEWAY" --json > "$EVIDENCE/after-status.json"
+./hourwing status --url "$GATEWAY" --json > "$EVIDENCE/after-status.json"
 sample_digest > "$EVIDENCE/after.sha256" &&
     cmp "$EVIDENCE/before.sha256" "$EVIDENCE/after.sha256"
 ```
