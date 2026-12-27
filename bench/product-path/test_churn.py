@@ -49,6 +49,53 @@ class ChurnTests(unittest.TestCase):
         epoch = clock.now
         metrics = dict.fromkeys(capacity.REQUIRED_METRICS, 0)
         metrics["hourwing_memory_target_bytes"] = 1024 * capacity.MIB
+        node_metrics = {
+            11: (
+                {
+                    "hourwing_storage_slow_syncs_total": 10.0,
+                    'hourwing_operation_seconds_count{stage="write"}': 100.0,
+                    'hourwing_operation_seconds_sum{stage="write"}': 0.125,
+                },
+                {
+                    "hourwing_storage_slow_syncs_total": 12.0,
+                    'hourwing_operation_seconds_count{stage="write"}': 113.0,
+                    'hourwing_operation_seconds_sum{stage="write"}': 0.625,
+                },
+            ),
+            12: (
+                {
+                    "hourwing_storage_slow_syncs_total": 20.0,
+                    'hourwing_operation_seconds_count{stage="write"}': 200.0,
+                    'hourwing_operation_seconds_sum{stage="write"}': 0.25,
+                },
+                {
+                    "hourwing_storage_slow_syncs_total": 25.0,
+                    'hourwing_operation_seconds_count{stage="write"}': 219.0,
+                    'hourwing_operation_seconds_sum{stage="write"}': 1.5,
+                },
+            ),
+            13: (
+                {
+                    "hourwing_storage_slow_syncs_total": 30.0,
+                    'hourwing_operation_seconds_count{stage="write"}': 300.0,
+                    'hourwing_operation_seconds_sum{stage="write"}': 0.375,
+                },
+                {
+                    "hourwing_storage_slow_syncs_total": 38.0,
+                    'hourwing_operation_seconds_count{stage="write"}': 329.0,
+                    'hourwing_operation_seconds_sum{stage="write"}': 2.625,
+                },
+            ),
+        }
+        seen_ports = defaultdict(int)
+        scrape_events = []
+
+        def scrape_metrics(port):
+            phase = seen_ports[port]
+            seen_ports[port] += 1
+            scrape_events.append((port, send.call_count, read.call_count))
+            return {**metrics, **node_metrics[port][phase]}
+
         state = {"nodes": [{"active_series": capacity.COHORT}]}
         delays = iter([0, 0, 5.00001, 0])
 
@@ -68,7 +115,7 @@ class ChurnTests(unittest.TestCase):
               patch.object(capacity, "sys", platform="test"),
               patch.object(capacity.shutil, "disk_usage", return_value=Mock(free=2**40)),
               patch.object(capacity.latency, "rss_bytes", side_effect=lambda pid: pid * capacity.MIB),
-              patch.object(capacity.latency, "metrics", return_value=metrics) as scrape,
+              patch.object(capacity.latency, "metrics", side_effect=scrape_metrics) as scrape,
               patch.object(capacity.mixed, "batches", return_value=[[]]),
               patch.object(capacity.mixed, "pause", side_effect=lambda due: clock.pause(due - clock.now)),
               patch.object(capacity.mixed, "read", return_value=("single", 1, None)) as read,
@@ -85,7 +132,38 @@ class ChurnTests(unittest.TestCase):
         self.assertEqual(report["failure_reasons"], ["write deadline missed"])
         self.assertEqual([c.args[-1] - epoch for c in send.call_args_list], [0, 0, 0, 5])
         self.assertEqual([c.args[-1] - epoch for c in read.call_args_list], [i / 2 for i in range(20)])
-        self.assertEqual((verify.call_count, scrape.call_count, cluster.stop.call_count), (2, 3, 2))
+        self.assertEqual((verify.call_count, scrape.call_count, cluster.stop.call_count), (2, 6, 2))
+        self.assertEqual([c.args for c in scrape.call_args_list],
+                         [(11,), (12,), (13,), (11,), (12,), (13,)])
+        self.assertEqual(scrape_events, [
+            (11, 2, 0), (12, 2, 0), (13, 2, 0),
+            (11, 4, 20), (12, 4, 20), (13, 4, 20),
+        ])
+        self.assertEqual([m["hourwing_storage_slow_syncs_total"] for m in report["storage_metrics"]],
+                         [12.0, 25.0, 38.0])
+        self.assertEqual(report["timed_metric_deltas"], [
+            {
+                "hourwing_identity_page_failures_total": 0,
+                "hourwing_series_bounds_failures_total": 0,
+                "hourwing_storage_slow_syncs_total": 2.0,
+                'hourwing_operation_seconds_count{stage="write"}': 13.0,
+                'hourwing_operation_seconds_sum{stage="write"}': 0.5,
+            },
+            {
+                "hourwing_identity_page_failures_total": 0,
+                "hourwing_series_bounds_failures_total": 0,
+                "hourwing_storage_slow_syncs_total": 5.0,
+                'hourwing_operation_seconds_count{stage="write"}': 19.0,
+                'hourwing_operation_seconds_sum{stage="write"}': 1.25,
+            },
+            {
+                "hourwing_identity_page_failures_total": 0,
+                "hourwing_series_bounds_failures_total": 0,
+                "hourwing_storage_slow_syncs_total": 8.0,
+                'hourwing_operation_seconds_count{stage="write"}': 29.0,
+                'hourwing_operation_seconds_sum{stage="write"}': 2.25,
+            },
+        ])
         self.assertEqual(report["memory"]["round_end_mib"], [6, 6])
         self.assertNotIn("tail_slope_mib_per_10k_cold_ids", report["memory"])
         for phase, peak in (("fresh", 12), ("restart", 22)):
