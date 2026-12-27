@@ -300,6 +300,9 @@ pub(crate) struct PrimaryCardinality {
     defaults: QuotaLimits,
     enforcer: QuotaEnforcer,
     empty_at: Option<MonoMillis>,
+    /// A promoted tablet can have neither active identities nor a local bucket yet.
+    /// Keep its refill origin until demotion, independent of active-series expiry.
+    promoted_at: FastHashMap<TabletId, MonoMillis>,
     tablets: FastHashMap<TabletId, ActiveTablet>,
     /// Monotonically incremented per tablet on `forget_tablets` so stale in-flight group cleanups
     /// from a prior primary generation never mutate a newly installed tablet's counters.
@@ -356,6 +359,7 @@ impl PrimaryCardinality {
             defaults,
             enforcer: QuotaEnforcer::new(defaults),
             empty_at,
+            promoted_at: FastHashMap::new(),
             tablets: FastHashMap::new(),
             tablet_generations: FastHashMap::new(),
             next_expiry: i64::MAX,
@@ -629,6 +633,10 @@ impl PrimaryCardinality {
         (slice, reachable_count)
     }
 
+    fn bucket_empty_at(&self, tablet: TabletId) -> Option<MonoMillis> {
+        self.promoted_at.get(&tablet).copied().or(self.empty_at)
+    }
+
     /// Ensures a per-shard ledger entry exists for `(key, target)`, seeding its `active` and
     /// `held_expiry` counters from any already-recovered identities on `target.tablet_id`.
     fn ensure_shard_ledger_entry(
@@ -682,7 +690,7 @@ impl PrimaryCardinality {
             slice.max_active_series,
             slice.new_series_burst,
             slice.max_new_series_per_hour,
-            self.empty_at,
+            self.bucket_empty_at(target.tablet_id),
             tablet_generation,
             0,
         );
@@ -1010,6 +1018,7 @@ impl PrimaryCardinality {
         for id in tablets {
             let next_gen = self.tablet_generations.entry(*id).or_default();
             *next_gen = next_gen.wrapping_add(1);
+            self.promoted_at.remove(id);
             self.shard_ledger
                 .retain(|(_, target), _| target.tablet_id != *id);
             // Always forget minute_log entries for this tablet even if it only held pure
@@ -2086,12 +2095,10 @@ impl CardinalityGroup {
                     }
                 }
                 if mirrored_enforcer {
-                    state.enforcer.init_cardinality(
-                        scope,
-                        scope_limits,
-                        tenant_limits,
-                        state.empty_at,
-                    );
+                    let empty_at = state.bucket_empty_at(tablet);
+                    state
+                        .enforcer
+                        .init_cardinality(scope, scope_limits, tenant_limits, empty_at);
                     let mirror_cost = CardinalityCost {
                         projected_active: None,
                         new_series: delta.new,
@@ -3800,6 +3807,115 @@ mod tests {
             .cardinality_rate_preview(scope, None, MonoMillis(11_000))
             .expect("preview");
         assert_eq!(p_after_fail.refilled_units, 10 * w);
+    }
+
+    #[test]
+    fn w8_lazy_product_and_namespace_buckets_refill_from_takeover_even_after_restart() {
+        let snapshot = write_test_snapshot();
+        let scope = ScopeId::FIRST_ALLOCATABLE;
+        let tablet = TabletId(1);
+        let limits = QuotaLimits {
+            new_series_burst: 2,
+            max_new_series_per_hour: 7_200,
+            ..QuotaLimits::default()
+        };
+        let mut config = CardinalityConfig::default();
+        config.tenants.insert(
+            "tenant".into(),
+            CardinalityLimits {
+                max_new_series_per_hour: Some(3_600),
+                ..Default::default()
+            },
+        );
+        for boot in [None, Some(MonoMillis(1_000))] {
+            let mut state = PrimaryCardinality::new(limits, config.clone(), boot);
+            state.on_tablets_promoted(&BTreeSet::from([tablet]), MonoMillis(10_000));
+            let changes = vec![state
+                .for_tablet(tablet)
+                .change(SeriesId(1), true, state.current_wall_ms())
+                .unwrap()];
+
+            // At first use the product has one token and the namespace has half.
+            let mut group = CardinalityGroup::default();
+            let err = group
+                .reserve(&mut state, &snapshot, scope, &changes, MonoMillis(10_500))
+                .unwrap_err();
+            assert_eq!(err.status_code, 429);
+            assert!(
+                err.message.contains("on tenant \"tenant\""),
+                "{}",
+                err.message
+            );
+            assert!(
+                err.message.contains("retry_after_ms=500"),
+                "{}",
+                err.message
+            );
+
+            let now = MonoMillis(11_000);
+            group
+                .reserve(&mut state, &snapshot, scope, &changes, now)
+                .unwrap();
+            group.settle(&mut state, &snapshot, scope, changes, now);
+            group.release_reservations(&mut state);
+            for (ns, free) in [(None, u128::from(ONE_HOUR_MS)), (Some("tenant"), 0)] {
+                let preview = state
+                    .enforcer
+                    .cardinality_rate_preview(scope, ns, now)
+                    .unwrap();
+                assert_eq!(preview.refilled_units, free, "boot={boot:?} ns={ns:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn w8_takeover_drains_only_free_credit_and_preserves_reservations() {
+        let snapshot = write_test_snapshot();
+        let scope = ScopeId::FIRST_ALLOCATABLE;
+        let target = ShardTarget {
+            scope_group: ScopeGroupId::SHARED,
+            tablet_id: TabletId(1),
+        };
+        let limits = QuotaLimits {
+            new_series_burst: 2,
+            max_new_series_per_hour: 3_600,
+            ..QuotaLimits::default()
+        };
+        let mut state = PrimaryCardinality::new(limits, Default::default(), None);
+        let now = MonoMillis(1_000);
+        // A different tablet's takeover must leave the initial burst available here.
+        state.on_tablets_promoted(&BTreeSet::from([TabletId(2)]), now);
+        let changes = vec![state
+            .for_tablet(target.tablet_id)
+            .change(SeriesId(1), true, state.current_wall_ms())
+            .unwrap()];
+        let mut held = CardinalityGroup::default();
+        held.reserve(&mut state, &snapshot, scope, &changes, now)
+            .unwrap();
+        let keys = [
+            BudgetKey::Scope(scope),
+            BudgetKey::Namespace("tenant".into()),
+        ];
+        state.on_tablets_promoted(&BTreeSet::from([target.tablet_id]), now);
+        for key in &keys {
+            let entry = state.shard_ledger_entry(key, target).unwrap();
+            assert_eq!((entry.pending_active, entry.pending_new), (1, 1));
+            assert_eq!(entry.bucket.held_tokens(), 1);
+            assert_eq!(entry.bucket.preview_refilled_units(now), 0);
+            assert_eq!(
+                entry.bucket.preview_refilled_units(MonoMillis(10_000)),
+                u128::from(ONE_HOUR_MS),
+                "refill cannot use held capacity"
+            );
+        }
+        held.settle(&mut state, &snapshot, scope, changes, now);
+        held.release_reservations(&mut state);
+        for key in &keys {
+            let entry = state.shard_ledger_entry(key, target).unwrap();
+            assert_eq!((entry.pending_active, entry.pending_new), (0, 0));
+            assert_eq!(entry.bucket.held_tokens(), 0);
+            assert_eq!(entry.bucket.preview_refilled_units(now), 0);
+        }
     }
 
     #[test]

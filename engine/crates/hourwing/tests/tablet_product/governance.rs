@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "governance/burst_promotion.rs"]
+mod burst_promotion;
+
 type LabeledSample<'a> = (Vec<(&'a str, String)>, i64, f64);
 
 fn push_labeled(

@@ -365,17 +365,15 @@ impl PrimaryCardinality {
             return;
         }
         let now = self.note_mono_now(now);
+        // Product and namespace buckets are allocated lazily on the first reservation.
+        for &tablet in promoted {
+            self.promoted_at.insert(tablet, now);
+        }
         for ((_, target), entry) in &mut self.shard_ledger {
             if promoted.contains(&target.tablet_id) {
-                // Takeover starts from an empty rate bucket at exclusive-ownership acquisition time.
-                entry.bucket = HeldTokenBucket::new_empty_at(
-                    entry.issued_rate_per_hour,
-                    ONE_HOUR_MS,
-                    entry.issued_burst,
-                    now,
-                );
-                entry.pending_active = 0;
-                entry.pending_new = 0;
+                // Saturating consumption drains all free units, including fractional
+                // credit, while existing reservations stay held until settlement.
+                entry.bucket.commit_consume(entry.issued_burst, now);
             }
         }
         self.a1_state.needs_ledger_reconcile = true;
