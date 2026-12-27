@@ -36,7 +36,7 @@ This chart runs a Hourwing cluster on Kubernetes: three to six storage nodes in 
    helm test hourwing --namespace monitoring
    ```
 
-Prometheus writes to `http://hourwing.monitoring.svc:9201/r/<route>/api/v1/write` and Grafana queries `http://hourwing.monitoring.svc:9201/r/<route>`. Port-forward the Service and run `hourwing status --url http://127.0.0.1:9201` to see each node's primaries, secondaries and build.
+Prometheus writes to `http://hourwing.monitoring.svc:9201/r/<route>/api/v1/write` and Grafana queries `http://hourwing.monitoring.svc:9201/r/<route>`. Forward the Service to local port 9201 and run `hourwing status --json` to inspect each storage node's primaries, secondaries and build.
 
 ## Values
 
@@ -90,17 +90,19 @@ storage:
 helm upgrade hourwing deploy/helm/hourwing --namespace monitoring --reuse-values --set storage.replicas=4
 ```
 
-The chart appends the new pod's DNS name to `join_peers` in the ConfigMap and creates the pod with an empty volume. Running storage nodes reread `join_peers` every half second once the kubelet updates their ConfigMap volume, which takes up to about a minute; they do not restart. Gateways restart one at a time so that they reach the new node as soon as it takes primaries. The leader admits the node once every storage node agrees on the new list, copies replicas to it and then moves primaries with planned handoffs, as in [online storage expansion](../../../docs/configuration.md#online-storage-expansion). Add one node at a time and wait until `/api/v1/status/cluster` shows `raft.expansion: null` and the new node holds primaries.
+The chart appends the new pod's DNS name to `join_peers` in the ConfigMap and creates the pod with an empty volume. Running storage nodes reread `join_peers` every half second once the kubelet updates their ConfigMap volume, which takes up to about a minute; they do not restart. Gateways restart one at a time so that they reach the new node as soon as it takes primaries. The leader admits the node once every storage node agrees on the new list, copies replicas to it and then moves primaries with planned handoffs, as in [online storage expansion](../../../docs/configuration.md#online-storage-expansion). Add one node at a time and wait until `/api/v1/status/cluster` shows `data.raft.expansion` is `null` and the new node holds primaries.
 
-Storage nodes cannot be removed yet: the chart refuses to lower `storage.replicas`, and deleting a node's PersistentVolumeClaim loses that node's copies. Cluster name, tablets and the first nodes' addresses are recorded on every disk; the chart compares them with the running ConfigMap and refuses an upgrade that changes them.
+The chart does not support storage scale-down. It refuses to lower `storage.replicas` against the running StatefulSet. Do not use [native node retirement](../../../docs/configuration.md#operator-inspection--cluster-membership-cli) to shrink it. The StatefulSet can recreate the retired ID, and deleting a PersistentVolumeClaim loses that node's copies. The chart checks cluster name, tablet count and founding addresses against the running ConfigMap because disks pin them.
 
 ## Upgrades and Restarts
 
-`helm upgrade --set image.tag=<version>` replaces storage pods one at a time, from the highest ordinal down. Each pod moves its primaries away when it stops, comes back on the same volume, catches up and becomes ready, and the next one waits `minReadySeconds`. Upgrade gateways at any point. Upgrade one minor release at a time; the [compatibility policy](../../../docs/compatibility.md) states what can be rolled back and when the new release's formats take effect.
+Before the `v0.1.0` release, including release candidates, keep every pod on the same revision. Stop the entire cluster, back it up and rehearse recovery on an isolated copy before changing builds. See the [compatibility policy](../../../docs/compatibility.md).
 
-A node that comes back catches up the replicas it still holds. Primaries, and the replicas that moved to other nodes while it was away, do not move back yet, so a series of restarts can leave most primaries on one node and a node with no replicas at all. See the [kind report](../../../docs/evidence/2026-12-12-helm-elasticity-on-kind.md).
+For supported releases, move one minor release at a time. The storage StatefulSet rolls from the highest ordinal down and waits `minReadySeconds` after readiness. The gateway Deployment and storage StatefulSet share `image.tag` and roll independently. Before storage can raise the cluster version, upgrade incompatible gateways or take them out of traffic. They cannot delay the raise and may return `503` afterward. Check `data.raft.cluster_version` and `data.nodes[].build` with `hourwing status --json` before deciding whether rollback on the same disks is safe.
 
-A pod that does not stop within `terminationGracePeriodSeconds` is killed, which the cluster treats as a crash: writes to that node's tablets fail for up to about 8 seconds until their secondaries take over.
+A returning node can catch up and take replicas back. Check both replica coverage and placement after each restart. The [early kind report](../../../docs/evidence/2026-12-12-helm-elasticity-on-kind.md) predates [replica return](../../../docs/evidence/2026-12-13-planned-return.md).
+
+If a pod exceeds `terminationGracePeriodSeconds`, Kubernetes can kill it. Affected writes may return `503`. The default `8 s` crash detection interval does not bound recovery time. Failover also needs a quorum, an eligible replacement and valid leases.
 
 ## Revoking a Certificate
 

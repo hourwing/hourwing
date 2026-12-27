@@ -144,7 +144,7 @@ All peer RPC (Raft, replication, primary writes, reads, status) uses TLS 1.3 wit
 
 Every node and gateway rereads `crl.pem` in its `--peer-tls-dir` every two seconds. Once it applies a list, it refuses handshakes with a revoked certificate and closes its established connections with one, in both directions; its other connections continue and nothing restarts. Copy the new `crl.pem` into the identity directory of every process that does not read it from `DIR`.
 
-- **Leaked node key**: revoke the node. The other processes cut it off as in a network partition, so its tablets move to their secondaries after the failure-detection delay, about 8 seconds, as in a crash. Stop it, issue its replacement identity, and start it on the same data directory: it rejoins and catches up.
+- **Leaked node key**: revoke the node. The other processes cut it off as in a network partition. Allow for [failure detection and replica repair](#5-durability--fail-closed-contract). Stop it, issue its replacement identity, and start it on the same data directory: it rejoins and catches up.
 - **Leaked gateway key**: all gateways share one certificate, so revoking it stops every gateway until it restarts with the replacement identity. Clients that also write to storage nodes are not affected.
 - **Planned rotation without a gap**: move the identity directory aside (for example `mv DIR/gateway DIR/gateway.old`), issue the replacement with `hourwing cert`, restart the processes that use it, then revoke the old certificate by file: `hourwing cert --out DIR --revoke DIR/gateway.old/cert.pem`.
 
@@ -169,7 +169,16 @@ hourwing relocate-voter --from OLD_ID --to NEW_ID [--expected-membership-log-id 
 hourwing backup-inspect --node-dir DIR
 ```
 
-> **Note**: Operator CLIs connect over plain HTTP to a node or gateway listener (`POST /api/v1/cluster/nodes/<id>/{drain,undrain,remove}` and `POST /api/v1/cluster/voters/relocate`). `hourwing status` returns a non-zero exit code if the cluster reports unhealthy or fail-stop poisoned storage, and exposes `applied_voter_configs`, `membership_log_id`, `pending_removals`, `pending_handoff`, and `blocked_reason`. `remove` fails closed unless the node is a non-voter, marked draining, holds zero primaries/secondaries/donors (`>= 3` storage nodes remain), and retiring it preserves a strict majority of the founding `peers` (reconciling `cluster_meta.json` to the remaining founding peers before removal). `relocate-voter` requires an ABA-safe membership generation precondition `(expected_membership_log_id, expected_voters)`—fetched automatically from `/api/v1/status/cluster` and printed before submission for idempotent retries—and separately reports `config_completed` vs. `handoff_status` (`completed` / `pending`). `hourwing backup-inspect` validates a backed-up storage node directory strictly read-only without writing to disk or truncating WAL tails.
+The operator CLI uses plain HTTP to a node or gateway (`POST /api/v1/cluster/nodes/<id>/{drain,undrain,remove}` and `POST /api/v1/cluster/voters/relocate`). `hourwing status` exits nonzero for unhealthy local or poisoned storage. Use `hourwing status --json` to inspect `data.raft`, including `blocked_reason`. `hourwing backup-inspect` validates a backup directory without modifying it or truncating WAL tails.
+
+**Online retirement applies to individually managed storage processes.** The `hourwing start` supervisor and [Helm chart](../deploy/helm/hourwing/README.md#adding-storage-nodes) do not support shrinking the storage set. To retire voter 1 after learner 4 has fully joined, use a surviving endpoint (`--url`) and supply the admin token if required.
+
+1. Run `hourwing relocate-voter --from 1 --to 4`. The CLI fetches and prints `--expected-membership-log-id` and `--expected-voters`. Reuse both on retry. Even if `config_completed=true`, the CLI can exit successfully with a pending handoff. Wait for `applied_voter_configs` to be `[[2,3,4]]`, `leader` to be one of those voters and `pending_handoff` to be `false`. Do not repeat a completed swap or stop node 1 during handoff.
+2. Run `hourwing drain --node 1 --wait`. Wait for zero primaries and secondaries, caught-up pairs and no expansion or rebalance. `remove` also requires all donor and migration references to clear.
+3. Run `hourwing remove --node 1`. At least three storage nodes and a strict majority of the original `peers` must remain active. Before removing a founder, the cluster reconciles `cluster_meta.json` on the remaining founders.
+4. On a removal timeout, inspect `pending_removals`. Wait for cleanup or retry the same removal. Confirm 1 is in `removed_nodes` and absent from `storage_nodes`, `members` and `learners`. Disable automatic restarts and stop node 1 permanently. Keep its manifest entry. Never reuse its ID.
+
+For the next join, add one to the highest active **or removed** ID. The manifest still requires consecutive entries through that ID, at most six in total and no more than the tablet count for an expanded cluster. See [backup after retirement](online-backup.md#multi-host-workflow).
 
 ```bash
 hourwing --version
@@ -298,7 +307,7 @@ Experimental, one node per step from three through six. Run the same expansion-c
 
 1. Check both replicas of every tablet are healthy and caught up and all primaries hold leases. Leave disk and I/O headroom for temporary third copies and ongoing WAL writes. Keep all existing processes running.
 2. On the CA host, use `hourwing cert --out "$CA_DIR" --nodes 4` with the existing certificate directory. Give the new host only its own `node-4` directory. Keep the CA signing key off the storage hosts.
-3. Add the following top-level field to the existing manifest. Replace the example socket with the new host's reachable private RPC address. Publish the complete file atomically to each gateway first, then each storage process and the new host. The watcher polls every 500 ms. Existing storage disks pin accepted additions in `tablet-joins.json`. Removing or renumbering a peer, or changing an accepted address, is unsupported.
+3. Add the following top-level field to the existing manifest. Replace the example socket with the new host's reachable private RPC address. Publish the complete file atomically to each gateway first, then each storage process and the new host. The watcher polls every 500 ms. Existing storage disks pin accepted additions in `tablet-joins.json`. Never delete or renumber a manifest entry or change an accepted address, even after retiring a node.
 
 ```json
 {
@@ -323,7 +332,7 @@ The leader checks peer agreement over mutual TLS before admitting each learner. 
 
 During an addition each node can defer a scheduled checkpoint and compaction pass for up to 12 seconds while it has fewer than 250,000 staged rows and fewer than 24 closed WAL segments. The next pass is eligible as soon as either threshold is reached. The WAL still syncs for every group commit. Monitor `hourwing_tablet_maintenance_expansion_deferrals_total`, `hourwing_tablet_maintenance_pending_durable_staging_rows` and `hourwing_tablet_maintenance_closed_wal_segments` during and after the move. Keep room for temporary WAL growth alongside the retained replica.
 
-The HTTP path can refresh stale routing and retry unavailable operations within a four-second retry budget, respecting shorter query deadlines and the original write identity. Every write still requires two durable copies. A slow or failed peer can still cause errors. Check per-stage latency, lag and coverage before each step. If admission stalls, compare manifest prefixes, certificates and node logs. Keep the accepted addresses and disks in place. There is no online removal or rollback command.
+During a handoff the HTTP path can refresh stale routes and retry some unavailable operations. Its four-second internal retry budget respects shorter query deadlines and preserves the original write identity. Every write still requires two durable copies. A slow or failed peer can still cause errors. Check per-stage latency, lag and coverage before each step. If admission stalls, compare manifest prefixes, certificates and node logs. Keep the accepted addresses and disks in place. Do not undo a join by editing the manifest. For a fully joined node, follow [online retirement](#operator-inspection--cluster-membership-cli).
 
 ### Placement after a return
 
@@ -333,18 +342,19 @@ replacement is feasible. An ingress that sees an unavailable route can ask the l
 fresh snapshot even on a fixed-size cluster. When it detects a transition, it
 uses the same four-second retry budget as an online join. This hint conveys no
 read or write authority. Attempts still use current leases, the same write
-identity and two durable copies. Quota failures are returned immediately.
+identity and two durable copies. This handoff retry does not cover quota refusals.
 
-An interrupted write can have an uncertain outcome. During a [process crash
-trial](evidence/2026-12-13-local-pressure.md#abrupt-process-loss)
-some requests returned 503 even though the points were visible after recovery.
-Preserve the original payload, tenant and timestamps when retrying. The
-per-tablet write identity includes a digest of the original request bytes and is
-deduplicated within a bounded retry ledger (default `600 s` TTL, `65,536` entries,
-`8 MiB` per tablet). After TTL expiry, capacity eviction, or recompression, resending
-allocates a new sequence number and can overwrite a newer write at the same timestamp.
-While routing still marks the replica healthy, an in-window exact retry reuses the
-prior dual-disk commit receipt without re-probing the secondary.
+After a Remote Write `5xx`, client timeout or disconnect, the request may have
+committed in full, in part or on no tablet. A [process crash trial](evidence/2026-12-13-local-pressure.md#abrupt-process-loss)
+found points visible after `503`. An explicit Hourwing `408` means the server timed out
+reading the body before ingestion. Waiting for admission can instead return `503`.
+
+Back off and resend the same tenant and product route, protocol, timestamps and
+complete compressed body. Each tablet deduplicates by request identity while it
+retains the receipt (defaults of `600 s`, `65,536` entries and `8 MiB` per tablet).
+Capacity can evict entries before expiry. Repacking, recompression, expiry or
+eviction can make a retry overwrite a later correction at the same timestamp.
+Reconcile such conflicts before retrying.
 
 Each tablet also keeps local evidence for up to 32 recent replication frames, counted by `hourwing_storage_replica_replay_entries`. This lets the current primary repair a missing acknowledgement after the ordinary client receipt has expired. The secondary checks the write identity, digest, sequence, epoch history and durable prefix before replying. An unproved frame cannot advance the primary. These records stay on the receiving replica and do not extend the client retry window.
 
@@ -384,7 +394,7 @@ tablet has two healthy, fully covered owners elsewhere. Pending donors,
 epoch changes and migrations prevent cancellation. An interrupted admission
 keeps its plan. Check membership,
 both role counts, valid leases and both copies' coverage before declaring a rollout
-complete. Readiness alone only establishes that primaries can serve traffic.
+complete. After initial readiness, `/-/ready` can stay green even during a tablet failover.
 Skew in series count or request rate alone does not trigger a move. The planner does
 not drain disks or track free space. Leave capacity for the additional copy.
 Use the same pre-release revision on all nodes. Earlier development builds cannot
@@ -603,14 +613,21 @@ Hourwing enforces **cluster-wide hard ceilings** per exact RouteKey (`scopes`) a
 - `max_new_series_per_hour` — cluster-wide sustained token-bucket refill rate (`R`) for newly created series, allocated proportionally to each shard's burst slice (`b_i == 0 => r_i == 0`).
 - `new_series_burst` — cluster-wide burst capacity (`B`) for newly created series. Tokens are pre-deducted into a frozen `held` pool on reservation inside the write lock (occupying `cap - held` capacity until durable settlement or explicit rollback on failure/deduplication; RPC timeouts after local WAL durability never refund). Restart and primary takeover start from an empty rate bucket rather than gifting a free restart burst.
 
-Before cluster version `2` activation, each shard receives a deterministic conservative `u128` slice (`sum(l_i) == L`, `sum(b_i) == B`, `sum(r_i) == R`) computed from reachable shuffle-sharding / dedicated slots. Once all storage nodes and Raft members upgrade and cross the cluster version `2` activation barrier, the control-plane Raft A1 quota ledger (`CpQuotaLedger`) and storage-only internal scheduling RPC (`38`) dynamically rebalance idle and surplus shard slices via two-phase freeze/drain/commit transfers under a strictly monotonic cluster minute lower bound.
+This build runs cluster version `1` only. Each shard receives a deterministic conservative `u128` slice (`sum(l_i) == L`, `sum(b_i) == B`, `sum(r_i) == R`) computed from reachable shuffle-sharding / dedicated slots. Only after a future raise to cluster version `2` can the control-plane Raft A1 quota ledger (`CpQuotaLedger`) and storage-only internal scheduling RPC (`38`) dynamically rebalance idle and surplus shard slices via two-phase freeze/drain/commit transfers under a strictly monotonic cluster minute lower bound.
 
 **Product Defaults (cluster-wide per scope / tenant when omitted):**
 - `max_active_series`: `2,000,000`
 - `max_new_series_per_hour`: `10,000,000`
 - `new_series_burst`: `2,000,000`
 
-Exceeding a cardinality limit returns HTTP `429 Too Many Requests` with the exact tripped quota (`max_active_series` or `new_series_burst` / `max_new_series_per_hour`), product/tenant target, shard-vs-cluster budget breakdown (`shard_limit` vs `cluster_limit` when sharded), exact `requested / available / burst / refill_per_hour / retry_after_ms` plus machine-readable recovery reason (`refillable_no_concurrency_estimate`, `zero_refill_rate`, `exceeds_burst_capacity`, `pending_inflight_reservations`, `waiting_for_cluster_budget`), and tenant-scoped top contributing metrics and changing labels (never disclosing sibling products or raw `ScopeId`). HTTP `429` can also be returned for new or unverified series while a replica is paused for identity-page recovery; raising tenant quotas does not clear that pause. Tablets commit independently; a batch spanning several tablets can be partially written. Remote Write 2.0 reports the confirmed sample and histogram counts in its written headers, including on a quota rejection. A zero count means no items of that type were accepted. A 5xx response can leave the outcome uncertain.
+**Handling write `429` responses**
+
+- An ingress sample or byte rate limit rejects the Remote Write attempt before dispatch. Slow down before retrying.
+- A storage cardinality refusal identifies the product or tenant and the tripped quota. A tablet can exhaust its share before the cluster hits its limit. Check `shard_limit` and `cluster_limit` where present. New-series rate errors report `requested`, `available`, `burst`, `refill_per_hour` and `retry_after_ms`, which can be `null`. The reason distinguishes `refillable_no_concurrency_estimate`, `zero_refill_rate`, `exceeds_burst_capacity`, `pending_inflight_reservations` and `waiting_for_cluster_budget`.
+- Contributor hints cover only this product on the rejecting node's primary tablets. Churn attribution uses the last 15 minutes and can be incomplete. Check `attribution_scope`. For active-series refusals, `top_metrics` uses active counts when available. Rejected-batch hints are separate. Use the cardinality API below for cluster-wide rankings.
+- A replica can pause new or unverified series during identity-page recovery. Check disk space, I/O errors and `hourwing_identity_page_failures_total` and wait for recovery. Increasing quotas will not clear this pause.
+
+Either storage refusal can reject the whole tablet batch, including existing series, while other tablets commit. Remote Write 2.0 `429` responses count confirmed floats, histograms and exemplars in `X-Prometheus-Remote-Write-Samples-Written`, `X-Prometheus-Remote-Write-Histograms-Written` and `X-Prometheus-Remote-Write-Exemplars-Written`. An ingress rate refusal sets all three to zero. Zero applies only to that type on this attempt. A simultaneous storage or receipt verification failure can return `503` without counts. Do not split the request by count. Follow the [same retry rules](../README.md#what-clients-see-during-cluster-failures) as for `503`.
 
 **Churn Governance & Cardinality API (`/api/v1/status/cardinality`):**
 - Enabled by default (`cardinality_quotas.governance_enabled: true`; set `false` to disable schema and windowed churn tracking while keeping cluster-wide cardinality quotas intact).
@@ -623,14 +640,14 @@ Exceeding a cardinality limit returns HTTP `429 Too Many Requests` with the exac
 
 Both deployment modes use local write-ahead logs. The deployment mode fixes the data replica count. Adding storage nodes, changing the gateway role or restarting a node does not change it. The [proposal for selectable replication on new clusters](design-proposals/ingestion-and-durability.md#proposed-local-wal-policy) has no CLI flag or manifest field today. Neither mode requires Kafka.
 
-- **Cluster writes (RF=2)**. A fresh write is acknowledged—HTTP `204 No Content` for Prometheus Remote Write, or HTTP `200 OK` (with `partial_success` when unconvertible data points are rejected) for OTLP/HTTP—only after both the tablet primary and secondary durably append and sync their shared group-commit WAL and the primary commits. An in-window exact retry of the same raw request bytes (default `600 s` TTL, `65,536` entries, `8 MiB` per tablet) reuses the prior dual-disk commit receipt while routing still marks the replica healthy, without re-probing the secondary; after expiry, eviction, or recompression, resending allocates a new sequence number and can overwrite a newer write at the same timestamp.
+- **Cluster writes (RF=2)**. Each affected tablet must sync fresh data to both replicas' WALs and commit on its primary. Remote Write returns `204 No Content` after receipt verification. [OTLP/HTTP](#8-otlp-metrics--exemplars) reports conversion losses separately. While routing marks the replica healthy, an exact retry can reuse a retained commit receipt without rechecking the secondary.
 - **Per-tablet commit visibility & fail-closed reads**. Each tablet commits independently on its primary, so a single multi-tablet Remote Write batch is not atomically visible across tablets until the request is acknowledged; during failover or primary lease expiry, reads fail closed (HTTP `503`) instead of serving stale values. See the [Alerting Guide](alerting.md#freshness-failover--cross-tablet-visibility) for `query_offset` and rule-evaluator error monitoring recommendations.
-- **Under-replicated cluster**. If a tablet lacks a second durable replica (for example, two nodes are down or a replacement replica is unreachable), writes touching that tablet fail closed (HTTP `503`) rather than silently downgrading to RF=1.
+- **Under-replicated cluster**. The cluster never downgrades to RF=1. New writes that cannot obtain a second durable copy fail closed (`503`).
 - **Single-Node Mode** is the only one-replica configuration. It is chosen by a one-peer genesis manifest and never entered by a cluster. It requires only local WAL durability (a fresh write syncs its data and commit records locally, while an exact retry can reuse an in-window receipt without appending), and a lost disk loses acknowledged writes.
-- **Cluster replica repair**. When a storage node stops sending heartbeats for 8 seconds, or announces a planned shutdown, the control-plane leader gives each tablet with a replica on it an interim replica on another live node. The interim replica holds no history but accepts new writes at once, so every acknowledgement still lands on two disks; the absent node keeps its data as a read-only donor. A node that returns within `dead_node_delay` copies only the writes it missed and takes its tablets back. After `dead_node_delay` the interim replica copies the history in bounded, resumable slices at up to 32 MiB/s per node and becomes a full replica. Reads of older data never use an interim replica; while the only full replica is unavailable they fail closed with a coverage error.
+- **Cluster replica repair**. The default failure detector waits for more than 8 seconds without a heartbeat. Planned shutdown signals departure directly. Replacing a lost replica requires a quorum, an eligible live node and safe lease handoff, so detection alone gives no recovery deadline. Where possible the leader assigns an interim replica on another live node. The interim replica can accept new writes before it has the history. Each new write still needs two durable copies. The absent node keeps its data as a read-only donor. A node that returns within `dead_node_delay` copies only the writes it missed and takes its tablets back. After `dead_node_delay` the interim replica copies the history in bounded, resumable slices at up to 32 MiB/s per node and becomes a full replica. Reads that need history fail closed with a coverage error while no replica can supply it.
 - **Backfill progress** is saved with each page. A reply is limited to 96 MiB even when all samples have the same timestamp. The limit applies to the encoded reply, not the process's memory. The cluster status API reports `primary_caught_up`, `secondary_caught_up` and `secondary_backfill_started` per tablet. Matching committed sequence numbers alone do not prove historical coverage.
 - **Repair diagnostics** in `nodes[].repair` include rows, bytes and pages copied since process start, the last successful page time (`last_backfill_success_ms`, Unix milliseconds, zero before the first success), and the most recent failed attempt (`last_backfill_failure`). The failure records the tablet and the failed stage per source. An empty source map means no donor was available. A later success does not erase this history. Use the per-tablet coverage flags for current readiness and node logs for full error details.
-- **Development builds** should run the same revision on every node. Peer messages and the on-disk progress record for unfinished backfills can change between builds. Mixed-version operation and downgrade are untested.
+- **Before the `v0.1.0` release**, keep all storage nodes and gateways on one revision, including for release candidates. Follow the [stop, backup and restore precautions](compatibility.md#releases) before changing builds.
 - **Planned Shutdown**: `SIGTERM` moves the node's primaries to their secondaries (revoking its leases first, so the switch does not wait for them to expire), sets up interim replicas, hands Raft leadership to another voter and drains HTTP requests before the process exits. A crash waits for failure detection and lease expiry instead.
 - **Readiness (`/-/ready`)**: A storage node or gateway answers `200` only after it has seen every tablet served by a healthy primary that holds a valid lease. This covers the catalog bootstrap and the first lease heartbeats. A newly elected control-plane leader keeps renewing current leases during its post-election silence window, so readiness does not wait for it. Once it has answered `200`, a process stays ready while its storage is healthy and it can reach the control-plane catalog, so a later failover of single tablets does not withdraw every process from the load balancer. `/-/healthy` reports only local storage health.
 - **Physical Fault Domains**: Deploying three processes or Docker volumes on one physical machine verifies protocol logic and process-crash recovery (`SIGKILL`/`SIGTERM`), not physical disk or host failure. Production RF=2 durability requires placing nodes `1`, `2`, and `3` on three independent hosts with separate physical disks.
@@ -690,7 +707,9 @@ exporters:
 
 Metrics get the names Prometheus 3 gives them by default: `http.server.duration` in `ms` becomes `http_server_duration_milliseconds`, a monotonic cumulative sum gains `_total`, `job` is `service.namespace/service.name` and `instance` is `service.instance.id`, and the other resource attributes go to `target_info`. Explicit-bucket histograms become `_bucket`, `_count` and `_sum` series, exponential histograms become native histograms. The [design](design-proposals/otlp-and-exemplars.md) lists every rule. Delta temporality is not accepted: convert it in the Collector, for example with the `deltatocumulative` processor.
 
-A request succeeds with HTTP `200 OK` once all converted chunks are durably committed on both replicas (or local WAL in single-node mode). Data points that cannot be converted are rejected without failing the rest: the response's `partial_success` counts them in `rejected_data_points` and names the first problem in `error_message`, and the Collector logs it. Any other error (including storage failures on a converted chunk) returns a `google.rpc.Status` in the request's format with the status codes of remote write (400, 413, 415, 429, 503). After a 503 the client retries the whole request; points already written are rewritten with the same values (subject to the same retry-ledger window and same-timestamp overwrite rules as Remote Write).
+HTTP `200 OK` means all converted chunks met the [write acknowledgement rules](#5-durability--fail-closed-contract). Check `partial_success.rejected_data_points` and `partial_success.error_message` (JSON `partialSuccess.rejectedDataPoints` and `partialSuccess.errorMessage`) for conversion rejections. Correct the rejected input instead of replaying accepted points.
+
+Errors use `google.rpc.Status`. Fix malformed (`400`), oversized (`413`) or unsupported (`415`) requests. A body-read timeout (`408`) occurs before ingestion. A converted chunk can fail with `429` or `503` after earlier chunks committed. Retry identity is computed per converted chunk. Before replaying the whole request, address the refusal, back off and reconcile any same-timestamp corrections that a replay outside the retry window could overwrite.
 
 **Exemplars.** Remote Write 1.0, Remote Write 2.0 and OTLP exemplars are accepted, and `GET` or `POST /api/v1/query_exemplars?query=…&start=…&end=…` returns them as Prometheus does, so Grafana can link a metric to its trace. Only accepted exemplars are durably persisted on disk through the same tablet storage path as samples:
 

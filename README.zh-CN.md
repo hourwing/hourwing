@@ -101,11 +101,11 @@ hourwing start --single-node --dir ./hourwing-single
 
 | 部署方式 | 什么时候确认写入 | 故障边界 |
 | --- | --- | --- |
-| [单机版](docs/configuration.md#single-node-mode) | 仅要求本地 WAL 持久化（新写需本地数据与提交记录落盘，无第二副本） | 只有一份数据，磁盘损坏会丢失已确认写入。 |
-| [集群版](docs/configuration.md#5-durability--fail-closed-contract) | RF=2 新写要求每个相关分片的主副副本都完成 WAL 持久化且主副本提交；路由仍标记副本健康时，窗口内精准重试可复用先前的双盘提交回执 | 同一主机上的两个副本无法抵御整机故障；失去第二份可用副本时新写返回 `HTTP 503`。 |
+| [单机版](docs/configuration.md#single-node-mode) | 新写需在本地 WAL 同步数据与提交记录，无第二副本。 | 磁盘损坏会丢失已确认写入。 |
+| [集群版](docs/configuration.md#5-durability--fail-closed-contract) | 每个相关分片的主备副本都同步 WAL，主副本完成提交。Remote Write 校验写入回执后返回 `204`。 | 同一主机上的两个副本无法抵御整机故障。 |
 
-- 集群中如果某个分片找不到第二个能落盘的副本，写入这个分片会收到 `HTTP 503`。在[首页示意图](https://hourwing.com/?lang=zh)上切换副本状态，就能看到确认条件的变化，不会影响真实集群。
-- [有界模型检查](specs/tla/README.md)覆盖特定故障场景。到目前为止，所有故障实测（包括下表里的时间）都来自同一台主机上的三个进程（[故障切换探针](bench/product-path/failover-probe.py)），说明不了整台机器、一块磁盘或机器之间的网络出故障时会怎样。
+- 集群缺少第二个能落盘的副本时会拒绝新写（`503`）。路由仍标记副本健康时，精确重试可复用尚未淘汰的有效提交回执，无需再次探测备副本。可在[首页示意图](https://hourwing.com/?lang=zh)上切换副本状态。
+- [有界模型检查](specs/tla/README.md)覆盖特定故障场景。这里引用的[故障试验](bench/product-path/failover-probe.py)在同一台主机上运行三个进程，无法证明集群能抵御整机、磁盘或跨主机网络故障。
 
 Hourwing 目前是**开发预览版**。以下结果来自不同测试，适用范围见各自报告。
 
@@ -119,14 +119,23 @@ Hourwing 目前是**开发预览版**。以下结果来自不同测试，适用�
 
 | 返回 | 原因 | 怎么处理 |
 | --- | --- | --- |
-| 写入 `503` | 分片没有第二个能落盘的副本、主副本正在切换、节点过载，或者写入结果未知（跨分片请求可能已部分提交）。存储节点崩溃后，副本在它上面的分片大约 8 秒写不进去，直到临时副本接手。单机滚动重启演练中，计划重启（先 `SIGTERM` 再启动）在 1 秒和 10 秒停机下均未拒写（门禁上限 `< 1 s`）。 | 保留原租户路由与原始请求字节原样重发。每个分片在有界重试账本内对精准重试去重（默认 `600 s` TTL、`65,536` 条、`8 MiB`/分片）；路由仍健康时窗口内精准重试可复用先前的双盘回执。注意容量可提前淘汰，过期、重打包或重压缩后重发会分配新序号，可能使旧值覆盖同时间戳上的新更正。 |
-| 连接断开，没有响应 | 这次写入可能已经全部或部分保存，也可能没有。 | 保留原租户路由与原始请求字节，在重试账本窗口内原样重发（受与 `503` 相同的 TTL、容量淘汰及重打包/重压缩边界约束）。 |
-| 写入 `429` | 租户或产品超出了写入配额（入口样本/字节限流，或全群产品/租户的活跃序列数与新序列速率上限；配额按可达分片静态切分，局部可能提前耗尽），或分片副本处于身份页恢复期间拒绝新/未核实序列。基数超限响应会明确指出触发的配额及该拒绝节点本产品主分片近 15 分钟主要贡献指标/变化标签；Remote Write 2.0 响应头会说明已写入的样本/直方图数（跨分片可部分成功）。 | 配额超限时可调高配额或通过全集群 `/api/v1/status/cardinality` 排查来源；身份页恢复导致的 `429` 调高配额无效，需排查磁盘空间与 `hourwing_identity_page_failures_total`。Prometheus 默认会丢弃被拒绝的样本，除非设置了 `retry_on_http_429`。 |
-| 写入 `400` 或 `413` | 请求格式不对，或者太大。 | 修正请求，重试没有用。 |
-| 查询 `503` | 没有哪个副本拥有所需的全部历史数据（`coverage gap`）、同时运行的查询太多，或者查询超时。查询宁可失败，也不返回不完整的结果。 | 重试。 |
-| 查询 `422` | 查询超出了样本数、序列数或内存预算（`cost_limit`）。 | 缩小查询条件或时间范围。 |
+| 写入 `503` 或其他 `5xx` | 等待准入超时、主副本切换，或缺少可用副本、租约或回执都可能返回 `503`。 | `5xx` 无法判定写入结果。跨分片请求可能尚未提交、部分提交或全部提交。按下方规则重试。 |
+| 客户端超时或断连 | 断连后服务端仍可能继续写入。 | 与 `503` 一样，按结果未知处理。 |
+| 写入收到 Hourwing 的 `408` | 服务端接收请求体超时，本次尚未进入写入流程。 | 检查上传链路后原样重发。 |
+| Remote Write 入口 `429` | 样本或字节速率超限，本次在分发前被拒绝。 | 先降速，再重试。 |
+| 存储写入 `429` | 分片触发活跃序列数或新序列速率限制，或身份页恢复期间暂停接收新序列或未核实的序列。该分片整批都可能被拒，包括已有序列。其他分片可能已提交。 | 基数超限查 `/api/v1/status/cardinality`。身份页暂停时检查磁盘空间和 `hourwing_identity_page_failures_total`，等待恢复，调高配额无效。 |
+| 写入 `400`、`413` 或 `415` | 请求格式有误、过大，或编码、媒体类型不受支持。 | 修正请求后再发。 |
+| 查询 `429` | 租户查询并发过高。 | 降低该租户并发。 |
+| 查询 `503` | 历史数据覆盖不足，无法返回完整结果，或全局并发已满、共享内存不足（`query_memory`）、查询超时。 | 降载、缩小高开销查询范围并退避。覆盖不足时用 `hourwing status --json` 查 `data.tablets[]` 中的 `primary_caught_up` 和 `secondary_caught_up`，等待覆盖恢复。此时 `/-/ready` 仍可能返回 `200`。 |
+| 查询 `422`（`cost_limit`） | 查询超出样本数、序列数或内存预算。 | 缩小查询条件或时间范围。 |
 
-副本如何修复，见[失败即拒绝的持久化契约](docs/configuration.md#5-durability--fail-closed-contract)。
+**Remote Write 重试。** 退避后沿用原租户和产品路由、协议和时间戳，将压缩后的完整请求体逐字节原样重发，`429` 重试也一样。各分片凭有效回执对精确重试去重，默认上限为 `600 s`、`65,536` 条和 `8 MiB`，容量不足可提前淘汰。淘汰、过期、重打包或重压缩后重发，旧值可能覆盖同一时间戳上较新的更正。有此风险时先核对已存值。
+
+**Remote Write 2.0 的 `429`。** `X-Prometheus-Remote-Write-Samples-Written`、`X-Prometheus-Remote-Write-Histograms-Written` 和 `X-Prometheus-Remote-Write-Exemplars-Written` 分别统计本次确认的浮点样本、直方图和 exemplar。入口直接限流时三项均为零。零只针对本次该类数据，不能排除之前超时的请求已写入。计数无法定位失败点，勿按数量切包重试。若同时发生存储或回执校验失败，可能返回不带计数的 `503`。依赖自动重试前，先检查 Prometheus 的 `retry_on_http_429` 设置。
+
+**OTLP/HTTP。** 收到 `200` 仍要查 `partial_success.rejected_data_points`（JSON 为 `partialSuccess.rejectedDataPoints`）确认转换时拒绝的点数。分块出错时前面的块可能已提交。按转换后的每块识别重试，仍受回执窗口限制，整包重发前先核对有无更新冲突。
+
+默认故障检测时间为 `8 秒`。恢复可能更久，还需要多数派、可用替补和有效租约。详见[失败即拒绝的持久化契约](docs/configuration.md#5-durability--fail-closed-contract)。
 
 ### 在线扩容实测
 
@@ -150,10 +159,10 @@ Hourwing 目前是**开发预览版**。以下结果来自不同测试，适用�
 
 ## 核心特性
 
-- **高基数序列目录与基数治理**。分片把序列标识和标签整理成[只读匿名分页文件](docs/design-proposals/high-cardinality.md#temporary-pages-in-the-product-engine)并结合完备时间区段裁剪，新序列写入可更新的尾部。[`GET /api/v1/status/cardinality`](docs/evidence/2026-12-20-w8-churn-governance.md) 与控制台 `#governance` 页面按租户、产品、指标与标签提供活跃序列 Top-N、新序列速率与变化标签 Churn 归因（开启写入开销 `≤ 0.13%`），`HTTP 429` 配额拒写直接给出触发配额与主要贡献者。
+- **高基数序列目录与基数治理**。分片把序列标识和标签整理成[只读匿名分页文件](docs/design-proposals/high-cardinality.md#temporary-pages-in-the-product-engine)并结合完备时间区段裁剪，新序列写入可更新的尾部。[`GET /api/v1/status/cardinality`](docs/evidence/2026-12-20-w8-churn-governance.md) 与控制台 `#governance` 页面按租户、产品、指标与标签提供活跃序列 Top-N、新序列速率与变化标签 Churn 归因（开启写入开销 `≤ 0.13%`）。基数超限的 `429` 会指出触发的配额。贡献者提示只覆盖拒绝节点上该产品的主分片。Churn 归因统计近 15 分钟的数据，可能不完整。
 - **Prometheus 3.16.0 双模式 2,434/2,434 全通 + 分布式告警下推**。单机与分布式集群两种模式均通过上游求值语料（23,312 次比对、0 跳过）与 539 项 Compliance 校验（[PromQL 报告](docs/evidence/2026-12-15-promql-p0.md)），支持指数桶、自定义桶原生直方图（RW1 + RW2）。存储节点下推多标签（`≤ 8`）计数器窗口、`count`/`group`、即时选择器与经典直方图桶求和（超预算整查询回退），[Churn 告警查询](docs/evidence/2026-12-20-w3-churn-alerts.md)跨节点正文字节减少 `99.07%`。
 - **租户与产品隔离**。通过 `/r/<route_key>/api/v1/...`、`X-Hourwing-Route-Key` 或 `X-Scope-OrgID` 指定范围，如 `acme:checkout`。支持严格 Bearer 鉴权（`require_route_key: true`）与按产品基数限额（`HTTP 429`）。各范围有独立的 L0 分段和 L1 数据块；存储内 [`StorageScheduler`](docs/evidence/2026-12-20-w5-tenant-isolation.md) 为控制/心跳、复制与 WAL 解码预留专用通道，按 `ScopeId` 加权公平调度读取并隔离 `(租户, 产品)` 网关查询槽位（单机宽扫干扰下跨产品查询 P99 降 `90.85%`、跨租户降 `31.7%`）。
-- **集群版双副本持久化与负载下恢复**。主备副本都完成 WAL 同步后才返回 HTTP 204。经 [TLA+/TLC 形式化验证](specs/tla/README.md) 与确定性故障矩阵（含 `v3` 计划停机/短停回归/长停回填）验证，内置 Raft Pre-Vote 与相对慢盘有界疏散，分布式存储与集群核心 crate 全量执行 `#![forbid(unsafe_code)]`。
+- **集群版双副本持久化与负载下恢复**。主备副本都同步 WAL 且主副本提交后才确认新写。Remote Write 与 OTLP/HTTP 详见[客户端响应与重试规则](#集群故障时客户端会看到什么)。经 [TLA+/TLC 形式化验证](specs/tla/README.md) 与确定性故障矩阵（含 `v3` 计划停机/短停回归/长停回填）验证，内置 Raft Pre-Vote 与相对慢盘有界疏散，分布式存储与集群核心 crate 全量执行 `#![forbid(unsafe_code)]`。
 - **原子 Retention TTL**：通过 `--retention-period 30d` 或 `cluster.json` 中的 `retention_period`（重启后生效），由后台维护协程通过原子 manifest 发布自动回收过期 L0/L1 分片，零写放大。
 - **单个程序，按需拆分角色**。默认 `--role all`。集群可独立部署无状态网关（`--role gateway`）和存储节点（`--role storage`）。网关同时接收读写，存储节点也承担部分查询计算。
 - **引擎自监控与命令行状态巡检**：开启 `--self-monitoring`（或 `"self_monitoring": true`）即可将节点与集群指标写入独立隔离的 `hourwing-internal` 租户；配合 `GET /api/v1/status/cluster`、`hourwing status` 与外部独立 Prometheus 抓取 `/metrics`，彻底解除循环依赖。

@@ -1,6 +1,8 @@
 # Hourwing Online Consistent Cluster Backup & Restore (V2)
 
-Hourwing supports **online consistent cluster backups without stopping client writes** via the V2 online backup protocol (`POST /api/v1/cluster/backup/v2/cut`, `GET /api/v1/cluster/backup/v2/status`, `POST /api/v1/cluster/backup/v2/cleanup`, `hourwing backup-inspect`, and `tools/backup/online.py`), complementing the stopped-cluster offline backup tool (`tools/backup/offline.py`).
+Hourwing can take a consistent V2 backup while the cluster stays online. Wait for a single stable voter configuration, matching Raft and active storage membership, and no expansion or rebalance. Every active storage node must support V2. During the cut, writes can queue behind the freeze, time out or return `503`. Follow the [write retry rules](../README.md#what-clients-see-during-cluster-failures).
+
+The separate [offline tool](offline-backup.md) requires a stopped, single-host managed cluster and the same build. Its backup includes private keys.
 
 Legacy V1 endpoints (`/api/v1/cluster/backup/cut`, `/api/v1/cluster/backup/cleanup`) and legacy V1 RPC 37 destructive stages are disabled on V2 nodes (no silent downgrade). `tools/backup/online.py verify` refuses legacy `hourwing-online-v1` bundles by default; pass `--legacy-integrity-only` only for forensic file-integrity inspection (which does not prove V2 cut consistency).
 
@@ -32,9 +34,17 @@ Let **Event `T`** be the moment the Raft leader coordinator receives the last va
 
 All backup endpoints are blocked under tenant-scoped `/r/<tenant>/...` paths (`404`) and require diagnostics/admin authorization when strict auth is enabled. Requests sent to a follower or stateless gateway are forwarded over mTLS peer RPC to the current Raft leader.
 
-- `POST /api/v1/cluster/backup/v2/cut`: Optional body `{"cut_id": "<id>", "wait_ms": 5000}`. Returns `{"state": "pending", "attempt": "..."}` or `{"state": "complete", "receipt": {...}}`.
-- `GET /api/v1/cluster/backup/v2/status?attempt=<attempt>` (or `POST` with `{"attempt": "..."}`): Idempotent async Finalize poll returning `pending`, `complete` (with full V2 `receipt`), or `failed`.
+- `POST /api/v1/cluster/backup/v2/cut` accepts an optional body such as `{"cut_id":"nightly-01","wait_ms":5000}`.
+- `GET /api/v1/cluster/backup/v2/status?attempt=<attempt>` polls an existing attempt. Alternatively POST `{"attempt":"..."}` to the same status path.
 - `POST /api/v1/cluster/backup/v2/cleanup`: Body `{"cut_id": "<id>", "attempt": "<att>", "nodes": [{"node_id": 1, "nonce": "..."}, ...]}`. Atomically moves owned `<backups-v2>/<cut_id>` directories to `.trash/` and unlinks them only when `owner.json`, inode, and non-symlink checks pass. Reports any unreachable node IDs explicitly instead of guessing.
+
+**Check `data.state` on both endpoints.** Both cut and status can return HTTP `200` with `{"status":"success","data":{"state":"failed","cut_id":"nightly-01","attempt":"...","error":"..."}}`. The outer `status` only describes the HTTP operation.
+
+| `data.state` | Next step |
+| --- | --- |
+| `pending` | Poll status with the same `data.attempt`. Do not issue another cut. |
+| `failed` | Stop and inspect `data.error`. There is no usable receipt. |
+| `complete` | Save `data.receipt`. Export and verify the bundle before cleanup. |
 
 ---
 
@@ -55,6 +65,10 @@ python3 -B tools/backup/online.py --help
 Set `W` to a private work directory outside the archive and data tree. Use a regular file containing the deployed `cluster.json` as `CFG`. Bind each inspection to the packaged binary below. For a managed `./hourwing start --dir "$LIVE"` cluster, use `$LIVE/state/cluster.json` and snapshot root `$LIVE/state`. Where snapshots live on separate volumes, run `export-node` with access to each node's own volume and its `backups-v2/<cut_id>` directory. HTTP access alone cannot export the files.
 
 ### Multi-Host Workflow
+
+Use the saved receipt's `cut_point.active_node_ids` for every export, assembly, restore and startup. Keep the complete deployed `cluster.json`, including removed IDs. Set `i` to each active ID and `SNAP` to its `backups-v2/<cut_id>` directory. Pass one `--node-dir ID=PATH` per active ID when assembling.
+
+The mapping below assumes active nodes 1, 2 and 3, with their exported directories at `A`, `B` and `C`. **After relocating voter 1 to node 4 and removing 1**, keep `peers` 1, 2, 3 and `join_peers` 4. Export only 2, 3 and 4. For their respective directories use `--node-dir "2=$A" --node-dir "3=$B" --node-dir "4=$C"`. Never renumber 2, 3 and 4 to 1, 2 and 3.
 
 ```bash
 # 1. Trigger cut on any node or gateway; save cut receipt and record R (receipt_sha256)
@@ -103,7 +117,7 @@ For strict auth add `--bearer-token-file "$TOKEN"`. Add `--keep-node-snapshots` 
 ### Read-Only Node Inspection
 
 ```bash
-./hourwing backup-inspect --node-dir /path/to/bundle/data/node-1
+./hourwing backup-inspect --node-dir "$W/bundle/data/node-$i"
 ```
 
 Validates `tablet-enrolled`, `tablet-identity.json`, `raft-state.json` (emitting cut point `K` and expected tablets), V1/V2 `MANIFEST`, live catalog packs, L0/L1 part checksums, and WAL frame CRCs without writing to disk, acquiring locks, or truncating torn tails.
@@ -117,9 +131,11 @@ Restoring a live backup under the source cluster's peer CA risks accidental cros
 1. Explicit operational isolation acknowledgement: `--isolation source-stopped` (source cluster stopped and clients/peers isolated) or `--isolation isolated-network` (isolated DNS, peer, gateway, and client network).
 2. Mandatory fresh independent CA: `--new-tls-dir` generated in a new empty directory via `hourwing cert --out "$NEW_CA" --nodes "$H"` (where `H` is the highest node ID in the configuration). `restore` rejects reusing the source CA fingerprint (`source_ca_sha256`), reusing any source leaf public key, mixed CAs across nodes, node identity mismatches, or `ca.key` placed inside any node identity directory.
 
+Set `H` to the highest configured ID, including `join_peers`. For the original 1, 2, 3 topology use `H=3`. After the retirement above use `H=4` even though only three nodes remain. In that case, restore and start only 2, 3 and 4 with their original IDs and matching new certificates. Keep any unused identities offline. `--node` still verifies the entire bundle and publishes only the selected active node.
+
 ```bash
 # Issue a fresh independent CA on a protected host (new empty directory; keep ca.key offline)
-./hourwing cert --out "$NEW_CA" --nodes 3
+./hourwing cert --out "$NEW_CA" --nodes "$H"
 
 # Full restore (merges founding peers' cluster_meta.json offline into derived-metadata-manifest.json)
 python3 -B tools/backup/online.py restore --hourwing-bin "$PWD/hourwing" \
@@ -140,11 +156,15 @@ python3 -B tools/backup/online.py restore --hourwing-bin "$PWD/hourwing" \
 
 Start each restored storage node **without** `--tablet-bootstrap`, pointing `--peer-tls-dir` at its restored `tls/node-<i>` directory (which contains only `ca.pem`, `cert.pem`, `key.pem`, and optional `crl.pem`—never `ca.key` or another node's private key). Never boot removed node IDs. If `require_route_key: true`, provision `auth_tokens_file` separately through your secret manager.
 
+For each active `i` set `RESTORED` to `$W/recovered` for a full restore or `$W/recovered-$i` for a per-node restore. Set `HTTP_ADDR` to that node's HTTP listen address in the isolated environment.
+
 ```bash
 ./hourwing \
-  --tablet-cluster-dir "$W/recovered/node-1" \
-  --tablet-config "$W/recovered/cluster.json" \
-  --peer-tls-dir "$W/recovered/tls/node-1" \
-  --tablet-node 1 \
-  --listen 127.0.0.1:9201
+  --tablet-cluster-dir "$RESTORED/node-$i" \
+  --tablet-config "$RESTORED/cluster.json" \
+  --peer-tls-dir "$RESTORED/tls/node-$i" \
+  --tablet-node "$i" \
+  --listen "$HTTP_ADDR"
 ```
+
+Run `hourwing status --json --url "$RESTORED_URL"` with the URL of a restored endpoint and supply the admin token if required. Compare `data.raft.storage_nodes` with the receipt's active IDs, check voter membership and tablet coverage, then reconcile samples and metadata against the cut. Readiness alone does not establish that every replica has caught up.
