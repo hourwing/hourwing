@@ -1789,7 +1789,9 @@ mod tests {
                 .unwrap();
             batch.push_bytes(&make_s51_image_payload(4, 16384)).unwrap();
             batch.push_bytes(&make_s51_image_payload(5, 16384)).unwrap();
-            let mut imgs = batch.seal().unwrap();
+            let imgs = batch.seal().unwrap();
+            #[cfg(target_os = "macos")]
+            let mut imgs = imgs;
             assert!(!imgs[0].has_backing_fd());
             assert!(!imgs[1].has_backing_fd());
             let mut probe = [0u8; 16];
