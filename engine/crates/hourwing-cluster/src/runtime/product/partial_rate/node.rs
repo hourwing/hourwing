@@ -142,7 +142,10 @@ impl ClusterRuntime {
         cancel: Option<&AtomicBool>,
     ) -> io::Result<bytes::Bytes> {
         let result = self
-            .node_window(request, cancel)
+            .node_window(request, cancel, || {
+                self.control_plane
+                    .current_routing_snapshot(self.clock.now())
+            })
             .map_err(|e| self.after_storage_failure(e));
         let decline = match result {
             Ok(Ok(bytes)) => return Ok(bytes),
@@ -161,6 +164,7 @@ impl ClusterRuntime {
         &self,
         request: NodeWindow,
         cancel: Option<&AtomicBool>,
+        current: impl FnOnce() -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError>,
     ) -> Result<Result<bytes::Bytes, Decline>, ClusterHttpError> {
         if let Ok(product) = self.product() {
             product.writes.record_query();
@@ -189,6 +193,8 @@ impl ClusterRuntime {
         }
         let mut parts = Vec::with_capacity(inputs.len());
         let mut output = self.query_memory.reservation();
+        // Scope and epoch misses share one leader lookup across this RPC.
+        let mut current = Some(current);
         for (group, tablet, minimum) in inputs {
             if let Some(flag) = cancel {
                 if let Err(err) = check_deadline_or_cancel(deadline, flag) {
@@ -210,7 +216,7 @@ impl ClusterRuntime {
                 remaining_ns,
                 ..plan.clone()
             };
-            match self.window_partial(read, true, cancel)? {
+            match self.window_partial_with_refresh(read, true, cancel, &mut current)? {
                 RateReply::Partial {
                     lease,
                     batch,
@@ -366,6 +372,250 @@ fn key<'a>(symbols: &'a [String], pairs: &[(u32, u32)]) -> Vec<(&'a str, &'a str
 mod tests {
     use super::*;
     use hourwing_promql::pushdown::ExportedGroupPartial;
+
+    #[test]
+    fn node_window_refreshes_only_a_route_behind_the_installed_primary() {
+        use hourwing_tablet_store::RoleChange;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = ClusterRuntimeConfig::new(temp.path());
+        config.node_count = 2;
+        config.tablet_count = 1;
+        let nodes = [NodeId(1), NodeId(2)];
+        let specs = build_uniform_shared_specs(2, 1).unwrap();
+        let control = Arc::new(
+            LocalControlPlane::new(&nodes, &specs, &[], LeaseTimingConfig::default()).unwrap(),
+        );
+        let key = RouteKey::parse_user_key("large").unwrap();
+        let scope = control.ensure_route_key(&key).unwrap();
+        let clock = Arc::new(SystemMonoClock::new());
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        let cardinality =
+            cardinality::PrimaryCardinality::new(config.quota_limits, Default::default(), None);
+        let runtime = ClusterRuntime::open_product(
+            config,
+            NodeRole::All,
+            control.clone(),
+            clock.clone(),
+            ProductRuntime {
+                cluster_name: "window".into(),
+                rpc: PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1, addr), (2, addr)]))),
+                generation: "first".into(),
+                writes: Default::default(),
+                fanout: Default::default(),
+                scheduler: Default::default(),
+                cardinality: RwLock::new(cardinality),
+                governance_snapshot_cache: Mutex::default(),
+                local_429_cache: Mutex::default(),
+                quota_explain: Default::default(),
+                maintenance: Default::default(),
+                maintenance_backlog: Default::default(),
+                maintenance_gate: Default::default(),
+                repair: Default::default(),
+                backup_op_lock: Mutex::new(()),
+                backup_v2: Mutex::default(),
+                backup_control: None,
+                local_disk: None,
+                local_draining: None,
+                node_admin: None,
+                raft_status: None,
+                _dir_lock: None,
+            },
+            &specs,
+            false,
+        )
+        .unwrap();
+        let (id, node) = runtime.product_node().unwrap();
+        let group = ScopeGroupId::SHARED;
+        let tablet = TabletId(1);
+        let range = TimeRange::inclusive(300_000, 600_000).unwrap();
+        let request = |epoch| NodeWindow {
+            plan: RateRequest {
+                expression: "sum(online_total)".into(),
+                ts: 600_000,
+                grid: None,
+                lookback: 300_000,
+                subquery_step: 60_000,
+                use_start_timestamps: false,
+                group,
+                tablet,
+                scope,
+                minimum: ReadWatermark::new(epoch, TabletSeq::ZERO),
+                range,
+                remaining_ns: PEER_RATE_NS,
+            },
+            more: Vec::new(),
+        };
+        let no_refresh = || -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
+            panic!("unexpected leader lookup")
+        };
+        let cached = runtime.renew_node_leases(id, node).unwrap();
+        // Install and heartbeat a new epoch while the routing reader still has
+        // the old one. Neither the scope nor its time range has moved.
+        let leader =
+            LocalControlPlane::new(&nodes, &specs, &[], LeaseTimingConfig::default()).unwrap();
+        let sync_pair = |plane: &LocalControlPlane, epoch| {
+            let coverage = node.pool.read().tablet_coverage(tablet).unwrap().clone();
+            for replica in nodes {
+                plane.sync_replica_state(
+                    group,
+                    tablet,
+                    replica,
+                    epoch,
+                    TabletSeq::ZERO,
+                    coverage.clone(),
+                );
+            }
+        };
+        let change_role = |change| {
+            node.pool
+                .write()
+                .apply_role_changes(&[change])
+                .unwrap()
+                .remove(0)
+                .unwrap();
+        };
+        let install = |epoch| {
+            change_role(RoleChange::AdvanceIncumbent(tablet, epoch));
+            sync_pair(&leader, epoch);
+            let report = ReplicaWatermark {
+                group,
+                tablet,
+                committed: 0,
+                epoch,
+            };
+            node.renew_primary_leases(
+                &leader,
+                id,
+                clock.as_ref(),
+                || vec![report],
+                std::iter::empty(),
+            )
+            .unwrap()
+        };
+        let missing_scope = install(Epoch(2));
+        assert_eq!(leader.ensure_route_key(&key).unwrap(), scope);
+        let current = || leader.current_routing_snapshot(clock.now());
+        assert_eq!(
+            cached.owned_time_ranges_for_tablet(group, tablet, &[scope], range),
+            [range]
+        );
+        {
+            let fresh = current().unwrap();
+            let pool = node.pool.read();
+            let fence = pool.tablet_fence_state(tablet).unwrap();
+            assert!(active_primary(&cached, group, id, fence).is_none());
+            assert!(active_primary(&fresh, group, id, fence).is_some());
+        }
+        for epoch in [Epoch(1), Epoch(3)] {
+            let error = runtime
+                .node_window(request(epoch), None, no_refresh)
+                .err()
+                .unwrap();
+            assert_eq!(error.message, "rate partial primary placement changed");
+        }
+        let read = || request(Epoch(2));
+        let mut expired = read();
+        expired.plan.remaining_ns = 0;
+        let error = runtime
+            .node_window(expired, None, no_refresh)
+            .err()
+            .unwrap();
+        assert_eq!(error.error_type, "timeout");
+        let error = runtime
+            .node_window(read(), None, || Ok(missing_scope))
+            .err()
+            .unwrap();
+        assert_eq!(error.message, "rate partial scope placement changed");
+        let error = runtime
+            .node_window(read(), None, || Ok(cached))
+            .err()
+            .unwrap();
+        assert_eq!(error.message, "rate partial primary placement changed");
+        let cancelled = AtomicBool::new(false);
+        let error = runtime
+            .node_window(read(), Some(&cancelled), || {
+                cancelled.store(true, Ordering::Relaxed);
+                current()
+            })
+            .err()
+            .unwrap();
+        assert_eq!(error.error_type, "cancelled");
+        // A fresh pin cannot substitute for independent verification before return.
+        let error = runtime.node_window(read(), None, current).err().unwrap();
+        assert_eq!(error.message, "read primary placement changed");
+        let Ok(frame) = runtime
+            .node_window(read(), None, || {
+                assert!(node.pool.try_write().is_some());
+                assert!(node.leases.try_write().is_some());
+                sync_pair(&control, Epoch(2));
+                current()
+            })
+            .unwrap()
+        else {
+            panic!("eligible read declined");
+        };
+        let (parts, _) = decode(&frame, 1, &runtime.query_memory).unwrap();
+        let RateReply::Partial { lease, .. } = &parts[0] else {
+            panic!("missing window receipt");
+        };
+        assert_eq!(lease.ticket.rate_scope, Some((scope, range)));
+        assert_eq!(lease.ticket.ticket.watermark, read().plan.minimum);
+        runtime.receive_verify(&lease.ticket).unwrap();
+
+        control
+            .confirm_lease_revoked(id, tablet, Epoch(2), clock.now())
+            .unwrap();
+        let error = runtime.node_window(read(), None, no_refresh).err().unwrap();
+        assert_eq!(error.message, "rate partial primary placement changed");
+
+        let granted = install(Epoch(3));
+        let read = || request(Epoch(3));
+        let error = runtime
+            .node_window(read(), None, || {
+                node.leases
+                    .write()
+                    .get_mut(&tablet)
+                    .unwrap()
+                    .revoke(Epoch(3));
+                Ok(granted)
+            })
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.message,
+            ContractError::LeaseRevoked {
+                tablet_id: tablet,
+                revoked_epoch: Epoch(3),
+            }
+            .to_string()
+        );
+        let error = runtime.node_window(read(), None, no_refresh).err().unwrap();
+        assert_eq!(error.message, "rate partial primary placement changed");
+
+        let granted = install(Epoch(4));
+        let read = || request(Epoch(4));
+        let mut coverage = CoverageManifest::new_full(group, tablet, specs[0].slot_range, Epoch(4));
+        coverage.committed_seq = TabletSeq::FIRST;
+        leader.sync_replica_state(
+            group,
+            tablet,
+            NodeId(2),
+            Epoch(4),
+            TabletSeq::FIRST,
+            coverage,
+        );
+        let error = runtime.node_window(read(), None, current).err().unwrap();
+        assert_eq!(error.message, "rate partial committed coverage unavailable");
+        let error = runtime
+            .node_window(read(), None, || {
+                change_role(RoleChange::Retain(tablet, Epoch(5)));
+                Ok(granted)
+            })
+            .err()
+            .unwrap();
+        assert_eq!(error.message, "rate partial primary placement changed");
+    }
 
     fn part(reverse: bool, x: f64, y: f64) -> Part {
         let mut batch = TabletPartialBatch::empty(PartialAggOp::Max, 1, false);

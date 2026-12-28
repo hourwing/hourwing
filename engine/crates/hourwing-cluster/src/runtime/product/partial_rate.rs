@@ -833,11 +833,57 @@ impl ClusterRuntime {
         self.window_partial(request, false, None)
     }
 
+    // A new primary can install its grant while another reader is still fetching
+    // routes. A same-epoch lease refusal alone says nothing about cache age.
+    fn rate_route_behind(
+        &self,
+        snapshot: &RoutingTableSnapshot,
+        node: &StorageNode,
+        fence: &TabletFenceState,
+        request: &RateRequest,
+    ) -> bool {
+        let epoch = request.minimum.epoch;
+        fence.role == TabletRole::Primary
+            && fence.installed_epoch == epoch
+            && fence.fenced_epoch == epoch
+            && snapshot
+                .group_topology(request.group)
+                .and_then(|group| group.tablet_for_slot(SlotId(fence.slot_range.start)))
+                .is_ok_and(|route| {
+                    route.tablet_id == request.tablet
+                        && route.slot_range == fence.slot_range
+                        && route.epoch < epoch
+                })
+            && node
+                .leases
+                .read()
+                .get(&request.tablet)
+                .is_some_and(|lease| {
+                    lease
+                        .check_before_read(epoch, fence.committed_seq, None, self.clock.as_ref())
+                        .is_ok()
+                })
+    }
+
     fn window_partial(
         &self,
         request: RateRequest,
         compact: bool,
         cancel: Option<&AtomicBool>,
+    ) -> Result<RateReply, ClusterHttpError> {
+        let mut current = Some(|| {
+            self.control_plane
+                .current_routing_snapshot(self.clock.now())
+        });
+        self.window_partial_with_refresh(request, compact, cancel, &mut current)
+    }
+
+    fn window_partial_with_refresh(
+        &self,
+        request: RateRequest,
+        compact: bool,
+        cancel: Option<&AtomicBool>,
+        current: &mut Option<impl FnOnce() -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError>>,
     ) -> Result<RateReply, ClusterHttpError> {
         if let Ok(product) = self.product() {
             product.writes.record_query();
@@ -871,16 +917,17 @@ impl ClusterRuntime {
         }
         let deadline =
             Instant::now() + Duration::from_nanos(request.remaining_ns.min(PEER_RATE_NS));
-        if let Some(flag) = cancel {
-            if let Err(err) = check_deadline_or_cancel(deadline, flag) {
+        let check_read = || {
+            let Some(flag) = cancel else {
+                return check_deadline(deadline);
+            };
+            check_deadline_or_cancel(deadline, flag).inspect_err(|err| {
                 if err.error_type == "cancelled" {
                     self.record_storage_read_cancelled_in_scan();
                 }
-                return Err(err);
-            }
-        } else {
-            check_deadline(deadline)?;
-        }
+            })
+        };
+        check_read()?;
         let (id, node) = self.product_node()?;
         let scope_owned = |snap: &RoutingTableSnapshot| {
             plain_scope(snap, request.scope)
@@ -891,20 +938,24 @@ impl ClusterRuntime {
                     range,
                 ) == [range]
         };
+        const SCOPE_CHANGED: &str = "rate partial scope placement changed";
+        const PRIMARY_CHANGED: &str = "rate partial primary placement changed";
+        let mut refresh = |reason: &'static str| {
+            check_read()?;
+            let fetch = current
+                .take()
+                .ok_or_else(|| ClusterHttpError::unavailable(reason))?;
+            let result = fetch();
+            check_read()?;
+            let fresh = result.map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+            if !scope_owned(&fresh) {
+                return Err(ClusterHttpError::unavailable(SCOPE_CHANGED));
+            }
+            Ok(fresh)
+        };
         let mut snapshot = self.refresh_snapshot()?;
         if !scope_owned(&snapshot) {
-            // A freshly created RouteKey/ScopeId or recent placement change may not have
-            // reached this storage node's 1 s routing cache yet; fetch current leader state
-            // once before rejecting the partial read.
-            snapshot = self
-                .control_plane
-                .current_routing_snapshot(self.clock.now())
-                .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
-        }
-        if !scope_owned(&snapshot) {
-            return Err(ClusterHttpError::unavailable(
-                "rate partial scope placement changed",
-            ));
+            snapshot = refresh(SCOPE_CHANGED)?;
         }
 
         const IN_FLIGHT_COMMIT_WAIT: Duration = Duration::from_millis(250);
@@ -916,21 +967,21 @@ impl ClusterRuntime {
 
         let mut commit_wait_deadline = deadline.min(Instant::now() + IN_FLIGHT_COMMIT_WAIT);
         let (ticket, disk) = loop {
-            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                self.record_storage_read_cancelled_in_scan();
-                return Err(ClusterHttpError::cancelled());
-            }
+            check_read()?;
             let commit_gen = node.commit_notify.current();
             let outcome = {
-                let pool = node.pool.read();
-                check_product_storage_health(&pool)?;
-                let fence = pool
-                    .tablet_fence_state(request.tablet)
-                    .map_err(rate_storage_error)?;
-                let route =
-                    active_primary(&snapshot, request.group, id, fence).ok_or_else(|| {
-                        ClusterHttpError::unavailable("rate partial primary placement changed")
-                    })?;
+                let mut pool = node.pool.read();
+                let mut fence = rate_fence(&pool, request.tablet)?;
+                let mut route = active_primary(&snapshot, request.group, id, fence);
+                if route.is_none() && self.rate_route_behind(&snapshot, node, fence, &request) {
+                    drop(pool);
+                    snapshot = refresh(PRIMARY_CHANGED)?;
+                    pool = node.pool.read();
+                    check_read()?;
+                    fence = rate_fence(&pool, request.tablet)?;
+                    route = active_primary(&snapshot, request.group, id, fence);
+                }
+                let route = route.ok_or_else(|| ClusterHttpError::unavailable(PRIMARY_CHANGED))?;
                 let minimum = route
                     .secondary
                     .as_ref()
@@ -1020,16 +1071,7 @@ impl ClusterRuntime {
             let mut lease = self.ticket_lease(request.group, ticket, self.product()?);
             lease.ticket.rate_scope = Some((request.scope, range));
             self.receive_verify(&lease.ticket)?;
-            if let Some(flag) = cancel {
-                if let Err(err) = check_deadline_or_cancel(deadline, flag) {
-                    if err.error_type == "cancelled" {
-                        self.record_storage_read_cancelled_in_scan();
-                    }
-                    return Err(err);
-                }
-            } else {
-                check_deadline(deadline)?;
-            }
+            check_read()?;
             Ok(RateReply::Partial {
                 lease,
                 batch,
@@ -1198,6 +1240,14 @@ impl ClusterRuntime {
 fn compact_saves_bytes(raw: usize, encoded: usize) -> bool {
     // Require a margin for decode, grouping and the per-tablet envelope.
     encoded.saturating_add(128).saturating_mul(2) <= raw
+}
+
+fn rate_fence(
+    pool: &PersistentTabletPool<RealFs, SystemMonoClock>,
+    tablet: TabletId,
+) -> Result<&TabletFenceState, ClusterHttpError> {
+    check_product_storage_health(pool)?;
+    pool.tablet_fence_state(tablet).map_err(rate_storage_error)
 }
 
 fn rate_storage_error(error: ContractError) -> ClusterHttpError {
