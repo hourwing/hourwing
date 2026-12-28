@@ -1136,6 +1136,29 @@ async fn disconnected_and_timeout_peers_never_fallback_to_status_and_preserve_fa
         .is_empty());
 }
 
+const BETA_V2_ACTIVE: u64 = 999;
+const BETA_LEGACY_ACTIVE: u64 = 777;
+
+// Check complete values anywhere in the response, including nested rankings. Report only the
+// path on failure: a whole-second timestamp can contain either peer's count as a substring.
+fn beta_count_path(value: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    match value {
+        Value::Object(fields) => fields
+            .iter()
+            .find_map(|(key, child)| beta_count_path(child).map(|path| format!("/{key}{path}"))),
+        Value::Array(items) => items.iter().enumerate().find_map(|(index, child)| {
+            beta_count_path(child).map(|path| format!("/{index}{path}"))
+        }),
+        _ if matches!(value.as_u64(), Some(BETA_V2_ACTIVE | BETA_LEGACY_ACTIVE))
+            || matches!(value.as_str(), Some("999" | "777")) =>
+        {
+            Some(String::new())
+        }
+        _ => None,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scoped_tenant_query_isolates_scopes_across_v2_legacy_status_and_failed_peers() {
     let cluster = LoopbackGovernanceCluster::start(vec![
@@ -1156,7 +1179,7 @@ async fn scoped_tenant_query_isolates_scopes_across_v2_legacy_status_and_failed_
                     ScopeMetricFixture {
                         scope_id: 3,
                         metric: "secret_search_metric",
-                        active_series: 999,
+                        active_series: BETA_V2_ACTIVE,
                         baseline_series: 499,
                         new_series: 500,
                         pod_prefix: "beta-pod",
@@ -1172,7 +1195,7 @@ async fn scoped_tenant_query_isolates_scopes_across_v2_legacy_status_and_failed_
                 // Legacy STATUS carries no scope filter and returns every scope on the node.
                 status_active_by_scope: BTreeMap::from([
                     ("2".to_owned(), 30),
-                    ("3".to_owned(), 777),
+                    ("3".to_owned(), BETA_LEGACY_ACTIVE),
                 ]),
             },
         ),
@@ -1182,7 +1205,8 @@ async fn scoped_tenant_query_isolates_scopes_across_v2_legacy_status_and_failed_
 
     // 1. Direct `collect_cardinality_governance` with `scope_filter = {ScopeId(2)}`.
     let scope_filter = BTreeSet::from([ScopeId(2)]);
-    let (snapshots, report, exact_attr, coverage) = cluster.collect(Some(scope_filter), None).await;
+    let (mut snapshots, report, exact_attr, coverage) =
+        cluster.collect(Some(scope_filter), None).await;
 
     for node_id in [1, 2, 3] {
         let reqs = cluster.recorded_cardinality_reqs(node_id);
@@ -1225,6 +1249,7 @@ async fn scoped_tenant_query_isolates_scopes_across_v2_legacy_status_and_failed_
             &[(b"x-hourwing-route-key", b"acme:pay")],
         )
         .await;
+    assert_eq!(beta_count_path(&body), None);
     assert_eq!(body["status"], "success");
     assert_eq!(body["data"]["partial"], true);
     assert_eq!(body["data"]["active_only_fallback_nodes"], 1);
@@ -1240,12 +1265,113 @@ async fn scoped_tenant_query_isolates_scopes_across_v2_legacy_status_and_failed_
     assert!(body["data"]["totals"].get("tracked_schemas").is_none());
     assert!(body["data"]["totals"].get("sketch_bytes").is_none());
 
+    let data = &body["data"];
+    let reqs = cluster.recorded_cardinality_reqs(1);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].scopes, Some(vec![2]));
+    let cut_ms = reqs[0].cut_ms.expect("v2 cut");
+    assert_eq!(data["generated_at_ms"], cut_ms);
+    assert_eq!(data["coverage"]["as_of_ms"], cut_ms);
+    assert_eq!(data["coverage"]["effective_start_ms"], cut_ms);
+    assert_eq!(
+        data["coverage"]["continuous_since_ms"],
+        cut_ms - TWO_HOURS_MS
+    );
+    assert_eq!(
+        data["coverage"]["bucket_start_ms"],
+        cardinality::governance::governance_window_start_ms(cut_ms, WINDOW_MS)
+    );
+
+    // Only the tenant and product totals include the legacy peer's 30 active series.
+    for (key, len, active) in [
+        ("top_tenants", 1, 70),
+        ("top_products", 1, 70),
+        ("top_metrics", 1, 40),
+        ("top_labels", 2, 40),
+    ] {
+        let rows = data[key].as_array().expect(key);
+        assert_eq!(rows.len(), len, "{key}");
+        assert!(
+            rows.iter()
+                .all(|row| row["active_series"] == active && row["new_series"] == 10),
+            "{key} counts"
+        );
+        assert!(data[format!("{key}_by_rate")] == data[key], "{key}_by_rate");
+    }
+    assert!(data["top_tenants"][0]["tenant"] == "acme");
+    assert_eq!(data["top_tenants"][0]["products"], 1);
+    for key in ["top_products", "top_metrics"] {
+        assert!(data[key][0]["tenant"] == "acme", "{key} tenant");
+        assert!(data[key][0]["product"] == "acme:pay", "{key} product");
+    }
+    assert!(data["top_metrics"][0]["metric"] == "http_requests_total");
+
     let serialized = body.to_string();
+    assert!(!serialized.contains("\"beta\""));
     assert!(!serialized.contains("beta:search"));
     assert!(!serialized.contains("secret_search_metric"));
-    assert!(!serialized.contains("777"));
-    assert!(!serialized.contains("999"));
     assert!(!serialized.contains("127.0.0.1"));
+
+    // Replay the collected snapshots through the public response builder at a valid cut that
+    // trips both old substring checks. Reintroduce each peer's excluded scope independently.
+    let cut_ms = 1_798_999_777_000;
+    let v2 = snapshots
+        .iter_mut()
+        .find(|s| s.accepted_version == Some(GOVERNANCE_RPC_PROTOCOL_V2))
+        .expect("v2 snapshot");
+    v2.wall_ms = cut_ms;
+    v2.cut_ms = Some(cut_ms);
+    v2.continuous_since_ms = Some(cut_ms - TWO_HOURS_MS);
+    let names = BTreeMap::from([(2, "acme:pay".to_owned()), (3, "beta:search".to_owned())]);
+    let render = |inputs: &[NodeGovernanceSnapshot]| {
+        let (exact, coverage) =
+            cardinality::governance::build_cluster_exact_attribution_and_coverage(
+                inputs,
+                &report,
+                WINDOW_SECS,
+                cut_ms,
+            );
+        cardinality::governance::aggregate_cluster_governance_exact_sorted(
+            inputs,
+            &names,
+            &cardinality::CardinalityConfig::default(),
+            cluster.runtime.config().quota_limits,
+            10,
+            WINDOW_SECS,
+            report.partial,
+            true,
+            Some(&report),
+            exact.as_ref(),
+            Some(&coverage),
+            cardinality::governance::GovernanceSortOrder::Active,
+        )
+    };
+    let clean = render(&snapshots);
+    assert_eq!(clean["data"]["generated_at_ms"], cut_ms);
+    let timestamp = clean["data"]["generated_at_ms"].to_string();
+    assert!(timestamp.contains("999") && timestamp.contains("777"));
+    assert_eq!(clean["data"]["coverage"]["as_of_ms"], cut_ms);
+    assert_eq!(clean["data"]["totals"]["active_series"], 70);
+    assert_eq!(beta_count_path(&clean), None);
+    for (version, count) in [
+        (Some(GOVERNANCE_RPC_PROTOCOL_V2), BETA_V2_ACTIVE),
+        (None, BETA_LEGACY_ACTIVE),
+    ] {
+        let mut contaminated = snapshots.clone();
+        let peer = contaminated
+            .iter_mut()
+            .find(|s| s.accepted_version == version)
+            .expect("peer snapshot");
+        peer.active_by_scope_total.insert(3, count);
+        let leaked = render(&contaminated);
+        assert_eq!(leaked["data"]["top_products"][0]["active_series"], count);
+        let path = beta_count_path(&leaked).expect("missing out-of-scope count");
+        assert_eq!(
+            leaked.pointer(&path).and_then(serde_json::Value::as_u64),
+            Some(count),
+            "{path}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
