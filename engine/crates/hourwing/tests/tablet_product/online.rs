@@ -22,7 +22,19 @@ const ROUTE: &str = "/r/large";
 const SERIES: usize = 1024;
 const TABLETS: u16 = 16;
 
+fn write_log_filter() -> String {
+    let base = std::env::var("HOURWING_LOG")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| hourwing_cluster::logging::DEFAULT_FILTER.to_owned());
+    format!("{base},hourwing_cluster::write_attempt=trace")
+}
+
 fn join(root: &Path, tls: &Path, config: &Path, id: u64) -> Node {
+    join_with_env(root, tls, config, id, &[])
+}
+
+fn join_with_env(root: &Path, tls: &Path, config: &Path, id: u64, env: &[(&str, &str)]) -> Node {
     issue_for_nodes(&root.join("hourwing-test-server"), tls, id);
     let dir = root.join(format!("process-{id}"));
     fs::create_dir(&dir).unwrap();
@@ -42,8 +54,184 @@ fn join(root: &Path, tls: &Path, config: &Path, id: u64) -> Node {
     fs::write(&staged, serde_json::to_vec(&topology).unwrap()).unwrap();
     fs::rename(staged, config).unwrap();
     drop(sockets);
-    node.start(config, true);
+    node.start_with_options_and_env(config, true, &[], env);
     node
+}
+
+// Product writes return Full<Bytes>: a bodyless 204 or a length-delimited
+// rejection. A complete frame still has to pass the original EOF check.
+fn complete_write_reply(bytes: &[u8]) -> Option<(u16, &[u8])> {
+    let sep = bytes.windows(4).position(|x| x == b"\r\n\r\n")?;
+    let header = std::str::from_utf8(&bytes[..sep]).ok()?;
+    let status = header.split_whitespace().nth(1)?.parse().ok()?;
+    let body = &bytes[sep + 4..];
+    let length: usize = if status == 204 {
+        0
+    } else {
+        header
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))?
+            .1
+            .trim()
+            .parse()
+            .ok()?
+    };
+    (body.len() == length).then_some((status, body))
+}
+
+#[test]
+fn online_write_framing_separates_incomplete_reply_from_waiting_for_eof() {
+    for (bytes, status) in [
+        (b"HTTP/1.1 204 No Content\r\n\r\n".as_slice(), 204),
+        (
+            b"HTTP/1.1 503 Unavailable\r\ncontent-length: 3\r\n\r\nerr".as_slice(),
+            503,
+        ),
+    ] {
+        for end in 0..bytes.len() {
+            assert!(complete_write_reply(&bytes[..end]).is_none());
+        }
+        assert_eq!(complete_write_reply(bytes).unwrap().0, status);
+    }
+}
+
+fn wave_tag(bytes: &[u8]) -> u64 {
+    let hash = hourwing_tablet_contract::protocol_digest(b"write-observation", bytes);
+    u64::from_be_bytes(hash[..8].try_into().unwrap())
+}
+
+// The tempdir goes away on unwind. Keep just the final matching trace events,
+// including a primary rejection that a periodic log collector could miss.
+fn report_wave_trace(root: &Path, target: u64, port: Option<u16>, body: &[u8], tag: u64) {
+    use hourwing_tablet_contract::{protocol_digest, ScopeGroupId, SubBatchId, TabletId};
+    use std::io::{BufRead, BufReader};
+
+    let digest = protocol_digest(b"remote-write-request-body-v1", body);
+    let mut keys = BTreeSet::from([format!("tag={tag}")]);
+    if let Some(port) = port {
+        keys.insert(format!("client_port={port}"));
+    }
+    for tablet in 1..=TABLETS {
+        let id = SubBatchId::derive(&digest, ScopeGroupId::SHARED, TabletId(u64::from(tablet)));
+        keys.insert(format!("job={}", wave_tag(&id.0.to_le_bytes())));
+    }
+    let logs = [
+        "gateway.log",
+        "first.log",
+        "learner.log",
+        "restart.log",
+        "restart-other.log",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .chain((1..=target).flat_map(|id| {
+        ["first", "restart"].map(|name| PathBuf::from(format!("process-{id}/{name}.log")))
+    }));
+    for path in logs {
+        let Ok(log) = File::open(root.join(&path)) else {
+            continue;
+        };
+        let mut tail = std::collections::VecDeque::new();
+        for line in BufReader::new(log).lines().map_while(Result::ok) {
+            let mut fields = line.split_ascii_whitespace().skip(1);
+            if fields.next() == Some("TRACE")
+                && fields.next() == Some("hourwing_cluster::write_attempt:")
+                && fields.any(|field| keys.contains(field))
+            {
+                if tail.len() == 8 {
+                    tail.pop_front();
+                }
+                tail.push_back(line);
+            }
+        }
+        for event in tail {
+            eprintln!("{} {event}", path.display());
+        }
+    }
+}
+
+fn push_wave(
+    root: &Path,
+    (ingress, ingress_id): (&Node, u64),
+    phase: &str,
+    target: u64,
+    wave: usize,
+    batch: &[(&str, &str, i64, f64)],
+) {
+    let body = push_body(batch);
+    let start_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let start = Instant::now();
+    let mut stage = "connect";
+    let mut port = None;
+    let mut connected_us = None;
+    let mut sent_us = None;
+    let mut first_us = None;
+    let mut complete_us = None;
+    let mut bytes = Vec::new();
+    let result = (|| -> std::io::Result<()> {
+        let mut stream = ingress.send_request(
+            "POST",
+            &format!("{ROUTE}/api/v1/write"),
+            &body,
+            None,
+            |socket| {
+                connected_us = Some(start.elapsed().as_micros());
+                port = socket.local_addr().ok().map(|addr| addr.port());
+                stage = "write_packet";
+            },
+        )?;
+        sent_us = Some(start.elapsed().as_micros());
+        stage = "wait_first_byte";
+        let mut buf = [0; 8192];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) if complete_write_reply(&bytes).is_some() => {
+                    stage = "eof";
+                    return Ok(());
+                }
+                Ok(0) => {
+                    stage = "early_eof";
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                Ok(n) => {
+                    first_us.get_or_insert_with(|| start.elapsed().as_micros());
+                    bytes.extend_from_slice(&buf[..n]);
+                    stage = if complete_write_reply(&bytes).is_some() {
+                        complete_us = Some(start.elapsed().as_micros());
+                        "wait_eof"
+                    } else {
+                        "read_response"
+                    };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    })();
+    let reply = complete_write_reply(&bytes);
+    if result.is_err() || !matches!(reply, Some((204, _))) {
+        let elapsed_us = start.elapsed().as_micros();
+        let tag = wave_tag(&body);
+        let reason = match reply.map(|(_, body)| body) {
+            Some(b"primary RPC: RF=2 write placement unavailable") => {
+                "primary RPC: RF=2 write placement unavailable"
+            }
+            Some(b"RF=2 write placement unavailable") => "RF=2 write placement unavailable",
+            Some(b"write admission timed out") => "write admission timed out",
+            _ => "other",
+        };
+        eprintln!(
+            "wave={wave} phase={phase} target={target} ingress={} listen_port={} client_port={port:?} run={:?} sample_ms={} start_ms={start_ms} tag={tag} stage={stage} connected_us={connected_us:?} sent_us={sent_us:?} first_us={first_us:?} complete_us={complete_us:?} elapsed_us={elapsed_us} received={} status={:?} reason={reason}",
+            ingress_id, ingress.external.port(), root.file_name(), batch[0].2, bytes.len(), reply.map(|(code, _)| code)
+        );
+        report_wave_trace(root, target, port, &body, tag);
+    }
+    result.unwrap();
+    assert_eq!(reply.unwrap().0, 204, "wave {wave}");
 }
 
 /// Read local storage fences directly. A catalog coverage flag alone does not prove
@@ -99,14 +287,20 @@ fn assert_metric_history(ingress: &Node, times: &[i64], name: &str) {
 #[test]
 fn online_expansion_preserves_existing_series_through_every_epoch_and_restart() {
     let root = tempfile::tempdir().unwrap();
-    let (mut nodes, tls, config) = start_storage_cluster(
+    let filter = write_log_filter();
+    let env = [("HOURWING_LOG", filter.as_str())];
+    let (mut nodes, tls, config) = prepare_storage_cluster_named(
         root.path(),
         json!({"cluster": "online", "route_key_shared_k": {"large": 32}}),
         3,
         TABLETS,
+        |peer| json!(peer),
     );
+    for node in &mut nodes {
+        node.start_with_options_and_env(&config, true, &[], &env);
+    }
     wait_for_ready_ingresses(&nodes);
-    let gateway = scale::gateway(root.path(), &config, &tls);
+    let gateway = scale::gateway_with_env(root.path(), &config, &tls, &env);
     wait_for_ready_ingresses(std::slice::from_ref(&gateway));
     let start = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -121,7 +315,7 @@ fn online_expansion_preserves_existing_series_through_every_epoch_and_restart() 
         .collect();
     assert_eq!(push(&gateway, ROUTE, &old).unwrap().0, 204);
     let mut times = Vec::new();
-    let wave = |ingress: &Node, times: &mut Vec<i64>| {
+    let wave = |ingress: &Node, times: &mut Vec<i64>, target, phase| {
         let index = times.len();
         let timestamp = 1000 * (start + index as i64);
         let batch: Vec<_> = names
@@ -136,23 +330,24 @@ fn online_expansion_preserves_existing_series_through_every_epoch_and_restart() 
                 )
             })
             .collect();
-        let (status, body) = push(ingress, ROUTE, &batch).unwrap();
-        assert_eq!(
-            status,
-            204,
-            "wave {index}: {}",
-            String::from_utf8_lossy(&body)
+        push_wave(
+            root.path(),
+            (ingress, ingress.id),
+            phase,
+            target,
+            index,
+            &batch,
         );
         times.push(timestamp);
     };
-    wave(&gateway, &mut times);
-    wave(&nodes[0], &mut times);
+    wave(&gateway, &mut times, 3, "initial");
+    wave(&nodes[0], &mut times, 3, "initial");
     let original: Vec<_> = nodes
         .iter()
         .map(|node| node.child.as_ref().unwrap().id())
         .collect();
     for count in 4..=6 {
-        nodes.push(join(root.path(), &tls, &config, count));
+        nodes.push(join_with_env(root.path(), &tls, &config, count, &env));
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             let ingress = if times.len() % 2 == 0 {
@@ -160,7 +355,7 @@ fn online_expansion_preserves_existing_series_through_every_epoch_and_restart() 
             } else {
                 &nodes[1]
             };
-            wave(ingress, &mut times);
+            wave(ingress, &mut times, count, "joining");
             for index in [0, times.len() - 1] {
                 let expected = index * SERIES * SERIES + SERIES * (SERIES - 1) / 2;
                 assert_eq!(
@@ -236,7 +431,7 @@ fn online_expansion_preserves_existing_series_through_every_epoch_and_restart() 
             count as f64,
         )];
         assert_eq!(push(newest, ROUTE, &delayed).unwrap().0, 204);
-        wave(newest, &mut times);
+        wave(newest, &mut times, count, "joined");
         assert_history(newest, &times);
     }
     let confirmed = acknowledged_pairs(&nodes);
@@ -244,7 +439,7 @@ fn online_expansion_preserves_existing_series_through_every_epoch_and_restart() 
         node.kill();
     }
     for node in &mut nodes {
-        node.start(&config, false);
+        node.start_with_options_and_env(&config, false, &[], &env);
     }
     wait_for_ready_ingresses(&nodes);
     assert_eq!(acknowledged_pairs(&nodes), confirmed);
@@ -259,7 +454,7 @@ fn online_expansion_preserves_existing_series_through_every_epoch_and_restart() 
             [count.to_string()]
         );
     }
-    wave(&nodes[0], &mut times);
+    wave(&nodes[0], &mut times, 6, "restarted");
     assert_history(&gateway, &times);
 }
 

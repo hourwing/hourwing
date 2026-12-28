@@ -80,6 +80,7 @@ impl Drop for StepTimer<'_> {
 
 #[derive(Default)]
 struct Stages {
+    trace_tag: Option<u64>,
     attempts: u64,
     lookups: u64,
     invalidations: u64,
@@ -104,6 +105,17 @@ struct Stages {
 pub(super) struct WriteTiming(Option<Stages>);
 
 impl WriteTiming {
+    pub(super) fn trace_remote(&mut self, body: &[u8]) {
+        if tracing::event_enabled!(target: super::WRITE_TRACE, tracing::Level::TRACE) {
+            self.0.get_or_insert_default().trace_tag = Some(super::write_trace_tag(body));
+        }
+    }
+
+    pub(super) fn trace_key(&self) -> Option<(u64, u64)> {
+        let stages = self.0.as_ref()?;
+        Some((stages.trace_tag?, stages.attempts))
+    }
+
     pub(super) fn disabled() -> Self {
         Self(None)
     }
@@ -212,6 +224,14 @@ impl WriteTiming {
     pub(super) fn stop(&mut self, stop: RetryStop) {
         if let Some(stages) = &mut self.0 {
             stages.stop = stop;
+            if let Some(tag) = stages.trace_tag {
+                tracing::trace!(target: super::WRITE_TRACE, parent: None,
+                    tag, ?stop, attempts = stages.attempts, lookups = stages.lookups,
+                    leader_refreshes = stages.leader_refreshes,
+                    lookup_us = micros(stages.lookup), refresh_us = micros(stages.refresh),
+                    sleep_us = micros(stages.sleep), dispatch_us = micros(stages.primary_dispatch.elapsed),
+                    "handoff stopped");
+            }
         }
     }
 }

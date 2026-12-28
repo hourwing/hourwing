@@ -95,14 +95,7 @@ impl Node {
         body: &[u8],
         token: Option<&str>,
     ) -> std::io::Result<(u16, Vec<u8>)> {
-        let mut stream = TcpStream::connect_timeout(&self.external, Duration::from_millis(300))?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let authorization = token
-            .map(|t| format!("Authorization: Bearer {t}\r\n"))
-            .unwrap_or_default();
-        write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{authorization}Connection: close\r\nContent-Encoding: snappy\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\n\r\n", body.len())?;
-        stream.write_all(body)?;
+        let mut stream = self.send_request(method, path, body, token, |_| {})?;
         let mut out = Vec::new();
         stream.read_to_end(&mut out)?;
         let sep = out
@@ -112,6 +105,26 @@ impl Node {
         let header = std::str::from_utf8(&out[..sep]).unwrap();
         let status = header.split_whitespace().nth(1).unwrap().parse().unwrap();
         Ok((status, out[sep + 4..].to_vec()))
+    }
+
+    fn send_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        token: Option<&str>,
+        connected: impl FnOnce(&TcpStream),
+    ) -> std::io::Result<TcpStream> {
+        let mut stream = TcpStream::connect_timeout(&self.external, Duration::from_millis(300))?;
+        connected(&stream);
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let authorization = token
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{authorization}Connection: close\r\nContent-Encoding: snappy\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\n\r\n", body.len())?;
+        stream.write_all(body)?;
+        Ok(stream)
     }
 
     fn pool_dir(&self) -> PathBuf {
@@ -262,6 +275,14 @@ fn push(
     scope: &str,
     samples: &[(&str, &str, i64, f64)],
 ) -> std::io::Result<(u16, Vec<u8>)> {
+    node.http(
+        "POST",
+        &format!("{scope}/api/v1/write"),
+        &push_body(samples),
+    )
+}
+
+fn push_body(samples: &[(&str, &str, i64, f64)]) -> Vec<u8> {
     let mut raw = Vec::new();
     for &(metric, label, timestamp, value) in samples {
         encode_series(
@@ -270,11 +291,7 @@ fn push(
             &[Sample { timestamp, value }],
         );
     }
-    node.http(
-        "POST",
-        &format!("{scope}/api/v1/write"),
-        &snappy_compress(&raw),
-    )
+    snappy_compress(&raw)
 }
 
 fn query(

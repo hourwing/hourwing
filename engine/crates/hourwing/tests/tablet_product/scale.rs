@@ -10,12 +10,22 @@ mod write_timing;
 const ROUTE: &str = "/r/large";
 
 pub(super) fn gateway(root: &Path, manifest: &Path, tls: &Path) -> Node {
+    gateway_with_env(root, manifest, tls, &[])
+}
+
+pub(super) fn gateway_with_env(
+    root: &Path,
+    manifest: &Path,
+    tls: &Path,
+    env: &[(&str, &str)],
+) -> Node {
     let external = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
     let child = spawn(
         Command::new(root.join("hourwing-test-server"))
+            .envs(env.iter().copied())
             .args(["--role", "gateway", "--tablet-config"])
             .arg(manifest)
             .arg("--peer-tls-dir")

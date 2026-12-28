@@ -647,6 +647,12 @@ impl QueuedWrite {
     }
 
     fn reply_expired(self) {
+        if let Some(first) = self.subs.first() {
+            tracing::trace!(target: WRITE_TRACE, parent: None,
+                job = first.sub.trace_tag(),
+                primary = first.sub.primary_node.0, queue_us = self.queued_at.elapsed().as_micros() as u64,
+                "primary queue expired");
+        }
         self.reply.send(Err(ClusterHttpError::unavailable(
             "primary write expired in the queue",
         )));
@@ -1639,6 +1645,14 @@ impl PrimaryWrites {
                 if now >= request.start_by {
                     request.reply_expired();
                 } else {
+                    if let Some(first) = request.subs.first() {
+                        tracing::trace!(target: WRITE_TRACE, parent: None,
+                            job = first.sub.trace_tag(),
+                            primary = first.sub.primary_node.0,
+                            queue_us = now.duration_since(request.queued_at).as_micros() as u64,
+                            start_budget_left_us = request.start_by.duration_since(now).as_micros() as u64,
+                            "primary started");
+                    }
                     work.push(request.subs);
                     responders.push((request.reply, request.credit, request.queued_at));
                 }
@@ -1826,8 +1840,8 @@ impl PrimaryWrites {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum PlacementStage {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum PlacementStage {
     Admission,
     RefreshedAdmission,
     Commit,
@@ -1932,9 +1946,10 @@ fn check_route_snapshot(
             secondary,
         }
         .warn(PlacementStage::Reply, id, snap);
-        return Err(ClusterHttpError::unavailable(
-            "RF=2 write placement unavailable",
-        ));
+        return Err(ClusterHttpError {
+            placement: Some(PlacementStage::Reply),
+            ..ClusterHttpError::unavailable("RF=2 write placement unavailable")
+        });
     }
     Ok(())
 }
@@ -2123,7 +2138,7 @@ impl ClusterRuntime {
                 !sub.scope_id.is_reserved() && view.resolve_route_key(sub.scope_id).is_none()
             })
         };
-        let plan = |snapshot: Arc<RoutingTableSnapshot>| {
+        let plan = |snapshot: Arc<RoutingTableSnapshot>, stage| {
             let mut behind = false;
             let mut rejected = None;
             let mut tickets = WriteTickets::new();
@@ -2156,7 +2171,7 @@ impl ClusterRuntime {
                             )
                             .map_err(storage_error)
                     };
-                    if let Err(error) = check_route(
+                    if let Err(mut error) = check_route(
                         id,
                         &snapshot,
                         fence,
@@ -2165,6 +2180,7 @@ impl ClusterRuntime {
                         secondary,
                         single,
                     ) {
+                        error.placement = Some(stage);
                         behind |= !single
                             && primary_route_behind(&snapshot, fence, sub)
                             && ticket().is_ok();
@@ -2213,7 +2229,7 @@ impl ClusterRuntime {
         };
 
         if !missing_route(&snapshot) {
-            let (cached, behind, rejected) = plan(snapshot)?;
+            let (cached, behind, rejected) = plan(snapshot, PlacementStage::Admission)?;
             if !behind {
                 if let Some(rejected) = rejected {
                     rejected.warn(PlacementStage::Admission, id, &cached.snapshot);
@@ -2230,7 +2246,7 @@ impl ClusterRuntime {
                 "primary quota route unavailable",
             ));
         }
-        let (checked, _, rejected) = plan(snapshot)?;
+        let (checked, _, rejected) = plan(snapshot, PlacementStage::RefreshedAdmission)?;
         if let Some(rejected) = rejected {
             rejected.warn(PlacementStage::RefreshedAdmission, id, &checked.snapshot);
         }
@@ -2314,6 +2330,12 @@ impl ClusterRuntime {
             self.replicate_primary_prefix(id, node, &tickets, recovery, colocated::Collect::Off)?;
         failed.extend(recovery_failed);
 
+        let jobs = tracing::event_enabled!(target: WRITE_TRACE, tracing::Level::TRACE).then(|| {
+            requests
+                .iter()
+                .map(|subs| subs.first().map(|input| input.sub.trace_tag()))
+                .collect::<Vec<_>>()
+        });
         let mut sizes = Vec::with_capacity(requests.len());
         let mut flattened = Vec::new();
         for (admission, subs) in admissions.into_iter().zip(requests) {
@@ -2401,9 +2423,21 @@ impl ClusterRuntime {
         let lease_anchor = Instant::now();
         let mut results = results.into_iter().enumerate();
         let mut replies = Vec::with_capacity(sizes.len());
-        for size in sizes {
+        for (index, size) in sizes.into_iter().enumerate() {
+            let reject = |error: ClusterHttpError,
+                          entered_append: bool,
+                          verified_tablets: usize| {
+                if let Some(Some(job)) = jobs.as_ref().and_then(|jobs| jobs.get(index)) {
+                    // Only this primary's part of this attempt can be ruled out
+                    // before append. A sibling or an earlier attempt may have committed.
+                    tracing::trace!(target: WRITE_TRACE, parent: None,
+                        job = *job, primary = id.0, stage = ?error.placement,
+                        entered_append, verified_tablets, status = error.status_code, "primary rejected");
+                }
+                PrimaryGroupReply::Ready(Err(error))
+            };
             replies.push(match size {
-                Err(err) => PrimaryGroupReply::Ready(Err(err)),
+                Err(err) => reject(err, false, 0),
                 Ok(size) => {
                     let mut first_err = None;
                     let mut first_deferred: Option<PendingQuotaExplain> = None;
@@ -2464,7 +2498,7 @@ impl ClusterRuntime {
                                 }))
                             }
                         }
-                        Some(error) => PrimaryGroupReply::Ready(Err(error)),
+                        Some(error) => reject(error, true, leases.len()),
                     }
                 }
             });
@@ -2750,12 +2784,15 @@ impl ClusterRuntime {
                         &tickets[&(id, tablet)],
                         self.clock.as_ref(),
                     )?;
-                    check_route(id, &snapshot, fence, group, epoch, secondary, single)
-                        .inspect_err(|_| {
+                    check_route(id, &snapshot, fence, group, epoch, secondary, single).map_err(
+                        |mut error| {
+                            error.placement = Some(PlacementStage::Commit);
                             rejected.get_or_insert_with(|| {
                                 RejectedPlacement::capture(fence, group, epoch, secondary)
                             });
-                        })?;
+                            error
+                        },
+                    )?;
                     let mut prefix = fence.committed_seq;
                     for seq in seqs {
                         if seq <= prefix {
@@ -3211,6 +3248,10 @@ mod tests {
             assert!(Arc::ptr_eq(&plan.snapshot, &current));
             assert!(plan.admissions[0].is_ok());
             assert_eq!(plan.admissions[1].as_ref().unwrap_err().status_code, 503);
+            assert_eq!(
+                plan.admissions[1].as_ref().unwrap_err().placement,
+                Some(PlacementStage::RefreshedAdmission)
+            );
             assert_eq!(plan.tickets.len(), 1);
             assert_eq!(plan.tickets[&(id, TabletId(1))].watermark.epoch, Epoch(2));
             assert_eq!(plan.targets[&TabletId(1)].2, Some(NodeId(2)));
@@ -3219,7 +3260,20 @@ mod tests {
             .plan_primary_writes(id, node, &requests, current, || panic!("current route"))
             .unwrap();
         assert!(steady.admissions[0].is_ok());
-        assert!(steady.admissions[1].is_err());
+        let admission = steady.admissions[1].as_ref().unwrap_err();
+        assert_eq!(admission.placement, Some(PlacementStage::Admission));
+        let reply = check_route_snapshot(
+            id,
+            &steady.snapshot,
+            &node.fences.get(TabletId(1)).unwrap(),
+            ScopeGroupId::SHARED,
+            Epoch(1),
+            Some(NodeId(2)),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(reply.placement, Some(PlacementStage::Reply));
+        assert_eq!(admission.message, reply.message);
         assert_eq!(watermarks(&primary), (TabletSeq::ZERO, TabletSeq::ZERO));
     }
 

@@ -101,6 +101,15 @@ const PROMQL_PUSHDOWN_BUDGET_BYTES: usize = 64 << 20;
 const LEASE_RENEW_MARGIN_NS: u64 = 1_000_000_000;
 const REGEX_DFA_BYTES: usize = 256 << 10;
 
+// Opt-in correlation only. Never put a request, retry key or error string in the trace.
+pub(crate) const WRITE_TRACE: &str = "hourwing_cluster::write_attempt";
+
+pub(crate) fn write_trace_tag(bytes: &[u8]) -> u64 {
+    let mut tag = [0; 8];
+    tag.copy_from_slice(&protocol_digest(b"write-observation", bytes)[..8]);
+    u64::from_be_bytes(tag)
+}
+
 const MAX_LABELS: usize = 512;
 const MAX_NAME_LEN: usize = 1024;
 const MAX_VALUE_LEN: usize = 16 * 1024;
@@ -168,6 +177,8 @@ pub struct ClusterHttpError {
     pub is_client_rejection: bool,
     rejected: WriteCounts,
     pub(crate) written: WriteSummary,
+    // Local to the primary. The peer error and HTTP response stay unchanged.
+    placement: Option<product::write::PlacementStage>,
 }
 
 impl ClusterHttpError {
@@ -184,6 +195,7 @@ impl ClusterHttpError {
             is_client_rejection,
             rejected: WriteCounts::default(),
             written: WriteSummary::default(),
+            placement: None,
         }
     }
 
@@ -2965,6 +2977,7 @@ impl ClusterRuntime {
         decompressed_pb: &[u8],
     ) -> Result<WriteSummary, ClusterHttpError> {
         WriteTiming::observe(WriteKind::Remote, |timing| {
+            timing.trace_remote(request_body);
             let (auth, snapshot) = self.authorize_write_with_policy(
                 raw_uri,
                 headers,
@@ -3089,8 +3102,20 @@ impl ClusterRuntime {
                 timing.stop(RetryStop::Cancelled);
                 return Err(ClusterHttpError::cancelled());
             }
+            if let Some((tag, done)) = timing.trace_key().filter(|(_, done)| *done > 0) {
+                tracing::trace!(target: WRITE_TRACE, parent: None,
+                    tag, attempt = done + 1,
+                    remaining_us = until.saturating_duration_since(Instant::now()).as_micros() as u64,
+                    "handoff retry");
+            }
             match timing.measure(WritePhase::Attempt, &mut attempt) {
                 Err(error) if error.status_code == 503 && error.error_type == "unavailable" => {
+                    if let Some((tag, attempts)) = timing.trace_key() {
+                        tracing::trace!(target: WRITE_TRACE, parent: None,
+                            tag, attempts, refreshed, moving, pause_ms = pause.as_millis() as u64,
+                            remaining_us = until.saturating_duration_since(Instant::now()).as_micros() as u64,
+                            "handoff unavailable");
+                    }
                     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                         timing.stop(RetryStop::Cancelled);
                         return Err(error);
@@ -3109,16 +3134,22 @@ impl ClusterRuntime {
                         self.control_plane.invalidate_routing_cache()
                     });
                     if !refreshed {
-                        timing.measure(WritePhase::Refresh, |_| {
-                            let _ = self
-                                .control_plane
-                                .current_routing_snapshot(self.clock.now());
+                        let refresh_ok = timing.measure(WritePhase::Refresh, |_| {
+                            self.control_plane
+                                .current_routing_snapshot(self.clock.now())
+                                .is_ok()
                         });
                         refreshed = true;
                         // A fixed-size cluster may be handing tablets back to a
                         // returning replica. Check the leader before declining
                         // the first retry. A stable cluster still gets no retry.
                         moving |= transitioning();
+                        if let Some((tag, attempts)) = timing.trace_key() {
+                            tracing::trace!(target: WRITE_TRACE, parent: None,
+                                tag, attempts, refresh_ok, moving,
+                                remaining_us = until.saturating_duration_since(Instant::now()).as_micros() as u64,
+                                "handoff leader refresh");
+                        }
                         if !moving && !product.rpc.has_joins() {
                             timing.stop(RetryStop::Stable);
                             return Err(error);
@@ -3232,10 +3263,20 @@ impl ClusterRuntime {
                 self.verify_tickets_before_return(tickets)
             })
         };
+        let trace = timing.trace_key();
         let dispatch = timing.primary_dispatch(by_primary.len(), self.product.is_some());
         if let Some(product) = &self.product {
+            if let Some((tag, done)) = trace {
+                // The same first sub-batch crosses the existing RPC unchanged, even
+                // when this attempt groups tablets differently from the last one.
+                tracing::trace!(target: WRITE_TRACE, parent: None,
+                    tag, attempt = done + 1, primaries = by_primary.len(),
+                    jobs = ?by_primary.iter().take(8).filter_map(|(node, subs)| {
+                        subs.first().map(|sub| (node.0, sub.trace_tag()))
+                    }).collect::<Vec<_>>(), "dispatch");
+            }
             let mut first_err = None;
-            let mut collect = |result: product::ProductWriteResult| {
+            let mut collect = |primary: NodeId, result: product::ProductWriteResult| {
                 let error = match result {
                     Ok((tickets, quota)) => {
                         final_tickets.extend(tickets);
@@ -3244,12 +3285,17 @@ impl ClusterRuntime {
                     Err(error) => Some(error),
                 };
                 if let Some(error) = error {
+                    if let Some((tag, done)) = trace {
+                        tracing::trace!(target: WRITE_TRACE, parent: None,
+                            tag, attempt = done + 1, primary = primary.0, status = error.status_code,
+                            "primary failed");
+                    }
                     ClusterHttpError::remember_write_error(&mut first_err, error);
                 }
             };
             if by_primary.len() <= 1 {
                 for (primary, subs) in by_primary {
-                    collect(self.product_write(primary, subs));
+                    collect(primary, self.product_write(primary, subs));
                 }
             } else {
                 let local_id = NodeId(product.rpc.id);
@@ -3263,7 +3309,12 @@ impl ClusterRuntime {
                 let mut tasks = Vec::new();
                 for (primary, subs) in remote_iter {
                     let rpc = product.rpc.clone();
-                    tasks.push(move || Self::send_remote_product_write(&rpc, primary, &subs));
+                    tasks.push(move || {
+                        (
+                            primary,
+                            Self::send_remote_product_write(&rpc, primary, &subs),
+                        )
+                    });
                 }
                 let (inline_res, remote_res) = product
                     .fanout
@@ -3272,17 +3323,22 @@ impl ClusterRuntime {
                             local
                                 .map(|subs| (local_id, subs))
                                 .or(inline_remote)
-                                .map(|(primary, subs)| self.product_write(primary, subs))
+                                .map(|(primary, subs)| (primary, self.product_write(primary, subs)))
                         },
                         tasks,
                     )
                     .map_err(|_| ClusterHttpError::internal("primary write worker panicked"))?;
-                for res in inline_res.into_iter().chain(remote_res) {
-                    collect(res);
+                for (primary, res) in inline_res.into_iter().chain(remote_res) {
+                    collect(primary, res);
                 }
             }
             drop(dispatch);
             if let Some(mut error) = first_err {
+                if let Some((tag, done)) = trace {
+                    tracing::trace!(target: WRITE_TRACE, parent: None,
+                        tag, attempt = done + 1, returned_tickets = final_tickets.len(),
+                        "dispatch failed");
+                }
                 if error.status_code == 429 {
                     let rejected = error.rejected;
                     if rejected.floats > decoded.floats
@@ -6739,6 +6795,10 @@ struct RoutedTabletWrite {
 }
 
 impl RoutedTabletWrite {
+    fn trace_tag(&self) -> u64 {
+        write_trace_tag(&self.sub_batch_id.0.to_le_bytes())
+    }
+
     fn take_receipt_lookup(&mut self) -> TabletWriteSubBatch {
         self.label_arena = Vec::new();
         self.series = Vec::new();

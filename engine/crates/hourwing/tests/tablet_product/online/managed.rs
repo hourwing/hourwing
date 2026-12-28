@@ -14,6 +14,7 @@ impl Task {
         let process = spawn(
             Command::new(root.join("hourwing-test-server"))
                 .current_dir(root)
+                .env("HOURWING_LOG", write_log_filter())
                 .args(args)
                 .stdout(output.try_clone().unwrap())
                 .stderr(output),
@@ -174,7 +175,7 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
         .as_secs() as i64
         - 3600;
     let mut times = Vec::new();
-    let wave = |times: &mut Vec<i64>| {
+    let wave = |times: &mut Vec<i64>, target, phase| {
         let index = times.len();
         let time = (start + index as i64) * 1000;
         let data: Vec<_> = names
@@ -189,13 +190,8 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
                 )
             })
             .collect();
-        let (status, body) = push(gateway, ROUTE, &data).unwrap();
-        assert_eq!(
-            status,
-            204,
-            "wave {index}: {}",
-            String::from_utf8_lossy(&body)
-        );
+        // All six Node handles use the original supervisor's gateway (sender 0).
+        push_wave(root, (gateway, 0), phase, target, index, &data);
         times.push(time);
         let expected = index * SERIES * SERIES + SERIES * (SERIES - 1) / 2;
         assert_eq!(
@@ -247,7 +243,7 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
             }
         }
     };
-    wave(&mut times);
+    wave(&mut times, 3, "managed-initial");
     let invite = [
         "join",
         "--cluster",
@@ -277,7 +273,7 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
     )
     .wait(false);
     assert!(!root.join("host/state/node-5").exists());
-    wave(&mut times);
+    wave(&mut times, 4, "managed-invited");
     let incoming = [
         "join",
         "--cluster",
@@ -301,7 +297,7 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
                 host.output(),
                 learner.output()
             );
-            wave(&mut times);
+            wave(&mut times, count as u64, "managed-joining");
             thread::sleep(Duration::from_millis(180));
         }
         Task::run(root, &format!("again-{count}"), &args).wait(true);
@@ -348,7 +344,7 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
     let mut fourth = Task::run(root, "restart-other", &incoming);
     second.ready();
     assert_metric_history(gateway, &times, "online_total");
-    wave(&mut times);
+    wave(&mut times, 6, "managed-restarted");
     assert_metric_history(gateway, &times, "online_total");
     check_disks(&nodes);
     eprintln!(

@@ -2,8 +2,8 @@
 //! Unified distributed Prometheus HTTP server entry point (M1-G6).
 
 use crate::runtime::{
-    first_param, parse_duration_nanos_param, percent_decode, ClusterHttpError, ClusterRuntime,
-    DiscoveryEndpoint, WriteProtocol, WriteSummary,
+    first_param, parse_duration_nanos_param, percent_decode, write_trace_tag, ClusterHttpError,
+    ClusterRuntime, DiscoveryEndpoint, WriteProtocol, WriteSummary, WRITE_TRACE,
 };
 use crate::selector::RequestError;
 use bytes::Bytes;
@@ -44,6 +44,19 @@ const WRITE_ADMISSION_DEADLINE: Duration = Duration::from_secs(8);
 const BODY_DEADLINE: Duration = Duration::from_secs(60);
 const MAX_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+// Match a single-use connection before the body (and its tag) is available.
+#[derive(Clone, Copy)]
+struct WriteClientPort(u16);
+
+fn mark_write_connection<B>(req: &mut Request<B>, peer: SocketAddr) {
+    if req.method() == Method::POST
+        && tracing::event_enabled!(target: WRITE_TRACE, tracing::Level::TRACE)
+        && req.uri().path().ends_with("/api/v1/write")
+    {
+        req.extensions_mut().insert(WriteClientPort(peer.port()));
+    }
+}
 
 /// Trait alias for HTTP request bodies accepted by [`ClusterHttpApp`].
 pub trait ClusterRequestBody:
@@ -990,6 +1003,12 @@ impl ClusterHttpApp {
             + MAX_WRITE_DECODED_BYTES.min(want.saturating_mul(16).max(1 << 20))
             + want.saturating_mul(4))
         .min(self.runtime.config().memory.write_bytes());
+        let trace = req.extensions().get::<WriteClientPort>().map(|port| {
+            tracing::trace!(target: WRITE_TRACE, parent: None,
+                client_port = port.0, listen_port = self.listen_addr.map(|addr| addr.port()),
+                budget_ms = WRITE_ADMISSION_DEADLINE.as_millis() as u64, "write admission");
+            (port.0, Instant::now())
+        });
         let admission = tokio::time::timeout(WRITE_ADMISSION_DEADLINE, async {
             let slot = self.write_inflight.clone().acquire_owned().await?;
             let credits = self
@@ -1009,6 +1028,13 @@ impl ClusterHttpApp {
             }
         };
 
+        let admitted = trace.map(|(client_port, started)| {
+            let now = Instant::now();
+            tracing::trace!(target: WRITE_TRACE, parent: None, client_port,
+                admission_us = now.duration_since(started).as_micros() as u64,
+                "write admitted");
+            (client_port, now)
+        });
         let raw_headers = collect_raw_headers(req.headers());
         let body = match tokio::time::timeout(
             BODY_DEADLINE,
@@ -1052,10 +1078,22 @@ impl ClusterHttpApp {
         }
 
         let rt = Arc::clone(&self.runtime);
+        let queued = admitted.map(|(client_port, admitted)| {
+            tracing::trace!(target: WRITE_TRACE, parent: None, client_port,
+                body_us = admitted.elapsed().as_micros() as u64,
+                "write queued");
+            (client_port, Instant::now())
+        });
         let task_res =
             tokio::task::spawn_blocking(move || -> Result<WriteSummary, ClusterHttpError> {
                 // The blocking job can outlive its HTTP connection.
                 let _permits = permits;
+                if let Some((client_port, queued)) = queued {
+                    tracing::trace!(target: WRITE_TRACE, parent: None,
+                        client_port, blocking_queue_us = queued.elapsed().as_micros() as u64,
+                        tag = write_trace_tag(&body),
+                        "write started");
+                }
                 let mut decompressed = Vec::new();
                 hourwing_remote::snappy_decompress(
                     &body,
@@ -1071,6 +1109,12 @@ impl ClusterHttpApp {
             })
             .await;
 
+        if let Some((client_port, queued)) = queued {
+            tracing::trace!(target: WRITE_TRACE, parent: None, client_port,
+                task_us = queued.elapsed().as_micros() as u64,
+                status = match &task_res { Ok(Ok(_)) => 204, Ok(Err(e)) => e.status_code, Err(_) => 500 },
+                "write result");
+        }
         match task_res {
             Ok(Ok(written)) => {
                 let mut resp = plain_reply(StatusCode::NO_CONTENT, Bytes::new());
@@ -1770,7 +1814,7 @@ where
         tokio::select! {
             Some(_) = conns.join_next(), if conns.len() >= MAX_CONNECTIONS => {}
             acc = listener.accept(), if conns.len() < MAX_CONNECTIONS => {
-                let (stream, _) = match acc {
+                let (stream, peer) = match acc {
                     Ok(pair) => pair,
                     Err(e) => {
                         tracing::warn!(error = %e, "HTTP accept failed");
@@ -1780,7 +1824,8 @@ where
                 let _ = stream.set_nodelay(true);
                 let conn_app = Arc::clone(&app);
                 let mut conn_shutdown = shutdown_rx.clone();
-                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                let svc = service_fn(move |mut req: Request<hyper::body::Incoming>| {
+                    mark_write_connection(&mut req, peer);
                     let a = Arc::clone(&conn_app);
                     async move { Ok::<_, Infallible>(a.handle(req).await) }
                 });
@@ -1809,7 +1854,7 @@ where
         tokio::select! {
             Some(_) = conns.join_next(), if conns.len() >= MAX_CONNECTIONS => {}
             acc = listener.accept(), if conns.len() < MAX_CONNECTIONS => {
-                let (stream, _) = match acc {
+                let (stream, peer) = match acc {
                     Ok(pair) => pair,
                     Err(e) => {
                         tracing::warn!(error = %e, "HTTP accept failed");
@@ -1819,7 +1864,8 @@ where
                 let _ = stream.set_nodelay(true);
                 let conn_app = Arc::clone(&app);
                 let mut conn_shutdown = shutdown_rx.clone();
-                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                let svc = service_fn(move |mut req: Request<hyper::body::Incoming>| {
+                    mark_write_connection(&mut req, peer);
                     let a = Arc::clone(&conn_app);
                     async move { Ok::<_, Infallible>(a.handle(req).await) }
                 });
