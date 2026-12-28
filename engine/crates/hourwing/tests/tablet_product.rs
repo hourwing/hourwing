@@ -537,6 +537,48 @@ fn start_storage_cluster_named(
     (nodes, tls, config)
 }
 
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WalDiagSize {
+    Bytes(u64),
+    Vanished,
+}
+
+fn enumerate_wal_files(pool: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(pool)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("wal-") {
+            entries.push((name, entry.path()));
+        }
+    }
+    Ok(entries)
+}
+
+fn read_wal_diag_sizes(
+    pool: &Path,
+    entries: Vec<(String, PathBuf)>,
+) -> std::io::Result<Vec<(String, WalDiagSize)>> {
+    let mut wal = Vec::with_capacity(entries.len());
+    for (name, path) in entries {
+        let size = match fs::metadata(&path) {
+            Ok(meta) => WalDiagSize::Bytes(meta.len()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let _ = fs::read_dir(pool)?;
+                WalDiagSize::Vanished
+            }
+            Err(err) => return Err(err),
+        };
+        wal.push((name, size));
+    }
+    wal.sort_unstable();
+    Ok(wal)
+}
+
+fn snapshot_wal_diag(pool: &Path) -> std::io::Result<Vec<(String, WalDiagSize)>> {
+    read_wal_diag_sizes(pool, enumerate_wal_files(pool)?)
+}
+
 fn assert_receipts(nodes: &[Node], tablets: &BTreeSet<u64>, min_seq: u64, stage: &str) {
     for &tid in tablets {
         let (p, s) = pair(tid);
@@ -560,23 +602,81 @@ fn assert_receipts(nodes: &[Node], tablets: &BTreeSet<u64>, min_seq: u64, stage:
                 "{replica}"
             );
             let pool = node.pool_dir();
-            let mut wal = fs::read_dir(pool)
-                .unwrap()
-                .map(|f| f.unwrap().path())
-                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("wal-"))
-                .map(|p| {
-                    (
-                        p.file_name().unwrap().to_string_lossy().into_owned(),
-                        fs::metadata(&p).unwrap().len(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            wal.sort_unstable();
+            let wal = snapshot_wal_diag(&pool).unwrap();
             eprintln!(
                 "{stage} node={id} pid={} disk={} replica={replica} wal={wal:?}",
                 storage["pid"], storage["directory"]
             );
         }
+    }
+}
+
+#[test]
+fn assert_receipts_wal_diag_marks_vanished_file_and_keeps_other_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let vanished = temp.path().join("wal-0000000000000001.log");
+    let present = temp.path().join("wal-0000000000000002.log");
+    let non_wal = temp.path().join("MANIFEST");
+    let present_bytes = b"active-wal-segment-data";
+    fs::write(&vanished, b"rotated-wal").unwrap();
+    fs::write(&present, present_bytes).unwrap();
+    fs::write(&non_wal, b"other").unwrap();
+
+    let entries = enumerate_wal_files(temp.path()).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["wal-0000000000000001.log", "wal-0000000000000002.log"])
+    );
+
+    fs::remove_file(&vanished).unwrap();
+    let wal = read_wal_diag_sizes(temp.path(), entries).unwrap();
+    assert_eq!(
+        wal,
+        [
+            ("wal-0000000000000001.log".to_owned(), WalDiagSize::Vanished),
+            (
+                "wal-0000000000000002.log".to_owned(),
+                WalDiagSize::Bytes(present_bytes.len() as u64),
+            ),
+        ]
+    );
+    assert_eq!(
+        snapshot_wal_diag(temp.path()).unwrap(),
+        [(
+            "wal-0000000000000002.log".to_owned(),
+            WalDiagSize::Bytes(present_bytes.len() as u64),
+        )]
+    );
+
+    let moved_pool = temp.path().join("moved-pool");
+    fs::create_dir(&moved_pool).unwrap();
+    fs::write(moved_pool.join("wal-0000000000000004.log"), b"moved-wal").unwrap();
+    let moved_entries = enumerate_wal_files(&moved_pool).unwrap();
+    assert_eq!(moved_entries.len(), 1);
+    let renamed_pool = temp.path().join("moved-pool-renamed");
+    fs::rename(&moved_pool, &renamed_pool).unwrap();
+    let moved_err = read_wal_diag_sizes(&moved_pool, moved_entries).unwrap_err();
+    assert_eq!(moved_err.kind(), std::io::ErrorKind::NotFound);
+
+    let missing = snapshot_wal_diag(&temp.path().join("missing-pool")).unwrap_err();
+    assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+
+    let not_a_dir = snapshot_wal_diag(&non_wal).unwrap_err();
+    assert_ne!(not_a_dir.kind(), std::io::ErrorKind::NotFound);
+
+    #[cfg(unix)]
+    {
+        let loop_dir = temp.path().join("metadata-error");
+        fs::create_dir(&loop_dir).unwrap();
+        let loop_wal = loop_dir.join("wal-0000000000000003.log");
+        std::os::unix::fs::symlink("wal-0000000000000003.log", &loop_wal).unwrap();
+        let loop_entries = enumerate_wal_files(&loop_dir).unwrap();
+        assert_eq!(loop_entries.len(), 1);
+        let err = read_wal_diag_sizes(&loop_dir, loop_entries).unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
     }
 }
 
