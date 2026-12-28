@@ -2202,14 +2202,16 @@ mod tests {
         c.expansion = Some(placement);
         let up = BTreeSet::from([1, 2, 3, 4]);
         // Ordered sources are 1, 2, 3 towards 4 and destinations 1, 3
-        // from 4. Drop only the link involving 3 in the selected round.
-        for (reverse, miss, gate) in [
-            (false, 3, r#"Forward("first_unproven")"#),
-            (true, 2, r#"Reverse("first_unproven")"#),
-            (true, 4, r#"Reverse("recheck_unproven")"#),
+        // from 4. If 3 -> 4 fails first, only 4 -> 1 needs a recheck.
+        for (reverse, miss, reverse_probes, gate) in [
+            (false, 3, 3, r#"Forward("first_unproven")"#),
+            (true, 2, 3, r#"Reverse("first_unproven")"#),
+            (true, 4, 4, r#"Reverse("recheck_unproven")"#),
         ] {
             let mut count = 0;
+            let mut reverse_count = 0;
             let proof = reachability::Checked::test_join_paths(&c, |back| {
+                reverse_count += usize::from(back);
                 if back == reverse {
                     count += 1;
                     if count == miss {
@@ -2218,6 +2220,7 @@ mod tests {
                 }
                 Some(1)
             });
+            assert_eq!(reverse_count, reverse_probes);
             let mut checks = PlacementChecks::default();
             let (changes, stuck) = c.plan_reconfigurations_with_targets(
                 &up,

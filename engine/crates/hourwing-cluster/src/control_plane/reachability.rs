@@ -217,7 +217,10 @@ impl Checked {
             paths.requests.retain(|key, q| {
                 if let Some(link) = links.get(key) {
                     if first.is_none_or(|old| old.get(key) == Some(link)) {
-                        return true;
+                        // A reverse link cannot serve any tablet without its
+                        // forward link. The forward link may also serve copies
+                        // that never needed the reverse direction.
+                        return !q.reverse || links.contains_key(&(q.target, q.source, false));
                     }
                     tracing::debug!(?key, "Data preflight process or connection changed");
                 }
@@ -448,6 +451,18 @@ impl socket::SocketControlPlane {
         let proof = if source == self.rpc.id {
             self.answer(source, q.clone(), Some(deadline))?
         } else {
+            // Earlier STATUS calls on this lane may have outlived the
+            // caller's catalog. Skip only a known mismatch, never wait for
+            // the store or infer a version from a peer's missing proof.
+            if self
+                .voter
+                .store
+                .inner
+                .try_read()
+                .is_some_and(|state| state.catalog.catalog_version != q.version)
+            {
+                return None;
+            }
             let request = Status {
                 data_probe: Some(q.clone()),
                 ..Default::default()
@@ -965,6 +980,20 @@ mod tests {
             let new = catalog.catalog_version;
             let moved = &catalog.tablets[&(0, 1)];
             let previous = &before.tablets[&(0, 1)];
+            // The move also invalidates queued STATUS calls for unchanged
+            // tablets. Source 3 would accept the call and stall.
+            let unchanged = &catalog.tablets[&(0, 3)];
+            assert_eq!(
+                Member::from(unchanged),
+                Member::from(&before.tablets[&(0, 3)])
+            );
+            let queued = Paths::for_plan(&before, term, before.expansion.as_ref().unwrap());
+            let checked = control.check_paths(queued);
+            assert_eq!(
+                checked.check(term, &catalog, unchanged, 2),
+                Err(PathBlock::Forward("catalog_version_changed"))
+            );
+            assert_eq!(statuses.load(Ordering::Relaxed), 1);
             for (request_term, version, tablet, reason, matches) in [
                 (term + 1, new, moved, "term_changed", true),
                 (term, old, moved, "catalog_version_changed", true),
