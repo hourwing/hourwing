@@ -8,6 +8,7 @@
 //! whole tablet, and the source reads part files without holding its pool lock.
 
 use super::*;
+use crate::control_plane::reachability::HandoffProof;
 use crate::control_plane::repair::{
     Assignment, CoverageReport, Departure, DepartureReply, TabletAssignment, HANDOFF_BATCH_WAIT,
 };
@@ -956,9 +957,11 @@ impl ClusterRuntime {
             .filter(|a| a.handoff)
             .map(|a| (a.tablet, a.epoch))
             .collect();
-        if !handoffs.is_empty() && control.handoff_reachable(&handoffs) {
-            let revoked =
-                self.revoke_matching_leases(|tablet, epoch| handoffs.contains(&(tablet, epoch)));
+        if let Some(proof) = control.probe_handoffs(&handoffs) {
+            let revoked = self.revoke_matching_leases(
+                |tablet, epoch| handoffs.contains(&(tablet, epoch)),
+                Some(proof),
+            );
             // A replacement leader may issue another challenge in response
             // to the confirmation. Retry the exchange with a fresh request.
             if !revoked.is_empty()
@@ -1773,38 +1776,44 @@ impl ClusterRuntime {
 
     /// Revokes every local primary lease for good: this process never serves those epochs again.
     fn revoke_primary_leases(&self) -> Vec<(u32, u64, u64)> {
-        self.revoke_matching_leases(|_, _| true)
+        self.revoke_matching_leases(|_, _| true, None)
     }
 
     fn revoke_matching_leases(
         &self,
         selected: impl Fn(TabletId, Epoch) -> bool,
+        handoff: Option<HandoffProof<'_>>,
     ) -> Vec<(u32, u64, u64)> {
         let Ok((_, node)) = self.product_node() else {
             return Vec::new();
         };
         let mut leases = node.leases.write();
-        node.fences
+        let candidates: Vec<_> = node
+            .fences
             .watermarks()
-            .iter()
-            .filter_map(|&(group, tid, _)| {
+            .into_iter()
+            .filter_map(|(_, tid, _)| {
                 let fence = node.fences.get(tid)?;
-                (fence.role == TabletRole::Primary && selected(tid, fence.installed_epoch)).then(
-                    || {
-                        leases
-                            .entry(tid)
-                            .or_insert_with(|| {
-                                MonotonicReadLease::new(
-                                    tid,
-                                    fence.installed_epoch,
-                                    LeaseTimingConfig::default(),
-                                )
-                                .expect("valid tablet lease")
-                            })
-                            .revoke(fence.installed_epoch);
-                        (group.0, tid.0, fence.installed_epoch.0)
-                    },
-                )
+                (fence.role == TabletRole::Primary && selected(tid, fence.installed_epoch))
+                    .then_some((fence.scope_group, tid, fence.installed_epoch))
+            })
+            .collect();
+        // Decide once under the lease write lock, after any wait for leases
+        // or fences. The catalog read ends before mutating the lease map.
+        if candidates.is_empty() || handoff.is_some_and(|proof| !proof.current(&candidates)) {
+            return Vec::new();
+        }
+        candidates
+            .into_iter()
+            .map(|(group, tid, epoch)| {
+                leases
+                    .entry(tid)
+                    .or_insert_with(|| {
+                        MonotonicReadLease::new(tid, epoch, LeaseTimingConfig::default())
+                            .expect("valid tablet lease")
+                    })
+                    .revoke(epoch);
+                (group.0, tid.0, epoch.0)
             })
             .collect()
     }
@@ -1874,24 +1883,30 @@ mod install_tests {
         .unwrap()
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn epoch_applied_during_renewal_installs_before_unrelated_enrollment() {
-        // One metadata voter, three storage placements, two real RF=2 stores.
-        let root = tempfile::tempdir().unwrap();
-        let addr: SocketAddr = ([127, 0, 0, 1], 1).into();
-        let clock = Arc::new(SystemMonoClock::new());
-        let control = SocketControlPlane::open(
-            PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1, addr)]))),
+    fn open_control(
+        root: &Path,
+        id: u64,
+        voter: SocketAddr,
+        clock: &Arc<SystemMonoClock>,
+    ) -> Arc<SocketControlPlane> {
+        SocketControlPlane::open(
+            PeerRpc::for_test(id, Arc::new(BTreeMap::from([(1, voter)]))),
             clock.clone(),
-            root.path().join("raft-state.json"),
+            root.join(format!("raft-{id}.json")),
             false,
             BTreeMap::new(),
             DEFAULT_DEAD_NODE_DELAY_NS,
-            LocalDiskState::new(root.path().to_owned(), Default::default()),
+            LocalDiskState::new(root.to_owned(), Default::default()),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn bootstrap(
+        control: &SocketControlPlane,
+        clock: &SystemMonoClock,
+    ) -> Vec<InitialTabletSpec> {
         control.initialize_genesis_voter().await.unwrap();
-        let mut specs = build_uniform_shared_specs(3, 8).unwrap();
+        let specs = build_uniform_shared_specs(3, 8).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while control.assignments(NodeId(1)).is_empty() {
                 control.bootstrap_catalog_if_needed(&specs);
@@ -1902,6 +1917,206 @@ mod install_tests {
         .unwrap();
         let silence = control.voter.silence_window_remaining_ns(clock.now());
         clock.floor_ns.fetch_add(silence, Ordering::SeqCst);
+        specs
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_rechecks_the_proven_catalog_before_revoking_local_leases() {
+        use crate::control_plane::disk_watermarks::DiskUsageReport;
+        use crate::control_plane::{CpRequest, StorageExpansion};
+
+        let root = tempfile::tempdir().unwrap();
+        let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = source.local_addr().unwrap();
+        let b = target.local_addr().unwrap();
+        let clock = Arc::new(SystemMonoClock::new());
+        let control = open_control(root.path(), 1, a, &clock);
+        let peer = open_control(root.path(), 2, a, &clock);
+        let specs = bootstrap(&control, &clock).await;
+        control
+            .voter
+            .propose(CpRequest::BeginRebalance {
+                version: control.applied_catalog_version(),
+                plan: StorageExpansion {
+                    node: 2,
+                    primaries: BTreeSet::from([1, 4]),
+                    secondaries: BTreeSet::new(),
+                },
+            })
+            .unwrap();
+        let rpc = PeerRpc::for_test(
+            1,
+            Arc::new(BTreeMap::from([
+                (1, a),
+                (2, b),
+                (3, ([127, 0, 0, 1], 1).into()),
+            ])),
+        );
+        let local = open(root.path(), rpc.clone(), &control, &clock, &specs);
+        let remote = open(root.path(), rpc.with_id(2), &peer, &clock, &specs);
+        let (me, node) = local.product_node().unwrap();
+        local.renew_node_leases(me, node).unwrap();
+        let before = node.leases.read().clone();
+        assert!(before[&TabletId(1)].expires_at().is_some());
+        assert!(before[&TabletId(4)].expires_at().is_some());
+
+        // Both directions use the real Data lane. Change local eligibility
+        // after the learner has answered the last reverse challenge.
+        let replies = Arc::new(AtomicU64::new(0));
+        let server = tokio::spawn(rpc.clone().serve(source, {
+            let local = local.clone();
+            move |from, method, body| {
+                let reply = local.receive_product_rpc(from, method, &body);
+                async move { reply }
+            }
+        }));
+        let learner = tokio::spawn(rpc.with_id(2).serve(target, {
+            let peer = peer.clone();
+            let replies = replies.clone();
+            let control = control.clone();
+            let clock = clock.clone();
+            move |from, method, body| {
+                let peer = peer.clone();
+                let remote = remote.clone();
+                let replies = replies.clone();
+                let control = control.clone();
+                let clock = clock.clone();
+                async move {
+                    if peer_rpc::is_raft_method(method) {
+                        return peer.receive_raft(from, method, &body).await;
+                    }
+                    if method != peer_rpc::STATUS {
+                        return remote.receive_product_rpc(from, method, &body);
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        let reply = peer.data_status(from, &body).unwrap();
+                        assert!(reply["data_proof"].is_object());
+                        if replies.fetch_add(1, Ordering::SeqCst) == 1 {
+                            control.voter.disk_watermarks.record(
+                                NodeId(2),
+                                clock.now(),
+                                DiskUsageReport {
+                                    total_bytes: 100,
+                                    available_bytes: 1,
+                                },
+                            );
+                        }
+                        peer_rpc::reply(Ok(reply)).map_err(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap()
+                }
+            }
+        }));
+        control.add_handoff_test_learner(2, b).await;
+        let sync = || {
+            let log = control.voter.ensure_linearizable_leader().unwrap();
+            peer.wait_applied_log(log, Instant::now() + Duration::from_secs(5))
+                .unwrap();
+        };
+        sync();
+        let version = control.applied_catalog_version();
+        assert_eq!(
+            local.install_product_tablets(&control, &mut ErrorLog::default()),
+            Outcome::Idle
+        );
+        assert_eq!(replies.load(Ordering::SeqCst), 2);
+        assert_eq!(control.applied_catalog_version(), version);
+        assert_eq!(*node.leases.read(), before);
+        control.voter.disk_watermarks.record(
+            NodeId(2),
+            clock.now(),
+            DiskUsageReport {
+                total_bytes: 100,
+                available_bytes: 90,
+            },
+        );
+
+        // Both challenges passed. An unrelated Raft publication leaves the
+        // same handoffs, roles and installed epochs, but invalidates the pass.
+        let handoffs = BTreeSet::from([1, 4].map(|id| (TabletId(id), Epoch(1))));
+        let selected = |tid, epoch| handoffs.contains(&(tid, epoch));
+        let stale = control.probe_handoffs(&handoffs).unwrap();
+        control
+            .voter
+            .propose(CpRequest::EnsureRouteKey {
+                route_key: "tenant-a".into(),
+                shared_k: None,
+            })
+            .unwrap();
+        assert!(control.applied_catalog_version() > version);
+        assert_eq!(
+            control.assignments(me).iter().filter(|a| a.handoff).count(),
+            2
+        );
+        assert!(local
+            .revoke_matching_leases(selected, Some(stale))
+            .is_empty());
+        assert_eq!(*node.leases.read(), before);
+
+        // The catalog can also move one primary before storage installs
+        // that epoch. Do not reuse the old batch for the remaining member.
+        sync();
+        let stale = control.probe_handoffs(&handoffs).unwrap();
+        clock.floor_ns.fetch_add(
+            LeaseTimingConfig::default().planned_switch_lease_wait_ns(),
+            Ordering::SeqCst,
+        );
+        control
+            .voter
+            .failover_tablet_unplanned(
+                ScopeGroupId::SHARED,
+                TabletId(1),
+                NodeId(2),
+                Some(NodeId(3)),
+                TabletSeq::ZERO,
+                None,
+                Some(NodeId(2)),
+                None,
+                clock.now(),
+            )
+            .unwrap();
+        assert_eq!(
+            node.fences.get(TabletId(1)).unwrap().role,
+            TabletRole::Primary
+        );
+        assert!(local
+            .revoke_matching_leases(selected, Some(stale))
+            .is_empty());
+        assert_eq!(*node.leases.read(), before);
+
+        // A fresh pass can revoke the remaining tablet with its new proof.
+        sync();
+        local.renew_node_leases(me, node).unwrap();
+        assert!(node.leases.read()[&TabletId(4)].expires_at().is_some());
+        assert_eq!(
+            local.install_product_tablets(&control, &mut ErrorLog::default()),
+            Outcome::Idle
+        );
+        assert_eq!(replies.load(Ordering::SeqCst), 8);
+        assert!(matches!(
+            node.leases.read()[&TabletId(4)].check_before_read(
+                Epoch(1),
+                TabletSeq::ZERO,
+                None,
+                clock.as_ref()
+            ),
+            Err(ContractError::LeaseRevoked { .. })
+        ));
+        assert!(node.leases.read()[&TabletId(7)].expires_at().is_some());
+        server.abort();
+        learner.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn epoch_applied_during_renewal_installs_before_unrelated_enrollment() {
+        // One metadata voter, three storage placements, two real RF=2 stores.
+        let root = tempfile::tempdir().unwrap();
+        let addr: SocketAddr = ([127, 0, 0, 1], 1).into();
+        let clock = Arc::new(SystemMonoClock::new());
+        let control = open_control(root.path(), 1, addr, &clock);
+        let mut specs = bootstrap(&control, &clock).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peers = Arc::new(BTreeMap::from([
             (1, addr),
@@ -1912,7 +2127,7 @@ mod install_tests {
         let local = open(root.path(), rpc.clone(), &control, &clock, &specs);
         let (me, node) = local.product_node().unwrap();
         local.renew_node_leases(me, node).unwrap();
-        let revoked = local.revoke_matching_leases(|tid, _| matches!(tid.0, 4 | 7));
+        let revoked = local.revoke_matching_leases(|tid, _| matches!(tid.0, 4 | 7), None);
         assert_eq!(revoked.len(), 2);
         ClusterRuntime::announce(
             &control,

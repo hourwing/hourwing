@@ -167,6 +167,46 @@ pub(super) struct Checked {
     expires: Option<Instant>,
 }
 
+/// Both directions passed. The last remote answer can still arrive after the
+/// local answer has gone stale. Consume this once at the lease decision.
+pub(crate) struct HandoffProof<'a> {
+    voter: &'a OpenRaftVoterHandle,
+    target: u64,
+    checked: Checked,
+}
+
+impl HandoffProof<'_> {
+    pub(crate) fn current(self, candidates: &[(ScopeGroupId, TabletId, Epoch)]) -> bool {
+        // Match assignments(): followers need not have the leader's disk
+        // reports. Sample local telemetry before taking the catalog read.
+        let v = self.voter;
+        let disk = v
+            .disk_watermarks
+            .snapshot(&BTreeSet::from([self.target]), v.clock.now());
+        if !disk.high_or_critical.is_empty() || v.slow_disk.is_suspect(self.target) {
+            return false;
+        }
+        let state = v.store.inner.read();
+        let c = &state.catalog;
+        let Some(plan) = &c.expansion else {
+            return false;
+        };
+        if plan.node != self.target || c.draining_nodes.contains(&self.target) || !c.stable_pairs()
+        {
+            return false;
+        }
+        let term = v.current_term();
+        candidates.iter().all(|&(group, tablet, epoch)| {
+            c.tablets.get(&(group.0, tablet.0)).is_some_and(|t| {
+                t.epoch == epoch.0
+                    && t.primary == v.voter_id.0
+                    && plan.needs_handoff(t)
+                    && self.checked.check(term, c, t, self.target).is_ok()
+            })
+        })
+    }
+}
+
 impl Checked {
     // Re-challenge after all initial dials. A different process or connection
     // never counts as a confirmation.
@@ -445,38 +485,50 @@ impl socket::SocketControlPlane {
         Checked::probe(paths, end, |requests| self.probe_sources(requests, end))
     }
 
-    pub(super) fn plan_reachable(&self, paths: Paths) -> bool {
+    fn complete_paths(&self, paths: Paths) -> Option<Checked> {
         let count = paths.requests.len();
         let checked = self.check_paths(paths);
-        count > 0 && checked.fresh() && checked.paths.requests.len() == count
+        (count > 0 && checked.fresh() && checked.paths.requests.len() == count).then_some(checked)
     }
 
-    pub(crate) fn handoff_reachable(&self, handoffs: &BTreeSet<(TabletId, Epoch)>) -> bool {
-        let term = self.voter.current_term();
+    pub(super) fn plan_reachable(&self, paths: Paths) -> bool {
+        self.complete_paths(paths).is_some()
+    }
+
+    pub(crate) fn probe_handoffs(
+        &self,
+        handoffs: &BTreeSet<(TabletId, Epoch)>,
+    ) -> Option<HandoffProof<'_>> {
+        if handoffs.is_empty() {
+            return None;
+        }
         let mut paths = Paths::default();
-        {
+        let target = {
             let state = self.voter.store.inner.read();
             let c = &state.catalog;
-            let Some(plan) = &c.expansion else {
-                return false;
-            };
-            let mut matched = 0;
-            for t in c
-                .tablets
-                .values()
-                .filter(|t| handoffs.contains(&(TabletId(t.tablet_id), Epoch(t.epoch))))
-            {
-                if !plan.needs_handoff(t) || t.primary != self.rpc.id {
-                    return false;
+            let plan = c.expansion.as_ref()?;
+            let term = self.voter.current_term();
+            let mut matched = BTreeSet::new();
+            for t in c.tablets.values() {
+                let key = (TabletId(t.tablet_id), Epoch(t.epoch));
+                if !handoffs.contains(&key) {
+                    continue;
+                }
+                if !plan.needs_handoff(t) || t.primary != self.rpc.id || !matched.insert(key) {
+                    return None;
                 }
                 paths.add(term, c.catalog_version, t, plan.node, true);
-                matched += 1;
             }
-            if matched != handoffs.len() {
-                return false;
+            if matched.len() != handoffs.len() {
+                return None;
             }
-        }
-        self.plan_reachable(paths)
+            plan.node
+        };
+        Some(HandoffProof {
+            voter: &self.voter,
+            target,
+            checked: self.complete_paths(paths)?,
+        })
     }
 
     pub(super) fn repair_paths(&self) -> Checked {
@@ -560,6 +612,27 @@ impl socket::SocketControlPlane {
             }
         }
         self.check_paths(paths)
+    }
+}
+
+#[cfg(test)]
+impl socket::SocketControlPlane {
+    // The storage tests use one metadata voter. Replicate its real catalog
+    // to the second Data endpoint so STATUS can answer the reverse challenge.
+    pub(crate) async fn add_handoff_test_learner(&self, id: u64, addr: std::net::SocketAddr) {
+        self.rpc
+            .extend_directory(&BTreeMap::from([(id, addr.into())]));
+        self.voter
+            .raft
+            .add_learner(
+                id,
+                BasicNode {
+                    addr: addr.to_string(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
     }
 }
 
