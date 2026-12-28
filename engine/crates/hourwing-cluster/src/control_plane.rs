@@ -1955,6 +1955,21 @@ impl CpRaftStore {
 
     /// Applies `f` to a copy of the state and publishes it only after the disk image is durable.
     fn update<T>(&self, f: impl FnOnce(&mut CpStoreInner) -> io::Result<T>) -> io::Result<T> {
+        // A disk sync and a second writer waiting for the same image can occupy both
+        // Raft workers. Hand off scheduling before taking the lock, keeping the entire
+        // transaction on the caller's stack through publication or error.
+        if self.disk.is_some()
+            && tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+                handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+            })
+        {
+            tokio::task::block_in_place(|| self.update_inner(f))
+        } else {
+            self.update_inner(f)
+        }
+    }
+
+    fn update_inner<T>(&self, f: impl FnOnce(&mut CpStoreInner) -> io::Result<T>) -> io::Result<T> {
         let (guard, out) = if let Some(disk) = &self.disk {
             // Serialize writers from snapshot through publication. Routing and lease
             // readers can still inspect the last durable image during the disk sync.

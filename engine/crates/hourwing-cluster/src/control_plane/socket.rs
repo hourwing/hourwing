@@ -2205,6 +2205,67 @@ mod tests {
     }
 
     #[test]
+    fn disk_writers_leave_the_raft_executor_free_to_receive_a_flushed_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft-state.json");
+        let mut store = RaftDisk::open_store(path.clone(), false, cluster_versions()).unwrap();
+        let executor = DedicatedRaftExecutor::new().unwrap();
+        let rt = executor.rt.as_ref().unwrap();
+        let entry = |index| CpEntry {
+            log_id: log_id(1, index),
+            payload: EntryPayload::Normal(CpRequest::SetNodeMembership {
+                node_id: 1,
+                healthy: true,
+            }),
+        };
+        // The first append's reply is already ready. Receiving it needs no store lock.
+        let (tx, flushed) = CpTypeConfig::oneshot();
+        rt.block_on(store.append([entry(0)], IOFlushed::signal(tx)))
+            .unwrap();
+
+        // Pin the published image. One writer must wait to upgrade after persisting,
+        // the other to acquire the writer slot. Neither can finish until we release it.
+        let published = store.inner.read();
+        let mut log = store.clone();
+        let mut builder = store.clone();
+        let (entered, started) = mpsc::channel();
+        let appending = entered.clone();
+        let append = rt.spawn(async move {
+            appending.send(()).unwrap();
+            log.blocking_append([entry(1)]).await.unwrap();
+        });
+        let snapshot = rt.spawn(async move {
+            entered.send(()).unwrap();
+            builder.build_snapshot().await.unwrap();
+        });
+        let bound = Duration::from_secs(5);
+        started.recv_timeout(bound).unwrap();
+        started.recv_timeout(bound).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let response = rt.spawn(async move {
+            flushed.await.unwrap().unwrap();
+            tx.send(()).unwrap();
+        });
+        let received = rx.recv_timeout(bound);
+        assert!(!append.is_finished() && !snapshot.is_finished());
+        assert_eq!(published.log.len(), 1);
+        assert_eq!(published.snapshots_built, 0);
+        drop(published);
+        rt.block_on(append).unwrap();
+        rt.block_on(snapshot).unwrap();
+        rt.block_on(response).unwrap();
+        received.expect("pending disk writers starved a ready Raft response");
+
+        let reopened = RaftDisk::open_store(path, true, cluster_versions()).unwrap();
+        for image in [&store, &reopened] {
+            let state = image.inner.read();
+            assert_eq!(state.log.get(&0), Some(&entry(0)));
+            assert_eq!(state.log.get(&1), Some(&entry(1)));
+            assert_eq!(state.snapshots_built, 1);
+        }
+    }
+
+    #[test]
     fn readers_keep_the_last_durable_catalog_until_publication() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("raft-state.json");
