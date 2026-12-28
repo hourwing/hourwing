@@ -2121,6 +2121,7 @@ impl ControlPlaneService for GatewayControlPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openraft::storage::RaftLogStorageExt;
     use openraft::testing::log::{StoreBuilder, Suite};
     use openraft::type_config::TypeConfigExt;
     use openraft::StorageError;
@@ -2528,6 +2529,171 @@ mod tests {
             openraft::impls::leader_id_adv::LeaderId { term, node_id: 1 },
             index,
         )
+    }
+
+    // Start with a real three-voter image committed and applied through T1-N1.22.
+    async fn append_term_blank(path: &Path, tail: Option<CpEntry>) -> (CpRaftStore, CpEntry) {
+        std::fs::write(
+            path,
+            include_bytes!("testdata/openraft-0.9-raft-state.json"),
+        )
+        .unwrap();
+        let mut store = RaftDisk::open_store(path.to_owned(), true, cluster_versions()).unwrap();
+        let mut index = 23;
+        if let Some(entry) = tail {
+            store.blocking_append([entry]).await.unwrap();
+            index += 1;
+        }
+        let vote = CpVote::new_committed(2, 3);
+        store.save_vote(&vote).await.unwrap();
+        let blank = CpEntry {
+            log_id: CpLogId::new(vote.leader_id, index),
+            payload: EntryPayload::Blank,
+        };
+        store.blocking_append([blank.clone()]).await.unwrap();
+        (store, blank)
+    }
+
+    #[tokio::test]
+    async fn term_blank_shares_the_commit_image_but_waits_for_apply_to_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft-state.json");
+        let (mut log, blank) = append_term_blank(&path, None).await;
+        let mut sm = log.clone();
+        let old = Some(log_id(1, 22));
+        let new = Some(blank.log_id);
+        let catalog = sm.catalog_snapshot();
+        let reopen = || RaftDisk::open_store(path.clone(), true, cluster_versions()).unwrap();
+        assert_eq!(reopen().applied_state().await.unwrap().0, old);
+        log.save_committed(new).await.unwrap();
+        assert_eq!(sm.applied_state().await.unwrap().0, old);
+        // A crash immediately after saving the commit needs no replay of the blank.
+        let mut recovered = reopen();
+        assert_eq!(recovered.read_committed().await.unwrap(), new);
+        assert_eq!(recovered.applied_state().await.unwrap().0, new);
+        assert_eq!(recovered.catalog_snapshot(), catalog);
+
+        // Even an intervening snapshot must see the published prefix and preserve
+        // the durable one. Publishing apply must not replace the file again.
+        assert_eq!(sm.build_snapshot().await.unwrap().meta.last_log_id, old);
+        assert_eq!(reopen().applied_state().await.unwrap().0, new);
+        #[cfg(unix)]
+        let image = std::fs::File::open(&path).unwrap();
+        sm.apply(futures_util::stream::iter([Ok((blank, None))]))
+            .await
+            .unwrap();
+        assert_eq!(sm.applied_state().await.unwrap().0, new);
+        assert_eq!(sm.catalog_snapshot(), catalog);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                image.metadata().unwrap().ino(),
+                std::fs::metadata(&path).unwrap().ino()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn term_blank_cannot_skip_an_unapplied_catalog_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft-state.json");
+        let pending = CpEntry {
+            log_id: log_id(1, 23),
+            payload: EntryPayload::Normal(CpRequest::EnsureRouteKey {
+                route_key: "pending".into(),
+                shared_k: None,
+            }),
+        };
+        let (mut store, blank) = append_term_blank(&path, Some(pending.clone())).await;
+        let new = Some(blank.log_id);
+        store.save_committed(new).await.unwrap();
+        let mut before = RaftDisk::open_store(path.clone(), true, cluster_versions()).unwrap();
+        assert_eq!(before.applied_state().await.unwrap().0, Some(log_id(1, 22)));
+        assert!(!before
+            .catalog_snapshot()
+            .route_key_to_scope
+            .contains_key("pending"));
+        store
+            .apply(futures_util::stream::iter([
+                Ok((pending, None)),
+                Ok((blank, None)),
+            ]))
+            .await
+            .unwrap();
+        let mut after = RaftDisk::open_store(path, true, cluster_versions()).unwrap();
+        assert_eq!(after.applied_state().await.unwrap().0, new);
+        assert!(after
+            .catalog_snapshot()
+            .route_key_to_scope
+            .contains_key("pending"));
+    }
+
+    #[tokio::test]
+    async fn term_blank_batched_with_a_later_change_persists_the_whole_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft-state.json");
+        let (mut store, blank) = append_term_blank(&path, None).await;
+        let previous = store.committed_mutation_count();
+        store.save_committed(Some(blank.log_id)).await.unwrap();
+        let change = CpEntry {
+            log_id: CpLogId::new(blank.log_id.leader_id, blank.log_id.index + 1),
+            payload: EntryPayload::Normal(CpRequest::EnsureRouteKey {
+                route_key: "next".into(),
+                shared_k: None,
+            }),
+        };
+        let end = Some(change.log_id);
+        store.blocking_append([change.clone()]).await.unwrap();
+        store.save_committed(end).await.unwrap();
+        let mut before = RaftDisk::open_store(path.clone(), true, cluster_versions()).unwrap();
+        assert_eq!(before.applied_state().await.unwrap().0, Some(blank.log_id));
+        assert_eq!(before.committed_mutation_count(), previous);
+        store
+            .apply(futures_util::stream::iter([
+                Ok((blank, None)),
+                Ok((change, None)),
+            ]))
+            .await
+            .unwrap();
+        let mut after = RaftDisk::open_store(path, true, cluster_versions()).unwrap();
+        assert_eq!(after.applied_state().await.unwrap().0, end);
+        assert_eq!(after.committed_mutation_count(), previous + 1);
+        assert!(after
+            .catalog_snapshot()
+            .route_key_to_scope
+            .contains_key("next"));
+    }
+
+    #[tokio::test]
+    async fn term_blank_cannot_publish_after_a_disk_failure() {
+        for committed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("raft-state.json");
+            let (mut store, blank) = append_term_blank(&path, None).await;
+            let new = Some(blank.log_id);
+            if committed {
+                store.save_committed(new).await.unwrap();
+            }
+            // Fail the commit itself or a writer between commit and apply.
+            std::fs::create_dir(path.with_extension("tmp")).unwrap();
+            if committed {
+                assert!(store.save_vote(&CpVote::new(3, 2)).await.is_err());
+                assert!(store
+                    .apply(futures_util::stream::iter([Ok((blank, None))]))
+                    .await
+                    .is_err());
+            } else {
+                assert!(store.save_committed(new).await.is_err());
+            }
+            assert!(store.disk.as_ref().unwrap().is_failed());
+            let old = Some(log_id(1, 22));
+            assert_eq!(store.applied_state().await.unwrap().0, old);
+            let mut recovered = RaftDisk::open_store(path, true, cluster_versions()).unwrap();
+            let durable = if committed { new } else { old };
+            assert_eq!(recovered.read_committed().await.unwrap(), durable);
+            assert_eq!(recovered.applied_state().await.unwrap().0, durable);
+        }
     }
 
     /// `testdata/openraft-0.9-raft-state.json` was written by a 0.9 voter after 20 route keys:

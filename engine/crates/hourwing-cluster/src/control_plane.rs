@@ -1914,6 +1914,10 @@ struct CpStoreInner {
     last_purged_log_id: Option<CpLogId>,
     log: BTreeMap<u64, CpEntry>,
     last_applied_log: Option<CpLogId>,
+    /// A term-opening blank already durable with its commit. Live readers and snapshot
+    /// builders still see the previous prefix until OpenRaft delivers the apply stream.
+    #[serde(skip)]
+    durable_term_blank: Option<CpLogId>,
     last_membership: CpStoredMembership,
     catalog: CpReplicatedCatalog,
     current_snapshot: Option<(CpSnapshotMeta, Vec<u8>)>,
@@ -1957,7 +1961,15 @@ impl CpRaftStore {
             let guard = self.inner.upgradable_read();
             let mut next = guard.clone();
             let out = f(&mut next)?;
+            // Carry the durable cursor through intervening writes (e.g. a newer vote).
+            // A normal apply batch or snapshot installation supplies its own cursor.
+            let applied = next.last_applied_log;
+            if applied != guard.last_applied_log {
+                next.durable_term_blank = None;
+            }
+            next.last_applied_log = next.durable_term_blank.or(applied);
             disk.persist(&next)?;
+            next.last_applied_log = applied;
             let mut guard = parking_lot::RwLockUpgradableReadGuard::upgrade(guard);
             *guard = next;
             (guard, out)
@@ -2052,6 +2064,25 @@ impl RaftLogStorage<CpTypeConfig> for CpRaftStore {
             return Ok(());
         }
         self.update(|state| {
+            // OpenRaft saves the commit before queuing apply. The election blank's only
+            // effect is its log ID, so one durable image suffices when its entire prefix
+            // is already applied. Never infer this from the vote or term alone.
+            if let (Some(prev), Some(id)) = (state.last_applied_log, committed) {
+                if self.disk.is_some()
+                    && state.committed == Some(prev)
+                    && prev.index.checked_add(1) == Some(id.index)
+                    && prev.leader_id.term < id.leader_id.term
+                    && state
+                        .vote
+                        .is_some_and(|v| v.committed && v.leader_id == id.leader_id)
+                    && state
+                        .log
+                        .get(&id.index)
+                        .is_some_and(|e| e.log_id == id && matches!(e.payload, EntryPayload::Blank))
+                {
+                    state.durable_term_blank = Some(id);
+                }
+            }
             state.committed = committed;
             Ok(())
         })
@@ -2144,6 +2175,19 @@ impl RaftStateMachine<CpTypeConfig> for CpRaftStore {
         }
         if batch.is_empty() {
             return Ok(());
+        }
+        // Only the exact, responder-free election blank can skip another disk sync.
+        // Serialize with writers so a concurrent disk failure still stops publication.
+        if let [(entry, None)] = batch.as_slice() {
+            if matches!(entry.payload, EntryPayload::Blank) {
+                let mut state = self.inner.write();
+                if state.durable_term_blank == Some(entry.log_id)
+                    && self.disk.as_ref().is_some_and(|disk| !disk.is_failed())
+                {
+                    state.last_applied_log = state.durable_term_blank.take();
+                    return Ok(());
+                }
+            }
         }
         // One durable image per batch; responses leave only after it is on disk.
         let responses = self.update(|guard| {
