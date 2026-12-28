@@ -19,6 +19,8 @@
 //!   across three waves (pre-cut, post-cut before restart, post-restart) via real readiness,
 //!   RF=2 primary/secondary watermarks, and raw `/api/v1/export`, proving both post-cut waves
 //!   remain source-only while the fresh-CA restored cluster contains ONLY pre-cut data.
+//! - Probes PromQL on all three ingresses at first readiness and immediately after the
+//!   continuation ACK, before waiting for convergence or replica parity.
 //! - Local three-process graceful-stop/cold-restart functional regression ONLY: does NOT claim
 //!   crash/power-loss durability (`SIGKILL`/ungraceful power cut), dual-version compatibility,
 //!   or multi-host network/storage verification.
@@ -343,6 +345,183 @@ fn assert_raw_export_parity(node: &Node, expected: &Samples, stage: &str) -> Sam
         node.id
     );
     got
+}
+
+// A ready ingress can still fail closed while a primary installs its lease. A successful
+// matrix must already include every ACK in this history, with no points from the other side
+// of the cut. Never retry a partial, malformed or stale success.
+fn check_restore_matrix(node: &Node, stage: &str, expected: &Samples, ready: Instant) -> bool {
+    // This raw selector includes all four waves, including both source-only writes.
+    let reply = query(node, ROUTE, &format!("{METRIC}[10s]"), TIME_MS / 1000 + 10);
+    let label = format!("{stage} +{:?} ingress={}", ready.elapsed(), node.id);
+    let (code, body) = reply.unwrap_or_else(|err| panic!("{label}: {err}"));
+    let json: Value = serde_json::from_slice(&body).unwrap_or_else(|err| {
+        panic!(
+            "{label} HTTP {code}: {err}: {}",
+            String::from_utf8_lossy(&body)
+        )
+    });
+    if code == 503 {
+        assert!(
+            json["status"] == "error"
+                && json["errorType"] == "unavailable"
+                && json["error"].as_str().is_some_and(|s| !s.is_empty())
+                && json.get("data").is_none(),
+            "{label} unexpected HTTP 503: {json}"
+        );
+        eprintln!("{label} HTTP 503, no samples served: {json}");
+        return false;
+    }
+    assert_eq!(code, 200, "{label}: {json}");
+    assert_eq!(json["status"], "success", "{label}: {json}");
+    assert!(json.get("warnings").is_none(), "{label}: {json}");
+    assert_eq!(json["data"]["resultType"], "matrix", "{label}: {json}");
+    // BTreeMap orders each series by timestamp. Compare the entire array so extra,
+    // reordered and duplicate points cannot disappear during decoding.
+    let mut remaining = BTreeMap::<&str, Vec<Value>>::new();
+    for ((id, ms), value) in expected {
+        remaining
+            .entry(id)
+            .or_default()
+            .push(json!([*ms as f64 / 1000.0, value.to_string()]));
+    }
+    assert_eq!(remaining.len(), TABLET_COUNT, "{label} probe coverage");
+    for row in json["data"]["result"].as_array().expect("matrix rows") {
+        let id = row["metric"]["id"].as_str().expect("series id");
+        assert_eq!(
+            row["metric"],
+            json!({"__name__": METRIC, "id": id}),
+            "{label}"
+        );
+        assert!(row.get("histograms").is_none(), "{label}: {row}");
+        let points = remaining
+            .remove(id)
+            .unwrap_or_else(|| panic!("{label} duplicate or unexpected series: {row}"));
+        assert_eq!(row["values"], Value::Array(points), "{label} series={id}");
+    }
+    assert!(
+        remaining.is_empty(),
+        "{label} missing series: {remaining:?}"
+    );
+    eprintln!("{label} HTTP 200, {} exact points", expected.len());
+    true
+}
+
+// These snapshots are not atomic. Compare each routed replica with its own peer STATUS,
+// including the case where both routed sequences agree but both trail the local commits.
+// Signed differences are observations only, never a readiness or read-success predicate.
+fn observe_restore_watermarks(
+    nodes: &[Node],
+    cut: &BTreeMap<u64, u64>,
+    stage: &str,
+    ready: Instant,
+) {
+    let mut local = BTreeMap::new();
+    for node in nodes {
+        let peer = match node.status() {
+            Ok(peer) => peer,
+            Err(err) => {
+                eprintln!("{stage} peer={} STATUS failed: {err}", node.id);
+                continue;
+            }
+        };
+        let storage = &peer["storage"];
+        eprintln!(
+            "{stage} +{:?} peer={} pid={} term={} ingested={}",
+            ready.elapsed(),
+            storage["node"],
+            storage["pid"],
+            peer["raft"]["term"],
+            storage["metrics"]["samples_ingested"]
+        );
+        for row in storage["tablets"].as_array().expect("peer tablets") {
+            local.insert(
+                (
+                    storage["node"].as_u64().unwrap(),
+                    row["tablet"].as_u64().unwrap(),
+                ),
+                row.clone(),
+            );
+        }
+    }
+    for node in nodes {
+        let view = match cluster_status(node) {
+            Ok(view) => view,
+            Err(err) => {
+                eprintln!("{stage} ingress={} cluster status failed: {err}", node.id);
+                continue;
+            }
+        };
+        let tablets = view["tablets"].as_array().expect("routed tablets");
+        eprintln!(
+            "{stage} +{:?} ingress={} leader={} term={} catalog={} tablets={}",
+            ready.elapsed(),
+            node.id,
+            view["raft"]["leader"],
+            view["raft"]["term"],
+            view["raft"]["catalog_version"],
+            tablets.len()
+        );
+        for t in tablets {
+            let tid = t["tablet_id"].as_u64().unwrap();
+            for (role, id, seq) in [
+                ("Primary", "primary_node", "primary_committed_seq"),
+                ("Secondary", "secondary_node", "secondary_committed_seq"),
+            ] {
+                let label = format!(
+                    "{stage} ingress={} tablet={tid} {role} node={} epoch={}",
+                    node.id, t[id], t["epoch"]
+                );
+                let Some(replica) = t[id]
+                    .as_u64()
+                    .and_then(|id| local.get(&(id, tid)))
+                    .filter(|r| r["epoch"] == t["epoch"] && r["role"] == role)
+                else {
+                    eprintln!("{label} route={} no matching local replica", t[seq]);
+                    continue;
+                };
+                let route = i128::from(t[seq].as_u64().unwrap());
+                let committed = i128::from(replica["committed"].as_u64().unwrap());
+                let baseline = i128::from(cut[&tid]);
+                eprintln!("{label} cut={baseline} durable={} checkpoint={} committed={committed} ({:+}) route={route} ({:+}) lag={:+}",
+                    replica["durable"], replica["checkpoint_cut"], committed - baseline, route - baseline, committed - route);
+            }
+        }
+    }
+}
+
+fn assert_restore_visibility(
+    nodes: &[Node],
+    expected: &Samples,
+    cut: &BTreeMap<u64, u64>,
+    stage: &str,
+    ready: Instant,
+) {
+    // Finish all three independent first attempts before status requests can refresh a
+    // route. Keep even a failed reader's peers and watermarks for diagnosis.
+    let first: Vec<_> = thread::scope(|scope| {
+        let requests: Vec<_> = nodes
+            .iter()
+            .map(|node| scope.spawn(move || check_restore_matrix(node, stage, expected, ready)))
+            .collect();
+        requests.into_iter().map(|request| request.join()).collect()
+    });
+    observe_restore_watermarks(nodes, cut, stage, ready);
+    let mut refused = Vec::new();
+    for (node, result) in nodes.iter().zip(first) {
+        match result {
+            Ok(true) => {}
+            Ok(false) => refused.push(node),
+            Err(err) => std::panic::resume_unwind(err),
+        }
+    }
+    if !refused.is_empty() {
+        let label = format!("{stage} after explicit unavailability");
+        eventually(&label, || {
+            refused.retain(|node| !check_restore_matrix(node, &label, expected, ready));
+            refused.is_empty().then_some(())
+        });
+    }
 }
 
 fn flip_hex_digest(digest: &str) -> String {
@@ -914,6 +1093,14 @@ fn v2_backup_export_assemble_and_restore_after_source_restart() {
 
     let restored_nodes = start_restored(&nodes, &bin, &restored_dir, &fresh_ca, &[]);
     wait_for_ready_ingresses(&restored_nodes);
+    let ready = Instant::now();
+    assert_restore_visibility(
+        &restored_nodes,
+        &pre_cut_expected,
+        &pre_cut_watermarks,
+        "first-ready",
+        ready,
+    );
     let (restored_leader_id, _) = wait_for_three_node_convergence(
         &restored_nodes,
         false,
@@ -971,6 +1158,7 @@ fn v2_backup_export_assemble_and_restore_after_source_restart() {
 
     // Confirm the restored fresh-CA cluster also accepts fresh post-restore writes cleanly while
     // both post-cut source waves remain absent.
+    observe_restore_watermarks(&restored_nodes, &pre_cut_watermarks, "before-wave4", ready);
     let mut restored_expected = pre_cut_expected.clone();
     let wave4 = build_wave(&series_by_tablet, 5_525, 400.25);
     write_wave_eventually(
@@ -978,6 +1166,13 @@ fn v2_backup_export_assemble_and_restore_after_source_restart() {
         &wave4,
         &mut restored_expected,
         "wave-4 fresh writes on restored cluster across all 8 tablets",
+    );
+    assert_restore_visibility(
+        &restored_nodes,
+        &restored_expected,
+        &pre_cut_watermarks,
+        "wave4-ack",
+        ready,
     );
     let min_seq_wave4: BTreeMap<u64, u64> = restored_watermarks
         .iter()
@@ -998,6 +1193,15 @@ fn v2_backup_export_assemble_and_restore_after_source_restart() {
             );
         }
     }
+
+    // Sample the same processes again after the normal RF=2 and export checks. Do not poll
+    // for a newer route or infer a catch-up time between the two observations.
+    observe_restore_watermarks(
+        &restored_nodes,
+        &pre_cut_watermarks,
+        "wave4-verified",
+        ready,
+    );
 
     // Confirm all original source artifacts inside the tempfile fixture remained untouched.
     assert_eq!(
