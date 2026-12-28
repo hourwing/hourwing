@@ -3734,7 +3734,7 @@ impl OpenRaftVoterHandle {
                     term,
                     applied_in_term,
                     fresh_quorum,
-                    committed_term = ?metrics.committed.map(|id| id.leader_id.term),
+                    committed_term = ?metrics.local_committed.map(|id| id.leader_id.term),
                     applied_term = ?metrics.last_applied.map(|id| id.leader_id.term),
                     stored_in_term = ?stored_in_term,
                     observed_term_age_ns,
