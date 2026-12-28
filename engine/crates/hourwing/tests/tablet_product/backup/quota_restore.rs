@@ -20,8 +20,8 @@
 //!   4. Partially filled product (`skew:part`: `max_active_series = 4`, `shard_limit = 1` per
 //!      tablet) with only 1 of 4 tablets filled pre-cut so both source and restored clusters
 //!      explicitly distinguish per-shard conservative rejection from true global exhaustion.
-//! - Keeps ample headroom on `new_series_burst` (400; 100/shard) and `max_new_series_per_hour`
-//!   (4,000; 1,000/shard) so no rate or burst rejection can mask `active_series` enforcement.
+//! - Restored rate buckets start empty. Require enough reported uptime for the first token on
+//!   each shard before probing active limits. A rate or burst rejection still fails the test.
 //! - Uses single-series real-timestamp (`SystemTime::now()`) Remote Write POSTs throughout (no
 //!   empty routes, no empty requests, no fixed sleeps), routes actively via live `raft.routes`
 //!   `ScopeId` + `select_shared_macro_subset` + `route_shared_slot`, and runs one real V2 backup
@@ -154,12 +154,13 @@ enum ActiveQuotaTarget {
 }
 
 #[derive(Clone, Copy)]
-struct ExpectedActiveCounts {
+struct ExpectedCounts {
     prod_cap: u64,
     prod_room: u64,
     ns_alpha: u64,
     ns_beta: u64,
     skew_part: u64,
+    new_series_in_window: u64,
 }
 
 fn now_ms() -> i64 {
@@ -195,6 +196,7 @@ fn cluster_status(node: &Node) -> std::io::Result<Value> {
 fn wait_for_converged_cluster(
     nodes: &[Node],
     required_routes: &[&str],
+    min_uptime_seconds: u64,
     label: &str,
 ) -> ClusterView {
     assert_eq!(nodes.len(), 3);
@@ -227,6 +229,9 @@ fn wait_for_converged_cluster(
                 && s["raft"]["applied"] == s["raft"]["committed"]
                 && s["raft"]["routes"] == *ref_routes
                 && s["storage"]["poisoned"] == false
+                && s["storage"]["uptime_seconds"]
+                    .as_u64()
+                    .is_some_and(|uptime| uptime >= min_uptime_seconds)
         });
         if !agreed {
             return None;
@@ -618,7 +623,7 @@ fn assert_export_matches_ledger(
     }
 }
 
-fn assert_cardinality_status(nodes: &[Node], expected: ExpectedActiveCounts, stage: &str) {
+fn assert_cardinality_status(nodes: &[Node], expected: ExpectedCounts, stage: &str) {
     let total_expected = expected.prod_cap
         + expected.prod_room
         + expected.ns_alpha
@@ -651,6 +656,10 @@ fn assert_cardinality_status(nodes: &[Node], expected: ExpectedActiveCounts, sta
         assert_eq!(data["partial"], false, "{label}: {data}");
         assert_eq!(
             data["totals"]["active_series"], total_expected,
+            "{label}: {data}"
+        );
+        assert_eq!(
+            data["totals"]["new_series_in_window"], expected.new_series_in_window,
             "{label}: {data}"
         );
 
@@ -758,7 +767,7 @@ fn v2_backup_fresh_ca_restore_preserves_product_and_namespace_active_quotas() {
         node.start(&config, true);
     }
     wait_for_ready_ingresses(&nodes);
-    let initial = wait_for_converged_cluster(&nodes, &[], "initial 3-node source convergence");
+    let initial = wait_for_converged_cluster(&nodes, &[], 0, "initial 3-node source convergence");
     wait_for_dual_coverage(
         &nodes[(initial.leader - 1) as usize],
         "initial RF=2 dual coverage",
@@ -791,6 +800,7 @@ fn v2_backup_fresh_ca_restore_preserves_product_and_namespace_active_quotas() {
     let source_view = wait_for_converged_cluster(
         &nodes,
         &ALL_ROUTES,
+        0,
         "all five RouteKeys replicated across source cluster",
     );
     let source_routes = source_view.routes;
@@ -1019,12 +1029,13 @@ fn v2_backup_fresh_ca_restore_preserves_product_and_namespace_active_quotas() {
         "source skew:part conservative 429 on filled tablet",
     );
 
-    let pre_cut_counts = ExpectedActiveCounts {
+    let pre_cut_counts = ExpectedCounts {
         prod_cap: 4,
         prod_room: 4,
         ns_alpha: 4,
         ns_beta: 4,
         skew_part: 1,
+        new_series_in_window: 17,
     };
     assert_export_matches_ledger(&nodes, &pre_cut_ledger, &rejected_ids, "source-pre-cut");
     assert_cardinality_status(&nodes, pre_cut_counts, "source-pre-cut");
@@ -1211,12 +1222,13 @@ fn v2_backup_fresh_ca_restore_preserves_product_and_namespace_active_quotas() {
     );
     assert_cardinality_status(
         &nodes,
-        ExpectedActiveCounts {
+        ExpectedCounts {
             prod_cap: 4,
             prod_room: 5,
             ns_alpha: 4,
             ns_beta: 4,
             skew_part: 2,
+            new_series_in_window: 19,
         },
         "source-post-cut",
     );
@@ -1273,10 +1285,15 @@ fn v2_backup_fresh_ca_restore_preserves_product_and_namespace_active_quotas() {
 
     let restored_nodes = start_restored(&nodes, &bin, &restored_dir, &fresh_ca, &[]);
     wait_for_ready_ingresses(&restored_nodes);
+    // Product rate is checked before the namespace active cap. With no primary moves,
+    // reported uptime starts after the refill clock and is a lower bound for every shard.
+    let shard_rate = HEADROOM_RATE_PER_HOUR / u64::from(TABLETS);
+    let first_token_seconds = 3_600_u64.div_ceil(shard_rate);
     let restored_view = wait_for_converged_cluster(
         &restored_nodes,
         &ALL_ROUTES,
-        "restored 3-node fresh-CA convergence",
+        first_token_seconds,
+        "restored 3-node fresh-CA convergence and first new-series token per shard",
     );
     for node in &restored_nodes {
         assert!(
@@ -1315,7 +1332,11 @@ fn v2_backup_fresh_ca_restore_preserves_product_and_namespace_active_quotas() {
         &restored_forbidden,
         "restored-before-writes",
     );
-    assert_cardinality_status(&restored_nodes, pre_cut_counts, "restored-before-writes");
+    let recovered_counts = ExpectedCounts {
+        new_series_in_window: 0,
+        ..pre_cut_counts
+    };
+    assert_cardinality_status(&restored_nodes, recovered_counts, "restored-before-writes");
 
     // 10. Post-restore existing-identity renewals at new millisecond timestamps must genuinely
     //     write new points across all full-cap products/namespaces without double-charging quota.
@@ -1375,7 +1396,7 @@ fn v2_backup_fresh_ca_restore_preserves_product_and_namespace_active_quotas() {
         &restored_forbidden,
         "restored-after-renewals",
     );
-    assert_cardinality_status(&restored_nodes, pre_cut_counts, "restored-after-renewals");
+    assert_cardinality_status(&restored_nodes, recovered_counts, "restored-after-renewals");
 
     // 11. Extra (new) identities on globally full `prod:cap` (4/4) and shared namespace `ns` (8/8)
     //     MUST be rejected with active_series 429 on EVERY reachable tablet and land zero points.
@@ -1514,12 +1535,13 @@ fn v2_backup_fresh_ca_restore_preserves_product_and_namespace_active_quotas() {
     );
     assert_cardinality_status(
         &restored_nodes,
-        ExpectedActiveCounts {
+        ExpectedCounts {
             prod_cap: 4,
             prod_room: 6,
             ns_alpha: 4,
             ns_beta: 4,
             skew_part: 3,
+            new_series_in_window: 4,
         },
         "restored-final",
     );

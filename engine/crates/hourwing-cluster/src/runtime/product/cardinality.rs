@@ -3811,6 +3811,137 @@ mod tests {
     }
 
     #[test]
+    fn w8_recovered_namespace_active_limit_at_first_refill() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            PersistentTabletPool::open_product(
+                RealFs::default(),
+                dir.path(),
+                Arc::new(SystemMonoClock::new()),
+                TabletPoolConfig::default(),
+            )
+            .unwrap()
+        };
+        let snapshot = write_test_snapshot();
+        let scope = ScopeId::FIRST_ALLOCATABLE;
+        let (group, tablet, epoch) = (ScopeGroupId::SHARED, TabletId(1), Epoch(1));
+        let slot = SlotId(1);
+        let labels = b"__name__\xffquota_restore_probe\xff";
+        let limits = QuotaLimits {
+            max_active_series: 16,
+            new_series_burst: 100,
+            max_new_series_per_hour: 1_000,
+            ..QuotaLimits::default()
+        };
+        let mut config = CardinalityConfig::default();
+        config.tenants.insert(
+            "tenant".into(),
+            CardinalityLimits {
+                max_active_series: Some(1),
+                ..Default::default()
+            },
+        );
+        let boot = MonoMillis(1_000);
+        let mut state = PrimaryCardinality::new(limits, config, Some(boot));
+        let ts = state.current_wall_ms();
+        let mut pool = open();
+        pool.register_tablet(TabletRegistration::standard(
+            group,
+            tablet,
+            SlotRange::ALL,
+            epoch,
+            TabletRole::Primary,
+            CoverageManifest::new_full(group, tablet, SlotRange::ALL, epoch),
+        ))
+        .unwrap();
+        let (id, _, def, fresh) = pool
+            .allocate_packed_series_for_write(tablet, scope, slot, labels, OriginSeq::ZERO, None)
+            .unwrap();
+        assert!(fresh);
+        let out = pool.submit_node_write_batch(NodeWriteBatch {
+            sub_batches: vec![TabletWriteSubBatch {
+                tablet_id: tablet,
+                epoch,
+                scope_id: scope,
+                sub_batch_id: SubBatchId(1),
+                payload_sha256: [1; 32],
+                series_defs: vec![def.unwrap()],
+                samples: vec![(id, ts - EXPIRY_BUCKET_MS, SampleValue::Float(1.0))],
+                exemplars: Vec::new(),
+            }],
+        });
+        out.results[0].as_ref().unwrap();
+        drop(pool);
+
+        let mut pool = open();
+        state.recover(&pool);
+        assert_eq!(state.active_series_total(), 1);
+        let (recovered, origin, _, fresh) = pool
+            .allocate_packed_series_for_write(tablet, scope, slot, labels, OriginSeq::ZERO, None)
+            .unwrap();
+        assert_eq!(recovered, id);
+        let is_new = fresh || origin == OriginSeq::ZERO;
+        assert!(!is_new);
+
+        // Force a new expiry minute even if the disk round trip took less than a millisecond.
+        let renewal = vec![state
+            .for_tablet(tablet)
+            .change(recovered, is_new, ts)
+            .unwrap()];
+        let mut writer = CardinalityGroup::default();
+        writer
+            .reserve(&mut state, &snapshot, scope, &renewal, boot)
+            .unwrap();
+        writer.settle(&mut state, &snapshot, scope, renewal, boot);
+        writer.release_reservations(&mut state);
+        assert_eq!(state.active_series_total(), 1);
+
+        let extra = SeriesId::encode(SlotId(2), 1).unwrap();
+        let changes = [state.for_tablet(tablet).change(extra, true, ts).unwrap()];
+        let reject = |state: &mut PrimaryCardinality, now| {
+            let err = CardinalityGroup::default()
+                .reserve(state, &snapshot, scope, &changes, now)
+                .unwrap_err();
+            assert_eq!(err.status_code, 429);
+            err.message
+        };
+        let cold = reject(&mut state, MonoMillis(boot.0 + 2_806));
+        assert!(cold.contains("new_series_rate"), "{cold}");
+        assert!(
+            cold.contains("on product \"tenant\": requested=1 available=0"),
+            "{cold}"
+        );
+        assert!(cold.contains("retry_after_ms=794 "), "{cold}");
+        let first_token = MonoMillis(boot.0 + 3_600);
+        let ready = reject(&mut state, first_token);
+        assert!(
+            ready.contains("active_series (max_active_series=1)"),
+            "{ready}"
+        );
+        assert!(
+            ready.contains("on tenant \"tenant\" (product \"tenant\"): observed 2"),
+            "{ready}"
+        );
+        let target = ShardTarget {
+            scope_group: group,
+            tablet_id: tablet,
+        };
+        for key in [
+            BudgetKey::Scope(scope),
+            BudgetKey::Namespace("tenant".into()),
+        ] {
+            let entry = state.shard_ledger_entry(&key, target).unwrap();
+            assert_eq!(entry.occupied_active(), 1);
+            assert_eq!(entry.pending_new, 0);
+            assert_eq!(entry.bucket.held_tokens(), 0);
+            assert_eq!(
+                entry.bucket.preview_refilled_units(first_token),
+                u128::from(ONE_HOUR_MS)
+            );
+        }
+    }
+
+    #[test]
     fn w8_lazy_product_and_namespace_buckets_refill_from_takeover_even_after_restart() {
         let snapshot = write_test_snapshot();
         let scope = ScopeId::FIRST_ALLOCATABLE;
