@@ -1418,17 +1418,16 @@ async fn preserves_existing_rpc36_non_relocate_paths_routing_cache_expiry_and_tr
     );
 
     // 4. routing_cache.expire() is skipped on failed node_admin and triggered on success.
-    let now = MonoInstant(TEST_CLOCK_NS);
+    let clock = gateway.clock.as_ref();
+    let now = clock.now();
     gateway
         .routing_cache
-        .install(
-            now,
-            FetchedRouting {
+        .fetch_now(clock, LeaseTimingConfig::default(), || {
+            Ok(FetchedRouting {
                 sent: now,
                 state: sample_routing_state(),
-            },
-            LeaseTimingConfig::default(),
-        )
+            })
+        })
         .unwrap();
     assert!(gateway.routing_cache.valid(now).is_some());
 
