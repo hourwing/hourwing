@@ -559,17 +559,41 @@ impl RoutingState {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct RoutingGeneration {
+    mutation: u64,
+    refresh: u64,
+}
+
 #[derive(Default)]
 struct RoutingCacheState {
     entry: Option<BorrowedRouting>,
     retry_at: MonoInstant,
     refresh_requested: bool,
+    generation: RoutingGeneration,
+    /// Only one remote lookup can run under `RoutingCache::refresh`.
+    fetch_started: RoutingGeneration,
     /// No snapshot older than this catalog version may be served: a mutation this node made
     /// through the leader has committed it.
     min_version: u64,
 }
 
 impl RoutingCacheState {
+    /// A lookup overlapping a mutation can finish for its caller, but cannot seed later
+    /// lookups. A local leader lookup can also overtake a remote fetch during a handoff.
+    fn publish(&mut self, mutation: u64, entry: BorrowedRouting) -> bool {
+        if mutation != self.generation.mutation
+            || self
+                .entry
+                .as_ref()
+                .is_some_and(|e| e.catalog_version() > entry.catalog_version())
+        {
+            return false;
+        }
+        self.entry = Some(entry);
+        true
+    }
+
     /// The cached entry while its claims hold, whatever catalog it describes. Every claim names
     /// its node, or its tablet, epoch and holder, so it applies to a newer catalog only where that
     /// catalog still agrees.
@@ -614,6 +638,11 @@ impl RoutingCache {
         state.valid(now).map(|e| Arc::clone(&e.snapshot))
     }
 
+    fn begin_fetch(&self) {
+        let mut cache = self.state.lock();
+        cache.fetch_started = cache.generation;
+    }
+
     /// Caches a reply, filling in claims of the previous reply that still hold.
     fn install(
         &self,
@@ -639,16 +668,19 @@ impl RoutingCache {
         if !settled(&snapshot) {
             fresh_for_ns = fresh_for_ns.min(ROUTING_RECHECK_NS);
         }
-        cache.entry = Some(BorrowedRouting {
+        let entry = BorrowedRouting {
             fetched_at: sent,
             valid_until,
             fresh_until: MonoInstant(sent.0.saturating_add(fresh_for_ns)),
             state: Arc::new(state),
             snapshot: Arc::clone(&snapshot),
             merged: None,
-        });
-        cache.retry_at = MonoInstant::ZERO;
-        cache.refresh_requested = false;
+        };
+        let started = cache.fetch_started;
+        if cache.publish(started.mutation, entry) {
+            cache.retry_at = MonoInstant::ZERO;
+            cache.refresh_requested = started.refresh != cache.generation.refresh;
+        }
         Ok(snapshot)
     }
 
@@ -674,6 +706,7 @@ impl RoutingCache {
         if let Some(snapshot) = self.fresh(now, applied_version) {
             return Ok(snapshot);
         }
+        self.begin_fetch();
         match fetch() {
             Ok(fetched) => self.install(clock.now(), fetched, timing),
             Err(err) => {
@@ -698,6 +731,7 @@ impl RoutingCache {
         fetch: impl FnOnce() -> Result<FetchedRouting, ControlPlaneError>,
     ) -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
         let _refreshing = self.refresh.lock();
+        self.begin_fetch();
         let fetched = fetch()?;
         self.install(clock.now(), fetched, timing)
     }
@@ -706,12 +740,14 @@ impl RoutingCache {
     fn for_leader(
         &self,
         clock: &dyn Clock,
-        own: Result<CachedLeaderRouting, ControlPlaneError>,
+        lookup: impl FnOnce() -> Result<CachedLeaderRouting, ControlPlaneError>,
     ) -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
+        let mutation = self.state.lock().generation.mutation;
+        let own = lookup();
         let now = clock.now();
         match own {
             Ok(own) if own.settled => {
-                self.keep_own(now, &own);
+                self.keep_own(now, &own, mutation);
                 Ok(own.snapshot)
             }
             // A new leader learns health and leases from heartbeats. Until every node has
@@ -747,7 +783,9 @@ impl RoutingCache {
     }
 
     fn request_refresh(&self) {
-        self.state.lock().refresh_requested = true;
+        let mut state = self.state.lock();
+        state.generation.refresh = state.generation.refresh.wrapping_add(1);
+        state.refresh_requested = true;
     }
 
     /// After this node committed a catalog change through the leader, no snapshot from before it
@@ -755,6 +793,7 @@ impl RoutingCache {
     /// snapshot must be newer than the cached one.
     pub(super) fn expire(&self) {
         let mut state = self.state.lock();
+        state.generation.mutation = state.generation.mutation.wrapping_add(1);
         state.retry_at = MonoInstant::ZERO;
         if let Some(version) = state.entry.as_ref().map(BorrowedRouting::catalog_version) {
             state.min_version = state.min_version.max(version + 1);
@@ -764,7 +803,7 @@ impl RoutingCache {
     /// Keeps a leader's own settled snapshot, so it can stand in for a valid while after this
     /// node hands off leadership. The leader issued every claim in it, so they hold until its
     /// deadline on this clock.
-    fn keep_own(&self, now: MonoInstant, own: &CachedLeaderRouting) {
+    fn keep_own(&self, now: MonoInstant, own: &CachedLeaderRouting, mutation: u64) {
         let mut state = self.state.lock();
         if state
             .entry
@@ -773,14 +812,15 @@ impl RoutingCache {
         {
             return;
         }
-        state.entry = Some(BorrowedRouting {
+        let entry = BorrowedRouting {
             fetched_at: now,
             valid_until: own.valid_until_mono,
             fresh_until: MonoInstant::ZERO,
             state: Arc::clone(&own.state),
             snapshot: Arc::clone(&own.snapshot),
             merged: None,
-        });
+        };
+        state.publish(mutation, entry);
     }
 }
 
@@ -1832,7 +1872,7 @@ impl ControlPlaneService for SocketControlPlane {
         if self.voter.is_raft_leader() {
             return self
                 .routing_cache
-                .for_leader(clock, self.leader_cached_routing());
+                .for_leader(clock, || self.leader_cached_routing());
         }
         self.routing_cache
             .get(clock, applied, timing, || self.fetch_from_leader())
@@ -2451,16 +2491,16 @@ mod tests {
         let error = ControlPlaneError::NotLeader {
             leader_hint: Some(NodeId(2)),
         };
-        let fallback = cache.for_leader(&clock, Err(error.clone())).unwrap();
-        let merged = cache.for_leader(&clock, Ok(own.clone())).unwrap();
+        let fallback = cache.for_leader(&clock, || Err(error.clone())).unwrap();
+        let merged = cache.for_leader(&clock, || Ok(own.clone())).unwrap();
         assert!(primary(&fallback).read_lease_valid);
         assert!(primary(&merged).read_lease_valid);
         clock.advance_ns(2);
         assert_eq!(
-            cache.for_leader(&clock, Err(error.clone())).unwrap_err(),
+            cache.for_leader(&clock, || Err(error.clone())).unwrap_err(),
             error
         );
-        let current = cache.for_leader(&clock, Ok(own.clone())).unwrap();
+        let current = cache.for_leader(&clock, || Ok(own.clone())).unwrap();
         assert!(Arc::ptr_eq(&current, &own.snapshot));
     }
 
@@ -2604,6 +2644,142 @@ mod tests {
             .unwrap();
         assert_eq!(snapshot.catalog_version(), version + 1);
         assert!(cache.get(&clock, 0, timing, down).is_ok());
+    }
+
+    #[test]
+    fn routing_cache_does_not_repopulate_from_a_fetch_started_before_expire() {
+        let clock = SimClock::new(10 * SECOND);
+        let timing = LeaseTimingConfig::default();
+        for forced in [false, true] {
+            let cache = RoutingCache::default();
+            let mut state = routing_reply(true, true, 5 * SECOND);
+            if forced {
+                cache
+                    .get(&clock, 0, timing, || {
+                        Ok(FetchedRouting {
+                            sent: clock.now(),
+                            state: state.clone(),
+                        })
+                    })
+                    .unwrap();
+                // The reply is newer than the cached entry, yet predates our mutation.
+                state.catalog.catalog_version += 1;
+            }
+            let in_flight = || {
+                let sent = clock.now();
+                cache.expire();
+                Ok(FetchedRouting { sent, state })
+            };
+            if forced {
+                cache.fetch_now(&clock, timing, in_flight)
+            } else {
+                cache.get(&clock, 0, timing, in_flight)
+            }
+            .unwrap();
+            let down = || Err(ControlPlaneError::QuorumUnavailable("leader down".into()));
+            assert!(cache.get(&clock, 0, timing, down).is_err());
+        }
+    }
+
+    #[test]
+    fn routing_cache_preserves_a_refresh_requested_during_a_fetch() {
+        let clock = SimClock::new(10 * SECOND);
+        let timing = LeaseTimingConfig::default();
+        for forced in [false, true] {
+            let cache = RoutingCache::default();
+            let in_flight = || {
+                let sent = clock.now();
+                cache.request_refresh();
+                Ok(FetchedRouting {
+                    sent,
+                    state: routing_reply(true, true, 5 * SECOND),
+                })
+            };
+            let first = if forced {
+                cache.fetch_now(&clock, timing, in_flight)
+            } else {
+                cache.get(&clock, 0, timing, in_flight)
+            }
+            .unwrap();
+            let hit = || cache.get(&clock, 0, timing, || unreachable!()).unwrap();
+            assert!(Arc::ptr_eq(&first, &hit()));
+            clock.advance_ns(ROUTING_MIN_REFRESH_NS);
+            let next = cache
+                .get(&clock, 0, timing, || {
+                    let mut state = routing_reply(true, true, 5 * SECOND);
+                    state.catalog.catalog_version += 1;
+                    let tablet = state.catalog.tablets.get_mut(&(0, 1)).unwrap();
+                    tablet.epoch += 1;
+                    tablet.allocated_epoch += 1;
+                    Ok(FetchedRouting {
+                        sent: clock.now(),
+                        state,
+                    })
+                })
+                .unwrap();
+            assert_eq!(next.catalog_version(), first.catalog_version() + 1);
+            assert!(!primary(&next).read_lease_valid);
+            clock.advance_ns(ROUTING_MIN_REFRESH_NS);
+            assert!(Arc::ptr_eq(&next, &hit()));
+        }
+    }
+
+    #[test]
+    fn routing_cache_keeps_the_newer_catalog_across_leadership_changes() {
+        let clock = SimClock::new(10 * SECOND);
+        let timing = LeaseTimingConfig::default();
+        let cache = RoutingCache::default();
+        let mut state = routing_reply(true, true, 5 * SECOND);
+        let old = state.clone();
+        state.catalog.catalog_version += 1;
+        let own = CachedLeaderRouting {
+            key: LeaderRoutingKey {
+                term: 2,
+                last_applied_index: 2,
+                catalog_version: state.catalog.catalog_version,
+                volatile_gen: 0,
+            },
+            valid_until_mono: MonoInstant(clock.now().0 + SECOND),
+            snapshot: Arc::new(state.snapshot().unwrap()),
+            state: Arc::new(state.clone()),
+            settled: true,
+        };
+        cache
+            .for_leader(&clock, || {
+                cache.expire();
+                Ok(own.clone())
+            })
+            .unwrap();
+        assert!(cache.valid(clock.now()).is_none());
+
+        // While a previous leader's reply is on its way, this node becomes leader.
+        cache
+            .get(&clock, 0, timing, || {
+                let sent = clock.now();
+                cache.for_leader(&clock, || Ok(own.clone()))?;
+                Ok(FetchedRouting { sent, state: old })
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &cache.valid(clock.now()).unwrap(),
+            &own.snapshot
+        ));
+
+        // On handoff, a forced read from the successor completes before our last local lookup.
+        state.catalog.catalog_version += 1;
+        let version = state.catalog.catalog_version;
+        cache
+            .for_leader(&clock, || {
+                cache.fetch_now(&clock, timing, || {
+                    Ok(FetchedRouting {
+                        sent: clock.now(),
+                        state,
+                    })
+                })?;
+                Ok(own)
+            })
+            .unwrap();
+        assert_eq!(cache.valid(clock.now()).unwrap().catalog_version(), version);
     }
 
     #[test]
