@@ -3563,7 +3563,7 @@ impl ClusterRuntime {
             batch.into_iter().zip(placed_flags).zip(preverified_gens)
         {
             if !is_placed {
-                staged_inputs.push((false, item.tablet, item.epoch, None));
+                staged_inputs.push((false, item.tablet, item.epoch, item.seq, None));
                 continue;
             }
             let (samples, compact) = match item.rows {
@@ -3589,6 +3589,7 @@ impl ClusterRuntime {
                 true,
                 item.tablet,
                 item.epoch,
+                item.seq,
                 Some(hourwing_tablet_store::PreVerifiedSecondaryFrame {
                     frame: TabletReplicateFrame {
                         tablet_id: item.tablet,
@@ -3615,7 +3616,7 @@ impl ClusterRuntime {
             let _prepare = crate::latency::REPLICA_PREPARE.timer();
             check_product_storage_health(&pool)?;
             let mut frames = Vec::with_capacity(staged_inputs.len());
-            for (is_placed, tablet, epoch, frame_opt) in staged_inputs {
+            for (is_placed, tablet, epoch, seq, frame_opt) in staged_inputs {
                 let placement_valid = is_placed
                     && pool.tablet_fence_state(tablet).is_ok_and(|fence| {
                         fence.role == TabletRole::Secondary
@@ -3625,7 +3626,9 @@ impl ClusterRuntime {
                 // Zero is a negative receipt for a positive tablet sequence. Keep
                 // the existing reply shape and the original position of every frame.
                 receipts.push((
+                    is_placed,
                     placement_valid,
+                    seq,
                     DurableReplica {
                         tablet,
                         epoch,
@@ -3682,20 +3685,76 @@ impl ClusterRuntime {
                 outcome
             }
         };
+        #[derive(Clone, Copy, Debug)]
+        enum Rejection {
+            Placement,
+            Fence,
+            Sequence,
+            Storage,
+            MissingResult,
+        }
+        // Keep just the first frame per cause. Do not format storage errors
+        // (which can include request data) or log while holding the WAL gate.
+        const CAUSES: usize = Rejection::MissingResult as usize + 1;
+        let mut rejected = [None; CAUSES];
         let mut results = outcome.results.into_iter();
-        Ok(receipts
+        let receipts = receipts
             .into_iter()
-            .map(|(applied, mut receipt)| {
-                if applied {
-                    if let Some(Ok(ack)) = results.next() {
-                        receipt.durable = ack.durable_seq;
-                        receipt.committed = ack.visible_committed_seq;
-                        receipt.identity_paused = identity_paused;
+            .enumerate()
+            .map(|(index, (is_placed, applied, seq, mut receipt))| {
+                // Only frames admitted to the store have a result, including
+                // rejected writes. Never advance the iterator for a skipped frame.
+                let (reason, expected) = if applied {
+                    match results.next() {
+                        Some(Ok(ack)) => {
+                            receipt.durable = ack.durable_seq;
+                            receipt.committed = ack.visible_committed_seq;
+                            receipt.identity_paused = identity_paused;
+                            return receipt;
+                        }
+                        Some(Err(ContractError::NonContiguousTabletSeq {
+                            expected_next, ..
+                        })) => (Rejection::Sequence, Some(expected_next.0)),
+                        Some(Err(_)) => (Rejection::Storage, None),
+                        None => (Rejection::MissingResult, None),
                     }
-                }
+                } else if is_placed {
+                    (Rejection::Fence, None)
+                } else {
+                    (Rejection::Placement, None)
+                };
+                rejected[reason as usize].get_or_insert((
+                    reason,
+                    index,
+                    receipt.tablet.0,
+                    receipt.epoch.0,
+                    seq.0,
+                    expected,
+                ));
                 receipt
             })
-            .collect())
+            .collect();
+        drop(_wal);
+        static LAST: [AtomicU64; CAUSES] = [const { AtomicU64::new(0) }; CAUSES];
+        for (reason, index, tablet, epoch, seq, expected) in rejected.into_iter().flatten() {
+            if tracing::enabled!(tracing::Level::WARN)
+                && crate::control_plane::sample_routing_rejection(&LAST[reason as usize])
+            {
+                tracing::warn!(
+                    parent: None,
+                    reason = ?reason,
+                    primary = from.0,
+                    secondary = id.0,
+                    tablet,
+                    epoch,
+                    seq,
+                    index,
+                    expected,
+                    "RF=2 replica frame rejected"
+                );
+            }
+        }
+        Ok(receipts)
     }
 
     pub(super) fn pin_product_read_views(

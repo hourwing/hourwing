@@ -2482,6 +2482,48 @@ impl ClusterRuntime {
         batches: ReplicaBatches,
         join: colocated::Collect,
     ) -> Result<(TabletFailures, Option<Arc<RoutingTableSnapshot>>), ClusterHttpError> {
+        fn warn_rejected_receipt(
+            id: NodeId,
+            peer: NodeId,
+            index: usize,
+            frame: &ReplicateWrite,
+            ack: &DurableReplica,
+        ) {
+            #[derive(Clone, Copy, Debug)]
+            enum Rejection {
+                Mismatch,
+                Negative,
+                Watermark,
+            }
+            let reason = if ack.tablet != frame.tablet || ack.epoch != frame.epoch {
+                Rejection::Mismatch
+            } else if ack.durable == TabletSeq::ZERO && ack.committed == TabletSeq::ZERO {
+                Rejection::Negative
+            } else {
+                Rejection::Watermark
+            };
+            static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+            if tracing::enabled!(tracing::Level::WARN)
+                && crate::control_plane::sample_routing_rejection(&LAST[reason as usize])
+            {
+                tracing::warn!(
+                    parent: None,
+                    reason = ?reason,
+                    primary = id.0,
+                    secondary = peer.0,
+                    tablet = frame.tablet.0,
+                    epoch = frame.epoch.0,
+                    seq = frame.seq.0,
+                    index,
+                    ack_tablet = ack.tablet.0,
+                    ack_epoch = ack.epoch.0,
+                    durable = ack.durable.0,
+                    committed = ack.committed.0,
+                    "RF=2 replica receipt rejected"
+                );
+            }
+        }
+
         let mut failed = TabletFailures::new();
         if batches.is_empty() {
             return Ok((failed, None));
@@ -2589,7 +2631,7 @@ impl ClusterRuntime {
                 };
                 match receipts {
                     Ok(receipts) => {
-                        for (frame, ack) in frames.into_iter().zip(receipts) {
+                        for (index, (frame, ack)) in frames.into_iter().zip(receipts).enumerate() {
                             if peer_failed.contains_key(&frame.tablet) {
                                 continue;
                             }
@@ -2599,6 +2641,7 @@ impl ClusterRuntime {
                                 || ack.committed < frame.seq
                                 || ack.committed > ack.durable
                             {
+                                warn_rejected_receipt(id, peer, index, frame, &ack);
                                 peer_failed.insert(
                                     frame.tablet,
                                     ClusterHttpError::unavailable(
@@ -2902,6 +2945,148 @@ mod tests {
         let pool = runtime.product_node().unwrap().1.pool.read();
         let fence = pool.tablet_fence_state(TabletId(1)).unwrap();
         (fence.durable_seq, fence.committed_seq)
+    }
+
+    fn replica_warnings<T>(run: impl FnOnce() -> T) -> (T, Vec<serde_json::Value>) {
+        use std::io::{BufRead, Seek};
+        let mut log = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(log.try_clone().unwrap())
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, run);
+        log.rewind().unwrap();
+        let events = io::BufReader::new(log)
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(&line.unwrap()).unwrap()["fields"].take()
+            })
+            .filter(|fields| {
+                fields["message"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("RF=2 replica "))
+            })
+            .collect();
+        (result, events)
+    }
+
+    #[test]
+    fn replica_prefix_mixed_rejections_keep_their_wire_positions() {
+        let root = tempfile::tempdir().unwrap();
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let specs = build_uniform_shared_specs(3, 8).unwrap();
+        let control = LocalControlPlane::new(
+            &[NodeId(1), NodeId(2), NodeId(3)],
+            &specs,
+            &[],
+            LeaseTimingConfig::default(),
+        )
+        .unwrap();
+        let secondary = open_node(
+            root.path(),
+            PeerRpc::for_test(
+                2,
+                Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)])),
+            ),
+            Arc::new(control),
+            Arc::new(SystemMonoClock::new()),
+            &specs,
+            false,
+        );
+        // The route still assigns tablet 4 to this pair at epoch 1.
+        let node = secondary.product_node().unwrap().1;
+        node.pool
+            .write()
+            .fence_tablet(TabletId(4), Epoch(2))
+            .unwrap();
+        let frame = |tablet: u64, epoch: u64, seq: u64| {
+            let slot = specs[tablet as usize - 1].slot_range.start;
+            let series_id = SeriesId::encode(SlotId(slot), seq).unwrap();
+            let origin = OriginSeq::new(Epoch(epoch), TabletSeq(seq), 0);
+            let def = SeriesDef::new(
+                ScopeId::DEFAULT,
+                series_id,
+                vec![CanonicalLabel::new("__name__", format!("private_{seq}")).unwrap()],
+                origin,
+            )
+            .unwrap();
+            ReplicateWrite {
+                group: ScopeGroupId::SHARED,
+                tablet: TabletId(tablet),
+                epoch: Epoch(epoch),
+                scope: ScopeId::DEFAULT,
+                seq: TabletSeq(seq),
+                id: SubBatchId(u128::from(seq)),
+                digest: [seq as u8; 32],
+                definitions: vec![def],
+                rows: ReplicateSamples::Full(vec![TimedSample {
+                    series_id,
+                    timestamp_ms: 1,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(1.0),
+                    origin,
+                }]),
+                exemplars: Vec::new(),
+            }
+        };
+        let send = |frames: &[&ReplicateWrite]| {
+            let body = wire::encode_replicate_writes(frames, 1 << 20).unwrap();
+            let data = secondary
+                .receive_product_rpc(1, peer_rpc::REPLICATE, &body)
+                .unwrap();
+            peer_rpc::decode_reply::<Vec<DurableReplica>>(&data)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.tablet.0, r.epoch.0, r.durable.0, r.committed.0))
+                .collect::<Vec<_>>()
+        };
+        let first = frame(1, 1, 1);
+        let mut conflict = frame(1, 1, 1);
+        conflict.digest = [99; 32];
+        let (receipts, events) = replica_warnings(|| {
+            send(&[
+                &first,
+                &frame(1, 2, 2),
+                &frame(4, 1, 1),
+                &frame(1, 1, 3),
+                &conflict,
+                &frame(7, 1, 1),
+                &frame(1, 1, 2),
+            ])
+        });
+        assert_eq!(
+            receipts,
+            [
+                (1, 1, 1, 1),
+                (1, 2, 0, 0),
+                (4, 1, 0, 0),
+                (1, 1, 0, 0),
+                (1, 1, 0, 0),
+                (7, 1, 1, 1),
+                (1, 1, 2, 2),
+            ]
+        );
+        let reasons = ["Placement", "Fence", "Sequence", "Storage"];
+        assert_eq!(events.len(), reasons.len(), "{events:?}");
+        for (index, reason) in reasons.into_iter().enumerate() {
+            let event = &events[index];
+            assert_eq!(event["index"], index + 1);
+            assert_eq!(event["reason"], reason);
+            assert!(!event.to_string().contains("private_"));
+            assert!(!event.to_string().contains("digest"));
+        }
+        assert_eq!(events[2]["expected"], 2);
+        assert_eq!(events[2]["seq"], 3);
+        assert_eq!(watermarks(&secondary), (TabletSeq(2), TabletSeq(2)));
+        assert_eq!(send(&[&first]), [(1, 1, 2, 2)]);
+        assert_eq!(
+            node.pool
+                .read()
+                .tablet_fence_state(TabletId(4))
+                .unwrap()
+                .durable_seq,
+            TabletSeq::ZERO
+        );
     }
 
     #[test]
@@ -3946,6 +4131,126 @@ mod tests {
         // yet remain strictly bounded below `sent + primary_elapsed + remaining`.
         assert!(deadline > arrived + Duration::from_secs(2));
         assert!(deadline < sent + primary_elapsed + remaining);
+    }
+
+    #[tokio::test]
+    async fn replica_prefix_rejects_short_mismatched_and_negative_receipts() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rpc = PeerRpc::for_test(
+            1,
+            Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)])),
+        );
+        let specs = build_uniform_shared_specs(3, 1).unwrap();
+        let clock = Arc::new(SystemMonoClock::new());
+        let control = Arc::new(
+            LocalControlPlane::new(
+                &[NodeId(1), NodeId(2), NodeId(3)],
+                &specs,
+                &[],
+                LeaseTimingConfig::default(),
+            )
+            .unwrap(),
+        );
+        let primary = open_node(
+            &root.path().join("a"),
+            rpc.clone(),
+            control.clone(),
+            clock.clone(),
+            &specs,
+            false,
+        );
+        let secondary = open_node(
+            &root.path().join("b"),
+            rpc.with_id(2),
+            control,
+            clock,
+            &specs,
+            false,
+        );
+        let server = tokio::spawn(rpc.with_id(2).serve(listener, {
+            let secondary = secondary.clone();
+            move |peer, method, body| {
+                let secondary = secondary.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let data = secondary.receive_product_rpc(peer, method, &body)?;
+                        if method != peer_rpc::REPLICATE {
+                            return Ok(data);
+                        }
+                        let mut receipts =
+                            peer_rpc::decode_reply::<Vec<DurableReplica>>(&data).unwrap();
+                        // Perturb only replies after a real secondary sync.
+                        match receipts.as_mut_slice() {
+                            [_, middle, _] => {
+                                assert_eq!(middle.committed, TabletSeq(2));
+                                middle.committed = TabletSeq(1);
+                            }
+                            [ack] if ack.committed == TabletSeq(4) => ack.epoch = Epoch(2),
+                            _ => {}
+                        }
+                        Ok(peer_rpc::reply(Ok(receipts)).unwrap())
+                    })
+                    .await
+                    .unwrap()
+                }
+            }
+        }));
+        tokio::task::spawn_blocking(move || {
+            let send = |ids: &[u8]| {
+                primary
+                    .run_primary_group(single_tablet_requests(ids.iter().map(|&id| sub(id, id))))
+                    .unwrap()
+                    .0
+            };
+            let refused = |reply: &WriteReply| {
+                let err = reply.as_ref().err().unwrap();
+                assert_eq!(err.status_code, 503);
+                assert_eq!(
+                    err.message,
+                    "secondary did not confirm a contiguous dual-disk prefix"
+                );
+            };
+            let (_, events) = replica_warnings(|| {
+                let replies = send(&[1, 2, 3]);
+                assert!(matches!(&replies[0], Ok(PrimaryReply::Accepted(_))));
+                refused(&replies[1]);
+                refused(&replies[2]);
+                assert_eq!(watermarks(&primary), (TabletSeq(3), TabletSeq(1)));
+                assert_eq!(watermarks(&secondary), (TabletSeq(3), TabletSeq(3)));
+                // A normal retry recovers both outstanding records in sequence.
+                assert!(matches!(&send(&[3])[0], Ok(PrimaryReply::Accepted(_))));
+                assert_eq!(watermarks(&primary), (TabletSeq(3), TabletSeq(3)));
+                refused(&send(&[4])[0]);
+                assert_eq!(watermarks(&primary), (TabletSeq(4), TabletSeq(3)));
+                // The next recovery attempt gets an actual negative receipt.
+                secondary
+                    .product_node()
+                    .unwrap()
+                    .1
+                    .pool
+                    .write()
+                    .fence_tablet(TabletId(1), Epoch(2))
+                    .unwrap();
+                refused(&send(&[4])[0]);
+                assert_eq!(watermarks(&primary), (TabletSeq(4), TabletSeq(3)));
+            });
+            assert_eq!(events.len(), 3, "{events:?}");
+            assert_eq!(events[0]["reason"], "Watermark");
+            assert_eq!(events[0]["index"], 1);
+            assert_eq!(events[0]["seq"], 2);
+            assert_eq!(events[0]["durable"], 2);
+            assert_eq!(events[0]["committed"], 1);
+            assert_eq!(events[1]["reason"], "Mismatch");
+            assert_eq!(events[1]["ack_epoch"], 2);
+            assert_eq!(events[2]["reason"], "Negative");
+            assert_eq!(events[2]["durable"], 0);
+            assert_eq!(events[2]["committed"], 0);
+        })
+        .await
+        .unwrap();
+        server.abort();
     }
 
     #[tokio::test]
