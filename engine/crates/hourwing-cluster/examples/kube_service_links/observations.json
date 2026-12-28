@@ -1,0 +1,50 @@
+[
+  {
+    "scope": 2,
+    "cluster": "east",
+    "namespace": "prod",
+    "source": "export-a",
+    "event_id": "obs-svc-b-30",
+    "at_ms": 30,
+    "protocol": "TCP",
+    "caller": {"pod_uid": "pod-b", "instance": "192.0.2.8:8080"},
+    "service": {"vip": "10.96.0.42:80", "service_uid": "svc-b"},
+    "backend": {"pod_uid": "pod-b", "instance": "192.0.2.8:8080"}
+  },
+  {
+    "scope": 2,
+    "cluster": "east",
+    "namespace": "prod",
+    "source": "export-a",
+    "event_id": "obs-svc-a-16",
+    "at_ms": 16,
+    "protocol": "TCP",
+    "caller": {"pod_uid": "pod-a", "instance": "192.0.2.8:8080"},
+    "service": {"vip": "10.96.0.42:80", "service_uid": "svc-a"},
+    "backend": {"pod_uid": "pod-a", "instance": "192.0.2.8:8080"}
+  },
+  {
+    "scope": 2,
+    "cluster": "east",
+    "namespace": "prod",
+    "source": "export-a",
+    "event_id": "obs-svc-b-30",
+    "at_ms": 30,
+    "protocol": "TCP",
+    "caller": {"pod_uid": "pod-b", "instance": "192.0.2.8:8080"},
+    "service": {"vip": "10.96.0.42:80", "service_uid": "svc-b"},
+    "backend": {"pod_uid": "pod-b", "instance": "192.0.2.8:8080"}
+  },
+  {
+    "scope": 2,
+    "cluster": "east",
+    "namespace": "prod",
+    "source": "export-a",
+    "event_id": "obs-svc-a-16",
+    "at_ms": 16,
+    "protocol": "TCP",
+    "caller": {"pod_uid": "pod-a", "instance": "192.0.2.8:8080"},
+    "service": {"vip": "10.96.0.42:80", "service_uid": "svc-a"},
+    "backend": {"pod_uid": "pod-a", "instance": "192.0.2.8:8080"}
+  }
+]

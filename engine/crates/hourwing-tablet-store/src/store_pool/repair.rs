@@ -12,6 +12,8 @@ use hourwing_tablet_contract::coverage::BackfillKey;
 use hourwing_tablet_contract::fence::EpochSeqSpan;
 use hourwing_tablet_contract::ids::NodeId;
 
+mod archived;
+
 /// A logical slice export captured under the pool lock. [`SliceExport::run`] reads and decodes
 /// the captured part files without holding the lock, so writers are never blocked by a copy.
 pub struct SliceExport<F: Fs> {

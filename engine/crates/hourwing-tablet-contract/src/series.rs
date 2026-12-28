@@ -12,9 +12,12 @@ use std::collections::BTreeMap;
 use std::hash::BuildHasher;
 use std::sync::{Arc, LazyLock};
 
+pub mod entity;
+pub mod otlp_entity;
 mod overlay_map;
 mod pages;
 mod pending;
+pub mod prom_entity;
 pub(crate) use pages::FingerprintFilter;
 use pages::{BucketPages, Column, LabelSlabs};
 pub use pages::{

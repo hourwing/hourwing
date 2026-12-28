@@ -1,0 +1,105 @@
+[
+  {
+    "scope": 2, "cluster": "east", "namespace": "prod",
+    "read_consistency": "MostRecent", "requested_ms": 8, "observed_ms": 9,
+    "services": {
+      "issuer": "local", "complete": true, "watch_from": "services-r",
+      "list": {
+        "apiVersion": "v1", "kind": "ServiceList", "metadata": {"resourceVersion": "services-r"},
+        "items": [{
+          "metadata": {"namespace": "prod", "name": "checkout", "uid": "svc-a", "resourceVersion": "z"},
+          "spec": {"type": "ClusterIP", "clusterIP": "10.96.0.42",
+            "ports": [{"name": "http", "protocol": "TCP", "port": 80, "targetPort": 8080}]}
+        }]
+      }
+    },
+    "endpoint_slices": {
+      "issuer": "local", "complete": true, "watch_from": "slices-k",
+      "list": {
+        "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSliceList", "metadata": {"resourceVersion": "slices-k"},
+        "items": [{
+          "metadata": {
+            "namespace": "prod", "name": "checkout-1", "uid": "slice-a", "resourceVersion": "z",
+            "labels": {"kubernetes.io/service-name": "checkout"},
+            "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": "checkout", "uid": "svc-a", "controller": true}]
+          },
+          "addressType": "IPv4", "ports": [{"name": "http", "protocol": "TCP", "port": 8080}],
+          "endpoints": [{"addresses": ["192.0.2.8"],
+            "targetRef": {"kind": "Pod", "namespace": "prod", "name": "checkout-pod", "uid": "pod-a"}}]
+        }]
+      }
+    },
+    "watch": [
+      {
+        "services": {"continuous": true, "through_ms": 16, "observed_ms": 17, "events": [
+          {"type": "BOOKMARK", "object": {"apiVersion": "v1", "kind": "Service", "metadata": {"resourceVersion": "bookmark"}}}
+        ]},
+        "endpoint_slices": {"continuous": true, "through_ms": 14, "observed_ms": 15, "events": []}
+      },
+      {
+        "services": {"continuous": true, "through_ms": 21, "observed_ms": 22, "events": []},
+        "endpoint_slices": {"continuous": true, "through_ms": 20, "observed_ms": 21, "events": []}
+      },
+      {
+        "services": {"continuous": true, "through_ms": 23, "observed_ms": 24, "events": []},
+        "endpoint_slices": {"continuous": false, "observed_ms": 24, "events": []}
+      }
+    ]
+  },
+  {
+    "scope": 2, "cluster": "east", "namespace": "prod",
+    "read_consistency": "MostRecent", "requested_ms": 27, "observed_ms": 28,
+    "services": {
+      "issuer": "local", "complete": true, "watch_from": "services-b",
+      "list": {
+        "apiVersion": "v1", "kind": "ServiceList", "metadata": {"resourceVersion": "services-b"},
+        "items": [{
+          "metadata": {"namespace": "prod", "name": "checkout", "uid": "svc-b", "resourceVersion": "a"},
+          "spec": {"type": "ClusterIP", "clusterIP": "10.96.0.42",
+            "ports": [{"name": "http", "protocol": "TCP", "port": 80, "targetPort": 8080}]}
+        }]
+      }
+    },
+    "endpoint_slices": {
+      "issuer": "local", "complete": true, "watch_from": "slices-b",
+      "list": {
+        "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSliceList", "metadata": {"resourceVersion": "slices-b"},
+        "items": [{
+          "metadata": {
+            "namespace": "prod", "name": "checkout-1", "uid": "slice-b", "resourceVersion": "z",
+            "labels": {"kubernetes.io/service-name": "checkout"},
+            "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": "checkout", "uid": "svc-b", "controller": true}]
+          },
+          "addressType": "IPv4", "ports": [{"name": "http", "protocol": "TCP", "port": 8080}],
+          "endpoints": [{"addresses": ["192.0.2.8"], "conditions": {"ready": false},
+            "targetRef": {"kind": "Pod", "namespace": "prod", "name": "checkout-pod", "uid": "pod-b"}}]
+        }]
+      }
+    },
+    "watch": [
+      {
+        "services": {"continuous": true, "through_ms": 33, "observed_ms": 34, "events": []},
+        "endpoint_slices": {"continuous": true, "through_ms": 34, "observed_ms": 35, "events": []}
+      },
+      {
+        "services": {"continuous": true, "through_ms": 36, "observed_ms": 36, "events": []},
+        "endpoint_slices": {"continuous": true, "through_ms": 36, "observed_ms": 37, "events": [
+          {"type": "MODIFIED", "object": {
+            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+            "metadata": {
+              "namespace": "prod", "name": "checkout-1", "uid": "slice-b", "resourceVersion": "a",
+              "labels": {"kubernetes.io/service-name": "checkout"},
+              "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": "checkout", "uid": "svc-b", "controller": true}]
+            },
+            "addressType": "IPv4", "ports": [{"name": "http", "protocol": "TCP", "port": 8080}],
+            "endpoints": []
+          }}
+        ]}
+      },
+      {
+        "services": {"continuous": true, "through_ms": 40, "observed_ms": 41, "events": []},
+        "endpoint_slices": {"continuous": true, "through_ms": 41, "observed_ms": 42, "events": []}
+      }
+    ]
+  }
+]

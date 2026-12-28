@@ -16,6 +16,9 @@
 //!   28..32: footer_crc32c = crc32c(0..28): u32 LE
 //! ```
 
+pub mod cold;
+pub mod tiered_read;
+
 use crate::codec::{
     append_framed_block, build_encoded_sample_section_slice, compact_exemplar_versions,
     decode_exemplar_block_visit, decode_origin_seq, decode_page_index, decode_part_series_index,

@@ -1,0 +1,183 @@
+[
+  {
+    "scope": 2, "cluster": "east", "namespace": "prod", "read_consistency": "MostRecent",
+    "requested_ms": 9, "received_ms": 10,
+    "objects": [
+      {
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {
+          "name": "checkout-pod", "namespace": "prod", "uid": "pod-a", "resourceVersion": "p-a",
+          "ownerReferences": [
+            {"apiVersion": "apps/v1", "controller": true, "kind": "ReplicaSet", "name": "checkout-rs", "uid": "rs-a"}
+          ]
+        },
+        "spec": {
+          "nodeName": "worker",
+          "containers": [{"name": "server", "ports": [{"name": "metrics", "containerPort": 8080, "protocol": "TCP"}]}]
+        },
+        "status": {"podIP": "192.0.2.8"}
+      },
+      {
+        "apiVersion": "apps/v1", "kind": "ReplicaSet",
+        "metadata": {
+          "name": "checkout-rs", "namespace": "prod", "uid": "rs-a", "resourceVersion": "r-a",
+          "ownerReferences": [
+            {"apiVersion": "apps/v1", "controller": true, "kind": "Deployment", "name": "checkout", "uid": "deployment-a"}
+          ]
+        }
+      },
+      {
+        "apiVersion": "apps/v1", "kind": "Deployment",
+        "metadata": {"name": "checkout", "namespace": "prod", "uid": "deployment-a", "resourceVersion": "d-a"}
+      },
+      {
+        "apiVersion": "v1", "kind": "Node",
+        "metadata": {"name": "worker", "uid": "node-a", "resourceVersion": "n-a"}
+      }
+    ],
+    "confirmed_bindings": [
+      {
+        "apiVersion": "v1", "kind": "Binding",
+        "metadata": {"name": "checkout-pod", "namespace": "prod", "uid": "pod-a"},
+        "target": {"kind": "Node", "name": "worker", "uid": "node-a"}
+      }
+    ]
+  },
+  {
+    "scope": 2, "cluster": "east", "namespace": "prod", "read_consistency": "MostRecent",
+    "requested_ms": 20, "received_ms": 21,
+    "objects": [
+      {
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {
+          "name": "checkout-pod", "namespace": "prod", "uid": "pod-a", "resourceVersion": "p-a",
+          "ownerReferences": [
+            {"apiVersion": "apps/v1", "controller": true, "kind": "ReplicaSet", "name": "checkout-rs", "uid": "rs-a"}
+          ]
+        },
+        "spec": {
+          "nodeName": "worker",
+          "containers": [{"name": "server", "ports": [{"name": "metrics", "containerPort": 8080, "protocol": "TCP"}]}]
+        },
+        "status": {"podIP": "192.0.2.8"}
+      },
+      {
+        "apiVersion": "apps/v1", "kind": "ReplicaSet",
+        "metadata": {
+          "name": "checkout-rs", "namespace": "prod", "uid": "rs-a", "resourceVersion": "r-a",
+          "ownerReferences": [
+            {"apiVersion": "apps/v1", "controller": true, "kind": "Deployment", "name": "checkout", "uid": "deployment-a"}
+          ]
+        }
+      },
+      {
+        "apiVersion": "apps/v1", "kind": "Deployment",
+        "metadata": {"name": "checkout", "namespace": "prod", "uid": "deployment-a", "resourceVersion": "d-a"}
+      },
+      {
+        "apiVersion": "v1", "kind": "Node",
+        "metadata": {"name": "worker", "uid": "node-a", "resourceVersion": "n-a"}
+      }
+    ],
+    "confirmed_bindings": [
+      {
+        "apiVersion": "v1", "kind": "Binding",
+        "metadata": {"name": "checkout-pod", "namespace": "prod", "uid": "pod-a"},
+        "target": {"kind": "Node", "name": "worker", "uid": "node-a"}
+      }
+    ]
+  },
+  {
+    "scope": 2, "cluster": "east", "namespace": "prod", "read_consistency": "MostRecent",
+    "requested_ms": 24, "received_ms": 25,
+    "objects": [], "confirmed_bindings": []
+  },
+  {
+    "scope": 2, "cluster": "east", "namespace": "prod", "read_consistency": "MostRecent",
+    "requested_ms": 29, "received_ms": 30,
+    "objects": [
+      {
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {
+          "name": "checkout-pod", "namespace": "prod", "uid": "pod-b", "resourceVersion": "p-b",
+          "ownerReferences": [
+            {"apiVersion": "apps/v1", "controller": true, "kind": "ReplicaSet", "name": "checkout-rs", "uid": "rs-b"}
+          ]
+        },
+        "spec": {
+          "nodeName": "worker",
+          "containers": [{"name": "server", "ports": [{"name": "metrics", "containerPort": 8080, "protocol": "TCP"}]}]
+        },
+        "status": {"podIP": "192.0.2.8"}
+      },
+      {
+        "apiVersion": "apps/v1", "kind": "ReplicaSet",
+        "metadata": {
+          "name": "checkout-rs", "namespace": "prod", "uid": "rs-b", "resourceVersion": "r-b",
+          "ownerReferences": [
+            {"apiVersion": "apps/v1", "controller": true, "kind": "Deployment", "name": "checkout", "uid": "deployment-b"}
+          ]
+        }
+      },
+      {
+        "apiVersion": "apps/v1", "kind": "Deployment",
+        "metadata": {"name": "checkout", "namespace": "prod", "uid": "deployment-b", "resourceVersion": "d-b"}
+      },
+      {
+        "apiVersion": "v1", "kind": "Node",
+        "metadata": {"name": "worker", "uid": "node-b", "resourceVersion": "n-b"}
+      }
+    ],
+    "confirmed_bindings": [
+      {
+        "apiVersion": "v1", "kind": "Binding",
+        "metadata": {"name": "checkout-pod", "namespace": "prod", "uid": "pod-b"},
+        "target": {"kind": "Node", "name": "worker", "uid": "node-b"}
+      }
+    ]
+  },
+  {
+    "scope": 2, "cluster": "east", "namespace": "prod", "read_consistency": "MostRecent",
+    "requested_ms": 40, "received_ms": 41,
+    "objects": [
+      {
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {
+          "name": "checkout-pod", "namespace": "prod", "uid": "pod-b", "resourceVersion": "p-b",
+          "ownerReferences": [
+            {"apiVersion": "apps/v1", "controller": true, "kind": "ReplicaSet", "name": "checkout-rs", "uid": "rs-b"}
+          ]
+        },
+        "spec": {
+          "nodeName": "worker",
+          "containers": [{"name": "server", "ports": [{"name": "metrics", "containerPort": 8080, "protocol": "TCP"}]}]
+        },
+        "status": {"podIP": "192.0.2.8"}
+      },
+      {
+        "apiVersion": "apps/v1", "kind": "ReplicaSet",
+        "metadata": {
+          "name": "checkout-rs", "namespace": "prod", "uid": "rs-b", "resourceVersion": "r-b",
+          "ownerReferences": [
+            {"apiVersion": "apps/v1", "controller": true, "kind": "Deployment", "name": "checkout", "uid": "deployment-b"}
+          ]
+        }
+      },
+      {
+        "apiVersion": "apps/v1", "kind": "Deployment",
+        "metadata": {"name": "checkout", "namespace": "prod", "uid": "deployment-b", "resourceVersion": "d-b"}
+      },
+      {
+        "apiVersion": "v1", "kind": "Node",
+        "metadata": {"name": "worker", "uid": "node-b", "resourceVersion": "n-b"}
+      }
+    ],
+    "confirmed_bindings": [
+      {
+        "apiVersion": "v1", "kind": "Binding",
+        "metadata": {"name": "checkout-pod", "namespace": "prod", "uid": "pod-b"},
+        "target": {"kind": "Node", "name": "worker", "uid": "node-b"}
+      }
+    ]
+  }
+]

@@ -1,0 +1,53 @@
+[
+  {
+    "scope": 2, "cluster": "east", "source_id": 7,
+    "observed": {"unix_ns": 31000123, "precision_ns": 1}, "clock_error_ns": 0,
+    "event": {
+      "apiVersion": "events.k8s.io/v1", "kind": "Event",
+      "metadata": {"namespace": "prod", "uid": "event-b", "resourceVersion": "b-2"},
+      "regarding": {"apiVersion": "v1", "kind": "Pod", "namespace": "prod", "name": "checkout-pod", "uid": "pod-b"},
+      "type": "Normal", "reason": "Started", "eventTime": {"unix_ns": 30000000, "precision_ns": 1000000}
+    }
+  },
+  {
+    "scope": 2, "cluster": "east", "source_id": 7,
+    "observed": {"unix_ns": 35000100, "precision_ns": 1}, "clock_error_ns": 500,
+    "event": {
+      "apiVersion": "events.k8s.io/v1", "kind": "Event",
+      "metadata": {"namespace": "prod", "uid": "event-a", "resourceVersion": "z-9"},
+      "regarding": {"apiVersion": "v1", "kind": "Pod", "namespace": "prod", "name": "checkout-pod", "uid": "pod-a"},
+      "type": "Warning", "reason": "Unhealthy", "eventTime": {"unix_ns": 19123000, "precision_ns": 1000}
+    }
+  },
+  {
+    "scope": 2, "cluster": "east", "source_id": 7,
+    "observed": {"unix_ns": 60000000, "precision_ns": 1000000}, "clock_error_ns": 500,
+    "event": {
+      "apiVersion": "events.k8s.io/v1", "kind": "Event",
+      "metadata": {"namespace": "prod", "uid": "event-a", "resourceVersion": "z-9"},
+      "regarding": {"apiVersion": "v1", "kind": "Pod", "namespace": "prod", "name": "checkout-pod", "uid": "pod-a"},
+      "type": "Warning", "reason": "Unhealthy", "eventTime": {"unix_ns": 19123000, "precision_ns": 1000}
+    }
+  },
+  {
+    "scope": 2, "cluster": "east", "source_id": 7,
+    "observed": {"unix_ns": 61000000, "precision_ns": 1000000}, "clock_error_ns": 0,
+    "event": {
+      "apiVersion": "events.k8s.io/v1", "kind": "Event",
+      "metadata": {"namespace": "prod", "uid": "event-gap", "resourceVersion": "g"},
+      "regarding": {"apiVersion": "v1", "kind": "Pod", "namespace": "prod", "name": "checkout-pod", "uid": "pod-a"},
+      "type": "Warning", "reason": "Killing", "eventTime": {"unix_ns": 25000000, "precision_ns": 1000}
+    }
+  },
+  {
+    "scope": 2, "cluster": "east", "source_id": 7,
+    "observed": {"unix_ns": 62000000, "precision_ns": 1000000}, "clock_error_ns": 0,
+    "event": {
+      "apiVersion": "events.k8s.io/v1", "kind": "Event",
+      "metadata": {"namespace": "prod", "uid": "event-series", "resourceVersion": "s"},
+      "regarding": {"apiVersion": "v1", "kind": "Pod", "namespace": "prod", "name": "checkout-pod", "uid": "pod-a"},
+      "type": "Warning", "reason": "BackOff", "eventTime": {"unix_ns": 10000000, "precision_ns": 1000},
+      "series": {"count": 4, "lastObservedTime": {"unix_ns": 19000000, "precision_ns": 1000}}
+    }
+  }
+]

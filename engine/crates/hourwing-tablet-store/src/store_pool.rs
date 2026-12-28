@@ -72,6 +72,7 @@ use std::sync::Arc;
 
 mod bounds;
 mod catalog;
+pub mod cold_index;
 mod identity;
 mod online;
 #[cfg(test)]
@@ -81,6 +82,7 @@ mod rate_read;
 mod rate_window;
 mod repair;
 mod selected_read;
+mod slice_overlap;
 mod staging;
 pub use bounds::SeriesTimeBoundsStats;
 pub use online::{
@@ -6185,6 +6187,30 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         Ok(t.l1_parts.values().cloned().collect())
     }
 
+    pub(crate) fn l1_part_by_id(
+        &self,
+        tablet_id: TabletId,
+        part_id: u64,
+    ) -> Result<Option<&SingleScopePartMeta>> {
+        let t = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        Ok(t.l1_parts.get(&part_id).filter(|p| p.part_id == part_id))
+    }
+
+    // For short, read-only lookups after releasing the pool. A concurrent
+    // Arc::make_mut may copy this map, so release it before doing any I/O.
+    pub(crate) fn l1_catalog_snapshot(
+        &self,
+        tablet_id: TabletId,
+    ) -> Result<Arc<BTreeMap<u64, SingleScopePartMeta>>> {
+        self.tablets
+            .get(&tablet_id)
+            .map(|t| Arc::clone(&t.l1_parts))
+            .ok_or(ContractError::UnknownTablet(tablet_id))
+    }
+
     /// Visit recent sample maxima for local primaries, including their durable WAL tails.
     /// Checkpoint and compaction indexes already contain these maxima. A series can occur
     /// in several sources, and the caller must merge those entries by tablet and series ID.
@@ -9093,13 +9119,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         // Validate all defs and samples BEFORE writing part files.
         if let Some(parts) = &staged {
             for part in &parts.parts {
-                let current = self
-                    .fs
-                    .metadata(&part.path)
-                    .map_err(|e| ContractError::StorageIo(format!("stat staged L1 part: {e}")))?;
-                if current != part.identity {
-                    return Err(ContractError::InvalidArgument("staged L1 part changed"));
-                }
+                part.check_identity(self.fs.as_ref())?;
             }
             for def in parts.dependencies.values() {
                 if !state.directory.has_exact_definition_at_or_earlier(def) {
@@ -9187,10 +9207,39 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             milestone
         };
 
+        // Only the files may shrink. The authenticated chunks above still supply
+        // the definitions, retry entries, coverage and last key of the page.
+        // Each outstanding reservation owns a Weak from reservation through
+        // publication. Another writer could still insert an older L1 tie between
+        // our witness and this write. New reservations require exclusive access.
+        let overlap = if changed_tablet.is_none()
+            && end <= state.fence.committed_seq
+            && Arc::weak_count(&self.wal) == usize::from(prewritten)
+            && staged.as_ref().is_none_or(|s| {
+                s.parts
+                    .last()
+                    .is_some_and(|p| p.meta.part_id.checked_add(1) == Some(self.next_part_id))
+            }) {
+            slice_overlap::find(self.fs.as_ref(), &self.root, state, chunks)?
+        } else {
+            None
+        };
+        let mut staged = staged;
+        if let (Some(parts), Some(found)) = (&mut staged, &overlap) {
+            parts.filter_rows(found, self.config.zstd_level)?;
+        }
+
         let mut staged_next_part_id = self.next_part_id;
         let mut new_part_paths = Vec::new();
         for chunk in chunks {
             if (chunk.samples.is_empty() && chunk.exemplars.is_empty()) || prewritten {
+                continue;
+            }
+            let (samples, exemplars) = overlap
+                .as_ref()
+                .and_then(|found| found.remaining(chunk))
+                .unwrap_or_else(|| (chunk.samples.clone(), chunk.exemplars.clone()));
+            if samples.is_empty() && exemplars.is_empty() {
                 continue;
             }
             let part_id = staged_next_part_id;
@@ -9209,8 +9258,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     hash_shard: (0, 0),
                     zstd_level: self.config.zstd_level,
                 },
-                chunk.samples.clone(),
-                chunk.exemplars.clone(),
+                samples,
+                exemplars,
             ) {
                 Ok(m) => m,
                 Err(e) => {
@@ -9415,6 +9464,18 @@ struct StagedSlicePart {
     meta: SingleScopePartMeta,
 }
 
+impl StagedSlicePart {
+    fn check_identity(&self, fs: &impl Fs) -> Result<()> {
+        let current = fs
+            .metadata(&self.path)
+            .map_err(|e| ContractError::StorageIo(format!("stat staged L1 part: {e}")))?;
+        if current != self.identity {
+            return Err(ContractError::InvalidArgument("staged L1 part changed"));
+        }
+        Ok(())
+    }
+}
+
 /// Verified, immutable input and its unpublished files. The WAL coordinator
 /// uniquely identifies one open pool, even across reopen at the same path.
 pub struct StagedSliceParts<'a, F: Fs> {
@@ -9430,6 +9491,41 @@ pub struct StagedSliceParts<'a, F: Fs> {
 }
 
 impl<F: Fs> StagedSliceParts<'_, F> {
+    fn write_part(
+        &mut self,
+        path: PathBuf,
+        params: L1PartBuildParams,
+        samples: Vec<TimedSample>,
+        exemplars: Vec<TimedExemplar>,
+    ) -> Result<()> {
+        let (bytes, meta) =
+            crate::l1_part::encode_l1_part_bytes_with_exemplars(params, samples, exemplars)?;
+        // Capture identity from our exclusive-create handle, never by
+        // reopening a path that might already belong to another writer.
+        let file = self
+            .fs
+            .open(&path, Open::NEW)
+            .map_err(|e| ContractError::StorageIo(format!("create staged L1 part: {e}")))?;
+        let persisted =
+            hourwing_faultfs::write_all_at(&file, &bytes, 0).and_then(|()| file.sync_all());
+        // Even a short write can leave a file behind. Arm cleanup only
+        // when the handle proves which file we created.
+        let identity = file
+            .metadata()
+            .map_err(|e| ContractError::StorageIo(format!("stat staged L1 part: {e}")))?;
+        let complete = !identity.is_dir && identity.len == bytes.len() as u64;
+        self.parts.push(StagedSlicePart {
+            path,
+            identity,
+            meta,
+        });
+        persisted.map_err(|e| ContractError::StorageIo(format!("persist staged L1 part: {e}")))?;
+        if !complete {
+            return Err(ContractError::StorageIo("incomplete staged L1 part".into()));
+        }
+        Ok(())
+    }
+
     /// Keep the existing call shape, but never unlink via a caller-supplied filesystem.
     pub fn discard(self, _fs: &F) {
         drop(self);
@@ -9583,7 +9679,8 @@ impl<F: Fs> SlicePartWriter<F> {
             .filter(|chunk| !chunk.samples.is_empty() || !chunk.exemplars.is_empty())
         {
             let path = self.root.join(l1_part_filename(part_id));
-            let (bytes, meta) = crate::l1_part::encode_l1_part_bytes_with_exemplars(
+            staged.write_part(
+                path,
                 L1PartBuildParams {
                     part_id,
                     level: 1,
@@ -9595,30 +9692,6 @@ impl<F: Fs> SlicePartWriter<F> {
                 chunk.samples.clone(),
                 chunk.exemplars.clone(),
             )?;
-            // Capture identity from our exclusive-create handle, never by
-            // reopening a path that might already belong to another writer.
-            let file = self
-                .fs
-                .open(&path, Open::NEW)
-                .map_err(|e| ContractError::StorageIo(format!("create staged L1 part: {e}")))?;
-            let persisted =
-                hourwing_faultfs::write_all_at(&file, &bytes, 0).and_then(|()| file.sync_all());
-            // Even a short write can leave a file behind. Arm cleanup only
-            // when the handle proves which file we created.
-            let identity = file
-                .metadata()
-                .map_err(|e| ContractError::StorageIo(format!("stat staged L1 part: {e}")))?;
-            let complete = !identity.is_dir && identity.len == bytes.len() as u64;
-            staged.parts.push(StagedSlicePart {
-                path,
-                identity,
-                meta,
-            });
-            persisted
-                .map_err(|e| ContractError::StorageIo(format!("persist staged L1 part: {e}")))?;
-            if !complete {
-                return Err(ContractError::StorageIo("incomplete staged L1 part".into()));
-            }
             part_id += 1;
         }
         Ok(staged)

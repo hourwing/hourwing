@@ -20,7 +20,11 @@ use hourwing_tablet_contract::LabelTerm;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+mod entity;
+mod entity_groups;
 mod inspection;
+mod tiered;
+mod tiered_exemplars;
 pub use inspection::InspectionRead;
 
 type L0Catalog = Arc<BTreeMap<u64, L0PartMeta>>;

@@ -36,6 +36,8 @@ pub use types::{
 
 pub mod backup_inspect;
 pub mod control_plane;
+pub mod entity_context;
+pub mod entity_links;
 pub mod http_server;
 mod latency;
 pub mod logging;
