@@ -120,6 +120,51 @@ fn load_bearer_token(token_file: Option<String>) -> Result<Option<String>, Strin
     Ok(trimmed)
 }
 
+/// Keep only counts and flags from the last status poll, never the response or its strings.
+fn drain_observation(node_id: u64, body: &[u8]) -> Option<(bool, String)> {
+    fn show(value: Option<impl std::fmt::Display>) -> String {
+        value.map_or_else(|| "unknown".to_owned(), |v| v.to_string())
+    }
+
+    let doc: Value = serde_json::from_slice(body).ok()?;
+    let data = doc.get("data")?.as_object()?;
+    let node = data
+        .get("nodes")?
+        .as_array()?
+        .iter()
+        .find(|node| node["node_id"].as_u64() == Some(node_id));
+    let primaries = node.and_then(|n| n["primary_tablets"].as_u64());
+    let secondaries = node.and_then(|n| n["secondary_tablets"].as_u64());
+    let raft = data.get("raft");
+    let expansion = raft.and_then(|r| r.get("expansion")).map(|e| !e.is_null());
+    let catalog = raft.and_then(|r| r["catalog_version"].as_u64());
+    let tablets = data.get("tablets").and_then(Value::as_array);
+    // A failed routing snapshot can still return HTTP 200 with zero node counts and
+    // an empty tablet list. No observed pairs means catch-up is unknown.
+    let not_caught_up = tablets.filter(|ts| !ts.is_empty()).map(|ts| {
+        ts.iter()
+            .filter(|t| {
+                t["primary_caught_up"].as_bool() != Some(true)
+                    || t["secondary_caught_up"].as_bool() != Some(true)
+            })
+            .count()
+    });
+    let drained = primaries == Some(0)
+        && secondaries == Some(0)
+        && expansion == Some(false)
+        && not_caught_up == Some(0);
+    let summary = format!(
+        "primaries={}, secondaries={}, tablets={}, not_caught_up={}, expansion={}, snapshot_catalog_version={}",
+        show(primaries),
+        show(secondaries),
+        show(tablets.map(Vec::len)),
+        show(not_caught_up),
+        show(expansion),
+        show(catalog),
+    );
+    Some((drained, summary))
+}
+
 pub fn run_drain(mut args: impl Iterator<Item = String>, draining: bool) -> Result<(), String> {
     let cmd = if draining { "drain" } else { "undrain" };
     let mut url = DEFAULT_URL.to_owned();
@@ -203,14 +248,18 @@ pub fn run_drain(mut args: impl Iterator<Item = String>, draining: bool) -> Resu
         return Ok(());
     };
 
+    let mut last_status = "status unavailable".to_owned();
+    let timeout_error = |last: &str| {
+        format!(
+            "timed out after {timeout_secs}s waiting for node-{node_id} to finish draining (drain already committed at catalog_version={catalog_ver}), last observation: {last}"
+        )
+    };
     loop {
         if deadline
             .checked_duration_since(Instant::now())
             .is_none_or(|rem| rem.is_zero())
         {
-            return Err(format!(
-                "timed out after {timeout_secs}s waiting for node-{node_id} to finish draining (drain already committed at catalog_version={catalog_ver})"
-            ));
+            return Err(timeout_error(&last_status));
         }
         let (code, status_body) = match fetch_cluster_status_with_deadline(
             &url,
@@ -219,9 +268,7 @@ pub fn run_drain(mut args: impl Iterator<Item = String>, draining: bool) -> Resu
         ) {
             Ok(res) => res,
             Err(err) if Instant::now() >= deadline || err.contains("deadline exceeded") => {
-                return Err(format!(
-                        "timed out after {timeout_secs}s waiting for node-{node_id} to finish draining (drain already committed at catalog_version={catalog_ver}): {err}"
-                    ));
+                return Err(timeout_error(&last_status));
             }
             Err(err) => {
                 return Err(format!(
@@ -230,34 +277,12 @@ pub fn run_drain(mut args: impl Iterator<Item = String>, draining: bool) -> Resu
             }
         };
         if Instant::now() > deadline {
-            return Err(format!(
-                "timed out after {timeout_secs}s waiting for node-{node_id} to finish draining (drain already committed at catalog_version={catalog_ver})"
-            ));
+            return Err(timeout_error(&last_status));
         }
         if code == 200 {
-            if let Ok(status_doc) = serde_json::from_slice::<Value>(&status_body) {
-                let node_entry = status_doc["data"]["nodes"].as_array().and_then(|nodes| {
-                    nodes
-                        .iter()
-                        .find(|n| n["node_id"].as_u64() == Some(node_id))
-                });
-                let pri = node_entry
-                    .and_then(|n| n["primary_tablets"].as_u64())
-                    .unwrap_or(u64::MAX);
-                let sec = node_entry
-                    .and_then(|n| n["secondary_tablets"].as_u64())
-                    .unwrap_or(u64::MAX);
-                let expansion_idle = status_doc["data"]["raft"]["expansion"].is_null();
-                let all_caught_up =
-                    status_doc["data"]["tablets"]
-                        .as_array()
-                        .is_some_and(|tablets| {
-                            tablets.iter().all(|t| {
-                                t["primary_caught_up"].as_bool().unwrap_or(false)
-                                    && t["secondary_caught_up"].as_bool().unwrap_or(false)
-                            })
-                        });
-                if pri == 0 && sec == 0 && expansion_idle && all_caught_up {
+            if let Some((drained, summary)) = drain_observation(node_id, &status_body) {
+                last_status = summary;
+                if drained && Instant::now() < deadline {
                     println!("node-{node_id}: drained (0 primaries, 0 secondaries)");
                     return Ok(());
                 }
@@ -267,9 +292,7 @@ pub fn run_drain(mut args: impl Iterator<Item = String>, draining: bool) -> Resu
             .checked_duration_since(Instant::now())
             .unwrap_or(Duration::ZERO);
         if remaining.is_zero() {
-            return Err(format!(
-                "timed out after {timeout_secs}s waiting for node-{node_id} to finish draining (drain already committed at catalog_version={catalog_ver})"
-            ));
+            return Err(timeout_error(&last_status));
         }
         std::thread::sleep(Duration::from_millis(500).min(remaining));
     }
@@ -1296,10 +1319,11 @@ mod tests {
         };
 
         // Helper that serves scripted responses and records (verb, elapsed) for every received request.
-        fn run_scripted_drain(
+        fn run_scripted_drain_with_polls(
             delays_ms: Vec<u64>,
             post_failures: usize,
             timeout_secs: &str,
+            mut polls: impl Iterator<Item = &'static str> + Send + 'static,
         ) -> (Result<(), String>, Duration, Vec<(String, Duration)>) {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -1336,7 +1360,9 @@ mod tests {
                             let (status, body) = if verb == "GET" {
                                 (
                                     "200 OK",
-                                    r#"{"status":"success","data":{"nodes":[{"node_id":1,"primary_tablets":0,"secondary_tablets":0}],"raft":{"expansion":null},"tablets":[{"primary_caught_up":true,"secondary_caught_up":true}]}}"#,
+                                    polls.next().unwrap_or(
+                                        r#"{"status":"success","data":{"nodes":[{"node_id":1,"primary_tablets":0,"secondary_tablets":0}],"raft":{"expansion":null},"tablets":[{"primary_caught_up":true,"secondary_caught_up":true}]}}"#,
+                                    ),
                                 )
                             } else if idx < post_failures {
                                 (
@@ -1381,6 +1407,10 @@ mod tests {
             (res, elapsed, recorded)
         }
 
+        let run_scripted_drain = |delays, failures, timeout| {
+            run_scripted_drain_with_polls(delays, failures, timeout, std::iter::empty())
+        };
+
         // Case A: after-backoff (910ms 503 -> remaining < 200ms -> no second POST past 1s).
         let (res, elapsed, seen) = run_scripted_drain(vec![910, 450], 1, "1");
         assert!(res.is_err(), "after-backoff must fail with 503");
@@ -1421,6 +1451,53 @@ mod tests {
             seen.iter().all(|(_, t)| *t < Duration::from_secs(1)),
             "no request may be issued at/after 1s: {seen:?}"
         );
+
+        // A failed snapshot still returns zero placement counts. Keep polling the
+        // committed drain without resubmitting it, and report the empty observation.
+        const EMPTY: &str = r#"{"status":"success","data":{
+            "nodes":[{"node_id":1,"primary_tablets":0,"secondary_tablets":0}],
+            "raft":{"catalog_version":0,"expansion":null},"tablets":[]}}"#;
+        let (res, _, seen) =
+            run_scripted_drain_with_polls(vec![], 0, "1", std::iter::repeat(EMPTY));
+        let err = res.expect_err("zero counts without any tablets cannot prove a drain");
+        assert!(
+            err.starts_with(
+                "timed out after 1s waiting for node-1 to finish draining (drain already committed at catalog_version=8)"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("tablets=0, not_caught_up=unknown"), "{err}");
+        assert!(err.contains("snapshot_catalog_version=0"), "{err}");
+        assert_eq!(seen.iter().filter(|(verb, _)| verb == "POST").count(), 1);
+
+        // A subsequent nonempty snapshot with both replicas caught up is sufficient.
+        let (res, _, seen) = run_scripted_drain_with_polls(vec![], 0, "5", std::iter::once(EMPTY));
+        res.expect("the second status poll proves completion");
+        assert_eq!(
+            seen.iter()
+                .map(|(verb, _)| verb.as_str())
+                .collect::<Vec<_>>(),
+            ["POST", "GET", "GET"]
+        );
+
+        // Unreadable later polls must not discard the last counts or expose status data.
+        let busy = r#"{"status":"success","data":{
+            "nodes":[{"node_id":1,"primary_tablets":1,"secondary_tablets":2}],
+            "raft":{"catalog_version":10,"expansion":{"detail":"private-value"}},
+            "tablets":[{"primary_caught_up":true,"secondary_caught_up":true},
+                       {"primary_caught_up":true,"secondary_caught_up":false}]}}"#;
+        let polls = std::iter::once(busy).chain(std::iter::repeat("private-error"));
+        let (res, _, _) = run_scripted_drain_with_polls(vec![], 0, "1", polls);
+        let err = res.expect_err("a pending migration cannot prove a drain");
+        assert!(
+            err.contains("primaries=1, secondaries=2, tablets=2, not_caught_up=1"),
+            "{err}"
+        );
+        assert!(
+            err.contains("expansion=true, snapshot_catalog_version=10"),
+            "{err}"
+        );
+        assert!(!err.contains("private"), "{err}");
     }
 
     #[test]
