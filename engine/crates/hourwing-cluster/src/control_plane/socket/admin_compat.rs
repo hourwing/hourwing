@@ -1544,9 +1544,8 @@ async fn gateway_node_admin_end_to_end_against_real_socket_control_plane_leader(
             assert_eq!(from, peer_rpc::GATEWAY_SENDER_ID);
             assert_eq!(method, peer_rpc::NODE_ADMIN);
             let observed = observe_request(&body).expect("valid NodeAdminRequest JSON");
-            let raw = body.to_vec();
             let result =
-                tokio::task::spawn_blocking(move || cp.receive_control(from, method, &raw))
+                tokio::task::spawn_blocking(move || cp.receive_control(from, method, &body))
                     .await
                     .map_err(|e| e.to_string())?;
             let outcome = match &result {

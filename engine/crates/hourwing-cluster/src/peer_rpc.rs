@@ -194,7 +194,7 @@ struct Keepalive {
     timeout: Duration,
 }
 
-/// Cooperative cancellation token attached to cancellable read RPC streams on
+/// Cooperative cancellation token attached to cancellable RPC streams on
 /// the storage server. Triggered when `KIND_CANCEL` arrives, the connection
 /// closes, or the stream finishes/times out.
 pub(crate) struct StreamCancel {
@@ -237,11 +237,34 @@ impl StreamCancel {
     }
 }
 
+/// The control worker may still be queued when the stream times out or is cancelled.
+#[derive(Clone)]
+pub(crate) struct AdminCall {
+    pub(crate) deadline: Instant,
+    pub(crate) sender: u64,
+    cancel: Arc<StreamCancel>,
+}
+
+impl AdminCall {
+    pub(crate) fn new(sender: u64, accepted: Instant, cancel: Arc<StreamCancel>) -> Self {
+        Self {
+            deadline: accepted + TIMEOUT,
+            sender,
+            cancel,
+        }
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        self.cancel.is_cancelled() || Instant::now() >= self.deadline
+    }
+}
+
 pub(crate) struct PeerBody {
     bytes: Vec<u8>,
-    /// Memory and decoder reservations that end with the body.
+    /// Memory and decoder or control reservations that end with the body.
     _held: [Option<OwnedSemaphorePermit>; 2],
     cancel: Option<Arc<StreamCancel>>,
+    pub(crate) admin: Option<Box<AdminCall>>,
 }
 
 impl PeerBody {
@@ -2257,6 +2280,7 @@ impl StreamTask {
             accepted,
             credit,
             body,
+            stream_cancel,
             ..
         } = self;
         // A full Raft snapshot is one request and may take longer than other control calls.
@@ -2265,8 +2289,29 @@ impl StreamTask {
         } else {
             TIMEOUT
         };
+        let deadline = accepted + limit;
         let work = async move {
             let bytes = body.await.ok()?;
+            // RPC 36 runs on a blocking scheduler. Keep its permit with the queued
+            // body even if the transport drops the future waiting for its reply.
+            if method == NODE_ADMIN {
+                let permit = tokio::select! {
+                    biased;
+                    () = stream_cancel.cancelled() => return None,
+                    permit = Arc::clone(&server.control).acquire_owned() => permit.ok()?,
+                };
+                let admin = AdminCall::new(sender, accepted.into_std(), stream_cancel);
+                if admin.expired() {
+                    return Some(Err("peer RPC deadline exceeded".into()));
+                }
+                let body = PeerBody {
+                    bytes,
+                    _held: [credit, Some(permit)],
+                    cancel: None,
+                    admin: Some(Box::new(admin)),
+                };
+                return Some((server.handle)(sender, method, body).await);
+            }
             // Raft calls are short and never wait behind control calls that need Raft.
             let _permit = if is_raft_method(method) {
                 None
@@ -2277,10 +2322,11 @@ impl StreamTask {
                 bytes,
                 _held: [credit, None],
                 cancel: None,
+                admin: None,
             };
             Some((server.handle)(sender, method, body).await)
         };
-        deadline_outcome(tokio::time::timeout_at(accepted + limit, work).await)
+        deadline_outcome(tokio::time::timeout_at(deadline, work).await)
     }
 
     /// Runs governance RPC 34 with dedicated admission permits, byte credit, and cooperative
@@ -2319,6 +2365,7 @@ impl StreamTask {
                     bytes,
                     _held: [credit, None],
                     cancel: Some(cancel_for_task),
+                    admin: None,
                 };
                 (server.handle)(sender, CARDINALITY_STATUS, body).await
             });
@@ -2372,6 +2419,7 @@ impl StreamTask {
                     bytes,
                     _held: [credit, None],
                     cancel: None,
+                    admin: None,
                 };
                 (server.handle)(sender, KNOWN_SERIES, body).await
             });
@@ -2456,6 +2504,7 @@ impl StreamTask {
                 bytes,
                 _held: [credit, None],
                 cancel: cancellable.then(|| Arc::clone(&stream_cancel)),
+                admin: None,
             };
             let call = (server.handle)(sender, method, body);
             if matches!(
@@ -2514,6 +2563,7 @@ impl StreamTask {
                 bytes,
                 _held: [Some(credit), Some(decoder)],
                 cancel: None,
+                admin: None,
             })
         };
         let run = async {
@@ -3059,6 +3109,53 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(replies.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn rpc36_skips_abandoned_admission_and_keeps_the_permit_with_queued_work() {
+        let (queued, mut jobs) = mpsc::unbounded_channel();
+        let handler: Handler = Arc::new(move |_, _, body| {
+            queued.send(body).unwrap();
+            Box::pin(std::future::pending())
+        });
+        let server = Arc::new(Server::new(
+            handler,
+            PeerDirectory::default(),
+            TEST_LIMITS,
+            Arc::new(AtomicU64::new(0)),
+        ));
+        let (out, mut replies) = mpsc::unbounded_channel();
+        let conn = Arc::new(Conn {
+            out,
+            running: Mutex::default(),
+        });
+        let now = tokio::time::Instant::now();
+        for (stream, accepted) in [(1, now - TIMEOUT), (2, now), (3, now)] {
+            let incoming = server
+                .admit(&conn, stream, 2, NODE_ADMIN, 1, accepted)
+                .unwrap();
+            incoming.deliver.unwrap().send(vec![stream as u8]).unwrap();
+        }
+        // No task has polled on this single-thread runtime yet.
+        conn.running.lock().remove(&2);
+        let Some(Out::Message {
+            stream: 1, body, ..
+        }) = timeout(TIMEOUT, replies.recv()).await.unwrap()
+        else {
+            panic!("expected the expired admin request to fail");
+        };
+        assert!(decode_reply::<u8>(&body)
+            .unwrap_err()
+            .to_string()
+            .contains("deadline"));
+        let job = timeout(TIMEOUT, jobs.recv()).await.unwrap().unwrap();
+        assert_eq!(&*job, &[3]);
+        conn.running.lock().remove(&3);
+        assert!(job.admin.as_ref().unwrap().expired());
+        assert_eq!(server.control.available_permits(), TEST_LIMITS.control - 1);
+        drop(job);
+        assert_eq!(server.control.available_permits(), TEST_LIMITS.control);
+        assert!(jobs.try_recv().is_err());
     }
 
     #[tokio::test]

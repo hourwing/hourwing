@@ -7,6 +7,7 @@
 //! `backup_admission permit -> member_ops_gate -> version_gate -> short state read`.
 
 use super::*;
+use crate::peer_rpc::{AdminCall, GATEWAY_SENDER_ID};
 
 /// Expected starting Raft membership generation `(M0, A)` for ABA-safe voter relocation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -559,16 +560,25 @@ impl OpenRaftVoterHandle {
         retain: bool,
         preconditions: Vec<openraft::raft::Precondition<CpTypeConfig>>,
         timeout: Duration,
+        call: Option<&AdminCall>,
     ) -> Result<(), ControlPlaneError> {
         let change: openraft::ChangeMembers<u64, BasicNode> = members.into();
         let raft = self.raft.clone();
+        let call = call.cloned();
         let res = self.executor.run_sync(async move {
-            tokio::time::timeout(
+            // Check after queuing on the Raft executor. Once submitted, keep
+            // the gates and the original timeout across both consensus steps.
+            if call.as_ref().is_some_and(AdminCall::expired) {
+                return Err(ControlPlaneError::QuorumUnavailable(
+                    "peer RPC deadline exceeded".into(),
+                ));
+            }
+            Ok(tokio::time::timeout(
                 timeout,
                 raft.change_membership_if(change, retain, preconditions),
             )
-            .await
-        })?;
+            .await)
+        })??;
         match res {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)))) => {
@@ -588,36 +598,74 @@ impl OpenRaftVoterHandle {
         }
     }
 
-    /// Best-effort leadership transfer off a departing leader (retained learner) into
-    /// `target_voters`. Returns `"completed"` only when a leader inside `target_voters` has been
-    /// observed with a committed entry in its current term, or `"pending"` otherwise.
-    fn handoff_leadership_to_voters(&self, target_voters: &BTreeSet<u64>) -> &'static str {
+    /// A forwarding storage peer can lag the mutation reply. Its applied log must
+    /// cover this exact uniform membership and an entry of the new leader's term.
+    pub(super) fn relocated_leader(
+        metrics: &RaftMetrics<CpTypeConfig>,
+        target_voters: &BTreeSet<u64>,
+        membership_log_id: CpLogId,
+    ) -> Option<u64> {
+        let leader = metrics.current_leader?;
+        let membership = &metrics.membership_config;
+        (*membership.log_id() == Some(membership_log_id)
+            && membership.membership().get_joint_config() == std::slice::from_ref(target_voters)
+            && metrics.last_applied?.index >= membership_log_id.index
+            && target_voters.contains(&leader)
+            && applied_by(metrics.last_applied, metrics.current_term, NodeId(leader)))
+        .then_some(leader)
+    }
+
+    pub(super) fn wait_for_relocated_leader(
+        &self,
+        target_voters: BTreeSet<u64>,
+        membership_log_id: CpLogId,
+    ) -> Option<u64> {
+        let raft = self.raft.clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        self.executor
+            .run_sync(async move {
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                let metrics = raft
+                    .wait(Some(remaining))
+                    .metrics(
+                        |m| Self::relocated_leader(m, &target_voters, membership_log_id).is_some(),
+                        "leadership transferred and committed in relocated voter set",
+                    )
+                    .await
+                    .ok()?;
+                if Instant::now() > deadline {
+                    return None;
+                }
+                metrics.current_leader
+            })
+            .ok()?
+    }
+
+    /// Trigger the transfer under the membership gate. Only a confirmed leader
+    /// may be reported as completed. Storage ingresses can observe it themselves.
+    fn handoff_leadership_to_voters(
+        &self,
+        target_voters: &BTreeSet<u64>,
+        membership_log_id: Option<CpLogId>,
+        observe_here: bool,
+    ) -> Option<u64> {
         let metrics = self.raft_metrics();
         if let Some(leader) = metrics.current_leader {
             if target_voters.contains(&leader) {
                 if leader == self.voter_id.0 {
-                    if self.ensure_linearizable_leader().is_ok() {
-                        return "completed";
-                    }
-                    return "pending";
+                    return self.ensure_linearizable_leader().ok().map(|_| leader);
                 }
-                let committed_in_term = metrics.last_applied.is_some_and(|log| {
-                    log.leader_id.term == metrics.current_term && log.leader_id.node_id == leader
-                });
-                return if committed_in_term {
-                    "completed"
-                } else {
-                    "pending"
-                };
+                return applied_by(metrics.last_applied, metrics.current_term, NodeId(leader))
+                    .then_some(leader);
             }
         }
         if metrics.state != ServerState::Leader || metrics.current_leader != Some(self.voter_id.0) {
-            return "pending";
+            return None;
         }
         let raft = self.raft.clone();
         let me = self.voter_id.0;
         let voters_after = target_voters.clone();
-        let confirmed = self
+        let triggered = self
             .executor
             .run_sync(async move {
                 let m = raft.metrics().borrow_watched().clone();
@@ -639,31 +687,13 @@ impl OpenRaftVoterHandle {
                 let Some(target) = target else {
                     return false;
                 };
-                if raft.trigger().transfer_leader(target).await.is_err() {
-                    return false;
-                }
-                raft.wait(Some(Duration::from_secs(5)))
-                    .metrics(
-                        |m| {
-                            m.current_leader.is_some_and(|l| {
-                                voters_after.contains(&l)
-                                    && m.last_applied.is_some_and(|log| {
-                                        log.leader_id.term == m.current_term
-                                            && log.leader_id.node_id == l
-                                    })
-                            })
-                        },
-                        "leadership transferred and committed in relocated voter set",
-                    )
-                    .await
-                    .is_ok()
+                raft.trigger().transfer_leader(target).await.is_ok()
             })
             .unwrap_or(false);
-        if confirmed {
-            "completed"
-        } else {
-            "pending"
+        if !triggered || !observe_here {
+            return None;
         }
+        self.wait_for_relocated_leader(target_voters.clone(), membership_log_id?)
     }
 
     /// Executes an M1 voter relocation (`old_voter -> new_voter`) under the §3.1 lock order,
@@ -674,9 +704,20 @@ impl OpenRaftVoterHandle {
         old_voter: u64,
         new_voter: u64,
         precondition: Option<&RelocatePrecondition>,
+        call: Option<&AdminCall>,
     ) -> Result<serde_json::Value, ControlPlaneError> {
+        let expired = || ControlPlaneError::QuorumUnavailable("peer RPC deadline exceeded".into());
         let _permit = self.try_acquire_proposal_permit()?;
-        let _member_ops = self.member_ops_gate.lock();
+        let _member_ops = match call {
+            Some(call) => self
+                .member_ops_gate
+                .try_lock_until(call.deadline)
+                .ok_or_else(expired)?,
+            None => self.member_ops_gate.lock(),
+        };
+        if call.is_some_and(AdminCall::expired) {
+            return Err(expired());
+        }
         let view = self.settled_member_view()?;
         let expected_leader = openraft::impls::leader_id_adv::LeaderId {
             term: view.term,
@@ -712,6 +753,7 @@ impl OpenRaftVoterHandle {
                         true,
                         preconditions,
                         Duration::from_secs(10),
+                        call,
                     )?;
                     (target, false)
                 }
@@ -732,6 +774,7 @@ impl OpenRaftVoterHandle {
                         true,
                         preconditions,
                         Duration::from_secs(10),
+                        call,
                     )?;
                     (target, false)
                 }
@@ -762,8 +805,18 @@ impl OpenRaftVoterHandle {
             )
         };
 
-        let handoff_status = self.handoff_leadership_to_voters(&target_voters);
-        let leader = self.raft_metrics().current_leader;
+        // A storage ingress follows Raft itself. Do not hold a control worker,
+        // proposal admission and member_ops_gate through its five-second wait
+        // inside a four-second RPC. Gateways have no local Raft observer.
+        let observe_here = call.is_none_or(|c| c.sender == GATEWAY_SENDER_ID);
+        let confirmed =
+            self.handoff_leadership_to_voters(&target_voters, membership_log_id, observe_here);
+        let handoff_status = if confirmed.is_some() {
+            "completed"
+        } else {
+            "pending"
+        };
+        let leader = confirmed.or_else(|| self.raft_metrics().current_leader);
         tracing::info!(
             old_voter,
             new_voter,
@@ -852,6 +905,7 @@ impl OpenRaftVoterHandle {
                         false,
                         preconditions,
                         Duration::from_secs(8),
+                        None,
                     )?;
                 }
             }
@@ -873,6 +927,7 @@ impl OpenRaftVoterHandle {
                     false,
                     preconditions,
                     Duration::from_secs(8),
+                    None,
                 )?;
             }
             RemoveAction::AlreadyRemoved => {}
@@ -969,19 +1024,22 @@ impl OpenRaftVoterHandle {
                     true,
                     preconditions,
                     Duration::from_secs(6),
+                    None,
                 )
                 .map_err(|e| e.to_string())?;
                 tracing::info!(voters = ?target, "background reconciler finalized joint consensus");
                 Ok(true)
             }
             ReconcileAction::HandoffLeader { target_voters } => {
-                let status = self.handoff_leadership_to_voters(&target_voters);
+                let confirmed = self
+                    .handoff_leadership_to_voters(&target_voters, view.membership_log_id, true)
+                    .is_some();
                 tracing::info!(
-                    handoff_status = status,
+                    handoff_status = if confirmed { "completed" } else { "pending" },
                     voters = ?target_voters,
                     "background reconciler attempted leadership handoff off departing learner"
                 );
-                Ok(status == "completed")
+                Ok(confirmed)
             }
             ReconcileAction::FinalizeLearnerRemoval {
                 node_id,
@@ -1000,6 +1058,7 @@ impl OpenRaftVoterHandle {
                     false,
                     preconditions,
                     Duration::from_secs(6),
+                    None,
                 )
                 .map_err(|e| e.to_string())?;
                 tracing::info!(
@@ -1201,6 +1260,118 @@ mod tests {
             classify_reconcile(&corrupt),
             ReconcileAction::Anomaly(_)
         ));
+    }
+
+    #[test]
+    fn forwarded_relocation_releases_the_worker_with_a_confirmed_config_and_pending_handoff() {
+        let nodes = [NodeId(1), NodeId(2), NodeId(3), NodeId(4)];
+        let specs = crate::runtime::build_uniform_shared_specs(3, 4).unwrap();
+        let cluster = OpenRaftCluster::bootstrap_with_sim_clock(
+            Arc::new(SimClock::new(1_000_000_000)),
+            &nodes,
+            2,
+            &specs,
+        )
+        .unwrap();
+        let leader = cluster.wait_for_leader(Duration::from_secs(3)).unwrap();
+        let old = leader.voter_id.0;
+        let before_join = leader
+            .settled_member_view()
+            .unwrap()
+            .membership_log_id
+            .unwrap();
+        let raft = leader.raft.clone();
+        leader
+            .executor
+            .run_sync(async move {
+                raft.add_learner(
+                    4,
+                    BasicNode {
+                        addr: "inmem://cp-learner-4".into(),
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            })
+            .unwrap();
+        let view = leader.settled_member_view().unwrap();
+        let token = RelocatePrecondition {
+            expected_membership_log_id: view.membership_log_id,
+            expected_voters: view.voter_configs[0].clone(),
+        };
+        // Adding 4 changed only the generation. The same voter set and a
+        // current-term entry alone must not confirm a different membership.
+        assert_eq!(
+            leader.wait_for_relocated_leader(
+                token.expected_voters.clone(),
+                view.membership_log_id.unwrap(),
+            ),
+            Some(old)
+        );
+        assert_eq!(
+            OpenRaftVoterHandle::relocated_leader(
+                &leader.raft_metrics(),
+                &token.expected_voters,
+                before_join,
+            ),
+            None
+        );
+        let retained: Vec<_> = token
+            .expected_voters
+            .iter()
+            .copied()
+            .filter(|&v| v != old)
+            .collect();
+        let relocate =
+            |call: &AdminCall| leader.execute_relocate_voter(old, 4, Some(&token), Some(call));
+        let new_call = || {
+            AdminCall::new(
+                retained[0],
+                Instant::now(),
+                crate::peer_rpc::StreamCancel::new(),
+            )
+        };
+
+        // Neither a missing build announcement nor an abandoned RPC may start
+        // joint consensus, even with a valid generation and an enrolled learner.
+        assert!(matches!(
+            relocate(&new_call()),
+            Err(ControlPlaneError::InvalidMutation(msg)) if msg.contains("cluster version")
+        ));
+        leader.record_build(NodeId(4), leader.build_report());
+        let cancel = crate::peer_rpc::StreamCancel::new();
+        cancel.trigger();
+        assert!(matches!(
+            relocate(&AdminCall::new(retained[0], Instant::now(), cancel)),
+            Err(ControlPlaneError::QuorumUnavailable(_))
+        ));
+        assert_eq!(leader.settled_applied_log_id(), Some(view.applied_log_id));
+
+        // Both retained voters can acknowledge the two entries from the old
+        // leader. They cannot elect a successor across this partition without 4.
+        cluster
+            .network_hub()
+            .block_symmetric(retained[0], retained[1]);
+        let call = new_call();
+        let receipt = relocate(&call).unwrap();
+        assert!(!call.expired(), "handoff observation consumed RPC 36");
+        assert_eq!(receipt["config_completed"], true);
+        assert_eq!(receipt["handoff_status"], "pending");
+        assert_eq!(receipt["learners"], serde_json::json!([old]));
+        assert_eq!(
+            receipt["applied_voter_configs"],
+            serde_json::json!([[retained[0], retained[1], 4]])
+        );
+        assert!(leader.member_ops_gate.try_lock().is_some());
+        let state = leader.store.inner.read();
+        assert_ne!(*state.last_membership.log_id(), view.membership_log_id);
+        assert_eq!(
+            receipt["membership_log_id"],
+            serde_json::json!(state.last_membership.log_id())
+        );
+        drop(state);
+        cluster.shutdown().unwrap();
     }
 
     #[test]

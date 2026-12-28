@@ -1371,7 +1371,7 @@ impl SocketControlPlane {
         &self,
         from: u64,
         method: u8,
-        body: &[u8],
+        body: &peer_rpc::PeerBody,
     ) -> Result<Vec<u8>, String> {
         match method {
             peer_rpc::ROUTING => {
@@ -1405,8 +1405,13 @@ impl SocketControlPlane {
                 peer_rpc::reply(Ok(())).map_err(|e| e.to_string())
             }
             peer_rpc::NODE_ADMIN => {
+                let call = body.admin.as_deref().ok_or("missing RPC 36 admission")?;
+                if call.expired() {
+                    return Err("peer RPC deadline exceeded".into());
+                }
                 let req: NodeAdminRequest = parse(body)?;
-                peer_rpc::reply(Ok(self.leader_node_admin(req))).map_err(|e| e.to_string())
+                peer_rpc::reply(Ok(self.leader_node_admin_for(req, Some(call))))
+                    .map_err(|e| e.to_string())
             }
             _ => Err("unknown control-plane RPC".into()),
         }
@@ -1415,6 +1420,14 @@ impl SocketControlPlane {
     fn leader_node_admin(
         &self,
         req: NodeAdminRequest,
+    ) -> Result<serde_json::Value, ControlPlaneError> {
+        self.leader_node_admin_for(req, None)
+    }
+
+    fn leader_node_admin_for(
+        &self,
+        req: NodeAdminRequest,
+        call: Option<&peer_rpc::AdminCall>,
     ) -> Result<serde_json::Value, ControlPlaneError> {
         self.voter
             .require_leader_with_quorum(self.voter.clock.now())?;
@@ -1523,6 +1536,7 @@ impl SocketControlPlane {
                         expected_membership_log_id: Some(m0),
                         expected_voters,
                     }),
+                    call,
                 )
             }
         }
@@ -1598,7 +1612,7 @@ impl SocketControlPlane {
         let leader = self.leader()?;
         let is_relocate = matches!(req, NodeAdminRequest::RelocateVoterV2 { .. });
         let mut res = if leader == self.rpc.id {
-            self.leader_node_admin(req)
+            self.leader_node_admin(req.clone())
         } else {
             if is_relocate {
                 self.verify_remote_rpc36_v2(leader)?;
@@ -1607,15 +1621,62 @@ impl SocketControlPlane {
                 .call(leader, peer_rpc::NODE_ADMIN, &req)
                 .map_err(rpc_error)?
         }?;
-        if is_relocate && res["handoff_status"].as_str() == Some("completed") {
-            let confirmed = res["leader"].as_u64().is_some_and(|new_leader| {
-                self.wait_leader_quorum_ready(new_leader, Duration::from_secs(2))
-            });
-            if !confirmed {
-                res["handoff_status"] = serde_json::json!("pending");
+        self.routing_cache.expire();
+        if let NodeAdminRequest::RelocateVoterV2 {
+            old_voter,
+            new_voter,
+            mut expected_voters,
+            ..
+        } = req
+        {
+            expected_voters.remove(&old_voter);
+            expected_voters.insert(new_voter);
+            if res["config_completed"] != true
+                || res["applied_voter_configs"] != serde_json::json!([expected_voters])
+            {
+                return Err(ControlPlaneError::QuorumUnavailable(
+                    "relocation reply did not confirm the target membership".into(),
+                ));
+            }
+            // Only a departing leader delegates observation to the storage
+            // ingress. Never upgrade a failed ReadIndex on a retained voter.
+            let delegated =
+                leader != self.rpc.id && leader == old_voter && res["handoff_status"] == "pending";
+            let generation =
+                serde_json::from_value(res["membership_log_id"].clone()).map_err(|_| {
+                    ControlPlaneError::QuorumUnavailable(
+                        "missing relocated membership log id".into(),
+                    )
+                })?;
+            let successor = if delegated {
+                self.voter
+                    .wait_for_relocated_leader(expected_voters.clone(), generation)
+            } else if res["handoff_status"] == "completed" {
+                res["leader"]
+                    .as_u64()
+                    .filter(|id| expected_voters.contains(id))
+            } else {
+                None
+            };
+            res["handoff_status"] = serde_json::json!("pending");
+            if let Some(id) = successor {
+                res["leader"] = serde_json::json!(id);
+                // The quorum probe can race another election or a second swap.
+                if self.wait_leader_quorum_ready(id, Duration::from_secs(2))
+                    && (!delegated
+                        || OpenRaftVoterHandle::relocated_leader(
+                            &self.voter.raft_metrics(),
+                            &expected_voters,
+                            generation,
+                        ) == Some(id))
+                {
+                    res["handoff_status"] = serde_json::json!("completed");
+                }
+            }
+            if delegated {
+                self.routing_cache.expire();
             }
         }
-        self.routing_cache.expire();
         Ok(res)
     }
 
