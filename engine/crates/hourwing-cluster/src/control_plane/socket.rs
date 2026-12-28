@@ -2755,3 +2755,8 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod admin_compat;
+#[cfg(test)]
+mod pre_vote_compat;

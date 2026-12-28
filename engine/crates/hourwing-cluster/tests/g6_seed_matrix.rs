@@ -37,6 +37,7 @@
 #![forbid(unsafe_code)]
 
 mod client_invariants;
+mod g8_5_membership;
 
 use hourwing_cluster::sim_harness::{
     ClusterWriteReceipt, DiskClusterSimHarness, SimClusterConfig, SimHarnessError,

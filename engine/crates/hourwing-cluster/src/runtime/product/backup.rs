@@ -21,6 +21,10 @@
 //!    (outside `payload/`, non-self-hashed), polled idempotently by `attempt` until full `V2CutReceipt`.
 //! 10. `AbortV2` / `CleanupV2`: owner/nonce/inode/symlink-verified atomic trash-move + unlink strictly
 //!     for the exact receipt nodes `N`. Legacy V1 RPC/HTTP stages are explicitly rejected (no silent fallback).
+//!
+//! Set `HOURWING_BACKUP_V2_METRICS=1` at startup to expose process-local observations on `/metrics`.
+
+mod metrics;
 
 use super::*;
 use crate::control_plane::{
@@ -375,12 +379,80 @@ pub(crate) enum BackupRpcReply {
 
     MetadataFrozenV2(crate::runtime::metadata::MetadataFreezeSnapshot),
     MetadataAllV2 {
+        #[serde(with = "metadata_scope_map_serde")]
         by_scope: BTreeMap<u32, crate::runtime::metadata::Families>,
     },
     MetadataAppliedV2,
     MetadataUnfrozenV2 {
         released: bool,
     },
+}
+
+mod metadata_scope_map_serde {
+    use super::BTreeMap;
+    use crate::runtime::metadata::Families;
+    use serde::de::{self, Deserializer, MapAccess, Visitor};
+    use serde::ser::Serializer;
+    use serde::Serialize;
+    use std::fmt;
+
+    fn parse_canonical_u32_key(key: &str) -> Result<u32, String> {
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "invalid scope key {key:?}: expected canonical base-10 u32 string"
+            ));
+        }
+        if key.len() > 1 && key.starts_with('0') {
+            return Err(format!(
+                "non-canonical scope key alias {key:?}: leading zeros are rejected"
+            ));
+        }
+        key.parse::<u32>()
+            .map_err(|_| format!("out-of-range scope key {key:?}: exceeds u32::MAX"))
+    }
+
+    pub(super) fn serialize<S>(
+        map: &BTreeMap<u32, Families>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        map.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<u32, Families>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ScopeMapVisitor;
+
+        impl<'de> Visitor<'de> for ScopeMapVisitor {
+            type Value = BTreeMap<u32, Families>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map of canonical base-10 u32 scope keys to metric families")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = BTreeMap::new();
+                while let Some((raw_key, families)) = access.next_entry::<String, Families>()? {
+                    let scope = parse_canonical_u32_key(&raw_key).map_err(de::Error::custom)?;
+                    if out.insert(scope, families).is_some() {
+                        return Err(de::Error::custom(format!(
+                            "duplicate scope key {scope} in metadata_all_v2.by_scope"
+                        )));
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_map(ScopeMapVisitor)
+    }
 }
 
 // ===========================================================================
@@ -513,6 +585,7 @@ struct CoordinatorV2Job {
     freeze_ms: u64,
     nodes: BTreeMap<u64, CoordinatorPendingNode>,
     outcome: CoordinatorJobOutcome,
+    observation: metrics::CoordinatorAttempt,
 }
 
 enum CoordinatorJobOutcome {
@@ -527,6 +600,7 @@ pub(crate) struct BackupV2RuntimeState {
     node_sessions: BTreeMap<(String, String), NodeBackupV2Session>,
     /// Coordinator async Finalize jobs keyed by `attempt`.
     coordinator_jobs: BTreeMap<String, CoordinatorV2Job>,
+    metrics: metrics::BackupMetrics,
 }
 
 impl BackupV2RuntimeState {
@@ -1275,6 +1349,7 @@ impl ClusterRuntime {
                 };
 
                 // Reserve monotonic non-reopenable write-freeze generation.
+                let reserved_at = Instant::now();
                 let receipt = match product
                     .writes
                     .reserve_backup(&owner, Duration::from_millis(clamped_ms))
@@ -1301,7 +1376,9 @@ impl ClusterRuntime {
                     pool.checkpoint_for_backup_prepare()
                         .map_err(|e| format!("prepare backup checkpoint on node-{my_id}: {e}"))
                 })() {
-                    product.writes.release_backup(&owner, Some(receipt.generation));
+                    if product.writes.release_backup(&owner, Some(receipt.generation)) {
+                        metrics::record_release(product, &owner, Instant::now());
+                    }
                     let _op = product.backup_op_lock.lock();
                     let _ = remove_owned_v2_dir(
                         cluster_dir,
@@ -1320,6 +1397,7 @@ impl ClusterRuntime {
                 {
                     let mut v2 = product.backup_v2.lock();
                     v2.prune_old_sessions();
+                    v2.metrics.reserved(&owner, &receipt, reserved_at);
                     v2.node_sessions.insert(
                         (cut_id, attempt),
                         NodeBackupV2Session {
@@ -1398,7 +1476,8 @@ impl ClusterRuntime {
                     .backup_control
                     .as_ref()
                     .ok_or_else(|| "backup control callbacks unavailable".to_owned())?;
-                self.verify_v2_session_peer(&cut_id, &attempt, &nonce, generation, peer)?;
+                let observation =
+                    self.verify_v2_session_peer(&cut_id, &attempt, &nonce, generation, peer)?;
 
                 let clamped_ms = lease_ms.clamp(MIN_FREEZE_LEASE_MS, MAX_FREEZE_LEASE_MS);
                 let deadline = Instant::now() + Duration::from_millis(clamped_ms);
@@ -1445,6 +1524,7 @@ impl ClusterRuntime {
                     }
                 };
 
+                observation.frozen(&freeze_receipt, Instant::now());
                 let primary_commits = node.pool.read().primary_commit_watermarks();
                 Ok(BackupRpcReply::FrozenV2 {
                     node_id: my_id,
@@ -1772,12 +1852,16 @@ impl ClusterRuntime {
                     nonce,
                 };
                 let w_rel = product.writes.release_backup(&owner, generation);
+                let released_at = Instant::now();
                 let m_rel = self.unfreeze_local_metadata(&attempt);
                 let maint_rel = product.maintenance_gate.resume(&attempt);
                 let b_rel = product
                     .backup_control
                     .as_ref()
                     .is_some_and(|ctrl| (ctrl.release_barrier)(&attempt));
+                if w_rel {
+                    metrics::record_release(product, &owner, released_at);
+                }
                 Ok(BackupRpcReply::ReleasedV2 {
                     released: w_rel || m_rel || maint_rel || b_rel,
                 })
@@ -1902,11 +1986,15 @@ impl ClusterRuntime {
                     attempt: attempt.clone(),
                     nonce: nonce.clone(),
                 };
-                let _ = product.writes.release_backup(&owner, None);
+                let released = product.writes.release_backup(&owner, None);
+                let released_at = Instant::now();
                 let _ = self.unfreeze_local_metadata(&attempt);
                 let _ = product.maintenance_gate.resume(&attempt);
                 let expected_inode = {
                     let mut v2 = product.backup_v2.lock();
+                    if released {
+                        v2.metrics.released(&owner, released_at);
+                    }
                     v2.node_sessions
                         .remove(&(cut_id.clone(), attempt.clone()))
                         .filter(|s| s.owner.nonce == nonce)
@@ -2016,7 +2104,7 @@ impl ClusterRuntime {
         nonce: &str,
         generation: u64,
         peer: u64,
-    ) -> Result<(), String> {
+    ) -> Result<metrics::BackupMetrics, String> {
         let product = self.product().map_err(|e| e.message)?;
         let v2 = product.backup_v2.lock();
         let session = v2
@@ -2032,7 +2120,8 @@ impl ClusterRuntime {
                 session.coordinator_node_id
             ));
         }
-        Ok(())
+        // Reuse this lookup. Freezing must not reacquire the session lock after draining writes.
+        Ok(v2.metrics.clone())
     }
 
     fn find_backup_leader(&self) -> Result<u64, ClusterHttpError> {
@@ -2148,6 +2237,9 @@ impl ClusterRuntime {
             };
         }
 
+        // Forwarding and status requests never own an attempt. Until registration, any
+        // early exit here is a local coordination failure, including a failed pre-check.
+        let observation = metrics::CoordinatorAttempt::start(product);
         let ctrl = product.backup_control.as_ref().ok_or_else(|| {
             ClusterHttpError::internal("backup control callbacks missing on leader")
         })?;
@@ -2574,6 +2666,7 @@ impl ClusterRuntime {
         release_guard.release_now();
         let unfrozen_at_ms = now_unix_ms();
         let freeze_ms = freeze_started.elapsed().as_millis() as u64;
+        observation.released(freeze_ms);
 
         // Cross-check captured tablet alignment against expected_tablets before triggering Finalize.
         if let Err(err) = validate_captured_tablets_v2(
@@ -2626,6 +2719,7 @@ impl ClusterRuntime {
                     freeze_ms,
                     nodes: pending_nodes,
                     outcome: CoordinatorJobOutcome::Pending,
+                    observation: observation.pending(),
                 },
             );
         }
@@ -2791,6 +2885,7 @@ impl ClusterRuntime {
                         }
                     }
                 }
+                job.observation.observe(&job.outcome);
             }
         }
 
@@ -2862,6 +2957,7 @@ impl ClusterRuntime {
                 );
                 job.outcome = CoordinatorJobOutcome::Complete(Box::new(receipt));
             }
+            job.observation.observe(&job.outcome);
         }
 
         match &job.outcome {
@@ -3331,4 +3427,153 @@ mod tests {
             "complete.json must sit outside payload and never self-hash"
         );
     }
+
+    #[test]
+    fn metadata_all_v2_peer_rpc_reply_roundtrips_multi_scope_empty_and_preserves_wire_json() {
+        let rec = |kind: &str, help: &str, unit: &str| PersistedMetricRecord {
+            kind: kind.to_owned(),
+            help: help.to_owned(),
+            unit: unit.to_owned(),
+        };
+        let mut by_scope: BTreeMap<u32, crate::runtime::metadata::Families> = BTreeMap::new();
+        by_scope.insert(
+            0,
+            BTreeMap::from([(
+                "default_gauge".to_owned(),
+                vec![rec("gauge", "default scope help", "seconds")],
+            )]),
+        );
+        by_scope.insert(
+            2,
+            BTreeMap::from([
+                (
+                    "reloc_restore_probe".to_owned(),
+                    vec![
+                        rec("gauge", "pre-remove probe", "1"),
+                        rec("counter", "alt record", "bytes"),
+                    ],
+                ),
+                (
+                    "second_family".to_owned(),
+                    vec![rec("histogram", "hist help", "")],
+                ),
+            ]),
+        );
+        by_scope.insert(
+            u32::MAX,
+            BTreeMap::from([("max_scope_metric".to_owned(), vec![rec("gauge", "max", "")])]),
+        );
+
+        let reply = BackupRpcReply::MetadataAllV2 {
+            by_scope: by_scope.clone(),
+        };
+        let wire = peer_rpc::reply(Ok(reply)).expect("encode MetadataAllV2 reply");
+
+        // Verify exact JSON wire shape matches existing write side (`{"Ok":{"kind":"metadata_all_v2","by_scope":{...}}}`).
+        let expected_wire = serde_json::to_vec(&serde_json::json!({
+            "Ok": {
+                "kind": "metadata_all_v2",
+                "by_scope": by_scope,
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&wire).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&expected_wire).unwrap(),
+            "MetadataAllV2 wire JSON shape must remain identical to existing writer"
+        );
+        let wire_text = std::str::from_utf8(&wire).unwrap();
+        assert!(wire_text.contains("\"kind\":\"metadata_all_v2\""));
+        assert!(wire_text.contains("\"0\":{"));
+        assert!(wire_text.contains("\"2\":{"));
+        assert!(wire_text.contains("\"4294967295\":{"));
+
+        let decoded: BackupRpcReply =
+            peer_rpc::decode_reply(&wire).expect("decode multi-scope MetadataAllV2 reply");
+        let BackupRpcReply::MetadataAllV2 { by_scope: got } = decoded else {
+            panic!("expected MetadataAllV2");
+        };
+        assert_eq!(
+            serde_json::to_value(&got).unwrap(),
+            serde_json::to_value(&by_scope).unwrap(),
+            "decoded multi-scope Families must match original exactly"
+        );
+
+        // Empty map round-trips cleanly with identical wire shape.
+        let empty_wire = peer_rpc::reply(Ok(BackupRpcReply::MetadataAllV2 {
+            by_scope: BTreeMap::new(),
+        }))
+        .expect("encode empty MetadataAllV2 reply");
+        assert_eq!(
+            std::str::from_utf8(&empty_wire).unwrap(),
+            r#"{"Ok":{"kind":"metadata_all_v2","by_scope":{}}}"#
+        );
+        let decoded_empty: BackupRpcReply =
+            peer_rpc::decode_reply(&empty_wire).expect("decode empty MetadataAllV2 reply");
+        let BackupRpcReply::MetadataAllV2 {
+            by_scope: got_empty,
+        } = decoded_empty
+        else {
+            panic!("expected MetadataAllV2");
+        };
+        assert!(got_empty.is_empty());
+    }
+
+    #[test]
+    fn metadata_all_v2_peer_rpc_decode_rejects_invalid_overflow_alias_and_duplicate_scope_keys() {
+        let valid_families = r#"{"m":[{"kind":"gauge","help":"h","unit":"1"}]}"#;
+        let bad_payloads = [
+            // Non-numeric / empty / whitespace / signed
+            format!(r#"{{"Ok":{{"kind":"metadata_all_v2","by_scope":{{"":{valid_families}}}}}}}"#),
+            format!(
+                r#"{{"Ok":{{"kind":"metadata_all_v2","by_scope":{{"abc":{valid_families}}}}}}}"#
+            ),
+            format!(
+                r#"{{"Ok":{{"kind":"metadata_all_v2","by_scope":{{"+2":{valid_families}}}}}}}"#
+            ),
+            format!(
+                r#"{{"Ok":{{"kind":"metadata_all_v2","by_scope":{{"-1":{valid_families}}}}}}}"#
+            ),
+            format!(
+                r#"{{"Ok":{{"kind":"metadata_all_v2","by_scope":{{" 2":{valid_families}}}}}}}"#
+            ),
+            format!(
+                r#"{{"Ok":{{"kind":"metadata_all_v2","by_scope":{{"2 ":{valid_families}}}}}}}"#
+            ),
+            // Leading-zero aliases (must never alias "0" or "2")
+            format!(
+                r#"{{"Ok":{{"kind":"metadata_all_v2","by_scope":{{"00":{valid_families}}}}}}}"#
+            ),
+            format!(
+                r#"{{"Ok":{{"kind":"metadata_all_v2","by_scope":{{"02":{valid_families}}}}}}}"#
+            ),
+            // u32::MAX + 1 overflow
+            format!(
+                r#"{{"Ok":{{"kind":"metadata_all_v2","by_scope":{{"4294967296":{valid_families}}}}}}}"#
+            ),
+            // Duplicate exact key (must not silently overwrite)
+            format!(
+                r#"{{"Ok":{{"kind":"metadata_all_v2","by_scope":{{"2":{valid_families},"2":{{"other":[{{"kind":"gauge","help":"h2","unit":"1"}}]}}}}}}}}"#
+            ),
+            // Duplicate via alias
+            format!(
+                r#"{{"Ok":{{"kind":"metadata_all_v2","by_scope":{{"2":{valid_families},"02":{valid_families}}}}}}}"#
+            ),
+            // Wrong JSON value type for by_scope
+            r#"{"Ok":{"kind":"metadata_all_v2","by_scope":[]}}"#.to_owned(),
+            r#"{"Ok":{"kind":"metadata_all_v2","by_scope":null}}"#.to_owned(),
+        ];
+
+        for raw in bad_payloads {
+            let err = peer_rpc::decode_reply::<BackupRpcReply>(raw.as_bytes())
+                .expect_err(&format!("malformed MetadataAllV2 payload must fail: {raw}"));
+            assert!(
+                !err.to_string().is_empty(),
+                "expected non-empty error for {raw}"
+            );
+        }
+    }
 }
+
+#[cfg(test)]
+mod probe_compat;

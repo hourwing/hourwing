@@ -2,12 +2,16 @@
 //! Distributed multi-tablet PacificA + `PersistentTabletPool<RealFs>` + `StatelessRouter` runtime (M1-G6).
 
 mod exemplars;
+mod handoff_timing;
 mod metadata;
 pub(crate) mod product;
+mod query_attempt;
 mod query_memory;
 mod read_selection;
 mod window_cost;
 
+use self::handoff_timing::{Phase as WritePhase, RetryStop, WriteKind, WriteTiming};
+use self::query_attempt::{Evaluation, QueryAttempt};
 use self::query_memory::*;
 use crate::memory::{QueryBusy, QueryMemory, QueryOutput, QueryReservation, QUERY_BUSY};
 
@@ -2080,6 +2084,8 @@ impl ClusterRuntime {
         }
         let compressed = snappy_compress(&raw_pb);
         let uri = format!("/r/{SELF_MONITORING_ROUTE_KEY}/api/v1/write");
+        // Keep internal collection out of client handoff samples.
+        let mut timing = WriteTiming::disabled();
         // Only this process-local collector may select its fixed route without an HTTP token.
         let (auth, snapshot) = self
             .authorize_write_with_policy(
@@ -2088,10 +2094,18 @@ impl ClusterRuntime {
                 &AuthPolicy::relaxed(),
                 WriteProtocol::V1,
                 &raw_pb,
+                &mut timing,
             )
             .map_err(|err| err.message)?;
         let written = self
-            .ingest_authorized_write(auth, snapshot, WriteProtocol::V1, &compressed, &raw_pb)
+            .ingest_authorized_write(
+                auth,
+                snapshot,
+                WriteProtocol::V1,
+                &compressed,
+                &raw_pb,
+                &mut timing,
+            )
             .map_err(|e| e.message)?;
         Ok(written.floats)
     }
@@ -2787,6 +2801,7 @@ impl ClusterRuntime {
         auth_policy: &AuthPolicy,
         protocol: WriteProtocol,
         decompressed_pb: &[u8],
+        timing: &mut WriteTiming,
     ) -> Result<(AuthorizedWriteContext, Arc<RoutingTableSnapshot>), ClusterHttpError> {
         let anon_viewer = ViewerPrivilege::Tenant {
             authorized_scopes: &[],
@@ -2796,7 +2811,7 @@ impl ClusterRuntime {
         let bearer = extract_bearer_token(headers.iter().copied())
             .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(anon_viewer)))?;
 
-        let mut snap = self.refresh_snapshot()?;
+        let mut snap = timing.measure(WritePhase::Lookup, |_| self.refresh_snapshot())?;
         match auth_policy.authorize_write(extracted.route_key.as_ref(), bearer.as_deref(), &snap) {
             Ok(auth) => Ok((auth, snap)),
             Err(hourwing_router::RouterError::UnknownRouteKey { .. }) => {
@@ -2813,7 +2828,7 @@ impl ClusterRuntime {
                 self.control_plane
                     .ensure_route_key(rk)
                     .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
-                snap = self.refresh_snapshot()?;
+                snap = timing.measure(WritePhase::Lookup, |_| self.refresh_snapshot())?;
                 let auth = auth_policy
                     .authorize_write(Some(rk), bearer.as_deref(), &snap)
                     .map_err(|e| {
@@ -2939,14 +2954,24 @@ impl ClusterRuntime {
         request_body: &[u8],
         decompressed_pb: &[u8],
     ) -> Result<WriteSummary, ClusterHttpError> {
-        let (auth, snapshot) = self.authorize_write_with_policy(
-            raw_uri,
-            headers,
-            &self.config.auth_policy,
-            protocol,
-            decompressed_pb,
-        )?;
-        self.ingest_authorized_write(auth, snapshot, protocol, request_body, decompressed_pb)
+        WriteTiming::observe(WriteKind::Remote, |timing| {
+            let (auth, snapshot) = self.authorize_write_with_policy(
+                raw_uri,
+                headers,
+                &self.config.auth_policy,
+                protocol,
+                decompressed_pb,
+                timing,
+            )?;
+            self.ingest_authorized_write(
+                auth,
+                snapshot,
+                protocol,
+                request_body,
+                decompressed_pb,
+                timing,
+            )
+        })
     }
 
     /// OTLP metrics, converted to Remote Write 1.0 requests of at most `OTLP_CHUNK_BYTES` that
@@ -2958,6 +2983,18 @@ impl ClusterRuntime {
         headers: &[(&[u8], &[u8])],
         request: &otlp::Request<'_>,
     ) -> Result<(otlp::Conversion, WriteSummary), ClusterHttpError> {
+        WriteTiming::observe(WriteKind::Otlp, |timing| {
+            self.ingest_otlp_chunks(raw_uri, headers, request, timing)
+        })
+    }
+
+    fn ingest_otlp_chunks(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        request: &otlp::Request<'_>,
+        timing: &mut WriteTiming,
+    ) -> Result<(otlp::Conversion, WriteSummary), ClusterHttpError> {
         // Decoding succeeded, so even an unknown route key may be registered, as an empty remote
         // write registers it.
         let (auth, snapshot) = self.authorize_write_with_policy(
@@ -2966,6 +3003,7 @@ impl ClusterRuntime {
             &self.config.auth_policy,
             WriteProtocol::V1,
             &[],
+            timing,
         )?;
         let limits = otlp::SeriesLimits {
             max_labels: MAX_LABELS,
@@ -2977,7 +3015,7 @@ impl ClusterRuntime {
         let mut write_chunk = |chunk: &[u8]| -> Result<(), ClusterHttpError> {
             let snapshot = match first.take() {
                 Some(snapshot) => snapshot,
-                None => self.refresh_snapshot()?,
+                None => timing.measure(WritePhase::Lookup, |_| self.refresh_snapshot())?,
             };
             let written = self.ingest_authorized_write(
                 auth.clone(),
@@ -2985,6 +3023,7 @@ impl ClusterRuntime {
                 WriteProtocol::V1,
                 chunk,
                 chunk,
+                timing,
             )?;
             total.floats += written.floats;
             total.histograms += written.histograms;
@@ -3011,11 +3050,24 @@ impl ClusterRuntime {
         cancel: Option<&AtomicBool>,
         mut attempt: impl FnMut() -> Result<T, ClusterHttpError>,
     ) -> Result<T, ClusterHttpError> {
+        // The query and discovery callers share retry policy, never write telemetry.
+        self.retry_handoff(deadline, cancel, &mut WriteTiming::disabled(), |_| {
+            attempt()
+        })
+    }
+
+    fn retry_handoff<T>(
+        &self,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+        timing: &mut WriteTiming,
+        mut attempt: impl FnMut(&mut WriteTiming) -> Result<T, ClusterHttpError>,
+    ) -> Result<T, ClusterHttpError> {
         let limit = Instant::now() + Duration::from_secs(4);
         let until = deadline.map_or(limit, |end| end.min(limit));
         let mut pause = Duration::from_millis(20);
         let Some(product) = &self.product else {
-            return attempt();
+            return timing.measure(WritePhase::Attempt, attempt);
         };
         let mut refreshed = false;
         // The hint lives for three seconds. Expiring during this operation
@@ -3024,38 +3076,49 @@ impl ClusterRuntime {
         let mut moving = transitioning();
         loop {
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                timing.stop(RetryStop::Cancelled);
                 return Err(ClusterHttpError::cancelled());
             }
-            match attempt() {
-                Err(error)
-                    if error.status_code == 503
-                        && error.error_type == "unavailable"
-                        && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
-                        && Instant::now() + pause < until =>
-                {
+            match timing.measure(WritePhase::Attempt, &mut attempt) {
+                Err(error) if error.status_code == 503 && error.error_type == "unavailable" => {
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        timing.stop(RetryStop::Cancelled);
+                        return Err(error);
+                    }
+                    if Instant::now() + pause >= until {
+                        timing.stop(RetryStop::Deadline);
+                        return Err(error);
+                    }
                     moving |= transitioning();
                     if !moving && refreshed {
+                        timing.stop(RetryStop::Stable);
                         return Err(error);
                     }
                     let _retry = crate::latency::RETRY.timer();
-                    self.control_plane.invalidate_routing_cache();
+                    timing.measure(WritePhase::Invalidate, |_| {
+                        self.control_plane.invalidate_routing_cache()
+                    });
                     if !refreshed {
-                        let _ = self
-                            .control_plane
-                            .current_routing_snapshot(self.clock.now());
+                        timing.measure(WritePhase::Refresh, |_| {
+                            let _ = self
+                                .control_plane
+                                .current_routing_snapshot(self.clock.now());
+                        });
                         refreshed = true;
                         // A fixed-size cluster may be handing tablets back to a
                         // returning replica. Check the leader before declining
                         // the first retry. A stable cluster still gets no retry.
                         moving |= transitioning();
                         if !moving && !product.rpc.has_joins() {
+                            timing.stop(RetryStop::Stable);
                             return Err(error);
                         }
                     }
                     if Instant::now() + pause >= until {
+                        timing.stop(RetryStop::Deadline);
                         return Err(error);
                     }
-                    std::thread::sleep(pause);
+                    timing.measure(WritePhase::Backoff, |_| std::thread::sleep(pause));
                     pause = (pause * 2).min(Duration::from_millis(200));
                 }
                 result => return result,
@@ -3070,17 +3133,19 @@ impl ClusterRuntime {
         protocol: WriteProtocol,
         request_body: &[u8],
         decompressed_pb: &[u8],
+        timing: &mut WriteTiming,
     ) -> Result<WriteSummary, ClusterHttpError> {
         let viewer = auth.viewer_privilege();
         let now_ms = self.clock.now_millis();
         let mut first = Some(snapshot);
         let mut charged = false;
-        self.retry_during_handoff(None, || {
+        self.retry_handoff(None, None, timing, |timing| {
             let snapshot = match first.take() {
                 Some(snapshot) => snapshot,
-                None => self.refresh_snapshot()?,
+                None => timing.measure(WritePhase::Lookup, |_| self.refresh_snapshot())?,
             };
             let mut metadata_updates = MetadataUpdates::default();
+            let decode_route = timing.decode_route();
             let decode_timer = crate::latency::DECODE.timer();
             let decoded = decode_and_route_write_with_fanout(
                 protocol,
@@ -3095,6 +3160,7 @@ impl ClusterRuntime {
                 self.product.as_ref().map(|p| &p.fanout),
             )?;
             drop(decode_timer);
+            drop(decode_route);
 
             if !charged {
                 // Ingress still meters request bytes and samples. Only the fenced storage
@@ -3116,15 +3182,31 @@ impl ClusterRuntime {
                     })?;
                 charged = true;
             }
-            self.dispatch_authorized_write(&auth, decoded, &metadata_updates)
+            self.dispatch_authorized_write_timed(&auth, decoded, &metadata_updates, timing)
         })
     }
 
+    #[cfg(test)]
     fn dispatch_authorized_write(
         &self,
         auth: &AuthorizedWriteContext,
         decoded: DecodedWritePlan,
         metadata_updates: &MetadataUpdates,
+    ) -> Result<WriteSummary, ClusterHttpError> {
+        self.dispatch_authorized_write_timed(
+            auth,
+            decoded,
+            metadata_updates,
+            &mut WriteTiming::disabled(),
+        )
+    }
+
+    fn dispatch_authorized_write_timed(
+        &self,
+        auth: &AuthorizedWriteContext,
+        decoded: DecodedWritePlan,
+        metadata_updates: &MetadataUpdates,
+        timing: &mut WriteTiming,
     ) -> Result<WriteSummary, ClusterHttpError> {
         // Group routed tablet sub-batches by primary NodeId (D12 node-coalesced WAL group commit).
         let mut by_primary: BTreeMap<NodeId, Vec<RoutedTabletWrite>> = BTreeMap::new();
@@ -3134,10 +3216,13 @@ impl ClusterRuntime {
 
         let mut final_tickets = Vec::new();
         let mut local_completion = None;
-        let verify_write = |tickets: &[PinnedReadTicket]| {
-            let _verify = crate::latency::WRITE_VERIFY.timer();
-            self.verify_tickets_before_return(tickets)
+        let verify_write = |timing: &mut WriteTiming, tickets: &[PinnedReadTicket]| {
+            timing.verify(tickets.len(), false, || {
+                let _verify = crate::latency::WRITE_VERIFY.timer();
+                self.verify_tickets_before_return(tickets)
+            })
         };
+        let dispatch = timing.primary_dispatch(by_primary.len(), self.product.is_some());
         if let Some(product) = &self.product {
             let mut first_err = None;
             let mut collect = |result: product::ProductWriteResult| {
@@ -3186,6 +3271,7 @@ impl ClusterRuntime {
                     collect(res);
                 }
             }
+            drop(dispatch);
             if let Some(mut error) = first_err {
                 if error.status_code == 429 {
                     let rejected = error.rejected;
@@ -3209,16 +3295,18 @@ impl ClusterRuntime {
                         decoded.invalid_exemplars,
                         decoded.limited_exemplars,
                         rejected.exemplars,
-                        || verify_write(&final_tickets),
+                        || verify_write(timing, &final_tickets),
                     )?;
                 }
                 return Err(self.after_storage_failure(error));
             }
         } else {
             local_completion = Some(self.execute_local_write(by_primary)?);
+            drop(dispatch);
         }
 
         if !metadata_updates.is_empty() {
+            let _metadata = timing.metadata_replication();
             self.replicate_metadata(auth.scope_id, metadata_updates)?;
         }
 
@@ -3232,8 +3320,10 @@ impl ClusterRuntime {
             decoded.limited_exemplars,
             0,
             || match &local_completion {
-                Some((durable, tickets)) => self.verify_local_write_completion(durable, tickets),
-                None => verify_write(&final_tickets),
+                Some((durable, tickets)) => timing.verify(tickets.len(), true, || {
+                    self.verify_local_write_completion(durable, tickets)
+                }),
+                None => verify_write(timing, &final_tickets),
             },
         )
     }
@@ -3244,7 +3334,7 @@ impl ClusterRuntime {
         invalid_exemplars: usize,
         limited_exemplars: usize,
         rejected_exemplars: usize,
-        verify: impl Fn() -> Result<(), ClusterHttpError>,
+        verify: impl FnOnce() -> Result<(), ClusterHttpError>,
     ) -> Result<WriteSummary, ClusterHttpError> {
         verify()?;
         self.exemplars.note_accepted(counts.exemplars);
@@ -5209,22 +5299,25 @@ impl ClusterRuntime {
             };
         let partial_started = Instant::now();
         let mut ordinary_window = None;
-        let force_raw_evaluator = match self.try_product_partials(
-            &auth,
-            &snapshot,
-            partial_expr_str,
-            partial_expr_ast,
-            grid,
-            deadline,
-            cancel,
-        )? {
+        let (partial, mut attempt) = QueryAttempt::observe_partials(partial_started, || {
+            self.try_product_partials(
+                &auth,
+                &snapshot,
+                partial_expr_str,
+                partial_expr_ast,
+                grid,
+                deadline,
+                cancel,
+            )
+        });
+        let force_raw_evaluator = match partial? {
             product::ProductPartialOutcome::Complete {
                 value,
                 tickets,
                 rate,
                 sample_next,
             } => {
-                check_deadline_or_cancel(deadline, cancel)?;
+                check_deadline_or_cancel(deadline, cancel).inspect_err(|e| attempt.failed(e))?;
                 let memory = SeriesMemory::new(self.query_memory.reservation());
                 let (result, annotations) = if let Some(plan) = partial_split {
                     let PromResult::General(pushdown_val) = value else {
@@ -5261,6 +5354,7 @@ impl ClusterRuntime {
                     execution: started.elapsed(),
                     evaluation: partial_started.elapsed(),
                 });
+                attempt.encoding(Evaluation::Product);
                 let bytes = encode_promql_success(
                     &memory,
                     result,
@@ -5270,7 +5364,9 @@ impl ClusterRuntime {
                     annotations,
                     deadline,
                 )?;
-                self.verify_tickets_before_return_with_cancel(&tickets, Some(cancel))?;
+                attempt.verify(!tickets.is_empty(), || {
+                    self.verify_tickets_before_return_with_cancel(&tickets, Some(cancel))
+                })?;
                 if let Some(plan) = sample_next {
                     plan.sample_next(&self.window_planner);
                 }
@@ -5283,6 +5379,7 @@ impl ClusterRuntime {
                 self.metrics
                     .pushdown_queries_executed
                     .fetch_add(1, Ordering::Relaxed);
+                attempt.returned();
                 return Ok((bytes, auth.passthrough_scope_org_id));
             }
             product::ProductPartialOutcome::UseRawEvaluator => true,
@@ -5324,7 +5421,7 @@ impl ClusterRuntime {
             )?
         };
 
-        check_deadline_or_cancel(deadline, cancel)?;
+        check_deadline_or_cancel(deadline, cancel).inspect_err(|e| attempt.failed(e))?;
 
         // Attempt Track-2 `u32` `SymbolId` streaming tablet partial-aggregation pushdown first!
         let eval_started = Instant::now();
@@ -5345,7 +5442,8 @@ impl ClusterRuntime {
                     cancel,
                     ordinary_window.as_mut(),
                 )? {
-                    check_deadline_or_cancel(deadline, cancel)?;
+                    check_deadline_or_cancel(deadline, cancel)
+                        .inspect_err(|e| attempt.failed(e))?;
                     let memory = SeriesMemory::new(self.query_memory.reservation());
                     let (result, annotations) = if let Some(plan) = split {
                         let _held = memory.reserve_result(&pushdown_val)?;
@@ -5380,6 +5478,7 @@ impl ClusterRuntime {
                         execution: started.elapsed(),
                         evaluation: eval_started.elapsed(),
                     });
+                    attempt.encoding(Evaluation::Pinned);
                     let bytes = encode_promql_success(
                         &memory,
                         result,
@@ -5389,10 +5488,13 @@ impl ClusterRuntime {
                         annotations,
                         deadline,
                     )?;
-                    self.verify_tickets_before_return_with_cancel(&pinned.tickets, Some(cancel))?;
+                    attempt.verify(!pinned.tickets.is_empty(), || {
+                        self.verify_tickets_before_return_with_cancel(&pinned.tickets, Some(cancel))
+                    })?;
                     if let Some(plan) = ordinary_window {
                         plan.verified(&self.window_planner);
                     }
+                    attempt.returned();
                     return Ok((bytes, auth.passthrough_scope_org_id));
                 }
             }
@@ -5421,7 +5523,7 @@ impl ClusterRuntime {
             PromBounds::Instant(t) => evaluator.instant(expr, t),
             PromBounds::Range(timing) => evaluator.range_with_timing(expr, timing),
         };
-        check_deadline_or_cancel(deadline, cancel)?;
+        check_deadline_or_cancel(deadline, cancel).inspect_err(|e| attempt.failed(e))?;
         let value = source.check_result(raw_val)?;
         self.metrics
             .fallback_queries_executed
@@ -5432,6 +5534,7 @@ impl ClusterRuntime {
             execution: started.elapsed(),
             evaluation: fallback_eval_started.elapsed(),
         });
+        attempt.encoding(Evaluation::Raw);
         let bytes = encode_promql_success(
             &source.retained,
             value,
@@ -5441,7 +5544,10 @@ impl ClusterRuntime {
             evaluator.annotations(expression),
             deadline,
         )?;
-        self.verify_tickets_before_return_with_cancel(&pinned.tickets, Some(cancel))?;
+        attempt.verify(!pinned.tickets.is_empty(), || {
+            self.verify_tickets_before_return_with_cancel(&pinned.tickets, Some(cancel))
+        })?;
+        attempt.returned();
         Ok((bytes, auth.passthrough_scope_org_id))
     }
 
