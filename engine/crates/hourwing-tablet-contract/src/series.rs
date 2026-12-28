@@ -1390,8 +1390,8 @@ impl Iterator for SortedCompactDefsIter<'_> {
     }
 }
 
-/// Each allocator key is either literal or shares two ends with one nearby
-/// literal. References stay inside the same slab and never form chains.
+/// An allocator key can borrow either its ends or its interior from one
+/// nearby literal. References stay inside the same slab and never form chains.
 #[derive(Clone, Debug, Default)]
 struct PackedArena {
     slabs: LabelSlabs,
@@ -1415,6 +1415,72 @@ impl PackedArena {
     const SHARED: u32 = 1 << (ARENA_OFFSET_BITS - 1);
     const WINDOW: usize = 4096;
     const HEADER: usize = 8;
+    const COLD_READ: usize = 512;
+    // A literal lending its ends always has nonzero length. Zero in that
+    // field means the distance points straight at the borrowed middle and
+    // the two literal ends follow the header, adjacent to each other.
+    const BORROW_MIDDLE: usize = 0;
+
+    #[inline]
+    fn shared_fields(header: &[u8]) -> [usize; 4] {
+        [0usize, 2, 4, 6].map(|i| u16::from_le_bytes([header[i], header[i + 1]]) as usize)
+    }
+
+    #[inline]
+    fn append_header(slab: &mut Vec<u8>, fields: [usize; 4]) {
+        // All four quantities fit inside WINDOW. Prefix and suffix are byte
+        // ranges, so even a split within a UTF-8 code point is lossless.
+        for value in fields {
+            slab.extend_from_slice(&(value as u16).to_le_bytes());
+        }
+    }
+
+    fn common_suffix(mut a: &[u8], mut b: &[u8]) -> usize {
+        let end = a.len();
+        // The interior can span hundreds of identical bytes. Compare whole
+        // chunks before looking for the exact byte boundary.
+        while let (Some((left, x)), Some((right, y))) =
+            (a.split_last_chunk::<32>(), b.split_last_chunk::<32>())
+        {
+            if x != y {
+                break;
+            }
+            a = left;
+            b = right;
+        }
+        end - a.len()
+            + a.iter()
+                .rev()
+                .zip(b.iter().rev())
+                .take_while(|(x, y)| x == y)
+                .count()
+    }
+
+    // When both the metric and a late label vary, align the boundaries
+    // just before the last differing fields. Try only one match, and only
+    // where it can beat both the literal and the existing two-end encoding.
+    fn shared_middle(
+        base: &[u8],
+        packed: &[u8],
+        prefix: usize,
+        suffix: usize,
+    ) -> Option<(usize, std::ops::Range<usize>)> {
+        // Keep the header and both inline ends in one cold probe, with
+        // one more for the contiguous borrowed bytes. Long keys keep the
+        // original streaming path.
+        if Self::HEADER + packed.len() > Self::COLD_READ {
+            return None;
+        }
+        let minimum = (prefix + suffix).max(Self::HEADER);
+        let boundary = |key: &[u8]| {
+            let fields = key.get(minimum..key.len() - suffix)?;
+            Some(minimum + fields.iter().rposition(|&b| b == 0xff)? + 1)
+        };
+        let base_end = boundary(base)?;
+        let end = boundary(packed)?;
+        let shared = Self::common_suffix(&base[..base_end], &packed[..end]);
+        (shared > minimum).then_some((base_end - shared, end - shared..end))
+    }
 
     fn append_shared(slab: &mut Vec<u8>, anchor: std::ops::Range<usize>, packed: &[u8]) -> bool {
         let distance = slab.len() - anchor.start;
@@ -1423,21 +1489,20 @@ impl PackedArena {
         }
         let base = &slab[anchor];
         let prefix = base.iter().zip(packed).take_while(|(a, b)| a == b).count();
-        let suffix = base[prefix..]
-            .iter()
-            .rev()
-            .zip(packed[prefix..].iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        if prefix + suffix <= Self::HEADER {
+        let suffix = Self::common_suffix(&base[prefix..], &packed[prefix..]);
+        if let Some((from, middle)) = Self::shared_middle(base, packed, prefix, suffix) {
+            let head = middle.start;
+            let tail = packed.len() - middle.end;
+            Self::append_header(slab, [distance - from, Self::BORROW_MIDDLE, head, tail]);
+            slab.extend_from_slice(&packed[..head]);
+            slab.extend_from_slice(&packed[middle.end..]);
+        } else if prefix + suffix > Self::HEADER {
+            let fields = [distance, base.len(), prefix, suffix];
+            Self::append_header(slab, fields);
+            slab.extend_from_slice(&packed[prefix..packed.len() - suffix]);
+        } else {
             return false;
         }
-        // All four quantities fit inside WINDOW. Prefix and suffix are byte
-        // ranges, so even a split within a UTF-8 code point is lossless.
-        for value in [distance, base.len(), prefix, suffix] {
-            slab.extend_from_slice(&(value as u16).to_le_bytes());
-        }
-        slab.extend_from_slice(&packed[prefix..packed.len() - suffix]);
         true
     }
 
@@ -1478,13 +1543,14 @@ impl PackedArena {
         if offset & Self::SHARED == 0 {
             return [&[], &slab[start..start + len as usize], &[]];
         }
-        let header = &slab[start..start + Self::HEADER];
-        let field = |i: usize| u16::from_le_bytes([header[i], header[i + 1]]) as usize;
-        let base = start - field(0);
-        let end = base + field(2);
-        let prefix = field(4);
-        let suffix = field(6);
-        let middle = start + Self::HEADER;
+        let [distance, anchor_len, prefix, suffix] = Self::shared_fields(&slab[start..]);
+        let anchor = start - distance;
+        let inline = start + Self::HEADER;
+        let (base, end, middle) = if anchor_len == Self::BORROW_MIDDLE {
+            (inline, inline + prefix + suffix, anchor)
+        } else {
+            (anchor, anchor + anchor_len, inline)
+        };
         [
             &slab[base..base + prefix],
             &slab[middle..middle + (len as usize - prefix - suffix)],
@@ -1521,14 +1587,8 @@ impl PackedArena {
                 .and_then(|rest| rest.strip_suffix(suffix))
                 == Some(middle);
         }
-        self.slabs.matches_packed_cold(
-            slab_idx as usize,
-            offset,
-            len,
-            Self::SHARED,
-            Self::HEADER,
-            packed,
-        )
+        self.slabs
+            .matches_packed_cold(slab_idx as usize, offset, packed)
     }
 
     #[inline]
