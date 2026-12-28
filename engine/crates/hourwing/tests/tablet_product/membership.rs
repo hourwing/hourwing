@@ -4,7 +4,7 @@
 //! shutdown of the departing voter and full cluster restart on the surviving voters.
 
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 #[path = "membership/founding_move.rs"]
 mod founding_move;
@@ -58,12 +58,10 @@ fn s5_drain_and_remove_storage_learner_under_writes() {
     );
 
     // Drive continuous writes across all 8 tablets through node 2 and node 3.
-    let stop = Arc::new(AtomicBool::new(false));
     let acked = Arc::new(std::sync::Mutex::new(Vec::<(i64, f64)>::new()));
-    let writer_stop = Arc::clone(&stop);
     let writer_acked = Arc::clone(&acked);
     let target_addrs = [nodes[1].external, nodes[2].external];
-    let writer = thread::spawn(move || {
+    let writer = ContinuousWriter::spawn(move |writer_stop| {
         let mut seq = 0i64;
         while !writer_stop.load(Ordering::Relaxed) {
             let ts = TIME_MS + seq * 1_000;
@@ -135,7 +133,6 @@ fn s5_drain_and_remove_storage_learner_under_writes() {
     assert_eq!(status["raft"]["removed_nodes"], json!([4]));
     assert_eq!(status["nodes"].as_array().unwrap().len(), 3);
 
-    stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();
 
     let recorded = acked.lock().unwrap().clone();
@@ -192,12 +189,10 @@ fn s5_online_voter_relocation_survives_departing_voter_shutdown_and_restart() {
     assert_eq!(bad_code, 400);
 
     // Drive continuous writes across all 8 tablets through node 2 and node 3.
-    let stop = Arc::new(AtomicBool::new(false));
     let acked = Arc::new(std::sync::Mutex::new(Vec::<(i64, f64)>::new()));
-    let writer_stop = Arc::clone(&stop);
     let writer_acked = Arc::clone(&acked);
     let target_addrs = [nodes[1].external, nodes[2].external];
-    let writer = thread::spawn(move || {
+    let writer = ContinuousWriter::spawn(move |writer_stop| {
         let mut seq = 0i64;
         while !writer_stop.load(Ordering::Relaxed) {
             let ts = TIME_MS + seq * 1_000;
@@ -284,7 +279,6 @@ fn s5_online_voter_relocation_survives_departing_voter_shutdown_and_restart() {
     nodes[0].kill();
     let count_after_kill = acked.lock().unwrap().len();
     thread::sleep(Duration::from_millis(800));
-    stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();
 
     let mut recorded = acked.lock().unwrap().clone();

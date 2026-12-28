@@ -586,7 +586,7 @@ fn v2_backup_relocated_voters_remove_founding_node1_and_fresh_ca_restore() {
         json!({ "4": node4_peer.to_string() })
     );
 
-    let (_, pre_reloc_status) = wait_for_topology(
+    let (pre_reloc_leader, pre_reloc_status) = wait_for_topology(
         &nodes,
         &[1, 2, 3],
         &[4],
@@ -625,13 +625,15 @@ fn v2_backup_relocated_voters_remove_founding_node1_and_fresh_ca_restore() {
     );
 
     let url = format!("http://{node2_addr}");
+    let reloc_started = Instant::now();
     let reloc_out = Command::new(&bin)
         .args(["relocate-voter", "--from", "1", "--to", "4", "--url", &url])
         .output()
         .expect("run hourwing relocate-voter 1 -> 4");
     assert!(
         reloc_out.status.success(),
-        "relocate-voter 1 -> 4 failed: stdout={} stderr={}",
+        "relocate-voter 1 -> 4 failed: ingress=2 cli_elapsed={:?} preflight_leader={pre_reloc_leader} membership={pre_reloc_mem_log_id} stdout={} stderr={}",
+        reloc_started.elapsed(),
         String::from_utf8_lossy(&reloc_out.stdout),
         String::from_utf8_lossy(&reloc_out.stderr)
     );
@@ -656,24 +658,50 @@ fn v2_backup_relocated_voters_remove_founding_node1_and_fresh_ca_restore() {
         "voter relocation must advance raft.membership_log_id"
     );
 
-    let stale_payload = serde_json::to_vec(&json!({
-        "old_voter": 2,
-        "new_voter": 1,
-        "expected_membership_log_id": pre_reloc_mem_log_id,
-        "expected_voters": [1, 2, 3],
-    }))
-    .unwrap();
-    let (stale_code, stale_body) = post_json_backup(
-        node2_addr,
-        "/api/v1/cluster/voters/relocate",
-        &stale_payload,
-    )
-    .expect("stale-generation relocate");
+    let relocate_with_original_token = |new_voter: u64| {
+        let payload = serde_json::to_vec(&json!({
+            "old_voter": 2,
+            "new_voter": new_voter,
+            "expected_membership_log_id": pre_reloc_mem_log_id,
+            "expected_voters": [1, 2, 3],
+        }))
+        .unwrap();
+        post_json_backup(node2_addr, "/api/v1/cluster/voters/relocate", &payload)
+            .expect("relocate with original membership token")
+    };
+    // 2 -> 1 is invalid even in the original generation because 1 was already a voter.
+    let (invalid_code, invalid_body) = relocate_with_original_token(1);
+    assert_eq!(
+        invalid_code,
+        400,
+        "invalid voter precondition: {}",
+        String::from_utf8_lossy(&invalid_body)
+    );
+    let invalid: Value = serde_json::from_slice(&invalid_body).unwrap();
+    assert_eq!(invalid["errorType"], "bad_data", "{invalid}");
+    assert!(
+        invalid["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("new_voter 1 is already in expected_voters")),
+        "{invalid}"
+    );
+
+    // 2 -> 4 was valid before 1 -> 4, but would yield [1, 3, 4]. It cannot be
+    // mistaken for an idempotent replay of the completed move to [2, 3, 4].
+    let (stale_code, stale_body) = relocate_with_original_token(4);
     assert_eq!(
         stale_code,
-        400,
+        409,
         "stale membership generation precondition must be rejected: {}",
         String::from_utf8_lossy(&stale_body)
+    );
+    let stale: Value = serde_json::from_slice(&stale_body).unwrap();
+    assert_eq!(stale["errorType"], "conflict", "{stale}");
+    assert!(
+        stale["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("stale voter relocation precondition")),
+        "{stale}"
     );
     let (undrained_rm_code, _) = find_node(&nodes, 2)
         .http("POST", "/api/v1/cluster/nodes/1/remove", &[])

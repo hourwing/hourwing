@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{atomic, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -183,6 +183,67 @@ impl Drop for Node {
             let _ = child.wait();
         }
     }
+}
+
+// Declare after the nodes so an assertion failure stops the writer before their sockets close.
+struct ContinuousWriter {
+    stop: Arc<atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ContinuousWriter {
+    fn spawn(run: impl FnOnce(&atomic::AtomicBool) + Send + 'static) -> Self {
+        let stop = Arc::new(atomic::AtomicBool::new(false));
+        let writer_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || run(&writer_stop));
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn join(mut self) -> thread::Result<()> {
+        self.stop_and_join()
+    }
+
+    fn stop_and_join(&mut self) -> thread::Result<()> {
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
+        self.stop.store(true, atomic::Ordering::Relaxed);
+        handle.join()
+    }
+}
+
+impl Drop for ContinuousWriter {
+    fn drop(&mut self) {
+        // Explicit join reports writer panics. During unwinding preserve the test's first failure.
+        let _ = self.stop_and_join();
+    }
+}
+
+#[test]
+fn continuous_writer_joins_on_unwind_and_preserves_the_first_failure() {
+    use std::panic::{catch_unwind, resume_unwind};
+
+    let stopped = Arc::new(atomic::AtomicBool::new(false));
+    let writer_stopped = Arc::clone(&stopped);
+    let failure = catch_unwind(move || {
+        let _writer = ContinuousWriter::spawn(move |stop| {
+            eventually("writer stop signal", || {
+                stop.load(atomic::Ordering::Relaxed).then_some(())
+            });
+            writer_stopped.store(true, atomic::Ordering::Relaxed);
+            resume_unwind(Box::new("writer"));
+        });
+        resume_unwind(Box::new("test"));
+    });
+    assert_eq!(failure.unwrap_err().downcast_ref::<&str>(), Some(&"test"));
+    assert!(stopped.load(atomic::Ordering::Relaxed));
+
+    let writer = ContinuousWriter::spawn(|_| resume_unwind(Box::new("writer")));
+    let error = writer.join().unwrap_err();
+    assert_eq!(error.downcast_ref::<&str>(), Some(&"writer"));
 }
 
 fn eventually<T>(label: &str, mut check: impl FnMut() -> Option<T>) -> T {

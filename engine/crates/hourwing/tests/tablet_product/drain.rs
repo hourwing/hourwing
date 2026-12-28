@@ -61,12 +61,10 @@ fn s5_graceful_node_drain_and_undrain_under_writes() {
     );
 
     // Drive continuous writes across all 8 tablets through node 2 and node 3.
-    let stop = Arc::new(AtomicBool::new(false));
     let acked = Arc::new(std::sync::Mutex::new(Vec::<(i64, f64)>::new()));
-    let writer_stop = Arc::clone(&stop);
     let writer_acked = Arc::clone(&acked);
     let target_addrs = [nodes[1].external, nodes[2].external];
-    let writer = thread::spawn(move || {
+    let writer = ContinuousWriter::spawn(move |writer_stop| {
         let mut seq = 0i64;
         while !writer_stop.load(Ordering::Relaxed) {
             let ts = TIME_MS + seq * 1_000;
@@ -191,7 +189,6 @@ fn s5_graceful_node_drain_and_undrain_under_writes() {
             .then_some(())
     });
 
-    stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();
 
     // Verify 100% acknowledged sample parity across drain + undrain.
@@ -312,14 +309,12 @@ fn s5_disk_watermarks_protect_high_and_evacuate_critical_fail_closed() {
     assert_eq!(pre_code, 204);
 
     // Step 2: Cross critical watermark (96%) under active writes.
-    let stop = Arc::new(AtomicBool::new(false));
     let acked = Arc::new(std::sync::Mutex::new(vec![(TIME_MS, 1.0)]));
     let saw_rejected = Arc::new(AtomicBool::new(false));
-    let writer_stop = Arc::clone(&stop);
     let writer_acked = Arc::clone(&acked);
     let writer_rej = Arc::clone(&saw_rejected);
     let target_addrs = [nodes[1].external, nodes[2].external];
-    let writer = thread::spawn(move || {
+    let writer = ContinuousWriter::spawn(move |writer_stop| {
         let mut seq = 1i64;
         while !writer_stop.load(Ordering::Relaxed) {
             let ts = TIME_MS + seq * 1_000;
@@ -389,7 +384,6 @@ fn s5_disk_watermarks_protect_high_and_evacuate_critical_fail_closed() {
     // Let post-evacuation writes succeed cleanly on {2, 3}.
     let post_before = acked.lock().unwrap().len();
     thread::sleep(Duration::from_millis(500));
-    stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();
 
     let recorded = acked.lock().unwrap().clone();

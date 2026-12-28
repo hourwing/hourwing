@@ -14,7 +14,7 @@
 //! - `compat`: V2 cuts on both sides of a cluster version raise (simulated debug builds).
 
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(all(unix, debug_assertions))]
 #[path = "backup/compat.rs"]
@@ -206,14 +206,12 @@ fn s5_online_consistent_backup_verify_and_restore_under_writes() {
     );
 
     // Drive continuous writes across all 8 tablets while taking the online consistent V2 backup.
-    let stop = Arc::new(AtomicBool::new(false));
     let acked = Arc::new(std::sync::Mutex::new(Vec::<(i64, f64)>::new()));
     let write_errors = Arc::new(AtomicU64::new(0));
-    let writer_stop = Arc::clone(&stop);
     let writer_acked = Arc::clone(&acked);
     let writer_errs = Arc::clone(&write_errors);
     let target_addrs = [nodes[0].external, nodes[1].external, nodes[2].external];
-    let writer = thread::spawn(move || {
+    let writer = ContinuousWriter::spawn(move |writer_stop| {
         let mut seq = 0i64;
         while !writer_stop.load(Ordering::Relaxed) {
             let ts = TIME_MS + seq * 1_000;
@@ -324,7 +322,6 @@ fn s5_online_consistent_backup_verify_and_restore_under_writes() {
         (acked.lock().unwrap().len() >= post_cut_start + 5).then_some(())
     });
 
-    stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();
     assert_eq!(
         write_errors.load(Ordering::Relaxed),
