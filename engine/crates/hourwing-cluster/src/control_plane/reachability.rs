@@ -3,9 +3,13 @@
 //! authorizes a write, or substitutes for a durable receipt.
 use super::*;
 use crate::peer_rpc::STATUS;
+use crate::product::MAX_STORAGE_NODES;
 
 const PROBE: Duration = Duration::from_millis(150);
 const PASS: Duration = Duration::from_millis(400);
+// Across concurrent planners, never wait for a worker or borrow a Raft or RPC worker.
+static EXTRA_PROBERS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_STORAGE_NODES - 1);
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 struct Member {
@@ -90,9 +94,13 @@ struct Status {
     data_failures: Vec<Member>,
 }
 
+type PathKey = (u64, u64, bool);
+type Requests = BTreeMap<PathKey, Challenge>;
+type Links = BTreeMap<PathKey, (u128, u64)>;
+
 #[derive(Default)]
 pub(super) struct Paths {
-    requests: BTreeMap<(u64, u64, bool), Challenge>,
+    requests: Requests,
     failures: BTreeSet<Member>,
 }
 
@@ -155,38 +163,37 @@ pub(super) enum PathBlock {
 #[derive(Default)]
 pub(super) struct Checked {
     paths: Paths,
-    missed: BTreeMap<(u64, u64, bool), (Challenge, &'static str)>,
+    missed: BTreeMap<PathKey, (Challenge, &'static str)>,
     expires: Option<Instant>,
 }
 
 impl Checked {
     // Re-challenge after all initial dials. A different process or connection
     // never counts as a confirmation.
-    fn probe(
-        mut paths: Paths,
-        end: Instant,
-        mut ask: impl FnMut(&Challenge) -> Option<Proof>,
-    ) -> Self {
-        let mut first = BTreeMap::new();
-        for (key, q) in &paths.requests {
-            if let Some(proof) = ask(q) {
-                first.insert(*key, proof);
-            }
-        }
+    fn probe(mut paths: Paths, end: Instant, mut round: impl FnMut(&Requests) -> Links) -> Self {
         let mut missed = BTreeMap::new();
-        paths.requests.retain(|key, q| {
-            let stage = match first.get(key) {
-                None => "first_unproven",
-                Some(p) if ask(q).as_ref() == Some(p) => return true,
-                Some(_) => "recheck_unproven",
-            };
-            let request = Challenge {
-                members: std::mem::take(&mut q.members),
-                ..*q
-            };
-            missed.insert(*key, (request, stage));
-            false
-        });
+        let mut retain = |stage, first: Option<&Links>| {
+            let links = round(&paths.requests);
+            paths.requests.retain(|key, q| {
+                if let Some(link) = links.get(key) {
+                    if first.is_none_or(|old| old.get(key) == Some(link)) {
+                        return true;
+                    }
+                    tracing::debug!(?key, "Data preflight process or connection changed");
+                }
+                let request = Challenge {
+                    members: std::mem::take(&mut q.members),
+                    ..*q
+                };
+                missed.insert(*key, (request, stage));
+                false
+            });
+            links
+        };
+        let first = retain("first_unproven", None);
+        if !first.is_empty() {
+            retain("recheck_unproven", Some(&first));
+        }
         Self {
             paths,
             missed,
@@ -274,14 +281,14 @@ impl socket::SocketControlPlane {
                 }
             }
         }
-        let data_proof = req.data_probe.and_then(|q| self.answer(peer, q));
+        let data_proof = req.data_probe.and_then(|q| self.answer(peer, q, None));
         Some(serde_json::json!(Status {
             data_proof,
             ..Default::default()
         }))
     }
 
-    fn answer(&self, peer: u64, path: Challenge) -> Option<Proof> {
+    fn answer(&self, peer: u64, path: Challenge, end: Option<Instant>) -> Option<Proof> {
         let current = || {
             let metrics = self.voter.raft_metrics();
             let state = self.voter.store.inner.read();
@@ -312,53 +319,130 @@ impl socket::SocketControlPlane {
                             .is_some_and(|t| Member::from(t) == *m)
                 })
         };
+        let (source, target) = (path.source, path.target);
         if !current() {
+            tracing::debug!(
+                source,
+                target,
+                peer,
+                term = path.term,
+                version = path.version,
+                "Data preflight rejected"
+            );
             return None;
         }
-        let (instance, connection) = self.rpc.warm_data(path.target, PROBE)
+        let timeout = end.map_or(PROBE, |end| {
+            PROBE.min(end.saturating_duration_since(Instant::now()))
+        });
+        if timeout.is_zero() {
+            tracing::debug!(source, target, "Data preflight budget spent");
+            return None;
+        }
+        let (instance, connection) = self
+            .rpc
+            .warm_data(target, timeout)
             .inspect_err(|error| {
-                tracing::debug!(source = path.source, target = path.target, %error, "Data preflight failed");
-            }).ok()?;
+                tracing::debug!(source, target, %error, "Data preflight failed");
+            })
+            .ok()?;
         tracing::debug!(
-            source = path.source,
-            target = path.target,
+            source,
+            target,
             connection,
             term = path.term,
             version = path.version,
-            "Data preflight confirmed"
+            "Data preflight link warmed"
         );
-        current().then_some(Proof {
+        if !current() {
+            tracing::debug!(source, target, connection, "Data preflight invalidated");
+            return None;
+        }
+        Some(Proof {
             path,
             instance,
             connection,
         })
     }
 
-    fn ask_path(&self, q: &Challenge, deadline: Instant) -> Option<Proof> {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        let proof = if q.source == self.rpc.id {
-            self.answer(self.rpc.id, q.clone())?
+    fn ask_path(&self, q: &Challenge, deadline: Instant) -> Option<(u128, u64)> {
+        let (source, target) = (q.source, q.target);
+        if Instant::now() >= deadline {
+            tracing::debug!(source, target, "Data preflight budget spent");
+            return None;
+        }
+        let proof = if source == self.rpc.id {
+            self.answer(source, q.clone(), Some(deadline))?
         } else {
             let request = Status {
                 data_probe: Some(q.clone()),
                 ..Default::default()
             };
-            self.rpc
-                .call_with_timeout::<_, Status>(
-                    q.source,
-                    STATUS,
-                    &request,
-                    remaining.min(PROBE * 2),
-                )
-                .ok()?
-                .data_proof?
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            let status = self
+                .rpc
+                .call_with_timeout::<_, Status>(source, STATUS, &request, remaining.min(PROBE * 2))
+                .inspect_err(|error| {
+                    tracing::debug!(source, target, kind = ?error.kind(), %error, "Data preflight STATUS failed");
+                })
+                .ok()?;
+            let Some(proof) = status.data_proof else {
+                tracing::debug!(source, target, "Data preflight STATUS returned no proof");
+                return None;
+            };
+            proof
         };
-        (proof.path == *q && proof.connection != 0 && proof.instance != 0).then_some(proof)
+        if proof.path != *q || proof.connection == 0 || proof.instance == 0 {
+            tracing::debug!(source, target, "Invalid Data preflight proof");
+            return None;
+        }
+        Some((proof.instance, proof.connection))
+    }
+
+    fn probe_sources(&self, requests: &Requests, end: Instant) -> Links {
+        if requests.is_empty() || Instant::now() >= end {
+            return Links::new();
+        }
+        // The map is ordered by source. A source shares one STATUS lane, so
+        // keep its requests serial and overlap only independent sources.
+        let work: Vec<_> = requests.iter().collect();
+        let groups: Vec<_> = work.chunk_by(|a, b| a.1.source == b.1.source).collect();
+        let workers = groups.len().min(MAX_STORAGE_NODES);
+        let queue = Mutex::new(groups.into_iter());
+        let links = Mutex::new(Links::new());
+        let run = || {
+            // Drop the queue guard before any network wait.
+            for group in std::iter::from_fn(|| queue.lock().next()) {
+                for &(key, q) in group {
+                    if let Some(link) = self.ask_path(q, end) {
+                        links.lock().insert(*key, link);
+                    }
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                let Ok(permit) = EXTRA_PROBERS.try_acquire() else {
+                    break;
+                };
+                let run = &run;
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let _permit = permit;
+                        run();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            run();
+        });
+        links.into_inner()
     }
 
     fn check_paths(&self, paths: Paths) -> Checked {
         let end = Instant::now() + PASS;
-        Checked::probe(paths, end, |q| self.ask_path(q, end))
+        Checked::probe(paths, end, |requests| self.probe_sources(requests, end))
     }
 
     pub(super) fn plan_reachable(&self, paths: Paths) -> bool {
@@ -486,12 +570,11 @@ impl Checked {
         mut link: impl FnMut(bool) -> Option<u64>,
     ) -> Self {
         let paths = Paths::for_plan(c, 0, c.expansion.as_ref().unwrap());
-        Self::probe(paths, Instant::now() + PASS, |q| {
-            Some(Proof {
-                path: q.clone(),
-                instance: 1,
-                connection: link(q.reverse)?,
-            })
+        Self::probe(paths, Instant::now() + PASS, |requests| {
+            requests
+                .iter()
+                .filter_map(|(&key, q)| Some((key, (1, link(q.reverse)?))))
+                .collect()
         })
     }
 
@@ -541,6 +624,27 @@ mod tests {
     }
 
     #[test]
+    fn data_preflight_rejects_a_reused_connection_number_after_restart() {
+        let mut c = CpReplicatedCatalog::default();
+        let specs = crate::runtime::build_uniform_shared_specs(3, 4).unwrap();
+        c.insert_tablet_spec(&SerTabletSpec::from(&specs[0]))
+            .unwrap();
+        let t = &c.tablets[&(0, 1)];
+        let mut paths = Paths::default();
+        paths.add(1, c.catalog_version, t, 3, false);
+        let mut instance = 0;
+        let checked = Checked::probe(paths, Instant::now() + PASS, |requests| {
+            instance += 1;
+            requests.keys().map(|&key| (key, (instance, 1))).collect()
+        });
+        assert_eq!(instance, 2);
+        assert_eq!(
+            checked.check(1, &c, t, 3),
+            Err(PathBlock::Forward("recheck_unproven"))
+        );
+    }
+
+    #[test]
     fn legacy_status_has_no_proof_and_extensions_are_optional() {
         let old: Status =
             serde_json::from_str(r#"{"raft":{},"storage":{},"topology":null}"#).unwrap();
@@ -565,13 +669,21 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn uninstalled_copies_do_not_starve_ready_drain_path() {
+        drain_with_stalled_sources(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn data_preflight_stalled_sources_do_not_starve_installed_copies() {
+        drain_with_stalled_sources(true).await;
+    }
+
+    async fn drain_with_stalled_sources(all_installed: bool) {
         use crate::peer_rpc::{self, PeerRpc};
 
-        // One Raft voter, five logical storage members. Only the ready source (1)
-        // has a working Data path to 2. The other two sources accept TCP but
-        // never answer STATUS, costing 300 ms and the rest of PASS if probed.
+        // One Raft voter, five storage members. 1 -> 2 works over mTLS.
+        // 3 accepts STATUS but never replies, 4 stalls in the handshake.
         let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let slow3 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let slow4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr: std::net::SocketAddr = ([127, 0, 0, 1], 1).into();
         let rpc = PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1, addr)])));
@@ -587,6 +699,18 @@ mod tests {
             assert_eq!(&*body, b"[]");
             observed.fetch_add(1, Ordering::Relaxed);
             async { peer_rpc::reply(Ok(Vec::<u8>::new())).map_err(|e| e.to_string()) }
+        }));
+        let statuses = Arc::new(AtomicU64::new(0));
+        let observed = statuses.clone();
+        let stalled = tokio::spawn(rpc.with_id(3).serve(slow3, move |from, method, body| {
+            assert_eq!((from, method), (1, STATUS));
+            let q = serde_json::from_slice::<Status>(&body)
+                .unwrap()
+                .data_probe
+                .unwrap();
+            assert_eq!((q.source, q.target, q.reverse), (3, 2, false));
+            observed.fetch_add(1, Ordering::Relaxed);
+            std::future::pending()
         }));
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(SimClock::new(1_000_000_000));
@@ -642,8 +766,8 @@ mod tests {
             })
             .unwrap();
 
-        // A leader recovering the intent has heard every node, but still lacks
-        // the primary epoch for 3 and the secondary epochs for 4 and 5.
+        // The recovering leader may lack the primary epoch for 3 and the
+        // secondary epochs for 4 and 5, despite hearing from every node.
         let now = clock.advance_ms(1);
         let term = voter.current_term();
         for id in 1..=5 {
@@ -651,7 +775,7 @@ mod tests {
             let reports: Vec<_> = specs
                 .iter()
                 .filter(|s| s.primary == node || s.secondary == Some(node))
-                .filter(|s| !matches!((id, s.tablet_id.0), (3, 3) | (5, 4 | 5)))
+                .filter(|s| all_installed || !matches!((id, s.tablet_id.0), (3, 3) | (5, 4 | 5)))
                 .map(|s| ReplicaWatermark {
                     group: s.scope_group,
                     tablet: s.tablet_id,
@@ -671,18 +795,29 @@ mod tests {
             vol.observe_heartbeat(node, now, &reports);
             vol.record_placement_presence(node, Some(term), now);
         }
-        // The previous pass probed three directions for four tablets (1 and 5
-        // share a path). Even a warm link gets no recheck before the deadline.
         control.rpc.warm_data(2, Duration::from_secs(2)).unwrap();
         probes.store(0, Ordering::Relaxed);
-        let before = voter.store.catalog_snapshot();
-        let all = Paths::for_plan(&before, term, before.expansion.as_ref().unwrap());
-        assert_eq!(all.requests.len(), 3);
-        let blocked = control.check_paths(all);
-        assert_eq!(probes.swap(0, Ordering::Relaxed), 1);
-        assert!(blocked
-            .check(term, &before, &before.tablets[&(0, 1)], 2)
-            .is_err());
+        if all_installed {
+            // Serial control on the same eligible directions and links: 3
+            // consumes 2 * PROBE, 4 the rest of PASS. No time to recheck 1.
+            let before = voter.store.catalog_snapshot();
+            let all = Paths::for_plan(&before, term, before.expansion.as_ref().unwrap());
+            assert_eq!(all.requests.len(), 3);
+            assert_eq!(all.requests[&(1, 2, false)].members.len(), 2);
+            let end = Instant::now() + PASS;
+            let blocked = Checked::probe(all, end, |requests| {
+                requests
+                    .iter()
+                    .filter_map(|(&key, q)| Some((key, control.ask_path(q, end)?)))
+                    .collect()
+            });
+            assert_eq!(probes.swap(0, Ordering::Relaxed), 1);
+            assert_eq!(statuses.swap(0, Ordering::Relaxed), 1);
+            assert_eq!(
+                blocked.check(term, &before, &before.tablets[&(0, 1)], 2),
+                Err(PathBlock::Expired)
+            );
+        }
 
         control.plan_tablet_repairs().unwrap();
         assert_eq!(
@@ -690,30 +825,37 @@ mod tests {
             2,
             "initial dial and recheck"
         );
-        // Tablet 5 now has both epochs, but tablet 1 still needs coverage.
-        // The next pass cannot start a copy and must not probe 1 -> 2 again.
-        voter.volatile.lock().observe_heartbeat(
-            NodeId(5),
-            now,
-            &[ReplicaWatermark {
-                group: ScopeGroupId::SHARED,
-                tablet: TabletId(5),
-                epoch: Epoch(1),
-                committed: 1,
-            }],
-        );
+        if !all_installed {
+            voter.volatile.lock().observe_heartbeat(
+                NodeId(5),
+                now,
+                &[ReplicaWatermark {
+                    group: ScopeGroupId::SHARED,
+                    tablet: TabletId(5),
+                    epoch: Epoch(1),
+                    committed: 1,
+                }],
+            );
+        }
+        // Tablet 1 still needs coverage. No further copies may start.
         control.plan_tablet_repairs().unwrap();
         let catalog = voter.store.catalog_snapshot();
         voter.raft.shutdown().await.unwrap();
         server.abort();
+        stalled.abort();
+        assert_eq!(statuses.load(Ordering::Relaxed), u64::from(all_installed));
         assert_eq!(probes.load(Ordering::Relaxed), 2);
         let moved = &catalog.tablets[&(0, 1)];
         assert_eq!((moved.epoch, moved.secondary), (2, Some(2)));
         assert!(moved.backfill_started && moved.retained_donors.contains_key(&5));
         assert!(!moved.secondary_caught_up && catalog.expansion.is_some());
         for tid in [3, 4, 5] {
-            let waiting = &catalog.tablets[&(0, tid)];
-            assert_eq!((waiting.epoch, waiting.secondary), (1, Some(5)));
+            let t = &catalog.tablets[&(0, tid)];
+            if all_installed && tid == 5 {
+                assert_eq!((t.epoch, t.secondary), (2, Some(2)));
+            } else {
+                assert_eq!((t.epoch, t.secondary), (1, Some(5)));
+            }
         }
     }
 }
