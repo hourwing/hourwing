@@ -2351,6 +2351,22 @@ mod tests {
         assert_eq!((cache.stats().eager_bytes, cache.measured_bytes()), (0, 0));
     }
 
+    fn assert_failed_page_build_stats(
+        before: LabelIndexStats,
+        after: LabelIndexStats,
+        max_elapsed_ms: u64,
+    ) {
+        assert!(after.max_sealed_wait_ms >= before.max_sealed_wait_ms);
+        assert!(after.max_sealed_wait_ms <= max_elapsed_ms);
+        assert_eq!(
+            after,
+            LabelIndexStats {
+                max_sealed_wait_ms: after.max_sealed_wait_ms,
+                ..before
+            }
+        );
+    }
+
     #[test]
     fn failed_page_build_keeps_the_complete_source_and_releases_reservations() {
         let budget = 1 << 20;
@@ -2360,6 +2376,21 @@ mod tests {
         for n in 1..=3 {
             index.insert(ScopeId(1), id(1, n), &labels(&[("job", "a")]));
         }
+        let sealed_before: Vec<(Arc<IndexState>, std::time::Instant)> = index
+            .state
+            .read()
+            .unwrap()
+            .sealed
+            .iter()
+            .map(|generation| {
+                (
+                    Arc::clone(generation),
+                    generation.sealed_at.expect("sealed generation timestamp"),
+                )
+            })
+            .collect();
+        assert_eq!(sealed_before.len(), 2);
+        let oldest_sealed_at = sealed_before.iter().map(|(_, at)| *at).min().unwrap();
         let before = index.stats();
         let held = budget * 3 / 4 - cache.stats().eager_bytes - 4096;
         assert!(cache.resize(0, held));
@@ -2370,7 +2401,19 @@ mod tests {
         let mut invalid = page_writer();
         invalid.append(b"occupied").unwrap();
         assert!(index.page_plan().unwrap().publish(invalid).is_err());
-        assert_eq!(index.stats(), before);
+        let after = index.stats();
+        let max_elapsed_ms =
+            u64::try_from(oldest_sealed_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        {
+            let state = index.state.read().unwrap();
+            assert_eq!(state.sealed.len(), sealed_before.len());
+            for (current, (expected, expected_at)) in state.sealed.iter().zip(&sealed_before) {
+                assert!(Arc::ptr_eq(current, expected));
+                assert_eq!(current.sealed_at, Some(*expected_at));
+            }
+        }
+        drop(sealed_before);
+        assert_failed_page_build_stats(before, after, max_elapsed_ms);
         let query = || index.candidates(ScopeId(1), &[vec![exact("job", "a")]]);
         assert_eq!(query(), Some(vec![id(1, 1), id(1, 2), id(1, 3)]));
         assert!(index.page_plan().unwrap().publish(page_writer()).unwrap());
@@ -2383,6 +2426,79 @@ mod tests {
         assert!(!stale.publish(page_writer()).unwrap());
         assert_eq!(index.stats(), LabelIndexStats::default());
         assert_eq!(query(), None);
+        assert_eq!((cache.stats().eager_bytes, cache.measured_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn failed_page_build_preserves_aged_sealed_wait_without_reset() {
+        let budget = 1 << 20;
+        let cache = Arc::new(LabelCache::new(budget));
+        let index = Arc::new(LabelIndex::with_cache(Some(cache.clone())));
+        index.set_generation_rows(1);
+        for n in 1..=3 {
+            index.insert(ScopeId(1), id(1, n), &labels(&[("job", "a")]));
+        }
+        let aged_ms = 50u64;
+        let aged = {
+            let mut state = index.state.write().unwrap();
+            let first = Arc::get_mut(&mut state.sealed[0]).expect("exclusive sealed source");
+            let orig = first.sealed_at.expect("sealed generation timestamp");
+            let aged = orig
+                .checked_sub(std::time::Duration::from_millis(aged_ms))
+                .expect("monotonic clock uptime exceeds 50ms");
+            first.sealed_at = Some(aged);
+            aged
+        };
+        let sealed_before: Vec<(Arc<IndexState>, std::time::Instant)> = index
+            .state
+            .read()
+            .unwrap()
+            .sealed
+            .iter()
+            .map(|generation| {
+                (
+                    Arc::clone(generation),
+                    generation.sealed_at.expect("sealed generation timestamp"),
+                )
+            })
+            .collect();
+        assert_eq!(sealed_before.len(), 2);
+        let before = index.stats();
+        assert!(before.max_sealed_wait_ms >= aged_ms);
+
+        let held = budget * 3 / 4 - cache.stats().eager_bytes - 4096;
+        assert!(cache.resize(0, held));
+        let charged = cache.stats().eager_bytes;
+        assert!(index.page_plan().unwrap().publish(page_writer()).is_err());
+        assert_eq!(cache.stats().eager_bytes, charged);
+        assert!(cache.resize(held, 0));
+
+        let mut invalid = page_writer();
+        invalid.append(b"occupied").unwrap();
+        assert!(index.page_plan().unwrap().publish(invalid).is_err());
+
+        let after = index.stats();
+        let max_elapsed_ms = u64::try_from(aged.elapsed().as_millis()).unwrap_or(u64::MAX);
+        {
+            let state = index.state.read().unwrap();
+            assert_eq!(state.sealed.len(), sealed_before.len());
+            for (current, (expected, expected_at)) in state.sealed.iter().zip(&sealed_before) {
+                assert!(Arc::ptr_eq(current, expected));
+                assert_eq!(current.sealed_at, Some(*expected_at));
+            }
+        }
+        drop(sealed_before);
+        assert!(after.max_sealed_wait_ms >= aged_ms);
+        assert_failed_page_build_stats(before, after, max_elapsed_ms);
+        assert_failed_page_build_stats(
+            before,
+            LabelIndexStats {
+                max_sealed_wait_ms: before.max_sealed_wait_ms + 1,
+                ..before
+            },
+            before.max_sealed_wait_ms + 1,
+        );
+        drop(index);
         assert_eq!((cache.stats().eager_bytes, cache.measured_bytes()), (0, 0));
     }
 
