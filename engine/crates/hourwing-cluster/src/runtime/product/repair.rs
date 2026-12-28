@@ -336,7 +336,7 @@ impl RepairStats {
         let mut current = BTreeMap::new();
         for a in assignments {
             if !matches!(a.assignment, Assignment::Primary | Assignment::Secondary)
-                || !pass.failed.contains_key(&a.tablet)
+                || !pass.failed.contains_key(&(a.tablet, a.epoch))
             {
                 continue;
             }
@@ -605,14 +605,14 @@ struct InstallLog(BTreeMap<&'static str, Vec<u64>>);
 #[derive(Default)]
 struct Pass {
     log: InstallLog,
-    failed: BTreeMap<TabletId, String>,
+    failed: BTreeMap<(TabletId, Epoch), String>,
     enrolled: bool,
     retry: bool,
 }
 
 impl Pass {
     fn fail(&mut self, a: &TabletAssignment, error: impl std::fmt::Display) {
-        self.failed.insert(a.tablet, error.to_string());
+        self.failed.insert((a.tablet, a.epoch), error.to_string());
         self.retry = true;
     }
 }
@@ -913,9 +913,9 @@ impl ClusterRuntime {
         }
         Ok(encoded)
     }
-    /// Installs this node's part of the catalog in one pass. Role changes that need no peer run
-    /// in one exclusive section, new primaries first because they restore writes; secondaries
-    /// fetch their enrollments with one request per primary and install in a second section.
+    /// Installs this node's part of the catalog in one pass. Local roles go first because they
+    /// restore writes. Secondaries fetch their enrollments with one request per primary and
+    /// install together in a separate exclusive section.
     /// Members whose copy is complete report it in one request, which lets the leader return
     /// donors and retire them.
     fn install_product_tablets(
@@ -926,13 +926,18 @@ impl ClusterRuntime {
         let Ok((me, node)) = self.product_node() else {
             return Outcome::Idle;
         };
-        let assignments = control.assignments(me);
-        let catalog_version = control.applied_catalog_version();
+        let before = control.applied_catalog_version();
+        let mut assignments = control.assignments(me);
         let mut pass = Pass::default();
         self.install_local_roles(node, &assignments, &mut pass);
-        if pass.log.0.contains_key("primaries") {
-            // New primaries take their first lease now rather than on their first write.
-            self.product_heartbeat();
+        // The WAL gate and first lease renewal can both block. Catch up before
+        // queuing ENROLL on unrelated peers. Refresh only once so continuing
+        // catalog changes cannot starve enrollment, reclamation or coverage.
+        let mut catalog_version = control.applied_catalog_version();
+        if catalog_version != before {
+            assignments = control.assignments(me);
+            catalog_version = control.applied_catalog_version();
+            self.install_local_roles(node, &assignments, &mut pass);
         }
         self.enroll_secondaries(node, &assignments, catalog_version, &mut pass);
         if let Ok(product) = self.product() {
@@ -972,7 +977,7 @@ impl ClusterRuntime {
             }
         }
         for a in &assignments {
-            match pass.failed.remove(&a.tablet) {
+            match pass.failed.remove(&(a.tablet, a.epoch)) {
                 Some(error) => errors.log(Some(a.tablet), format!("epoch {}: {error}", a.epoch.0)),
                 None => errors.clear(a.tablet),
             }
@@ -996,6 +1001,9 @@ impl ClusterRuntime {
         let mut primaries = Vec::new();
         let mut retain = Vec::new();
         for a in assignments {
+            if pass.failed.contains_key(&(a.tablet, a.epoch)) {
+                continue;
+            }
             match (a.assignment, node.fences.get(a.tablet)) {
                 (Assignment::Primary, None) => pass.fail(a, "no local replica to serve as primary"),
                 (Assignment::Primary, Some(f)) if f.installed_epoch < a.epoch => {
@@ -1072,6 +1080,7 @@ impl ClusterRuntime {
             let role = node.fences.get(a.tablet).map(|f| f.role);
             members.push((a, role.unwrap_or(TabletRole::RetainedSource)));
         }
+        let mut installed_primary = false;
         let mut promoted = BTreeSet::new();
         let install = crate::latency::ROLE_INSTALL.timer();
         match pool.apply_prepared_role_changes(&changes, prepared) {
@@ -1096,6 +1105,7 @@ impl ClusterRuntime {
                                 promoted.insert(a.tablet);
                             }
                             RepairStats::bump(&stats.primaries_installed, 1);
+                            installed_primary = true;
                             pass.log.add("primaries", a.tablet);
                         }
                     }
@@ -1118,6 +1128,9 @@ impl ClusterRuntime {
         drop(pool);
         drop(install);
         self.forget_product_primaries(demoted);
+        if installed_primary {
+            self.product_heartbeat();
+        }
     }
 
     /// Enrolls this node as the secondary of every tablet that names it: one `ENROLL` request
@@ -1150,7 +1163,7 @@ impl ClusterRuntime {
                 !handing_off
                     && a.assignment == Assignment::None
                     && a.pair_covered
-                    && !pass.failed.contains_key(&a.tablet)
+                    && !pass.failed.contains_key(&(a.tablet, a.epoch))
                     && node.fences.get(a.tablet).is_some()
             })
             .collect();
@@ -1809,6 +1822,228 @@ impl ClusterRuntime {
 }
 
 #[cfg(test)]
+mod install_tests {
+    use super::*;
+    use crate::control_plane::disk_watermarks::LocalDiskState;
+    use crate::control_plane::repair::DEFAULT_DEAD_NODE_DELAY_NS;
+    use crate::control_plane::CpRetainedDonor;
+
+    fn open(
+        root: &Path,
+        rpc: PeerRpc,
+        control: &Arc<SocketControlPlane>,
+        clock: &Arc<SystemMonoClock>,
+        specs: &[InitialTabletSpec],
+    ) -> Arc<ClusterRuntime> {
+        let config = ClusterRuntimeConfig::new(root);
+        let cardinality =
+            cardinality::PrimaryCardinality::new(config.quota_limits, Default::default(), None);
+        let product = ProductRuntime {
+            cluster_name: "repair".into(),
+            rpc,
+            generation: "first".into(),
+            writes: Default::default(),
+            fanout: Default::default(),
+            scheduler: Default::default(),
+            cardinality: RwLock::new(cardinality),
+            governance_snapshot_cache: Mutex::default(),
+            local_429_cache: Mutex::default(),
+            quota_explain: Default::default(),
+            maintenance: Default::default(),
+            maintenance_backlog: Default::default(),
+            maintenance_gate: Default::default(),
+            repair: Default::default(),
+            backup_op_lock: Mutex::new(()),
+            backup_v2: Mutex::default(),
+            backup_control: None,
+            local_disk: None,
+            local_draining: None,
+            node_admin: None,
+            raft_status: None,
+            _dir_lock: None,
+        };
+        ClusterRuntime::open_product(
+            config,
+            NodeRole::All,
+            control.clone(),
+            clock.clone(),
+            product,
+            specs,
+            false,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn epoch_applied_during_renewal_installs_before_unrelated_enrollment() {
+        // One metadata voter, three storage placements, two real RF=2 stores.
+        let root = tempfile::tempdir().unwrap();
+        let addr: SocketAddr = ([127, 0, 0, 1], 1).into();
+        let clock = Arc::new(SystemMonoClock::new());
+        let control = SocketControlPlane::open(
+            PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1, addr)]))),
+            clock.clone(),
+            root.path().join("raft-state.json"),
+            false,
+            BTreeMap::new(),
+            DEFAULT_DEAD_NODE_DELAY_NS,
+            LocalDiskState::new(root.path().to_owned(), Default::default()),
+        )
+        .unwrap();
+        control.initialize_genesis_voter().await.unwrap();
+        let mut specs = build_uniform_shared_specs(3, 8).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while control.assignments(NodeId(1)).is_empty() {
+                control.bootstrap_catalog_if_needed(&specs);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let silence = control.voter.silence_window_remaining_ns(clock.now());
+        clock.floor_ns.fetch_add(silence, Ordering::SeqCst);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peers = Arc::new(BTreeMap::from([
+            (1, addr),
+            (2, listener.local_addr().unwrap()),
+            (3, addr),
+        ]));
+        let rpc = PeerRpc::for_test(1, peers);
+        let local = open(root.path(), rpc.clone(), &control, &clock, &specs);
+        let (me, node) = local.product_node().unwrap();
+        local.renew_node_leases(me, node).unwrap();
+        let revoked = local.revoke_matching_leases(|tid, _| matches!(tid.0, 4 | 7));
+        assert_eq!(revoked.len(), 2);
+        ClusterRuntime::announce(
+            &control,
+            me,
+            &Departure {
+                revoked,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let group = ScopeGroupId::SHARED;
+        let reconfigure = |tid, primary, secondary, donor: Option<u64>| {
+            control
+                .voter
+                .failover_tablet_unplanned(
+                    group,
+                    TabletId(tid),
+                    NodeId(primary),
+                    Some(NodeId(secondary)),
+                    TabletSeq::ZERO,
+                    None,
+                    Some(NodeId(primary)),
+                    donor.map(|node_id| CpRetainedDonor {
+                        node_id,
+                        max_donatable_seq: 0,
+                        covered_time_bounds: None,
+                        is_migration_source: false,
+                        from_seq: 1,
+                    }),
+                    clock.now(),
+                )
+                .unwrap()
+        };
+        reconfigure(1, 1, 2, None);
+        reconfigure(2, 2, 1, Some(3));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+
+        // The first durable install pins the old selection. Hold its heartbeat
+        // until a revoked primary has a new epoch and another copy must retire.
+        let (version, source) = std::thread::scope(|scope| {
+            let renewal = node.renewal.lock();
+            let pass =
+                scope.spawn(|| local.install_product_tablets(&control, &mut ErrorLog::default()));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while node.fences.get(TabletId(1)).unwrap().installed_epoch != Epoch(2) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            reconfigure(3, 3, 2, Some(1));
+            let (epoch, version) = reconfigure(4, 1, 2, None);
+            assert_eq!(epoch, Epoch(2));
+
+            // Node 2 opens the empty tablets at the newly committed placement.
+            for spec in &mut specs[..4] {
+                spec.epoch = epoch;
+            }
+            specs[1].secondary = Some(me);
+            specs[2].secondary = Some(NodeId(2));
+            let source = open(root.path(), rpc.with_id(2), &control, &clock, &specs);
+            let server = tokio::spawn(rpc.with_id(2).serve(listener, {
+                let observed = observed.clone();
+                let control = control.clone();
+                let local = local.clone();
+                let source = source.clone();
+                move |from, method, body| {
+                    assert_eq!((from, method), (1, peer_rpc::ENROLL));
+                    let req: EnrollRequest = parse(&body).unwrap();
+                    let (_, node) = local.product_node().unwrap();
+                    let fence = node.fences.get(TabletId(4)).unwrap();
+                    observed
+                        .lock()
+                        .push((req.catalog_version, req.tablets, fence.installed_epoch));
+                    let reply = source.receive_enroll(&control, &body);
+                    async move { reply }
+                }
+            }));
+            drop(renewal);
+            assert_eq!(pass.join().unwrap(), Outcome::Idle);
+            server.abort();
+            (version, source)
+        });
+        assert_eq!(
+            *observed.lock(),
+            [(version, vec![(group, TabletId(2), Epoch(2))], Epoch(2))]
+        );
+        let leases = node.leases.read();
+        assert_eq!(leases[&TabletId(4)].epoch(), Epoch(2));
+        assert!(leases[&TabletId(4)].expires_at().is_some());
+        assert_eq!(leases[&TabletId(7)].expires_at(), None);
+        drop(leases);
+        let enrolled = node.fences.get(TabletId(2)).unwrap();
+        assert_eq!(
+            (enrolled.role, enrolled.installed_epoch),
+            (TabletRole::Secondary, Epoch(2))
+        );
+        let donor = node.fences.get(TabletId(3)).unwrap();
+        assert_eq!(
+            (donor.role, donor.fenced_epoch),
+            (TabletRole::RetainedSource, Epoch(2))
+        );
+        let retire = |tid, donor| {
+            control
+                .voter
+                .retire_retained_donor(group, TabletId(tid), NodeId(donor))
+        };
+        // Only tablet 2's new member reported coverage in this pass.
+        retire(2, 3).unwrap();
+        assert!(matches!(
+            retire(3, 1),
+            Err(ControlPlaneError::InvalidMutation(reason)) if reason.contains("dual-covered")
+        ));
+        let (peer, remote) = source.product_node().unwrap();
+        source.report_coverage(
+            &control,
+            peer,
+            remote,
+            &control.assignments(peer),
+            &mut Pass::default(),
+        );
+        retire(3, 1).unwrap();
+        assert_eq!(
+            local.install_product_tablets(&control, &mut ErrorLog::default()),
+            Outcome::Idle
+        );
+        assert!(node.fences.get(TabletId(3)).is_none());
+        assert!(node.fences.get(TabletId(2)).is_some());
+    }
+}
+
+#[cfg(test)]
 mod prefix_tests {
     use super::*;
 
@@ -1873,6 +2108,9 @@ mod prefix_tests {
             })]
         );
         assignments[0].epoch = Epoch(5);
+        stats.record_installs(&assignments, &pass, at);
+        assert!(stats.install_failures.lock().is_empty());
+        pass.fail(&assignments[0], "enrollment failed");
         stats.record_installs(&assignments, &pass, at);
         assert!(stats.stalled_installations(at).is_empty());
         stats.record_installs(&assignments, &pass, at + RETRY_FIRST);
