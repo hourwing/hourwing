@@ -1773,11 +1773,22 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     mut wr: W,
     mut rx: mpsc::UnboundedReceiver<Out>,
 ) -> io::Result<()> {
+    use std::task::Poll;
+
     let mut outbox = Outbox::default();
     let mut batch = Vec::with_capacity(BATCH + FRAME_HEADER_LEN + MAX_FRAME);
     let mut unflushed = false;
     loop {
-        while let Ok(out) = rx.try_recv() {
+        // Later producers must not keep extending this drain or park the I/O thread
+        // in try_recv while publishing a slot. On a cooperative yield, resume the
+        // same batch so an already queued cancellation still precedes framing.
+        for _ in 0..rx.len() {
+            let next = std::future::poll_fn(|cx| match rx.poll_recv(cx) {
+                Poll::Pending if tokio::task::coop::has_budget_remaining() => Poll::Ready(None),
+                poll => poll,
+            })
+            .await;
+            let Some(out) = next else { break };
             outbox.push(out);
         }
         outbox.fill(&mut batch);
@@ -2806,6 +2817,68 @@ mod tests {
         let client = PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1, addr), (2, addr)])));
         let server = client.with_id(2);
         (client, server)
+    }
+
+    #[tokio::test]
+    async fn control_writer_yields_without_extending_the_batch_or_losing_cancels() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = pair(listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut tls = server.tls.acceptor().accept(socket).await.unwrap();
+            pick_version(&mut tls, peer_protocol())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut expected = raw_request(APPEND, &[7])[HELLO_LEN..].to_vec();
+            put_frame(&mut expected, 0, KIND_PING, &[], &[]);
+            let mut received = vec![0; expected.len()];
+            tls.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, expected);
+        });
+        let tls = connect_peer(
+            &client.addr(2).unwrap(),
+            2,
+            client.tls.client(),
+            client.allowlist(),
+        )
+        .await
+        .unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(message(1, APPEND, 1)).unwrap();
+        let expired = Bytes::copy_from_slice(b"expired");
+        tx.send(Out::Message {
+            stream: 2,
+            method: Some(STATUS),
+            body: expired.clone(),
+            grant: false,
+        })
+        .unwrap();
+        tx.send(Out::Abandon {
+            stream: 2,
+            always: true,
+        })
+        .unwrap();
+
+        // Force a yield at the first receive without assuming Tokio's budget size.
+        let mut writer = std::pin::pin!(write_frames(tls, rx));
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::coop::consume_budget().await;
+        }
+        assert!(futures_util::poll!(&mut writer).is_pending());
+        assert!(
+            !expired.is_unique(),
+            "drained through the cancel without yielding"
+        );
+        // A signal would overtake APPEND if the writer resumed with an open-ended drain.
+        tx.send(Out::Signal {
+            stream: 0,
+            kind: KIND_PING,
+        })
+        .unwrap();
+        drop(tx);
+        timeout(TIMEOUT, writer).await.unwrap().unwrap();
+        timeout(TIMEOUT, peer).await.unwrap().unwrap();
     }
 
     async fn serve_test<F, Fut>(limits: Limits, handle: F) -> (PeerRpc, tokio::task::JoinHandle<()>)
