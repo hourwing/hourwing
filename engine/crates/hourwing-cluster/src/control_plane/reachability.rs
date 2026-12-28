@@ -329,46 +329,82 @@ impl socket::SocketControlPlane {
     }
 
     fn answer(&self, peer: u64, path: Challenge, end: Option<Instant>) -> Option<Proof> {
-        let current = || {
+        let (source, target) = (path.source, path.target);
+        let (primary, secondary) = if path.reverse {
+            (target, source)
+        } else {
+            (source, target)
+        };
+        let diagnose = tracing::enabled!(tracing::Level::DEBUG);
+        let current = |connection: Option<u64>| {
             let metrics = self.voter.raft_metrics();
             let state = self.voter.store.inner.read();
             let c = &state.catalog;
-            metrics.current_term == path.term
-                && c.catalog_version == path.version
-                && path.source == self.rpc.id
-                && path.source != path.target
-                && !path.members.is_empty()
-                && c.storage_nodes.contains_key(&path.target)
-                && path.members.iter().all(|m| {
-                    (metrics.current_leader == Some(peer)
-                        || (peer == m.primary
-                            && m.secondary
-                                == Some(if path.reverse {
-                                    path.source
-                                } else {
-                                    path.target
-                                })))
-                        && m.primary
-                            == if path.reverse {
-                                path.target
-                            } else {
-                                path.source
-                            }
-                        && c.tablets
-                            .get(&(m.group, m.tablet))
-                            .is_some_and(|t| Member::from(t) == *m)
-                })
-        };
-        let (source, target) = (path.source, path.target);
-        if !current() {
+            let mut reason = if metrics.current_term != path.term {
+                Some("term_changed")
+            } else if c.catalog_version != path.version {
+                Some("catalog_version_changed")
+            } else if source != self.rpc.id {
+                Some("wrong_source")
+            } else if source == target {
+                Some("self_target")
+            } else if path.members.is_empty() {
+                Some("empty_members")
+            } else if !c.storage_nodes.contains_key(&target) {
+                Some("unknown_target")
+            } else {
+                None
+            };
+            // Keep the first refusal. Only diagnostics need to distinguish a stale
+            // catalog with unchanged members from a different placement.
+            let mut members_match = !path.members.is_empty();
+            for m in &path.members {
+                if metrics.current_leader != Some(peer)
+                    && (peer != m.primary || m.secondary != Some(secondary))
+                {
+                    reason.get_or_insert("unauthorized_peer");
+                } else if m.primary != primary {
+                    reason.get_or_insert("wrong_primary");
+                }
+                if reason.is_some() && !diagnose {
+                    return false;
+                }
+                if c.tablets
+                    .get(&(m.group, m.tablet))
+                    .is_none_or(|t| Member::from(t) != *m)
+                {
+                    members_match = false;
+                    reason.get_or_insert("member_changed");
+                    break;
+                }
+            }
+            let Some(reason) = reason else { return true };
+            let local_version = c.catalog_version;
+            drop(state);
             tracing::debug!(
                 source,
                 target,
                 peer,
+                reverse = path.reverse,
                 term = path.term,
                 version = path.version,
-                "Data preflight rejected"
+                local_term = metrics.current_term,
+                local_version,
+                leader = ?metrics.current_leader,
+                members = path.members.len(),
+                members_match,
+                reason,
+                ?connection,
+                "{}",
+                if connection.is_some() {
+                    "Data preflight invalidated"
+                } else {
+                    "Data preflight rejected"
+                }
             );
+            false
+        };
+        if !current(None) {
             return None;
         }
         let timeout = end.map_or(PROBE, |end| {
@@ -393,8 +429,7 @@ impl socket::SocketControlPlane {
             version = path.version,
             "Data preflight link warmed"
         );
-        if !current() {
-            tracing::debug!(source, target, connection, "Data preflight invalidated");
+        if !current(Some(connection)) {
             return None;
         }
         Some(Proof {
@@ -426,7 +461,16 @@ impl socket::SocketControlPlane {
                 })
                 .ok()?;
             let Some(proof) = status.data_proof else {
-                tracing::debug!(source, target, "Data preflight STATUS returned no proof");
+                tracing::debug!(
+                    source,
+                    target,
+                    peer = self.rpc.id,
+                    reverse = q.reverse,
+                    term = q.term,
+                    version = q.version,
+                    members = q.members.len(),
+                    "Data preflight STATUS returned no proof"
+                );
                 return None;
             };
             proof
@@ -870,10 +914,10 @@ mod tests {
         }
         control.rpc.warm_data(2, Duration::from_secs(2)).unwrap();
         probes.store(0, Ordering::Relaxed);
+        let before = voter.store.catalog_snapshot();
         if all_installed {
             // Serial control on the same eligible directions and links: 3
             // consumes 2 * PROBE, 4 the rest of PASS. No time to recheck 1.
-            let before = voter.store.catalog_snapshot();
             let all = Paths::for_plan(&before, term, before.expansion.as_ref().unwrap());
             assert_eq!(all.requests.len(), 3);
             assert_eq!(all.requests[&(1, 2, false)].members.len(), 2);
@@ -913,6 +957,48 @@ mod tests {
         // Tablet 1 still needs coverage. No further copies may start.
         control.plan_tablet_repairs().unwrap();
         let catalog = voter.store.catalog_snapshot();
+        if all_installed {
+            // Replay the old placement against the applied move. Neither a stale
+            // catalog nor a stale member may dial the working 1 -> 2 link again.
+            use std::io::Seek;
+            let old = before.catalog_version;
+            let new = catalog.catalog_version;
+            let moved = &catalog.tablets[&(0, 1)];
+            let previous = &before.tablets[&(0, 1)];
+            for (request_term, version, tablet, reason, matches) in [
+                (term + 1, new, moved, "term_changed", true),
+                (term, old, moved, "catalog_version_changed", true),
+                (term, old, previous, "catalog_version_changed", false),
+                (term, new, previous, "member_changed", false),
+            ] {
+                let mut paths = Paths::default();
+                paths.add(request_term, version, tablet, 2, false);
+                let q = &paths.requests[&(1, 2, false)];
+                let mut log = tempfile::tempfile().unwrap();
+                let subscriber = tracing_subscriber::fmt()
+                    .json()
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_writer(log.try_clone().unwrap())
+                    .finish();
+                tracing::subscriber::with_default(subscriber, || {
+                    assert!(control.ask_path(q, Instant::now() + PASS).is_none());
+                });
+                log.rewind().unwrap();
+                let event: serde_json::Value = serde_json::from_reader(log).unwrap();
+                let fields = &event["fields"];
+                assert_eq!(fields["message"], "Data preflight rejected");
+                assert_eq!(fields["source"], q.source);
+                assert_eq!(fields["target"], q.target);
+                assert_eq!(fields["reverse"], q.reverse);
+                assert_eq!(fields["members"], q.members.len());
+                assert_eq!(fields["reason"], reason);
+                assert_eq!(fields["term"], request_term);
+                assert_eq!(fields["version"], version);
+                assert_eq!(fields["local_term"], term);
+                assert_eq!(fields["local_version"], new);
+                assert_eq!(fields["members_match"], matches);
+            }
+        }
         voter.raft.shutdown().await.unwrap();
         server.abort();
         stalled.abort();
