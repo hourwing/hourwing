@@ -46,6 +46,14 @@ type WriteReply = Result<PrimaryReply, ClusterHttpError>;
 type ReplicaBatches = BTreeMap<Option<NodeId>, BTreeMap<(TabletId, TabletSeq), ReplicateWrite>>;
 type TabletFailures = BTreeMap<TabletId, ClusterHttpError>;
 
+struct PrimaryWritePlan {
+    snapshot: Arc<RoutingTableSnapshot>,
+    admissions: Vec<Result<(), ClusterHttpError>>,
+    tickets: WriteTickets,
+    targets: BTreeMap<TabletId, (ScopeGroupId, Epoch, Option<NodeId>)>,
+    caught_up_tablets: BTreeSet<TabletId>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ScopeWriteStats {
     last_seen: Instant,
@@ -1875,6 +1883,34 @@ fn check_route(
     Ok(())
 }
 
+// A grant for the installed primary can arrive after the cached routing reply.
+// A stale request, a different pair at the same epoch or an unhealthy secondary
+// alone is not evidence that this primary's cache is behind.
+fn primary_route_behind(
+    snapshot: &RoutingTableSnapshot,
+    fence: &TabletFenceState,
+    sub: &RoutedTabletWrite,
+) -> bool {
+    if fence.role != TabletRole::Primary
+        || fence.installed_epoch != sub.epoch
+        || fence.fenced_epoch != sub.epoch
+    {
+        return false;
+    }
+    snapshot
+        .group_topology(sub.scope_group)
+        .and_then(|topology| topology.tablet_for_slot(SlotId(fence.slot_range.start)))
+        .is_ok_and(|route| {
+            route.tablet_id == sub.tablet_id
+                && route.slot_range == fence.slot_range
+                && (route.epoch < sub.epoch
+                    || (route.epoch == sub.epoch
+                        && route.primary.node_id == sub.primary_node
+                        && route.secondary.as_ref().map(|s| s.node_id) == sub.secondary_node
+                        && !route.primary.read_lease_valid))
+        })
+}
+
 fn storage_error(error: ContractError) -> ClusterHttpError {
     ClusterHttpError::unavailable(error.to_string())
 }
@@ -1991,6 +2027,124 @@ impl ClusterRuntime {
         Ok((resolved, lease_anchor, had_new_series))
     }
 
+    fn plan_primary_writes(
+        &self,
+        id: NodeId,
+        node: &StorageNode,
+        requests: &[Vec<PrimaryWriteInput>],
+        snapshot: Arc<RoutingTableSnapshot>,
+        current: impl FnOnce() -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError>,
+    ) -> Result<PrimaryWritePlan, ClusterHttpError> {
+        let single = self.single_replica();
+        let missing_route = |view: &RoutingTableSnapshot| {
+            requests.iter().flatten().any(|input| {
+                let sub = &input.sub;
+                !sub.scope_id.is_reserved() && view.resolve_route_key(sub.scope_id).is_none()
+            })
+        };
+        let plan = |snapshot: Arc<RoutingTableSnapshot>| {
+            let mut behind = false;
+            let mut tickets = WriteTickets::new();
+            let mut admissions = Vec::with_capacity(requests.len());
+            let mut targets = BTreeMap::new();
+            let mut caught_up_tablets = BTreeSet::new();
+            let pool = node.pool.read();
+            check_product_storage_health(&pool)?;
+            let leases = node.leases.read();
+            for subs in requests {
+                let mut planned = Vec::with_capacity(subs.len());
+                let result: Result<(), ClusterHttpError> = subs.iter().try_for_each(|input| {
+                    let sub = &input.sub;
+                    if sub.primary_node != id || (sub.secondary_node.is_none() && !single) {
+                        return Err(ClusterHttpError::unavailable("RF=2 secondary required"));
+                    }
+                    let secondary = sub.secondary_node;
+                    let fence = pool
+                        .tablet_fence_state(sub.tablet_id)
+                        .map_err(storage_error)?;
+                    let ticket = || {
+                        leases
+                            .get(&sub.tablet_id)
+                            .ok_or_else(|| ClusterHttpError::unavailable("primary lease missing"))?
+                            .check_before_read(
+                                sub.epoch,
+                                fence.committed_seq,
+                                None,
+                                self.clock.as_ref(),
+                            )
+                            .map_err(storage_error)
+                    };
+                    if let Err(error) = check_route(
+                        id,
+                        &snapshot,
+                        fence,
+                        sub.scope_group,
+                        sub.epoch,
+                        secondary,
+                        single,
+                    ) {
+                        behind |= !single
+                            && primary_route_behind(&snapshot, fence, sub)
+                            && ticket().is_ok();
+                        return Err(error);
+                    }
+                    // No secondary can miss a series definition in single-node mode.
+                    let secondary_caught_up = secondary.is_none()
+                        || active_primary(&snapshot, sub.scope_group, id, fence)
+                            .and_then(|route| route.secondary.as_ref())
+                            .is_some_and(|replica| {
+                                Some(replica.node_id) == secondary
+                                    && replica.healthy
+                                    && replica.coverage.is_fully_caught_up()
+                            });
+                    planned.push((
+                        sub.tablet_id,
+                        sub.scope_group,
+                        sub.epoch,
+                        secondary,
+                        secondary_caught_up,
+                        ticket()?,
+                    ));
+                    Ok(())
+                });
+                admissions.push(result.map(|()| {
+                    for (tablet, group, epoch, secondary, secondary_caught_up, ticket) in planned {
+                        tickets.entry((id, tablet)).or_insert(ticket);
+                        targets.insert(tablet, (group, epoch, secondary));
+                        if secondary_caught_up {
+                            caught_up_tablets.insert(tablet);
+                        }
+                    }
+                }));
+            }
+            let plan = PrimaryWritePlan {
+                snapshot,
+                admissions,
+                tickets,
+                targets,
+                caught_up_tablets,
+            };
+            Ok::<_, ClusterHttpError>((plan, behind))
+        };
+
+        if !missing_route(&snapshot) {
+            let (cached, behind) = plan(snapshot)?;
+            if !behind {
+                return Ok(cached);
+            }
+        }
+        // Refresh once for the whole group outside the storage locks. Rebuild
+        // all tickets and replication targets before recovery or any new WAL work.
+        let snapshot =
+            current().map_err(|error| ClusterHttpError::unavailable(error.to_string()))?;
+        if missing_route(&snapshot) {
+            return Err(ClusterHttpError::unavailable(
+                "primary quota route unavailable",
+            ));
+        }
+        plan(snapshot).map(|(checked, _)| checked)
+    }
+
     fn run_primary_group_split(
         &self,
         requests: Vec<Vec<PrimaryWriteInput>>,
@@ -2007,97 +2161,21 @@ impl ClusterRuntime {
         if requests.len() > 1 {
             writes.multi_job_groups.fetch_add(1, Ordering::Relaxed);
         }
-        let mut snapshot = self.ensure_node_leases(
+        let snapshot = self.ensure_node_leases(
             id,
             node,
             requests.iter().flatten().map(|input| input.sub.tablet_id),
         )?;
-        let missing_route = |view: &RoutingTableSnapshot| {
-            requests.iter().flatten().any(|input| {
-                let sub = &input.sub;
-                !sub.scope_id.is_reserved() && view.resolve_route_key(sub.scope_id).is_none()
-            })
-        };
-        if missing_route(&snapshot) {
-            snapshot = self
-                .control_plane
+        let PrimaryWritePlan {
+            snapshot,
+            admissions,
+            tickets,
+            targets,
+            caught_up_tablets,
+        } = self.plan_primary_writes(id, node, &requests, snapshot, || {
+            self.control_plane
                 .current_routing_snapshot(self.clock.now())
-                .map_err(|error| ClusterHttpError::unavailable(error.to_string()))?;
-            if missing_route(&snapshot) {
-                return Err(ClusterHttpError::unavailable(
-                    "primary quota route unavailable",
-                ));
-            }
-        }
-        let mut tickets = WriteTickets::new();
-        let mut inputs = Vec::with_capacity(requests.len());
-        let mut targets = BTreeMap::new();
-        let mut caught_up_tablets = BTreeSet::new();
-        {
-            let pool = node.pool.read();
-            check_product_storage_health(&pool)?;
-            let leases = node.leases.read();
-            for subs in requests {
-                let mut planned = Vec::with_capacity(subs.len());
-                let result: Result<(), ClusterHttpError> = subs.iter().try_for_each(|input| {
-                    let sub = &input.sub;
-                    if sub.primary_node != id || (sub.secondary_node.is_none() && !single) {
-                        return Err(ClusterHttpError::unavailable("RF=2 secondary required"));
-                    }
-                    let secondary = sub.secondary_node;
-                    let fence = pool
-                        .tablet_fence_state(sub.tablet_id)
-                        .map_err(storage_error)?;
-                    check_route(
-                        id,
-                        &snapshot,
-                        fence,
-                        sub.scope_group,
-                        sub.epoch,
-                        secondary,
-                        single,
-                    )?;
-                    // No secondary can miss a series definition in single-node mode.
-                    let secondary_caught_up = secondary.is_none()
-                        || active_primary(&snapshot, sub.scope_group, id, fence)
-                            .and_then(|route| route.secondary.as_ref())
-                            .is_some_and(|replica| {
-                                Some(replica.node_id) == secondary
-                                    && replica.healthy
-                                    && replica.coverage.is_fully_caught_up()
-                            });
-                    let ticket = leases
-                        .get(&sub.tablet_id)
-                        .ok_or_else(|| ClusterHttpError::unavailable("primary lease missing"))?
-                        .check_before_read(
-                            sub.epoch,
-                            fence.committed_seq,
-                            None,
-                            self.clock.as_ref(),
-                        )
-                        .map_err(storage_error)?;
-                    planned.push((
-                        sub.tablet_id,
-                        sub.scope_group,
-                        sub.epoch,
-                        secondary,
-                        secondary_caught_up,
-                        ticket,
-                    ));
-                    Ok(())
-                });
-                inputs.push(result.map(|()| {
-                    for (tablet, group, epoch, secondary, secondary_caught_up, ticket) in planned {
-                        tickets.entry((id, tablet)).or_insert(ticket);
-                        targets.insert(tablet, (group, epoch, secondary));
-                        if secondary_caught_up {
-                            caught_up_tablets.insert(tablet);
-                        }
-                    }
-                    subs
-                }));
-            }
-        }
+        })?;
 
         // A lost group reply can leave several durable frames on one tablet.
         // Fetch the prefix independently of which client happens to retry first.
@@ -2144,10 +2222,10 @@ impl ClusterRuntime {
             self.replicate_primary_prefix(id, node, &tickets, recovery, colocated::Collect::Off)?;
         failed.extend(recovery_failed);
 
-        let mut sizes = Vec::with_capacity(inputs.len());
+        let mut sizes = Vec::with_capacity(requests.len());
         let mut flattened = Vec::new();
-        for input in inputs {
-            sizes.push(input.and_then(|subs| {
+        for (admission, subs) in admissions.into_iter().zip(requests) {
+            sizes.push(admission.and_then(|()| {
                 if let Some(error) = subs
                     .iter()
                     .find_map(|input| failed.get(&input.sub.tablet_id))
@@ -2722,6 +2800,146 @@ mod tests {
         let pool = runtime.product_node().unwrap().1.pool.read();
         let fence = pool.tablet_fence_state(TabletId(1)).unwrap();
         (fence.durable_seq, fence.committed_seq)
+    }
+
+    #[test]
+    fn primary_write_refreshes_a_route_older_than_the_installed_grant_before_wal() {
+        let temp = tempfile::tempdir().unwrap();
+        let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let rpc = PeerRpc::for_test(
+            1,
+            Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)])),
+        );
+        let clock = Arc::new(SystemMonoClock::new());
+        let nodes = [NodeId(1), NodeId(2), NodeId(3)];
+        let mut specs = build_uniform_shared_specs(3, 2).unwrap();
+        let earlier = LocalControlPlane::new(&nodes, &specs, &[], LeaseTimingConfig::default())
+            .unwrap()
+            .routing_snapshot(clock.now())
+            .unwrap();
+        specs[0].epoch = Epoch(2);
+        let control = Arc::new(
+            LocalControlPlane::new(&nodes, &specs, &[], LeaseTimingConfig::default()).unwrap(),
+        );
+        let before_grant = control.routing_snapshot(clock.now()).unwrap();
+        let primary = open_node(temp.path(), rpc, control, clock, &specs, false);
+        let (id, node) = primary.product_node().unwrap();
+        let current = primary.renew_node_leases(id, node).unwrap();
+        assert_eq!(before_grant.catalog_version(), current.catalog_version());
+        let mut request = sub(1, 1);
+        request.epoch = Epoch(2);
+        let requests = single_tablet_requests([request, sub(2, 2)]);
+        for cached in [earlier, before_grant] {
+            let plan = primary
+                .plan_primary_writes(id, node, &requests, cached, || {
+                    assert!(node.pool.try_write().is_some());
+                    assert!(node.leases.try_write().is_some());
+                    Ok(current.clone())
+                })
+                .unwrap();
+            assert!(Arc::ptr_eq(&plan.snapshot, &current));
+            assert!(plan.admissions[0].is_ok());
+            assert_eq!(plan.admissions[1].as_ref().unwrap_err().status_code, 503);
+            assert_eq!(plan.tickets.len(), 1);
+            assert_eq!(plan.tickets[&(id, TabletId(1))].watermark.epoch, Epoch(2));
+            assert_eq!(plan.targets[&TabletId(1)].2, Some(NodeId(2)));
+        }
+        let steady = primary
+            .plan_primary_writes(id, node, &requests, current, || panic!("current route"))
+            .unwrap();
+        assert!(steady.admissions[0].is_ok());
+        assert!(steady.admissions[1].is_err());
+        assert_eq!(watermarks(&primary), (TabletSeq::ZERO, TabletSeq::ZERO));
+    }
+
+    #[test]
+    fn primary_write_refresh_requires_quorum_live_tickets_and_a_healthy_pair() {
+        let temp = tempfile::tempdir().unwrap();
+        let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let rpc = PeerRpc::for_test(
+            1,
+            Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)])),
+        );
+        let specs = build_uniform_shared_specs(3, 2).unwrap();
+        let clock = Arc::new(SystemMonoClock::new());
+        let control = Arc::new(
+            LocalControlPlane::new(
+                &[NodeId(1), NodeId(2), NodeId(3)],
+                &specs,
+                &[],
+                LeaseTimingConfig::default(),
+            )
+            .unwrap(),
+        );
+        let cached = control.routing_snapshot(clock.now()).unwrap();
+        let primary = open_node(
+            temp.path(),
+            rpc,
+            control.clone(),
+            clock.clone(),
+            &specs,
+            false,
+        );
+        let (id, node) = primary.product_node().unwrap();
+        let leased = primary.renew_node_leases(id, node).unwrap();
+        let requests = single_tablet_requests([sub(1, 1), sub(2, 2)]);
+        let error = primary
+            .plan_primary_writes(id, node, &requests, cached.clone(), || {
+                Err(ControlPlaneError::QuorumUnavailable(
+                    "routing requires a current majority".into(),
+                ))
+            })
+            .err()
+            .unwrap();
+        assert_eq!(error.status_code, 503);
+        assert!(error
+            .message
+            .contains("routing requires a current majority"));
+
+        let rejected = |plan: PrimaryWritePlan| {
+            assert_eq!(plan.admissions.len(), requests.len());
+            for admission in plan.admissions {
+                assert_eq!(admission.unwrap_err().status_code, 503);
+            }
+            assert!(plan.tickets.is_empty());
+            assert!(plan.targets.is_empty());
+            assert!(plan.caught_up_tablets.is_empty());
+        };
+        control.set_node_membership(NodeId(2), false).unwrap();
+        rejected(
+            primary
+                .plan_primary_writes(id, node, &requests, cached.clone(), || {
+                    control.current_routing_snapshot(clock.now())
+                })
+                .unwrap(),
+        );
+        let down = control.current_routing_snapshot(clock.now()).unwrap();
+        rejected(
+            primary
+                .plan_primary_writes(id, node, &requests, down, || panic!("secondary down"))
+                .unwrap(),
+        );
+        rejected(
+            primary
+                .plan_primary_writes(id, node, &requests, cached.clone(), || Ok(cached.clone()))
+                .unwrap(),
+        );
+        // The grant expires while fetching. Even a positive reply cannot extend it.
+        rejected(
+            primary
+                .plan_primary_writes(id, node, &requests, cached.clone(), || {
+                    let deadline = node.leases.read()[&TabletId(1)].expires_at().unwrap();
+                    clock.floor_ns.store(deadline.0, Ordering::SeqCst);
+                    Ok(leased)
+                })
+                .unwrap(),
+        );
+        rejected(
+            primary
+                .plan_primary_writes(id, node, &requests, cached, || panic!("expired grant"))
+                .unwrap(),
+        );
+        assert_eq!(watermarks(&primary), (TabletSeq::ZERO, TabletSeq::ZERO));
     }
 
     #[test]
