@@ -151,6 +151,10 @@ enum BackupPeerMode {
     /// Upgraded V2 storage node executing `ClusterRuntime::handle_backup_snapshot_rpc`.
     HealthyV2,
     CancelCut(Arc<CancelCut>),
+    HoldHints {
+        both_assembled: Arc<tokio::sync::Barrier>,
+        refuse: bool,
+    },
     /// Reject only the named phases, exercising the real handler for every other phase.
     RefusePhases {
         phases: Vec<RecordedBackupPhase>,
@@ -499,6 +503,39 @@ impl LoopbackBackupCluster {
                                         scheduler
                                             .run_backup(move || cut.handle(&runtime, peer, phase, &body))
                                             .await?
+                                    }
+                                    BackupPeerMode::HoldHints {
+                                        both_assembled,
+                                        refuse,
+                                    } => {
+                                        let scheduler = Arc::clone(&runtime.product().unwrap().scheduler);
+                                        let reply = scheduler
+                                            .run_backup(move || {
+                                                runtime.handle_backup_snapshot_rpc(peer, &body)
+                                            })
+                                            .await??;
+                                        if phase == RecordedBackupPhase::HintsChunkV2 {
+                                            if !matches!(
+                                                peer_rpc::decode_reply::<BackupRpcReply>(&reply),
+                                                Ok(BackupRpcReply::HintsAckV2 {
+                                                    received_chunks: 1,
+                                                    complete: true,
+                                                })
+                                            ) {
+                                                return Err(format!(
+                                                    "node-{node_id} did not assemble its hints"
+                                                ));
+                                            }
+                                            // Still inside the real RPC 37 server deadline.
+                                            both_assembled.wait().await;
+                                            if refuse {
+                                                return peer_rpc::reply::<BackupRpcReply>(Err(
+                                                    "injected hints refusal".into(),
+                                                ))
+                                                .map_err(|e| e.to_string());
+                                            }
+                                        }
+                                        Ok(reply)
                                     }
                                     BackupPeerMode::HealthyV2 | BackupPeerMode::RefusePhases { .. } => {
                                         if let BackupPeerMode::RefusePhases {
@@ -1240,6 +1277,72 @@ async fn healthy_v2_cluster_completes_cut_and_preserves_writes_after_phase0_abor
     cluster
         .assert_write_paths_available("post_healthy_cut")
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hints_reach_both_followers_before_either_reply_and_abort_on_refusal() {
+    use RecordedBackupPhase::*;
+
+    let cluster = LoopbackBackupCluster::start().await;
+    let cut_id = "cut-overlapping-hints";
+    let first = cluster.healthy_follower_id;
+    let followers = [first, cluster.compat_peer_id];
+    // In the serial coordinator the first follower waits for a request that
+    // cannot be dispatched until this very reply has been received.
+    let hold_replies = |refuse_first: bool| {
+        cluster.reset_observations();
+        let both_assembled = Arc::new(tokio::sync::Barrier::new(2));
+        for id in followers {
+            cluster.backup_modes.lock().insert(
+                id,
+                BackupPeerMode::HoldHints {
+                    both_assembled: Arc::clone(&both_assembled),
+                    refuse: refuse_first && id == first,
+                },
+            );
+        }
+    };
+
+    hold_replies(true);
+    let err = cluster.start_cut(cut_id, 0).await.unwrap_err();
+    assert_eq!(err.status_code, 503);
+    assert!(
+        err.message
+            .contains(&format!("HintsChunkV2 failed on node-{first}"))
+            && err.message.contains("injected hints refusal"),
+        "{err:?}"
+    );
+    for id in followers {
+        assert_eq!(
+            cluster.recorded_phases(id),
+            [
+                ProbeCapabilitiesV2,
+                ReserveV2,
+                FreezeV2,
+                HintsChunkV2,
+                ReleaseV2,
+                AbortV2,
+            ]
+        );
+    }
+    let (begin, verify, release, _, _) = cluster.leader().counters.snapshot();
+    assert_eq!((begin, verify, release), (1, 0, 1));
+    for node in cluster.nodes.values() {
+        let product = node.runtime.product().unwrap();
+        assert!(product.backup_v2.lock().coordinator_jobs.is_empty());
+        assert!(product.backup_v2.lock().node_sessions.is_empty());
+        assert!(!node.dir.join(BACKUPS_V2_DIR_NAME).join(cut_id).exists());
+        assert!(product.maintenance_gate.try_enter_step().is_some());
+    }
+
+    hold_replies(false);
+    let data = cluster.start_cut(cut_id, 15_000).await.unwrap();
+    assert_eq!(data["state"], "complete");
+    assert_eq!(data["receipt"]["check_passed"], true);
+    assert_eq!(data["receipt"]["nodes"].as_array().unwrap().len(), 3);
+    for id in followers {
+        assert_normal_v2_phase_sequence(id, &cluster.recorded_phases(id));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

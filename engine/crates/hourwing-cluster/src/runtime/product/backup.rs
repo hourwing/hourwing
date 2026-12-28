@@ -687,22 +687,22 @@ pub(crate) fn hints_digest_sha256(hints: &[(u64, u64, u64)]) -> String {
     canonical_domain_sha256("secondary-hints", &hints)
 }
 
-/// Splits per-node secondary hints into ordered `HintsChunkV2` requests and verifies that every
-/// encoded RPC 37 frame is strictly smaller than `peer_rpc::BACKUP_SNAPSHOT_MAX_REQUEST_BYTES`.
-pub(crate) fn build_sharded_hints_chunks(
-    cut_id: &str,
-    attempt: &str,
-    nonce: &str,
+/// Compute the digest once, then materialize and size-check only the next RPC 37 frame.
+pub(crate) fn build_sharded_hints_chunks<'a>(
+    cut_id: &'a str,
+    attempt: &'a str,
+    nonce: &'a str,
     generation: u64,
-    hints: &[(u64, u64, u64)],
-) -> Result<(String, Vec<BackupRpcRequest>), String> {
+    hints: &'a [(u64, u64, u64)],
+) -> (
+    String,
+    impl ExactSizeIterator<Item = Result<BackupRpcRequest, String>> + 'a,
+) {
     let digest = hints_digest_sha256(hints);
-    if hints.is_empty() {
-        return Ok((digest, Vec::new()));
-    }
-    let total_chunks = hints.len().div_ceil(MAX_HINTS_PER_CHUNK) as u32;
-    let mut out = Vec::with_capacity(total_chunks as usize);
-    for (idx, chunk) in hints.chunks(MAX_HINTS_PER_CHUNK).enumerate() {
+    let hints_sha256 = digest.clone();
+    let chunks = hints.chunks(MAX_HINTS_PER_CHUNK);
+    let total_chunks = chunks.len() as u32;
+    let requests = chunks.enumerate().map(move |(idx, chunk)| {
         let req = BackupRpcRequest::HintsChunkV2 {
             cut_id: cut_id.to_owned(),
             attempt: attempt.to_owned(),
@@ -710,7 +710,7 @@ pub(crate) fn build_sharded_hints_chunks(
             generation,
             chunk_index: idx as u32,
             total_chunks,
-            hints_sha256: digest.clone(),
+            hints_sha256: hints_sha256.clone(),
             hints: chunk.to_vec(),
         };
         let encoded_len = serde_json::to_vec(&req)
@@ -722,9 +722,9 @@ pub(crate) fn build_sharded_hints_chunks(
                 peer_rpc::BACKUP_SNAPSHOT_MAX_REQUEST_BYTES
             ));
         }
-        out.push(req);
-    }
-    Ok((digest, out))
+        Ok(req)
+    });
+    (digest, requests)
 }
 
 fn dir_inode(meta: &std::fs::Metadata) -> u64 {
@@ -2549,36 +2549,62 @@ impl ClusterRuntime {
             ));
         }
 
-        // Phase 4: send sharded local secondary hints to each node (strictly < 64 KiB per frame).
-        let mut hints_sha_by_node: BTreeMap<u64, String> = BTreeMap::new();
-        for (&nid, list) in &mut hints_by_node {
-            list.sort_unstable_by_key(|&(tid, _, _)| tid);
-            let (digest, chunks) = build_sharded_hints_chunks(
-                &cut_id,
-                &attempt,
-                &nonces[&nid],
-                reserved[&nid].0,
-                list,
-            )
-            .map_err(ClusterHttpError::internal)?;
-            hints_sha_by_node.insert(nid, digest);
-            for chunk_req in chunks {
-                check_dispatch()?;
-                match self.call_node_backup_rpc(nid, &chunk_req) {
-                    Ok(BackupRpcReply::HintsAckV2 { .. }) => {}
-                    Ok(other) => {
-                        return Err(ClusterHttpError::unavailable(format!(
-                            "unexpected HintsChunkV2 reply from node-{nid}: {other:?}"
-                        )));
-                    }
-                    Err(err) => {
-                        return Err(ClusterHttpError::unavailable(format!(
-                            "HintsChunkV2 failed on node-{nid}: {err}"
-                        )));
-                    }
-                }
+        // Phase 4: each frozen node owns its assembler. Keep one ordered stream per
+        // nonempty node and compute the full-list digests one at a time here.
+        let mut hints_sha_by_node = BTreeMap::new();
+        let stopped = AtomicBool::new(false);
+        let send_chunk = |nid, chunk: Result<BackupRpcRequest, String>| {
+            let req = chunk.map_err(ClusterHttpError::internal)?;
+            check_dispatch()?;
+            match self.call_node_backup_rpc(nid, &req) {
+                Ok(BackupRpcReply::HintsAckV2 { .. }) => Ok(()),
+                Ok(other) => Err(ClusterHttpError::unavailable(format!(
+                    "unexpected HintsChunkV2 reply from node-{nid}: {other:?}"
+                ))),
+                Err(err) => Err(ClusterHttpError::unavailable(format!(
+                    "HintsChunkV2 failed on node-{nid}: {err}"
+                ))),
             }
-        }
+        };
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(hints_by_node.len());
+            let stopped = &stopped;
+            for (&nid, list) in &mut hints_by_node {
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                list.sort_unstable_by_key(|&(tid, _, _)| tid);
+                let (digest, chunks) = build_sharded_hints_chunks(
+                    &cut_id,
+                    &attempt,
+                    &nonces[&nid],
+                    reserved[&nid].0,
+                    list,
+                );
+                hints_sha_by_node.insert(nid, digest);
+                if list.is_empty() {
+                    continue;
+                }
+                let worker = scope.spawn(move || {
+                    chunks
+                        .take_while(|_| !stopped.load(Ordering::Acquire))
+                        .try_for_each(|req| send_chunk(nid, req))
+                        .inspect_err(|_| stopped.store(true, Ordering::Release))
+                });
+                handles.push((nid, worker));
+            }
+            // Join in node order before Capture or guard cleanup, retaining the first error.
+            let mut result = Ok(());
+            for (nid, worker) in handles {
+                let sent = worker.join().unwrap_or_else(|_| {
+                    Err(ClusterHttpError::unavailable(format!(
+                        "HintsChunkV2 worker panicked on node-{nid}"
+                    )))
+                });
+                result = result.and(sent);
+            }
+            result
+        })?;
 
         // Phase 5: CaptureV2 in parallel across all N nodes.
         check_dispatch()?;
@@ -3362,13 +3388,14 @@ mod tests {
         let attempt = random_hex_128();
         let nonce = random_hex_128();
         let (digest, chunks) =
-            build_sharded_hints_chunks("large-topo-4096", &attempt, &nonce, 1, &hints)
-                .expect("4096-tablet hints must shard cleanly below 64 KiB");
-        assert_eq!(chunks.len(), 4096 / MAX_HINTS_PER_CHUNK);
+            build_sharded_hints_chunks("large-topo-4096", &attempt, &nonce, 1, &hints);
+        let count = chunks.len();
+        assert_eq!(count, 4096 / MAX_HINTS_PER_CHUNK);
 
-        let mut asm = ShardedHintsAssembler::new(chunks.len() as u32, digest.clone()).unwrap();
-        for (i, req) in chunks.iter().enumerate() {
-            let wire_len = serde_json::to_vec(req).unwrap().len();
+        let mut asm = ShardedHintsAssembler::new(count as u32, digest).unwrap();
+        for (i, chunk) in chunks.enumerate() {
+            let req = chunk.expect("4096-tablet hints must shard cleanly below 64 KiB");
+            let wire_len = serde_json::to_vec(&req).unwrap().len();
             assert!(
                 wire_len < peer_rpc::BACKUP_SNAPSHOT_MAX_REQUEST_BYTES,
                 "chunk {i} wire_len={wire_len} must stay strictly below 64 KiB"
@@ -3379,14 +3406,16 @@ mod tests {
                 hints_sha256,
                 hints: part,
                 ..
-            } = req.clone()
+            } = req
             else {
                 panic!("expected HintsChunkV2");
             };
+            assert_eq!(chunk_index as usize, i);
+            assert_eq!(total_chunks as usize, count);
             let (_, done) = asm
                 .ingest_chunk(chunk_index, total_chunks, &hints_sha256, part)
                 .unwrap();
-            assert_eq!(done, i + 1 == chunks.len());
+            assert_eq!(done, i + 1 == count);
         }
         assert_eq!(asm.assembled.as_deref(), Some(hints.as_slice()));
 
