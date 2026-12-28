@@ -770,6 +770,158 @@ fn assert_all_ingresses_exact(
     }
 }
 
+// Both tests use the same deadline and read only voter 1 while waiting. Keep
+// the last failed poll separate from the later, non-atomic disk snapshots.
+struct JoinWait<'a> {
+    case: &'static str,
+    nodes: &'a [Node],
+    start: Instant,
+    progress: Vec<Value>,
+}
+
+fn join_progress(state: &Value) -> Value {
+    let c = &state["catalog"];
+    let mut primaries = Vec::new();
+    let mut secondaries = Vec::new();
+    let plan = &c["expansion"];
+    let mut copy = Vec::new();
+    let mut handoff = Vec::new();
+    let mut pending = Vec::new();
+    let mut donors = Vec::new();
+    let mut unsettled = Vec::new();
+    for t in c["tablets"].as_array().into_iter().flatten() {
+        let id = &t["tablet_id"];
+        let planned = |role: &str| plan[role].as_array().is_some_and(|ids| ids.contains(id));
+        let as_primary = planned("primaries");
+        if as_primary && t["secondary"] == 4 {
+            handoff.push(id);
+        } else if (as_primary || planned("secondaries")) && t["primary"] != 4 && t["secondary"] != 4
+        {
+            copy.push(id);
+        }
+        if t["primary"] == 4 {
+            primaries.push(id);
+        }
+        if t["secondary"] == 4 {
+            secondaries.push(id);
+        }
+        for role in ["primary", "secondary"] {
+            let caught = &t[format!("{role}_caught_up")];
+            let verified = &t[format!("{role}_verified_seq")];
+            if t[role].is_null()
+                || caught.as_bool() != Some(true)
+                || verified
+                    .as_u64()
+                    .is_none_or(|s| s < t["committed_seq"].as_u64().unwrap_or(0))
+            {
+                pending.push(json!([
+                    id,
+                    role,
+                    t[role],
+                    t["epoch"],
+                    caught,
+                    verified,
+                    t["committed_seq"]
+                ]));
+            }
+        }
+        if let Some(held) = t["retained_donors"].as_object().filter(|d| !d.is_empty()) {
+            donors.push(json!([id, held.keys().collect::<Vec<_>>()]));
+        }
+        if t["epoch"] != t["allocated_epoch"] || !t["active_migration"].is_null() {
+            unsettled.push(id);
+        }
+    }
+    let nodes = c["storage_nodes"].as_object();
+    let mut unmet = Vec::new();
+    if nodes.is_none_or(|n| n.len() != 4) {
+        unmet.push("storage_count");
+    }
+    if !c["expansion"].is_null() {
+        unmet.push("expansion_active");
+    }
+    if primaries.is_empty() {
+        unmet.push("no_node4_primary");
+    }
+    json!({
+        "version": c["catalog_version"], "applied": state["last_applied_log"]["index"],
+        "nodes": nodes, "unmet": unmet, "primary_count": primaries.len(),
+        "primary": primaries, "secondary": secondaries, "need_copy": copy,
+        "need_handoff": handoff, "pending": pending, "donors": donors, "unsettled": unsettled
+    })
+}
+
+impl Drop for JoinWait<'_> {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            return;
+        }
+        let elapsed = self.start.elapsed().as_millis();
+        let snapshots: Vec<_> = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let snapshot = fs::read(node.dir.join("disk/raft-state.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .map(|state| join_progress(&state));
+                (node.id, self.start.elapsed().as_millis(), snapshot)
+            })
+            .collect();
+        // The random tempdir basename matches the node log collector. Never
+        // print the parent path, the manifest, or the full Raft image.
+        let dir = self.nodes[0]
+            .dir
+            .parent()
+            .and_then(Path::file_name)
+            .unwrap_or_default();
+        eprintln!(
+            "join wait case={} dir={dir:?} elapsed_ms={elapsed} pending=[tablet,role,node,epoch,caught_up,verified,committed]",
+            self.case
+        );
+        for event in &self.progress {
+            eprintln!("voter 1 progress {event}");
+        }
+        for (node, ms, snapshot) in snapshots {
+            eprintln!(
+                "after wait ms={ms} node={node} {}",
+                snapshot.unwrap_or(Value::Null)
+            );
+        }
+    }
+}
+
+pub(super) fn wait_for_join(nodes: &[Node], case: &'static str) {
+    let mut wait = JoinWait {
+        case,
+        nodes,
+        start: Instant::now(),
+        progress: Vec::new(),
+    };
+    let mut last = None;
+    eventually("3->4 expansion completed with node 4 primaries", || {
+        let state = raft_disk_state(&nodes[0]);
+        let catalog = &state["catalog"];
+        let key = (
+            catalog["catalog_version"].as_u64(),
+            state["last_applied_log"]["index"].as_u64(),
+        );
+        if last != Some(key) {
+            last = Some(key);
+            let mut event = join_progress(&state);
+            event["ms"] = json!(wait.start.elapsed().as_millis());
+            wait.progress.push(event);
+        }
+        let ready_nodes = catalog["storage_nodes"].as_object()?.len() == 4;
+        let finished = catalog["expansion"].is_null();
+        let took_primary = catalog["tablets"]
+            .as_array()?
+            .iter()
+            .any(|tablet| tablet["primary"] == 4);
+        (ready_nodes && finished && took_primary).then_some(())
+    });
+}
+
 #[test]
 fn online_expansion_3_to_4_preserves_and_appends_exemplars_across_handoff_and_restart() {
     let root = tempfile::tempdir().unwrap();
@@ -870,17 +1022,7 @@ fn online_expansion_3_to_4_preserves_and_appends_exemplars_across_handoff_and_re
         .map(|node| node.child.as_ref().unwrap().id())
         .collect();
     nodes.push(join(root.path(), &tls, &config, 4));
-    eventually("3->4 expansion completed with node 4 primaries", || {
-        let state = raft_disk_state(&nodes[0]);
-        let catalog = &state["catalog"];
-        let ready_nodes = catalog["storage_nodes"].as_object()?.len() == 4;
-        let finished = catalog["expansion"].is_null();
-        let took_primary = catalog["tablets"]
-            .as_array()?
-            .iter()
-            .any(|tablet| tablet["primary"] == 4);
-        (ready_nodes && finished && took_primary).then_some(())
-    });
+    wait_for_join(&nodes, module_path!());
     wait_for_ready_ingresses(&nodes);
     let settled = wait_for_dual_coverage(&nodes[0], "both copies verified after 3->4 expansion");
     let settled_version = settled["catalog"]["catalog_version"].as_u64().unwrap();

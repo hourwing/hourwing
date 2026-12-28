@@ -145,6 +145,69 @@ fn list(ids: &[u64]) -> String {
     out.join(", ")
 }
 
+// Only the original planned-copy branch records these observations. A blocked
+// copy with a successful path check was missing an installed epoch.
+#[derive(Default)]
+struct CopyChecks {
+    selected: Vec<u64>,
+    blocked: BTreeMap<u64, Result<(), reachability::PathBlock>>,
+}
+
+impl CopyChecks {
+    // Still under the same volatile and catalog guards. Read the installed
+    // epochs for context, never re-run the expiring path check.
+    fn describe(&self, catalog: &CpReplicatedCatalog, vol: &LeaderVolatileMemory) -> String {
+        let Some(plan) = catalog
+            .expansion
+            .as_ref()
+            .filter(|_| !self.selected.is_empty())
+        else {
+            return String::new();
+        };
+        if self.selected.len() == plan.primaries.len() + plan.secondaries.len() {
+            return String::new();
+        }
+        let mut deferred = Vec::new();
+        for t in catalog.tablets.values().filter(|t| plan.needs_copy(t)) {
+            if self.selected.contains(&t.tablet_id) {
+                continue;
+            }
+            let gate = match self.blocked.get(&t.tablet_id) {
+                Some(Err(reason)) => format!("{reason:?}"),
+                Some(Ok(())) => "pair_not_installed".into(),
+                None => "copy_check_not_reached".into(),
+            };
+            let epoch = |n| {
+                vol.installed
+                    .get(&(TabletId(t.tablet_id), NodeId(n)))
+                    .map(|e| e.0)
+            };
+            deferred.push(format!(
+                "tablet={} epoch={} primary={} secondary={:?} installed={:?} reverse_required={} gate={gate}",
+                t.tablet_id,
+                t.epoch,
+                t.primary,
+                t.secondary,
+                (epoch(t.primary), t.secondary.and_then(epoch)),
+                plan.primaries.contains(&t.tablet_id),
+            ));
+            if deferred.len() == 16 {
+                break;
+            }
+        }
+        if deferred.is_empty() {
+            return String::new();
+        }
+        format!(
+            ", expansion target={} version={} term={} deferred=[{}]",
+            plan.node,
+            catalog.catalog_version,
+            vol.observed_leader_term,
+            deferred.join("; ")
+        )
+    }
+}
+
 /// One line describing a planning pass's changes by kind.
 fn summarize(catalog: &CpReplicatedCatalog, changes: &[CpFailover]) -> String {
     let mut kinds: BTreeMap<&'static str, Vec<u64>> = BTreeMap::new();
@@ -656,6 +719,7 @@ impl CpReplicatedCatalog {
             now,
             timing,
             None,
+            &mut CopyChecks::default(),
         )
     }
 
@@ -673,6 +737,7 @@ impl CpReplicatedCatalog {
         now: MonoInstant,
         timing: LeaseTimingConfig,
         evidence: Option<&reachability::Checked>,
+        copy_checks: &mut CopyChecks,
     ) -> (Vec<CpFailover>, Vec<(u64, String)>) {
         // Single-node mode: the only storage node holds the only replica of every tablet.
         if self.storage_nodes.len() < 2 {
@@ -720,9 +785,12 @@ impl CpReplicatedCatalog {
                     t.retained_donors.contains_key(n),
                 )
             });
-            let reachable = |target| {
-                evidence.is_none_or(|proof| proof.allows(vol.observed_leader_term, self, t, target))
+            let check = |target| {
+                evidence.map_or(Ok(()), |proof| {
+                    proof.check(vol.observed_leader_term, self, t, target)
+                })
             };
+            let reachable = |target| check(target).is_ok();
             let spare = spares.first().copied();
             let installed = |n: u64| vol.installed.get(&(tid, NodeId(n))) == Some(&Epoch(t.epoch));
             let change = |new_primary: u64,
@@ -918,14 +986,18 @@ impl CpReplicatedCatalog {
                     changes.push(change(t.primary, Some(d.node_id), t.secondary, t.primary));
                 }
             } else if let Some(plan) = expansion.filter(|plan| {
-                copies_left > 0
-                    && eligible_new_targets.contains(&plan.node)
-                    && plan.needs_copy(t)
-                    && reachable(plan.node)
-                    && vol.pair_installed(t)
+                copies_left > 0 && eligible_new_targets.contains(&plan.node) && plan.needs_copy(t)
             }) {
-                changes.push(change(t.primary, Some(plan.node), t.secondary, t.primary));
-                copies_left -= 1;
+                let path = check(plan.node);
+                if path.is_ok() && vol.pair_installed(t) {
+                    changes.push(change(t.primary, Some(plan.node), t.secondary, t.primary));
+                    copies_left -= 1;
+                    if !plan.is_rebalance() {
+                        copy_checks.selected.push(t.tablet_id);
+                    }
+                } else if !plan.is_rebalance() && copy_checks.blocked.len() < 16 {
+                    copy_checks.blocked.insert(t.tablet_id, path);
+                }
             }
             for change in changes {
                 match t.validate_failover(&change) {
@@ -1001,6 +1073,7 @@ impl socket::SocketControlPlane {
                 &up,
                 now,
             );
+            let mut copy_checks = CopyChecks::default();
             let (changes, stuck) = if silence == 0 {
                 catalog.plan_reconfigurations_with_targets(
                     &up,
@@ -1011,12 +1084,14 @@ impl socket::SocketControlPlane {
                     now,
                     timing,
                     Some(&checked),
+                    &mut copy_checks,
                 )
             } else {
                 (Vec::new(), Vec::new())
             };
             planner_log.report(stuck);
-            let summary = summarize(catalog, &changes);
+            let mut summary = summarize(catalog, &changes);
+            summary.push_str(&copy_checks.describe(catalog, &vol));
             let mut backfills = Vec::new();
             let mut retirements = Vec::new();
             let mut interim = BTreeMap::new();
@@ -1932,6 +2007,13 @@ mod tests {
     }
 
     fn checked_plan(c: &CpReplicatedCatalog, proof: &reachability::Checked) -> Vec<CpFailover> {
+        checked_plan_with_log(c, proof).0
+    }
+
+    fn checked_plan_with_log(
+        c: &CpReplicatedCatalog,
+        proof: &reachability::Checked,
+    ) -> (Vec<CpFailover>, String) {
         let mut vol = LeaderVolatileMemory::new();
         for t in c.tablets.values() {
             for node in [Some(t.primary), t.secondary].into_iter().flatten() {
@@ -1940,17 +2022,22 @@ mod tests {
             }
         }
         let up = BTreeSet::from([1, 2, 3]);
-        c.plan_reconfigurations_with_targets(
-            &up,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &up,
-            &vol,
-            MonoInstant(1),
-            LeaseTimingConfig::default(),
-            Some(proof),
-        )
-        .0
+        let mut checks = CopyChecks::default();
+        let changes = c
+            .plan_reconfigurations_with_targets(
+                &up,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &up,
+                &vol,
+                MonoInstant(1),
+                LeaseTimingConfig::default(),
+                Some(proof),
+                &mut checks,
+            )
+            .0;
+        let log = checks.describe(c, &vol);
+        (changes, log)
     }
 
     #[test]
@@ -1973,6 +2060,57 @@ mod tests {
         assert_eq!(changes[0].new_secondary, Some(3));
         assert_eq!(apply(&mut c, changes), vec![Some(4)]);
         assert!(checked_plan(&c, &broken).is_empty());
+    }
+
+    #[test]
+    fn data_preflight_shared_forward_defers_only_the_copy_missing_reverse_proof() {
+        let mut c = catalog();
+        c.expansion = Some(StorageExpansion {
+            node: 3,
+            primaries: BTreeSet::from([1]),
+            secondaries: BTreeSet::from([2]),
+        });
+
+        // Both members share one forward probe and recheck. Only tablet 1
+        // needs 3 -> 1. Exercise loss before and after the initial proof.
+        for (first_missing, stage) in [(true, "first_unproven"), (false, "recheck_unproven")] {
+            let (mut forward, mut reverse) = (0, 0);
+            let proof = reachability::Checked::test_join_paths(&c, |back| {
+                if back {
+                    reverse += 1;
+                    (!first_missing).then_some(reverse) // Connection changed on recheck.
+                } else {
+                    forward += 1;
+                    Some(1)
+                }
+            });
+            let (changes, log) = checked_plan_with_log(&c, &proof);
+            assert_eq!(forward, 2);
+            assert_eq!(reverse, if first_missing { 1 } else { 2 });
+            assert_eq!(changes.len(), 1);
+            assert_eq!(
+                (changes[0].tablet_id, changes[0].new_secondary),
+                (2, Some(3))
+            );
+            assert!(
+                log.contains("tablet=1 epoch=1")
+                    && log.contains("gate=Reverse")
+                    && log.contains(stage),
+                "{log}"
+            );
+        }
+
+        let one = reachability::Checked::test_path(&c, &c.tablets[&(0, 2)], 3, false, false);
+        let (changes, log) = checked_plan_with_log(&c, &one);
+        assert_eq!(changes.len(), 1);
+        assert!(
+            log.contains("gate=Forward") && log.contains("not_included"),
+            "{log}"
+        );
+        let both = reachability::Checked::test_join_paths(&c, |_| Some(1));
+        let (changes, log) = checked_plan_with_log(&c, &both);
+        assert_eq!(changes.len(), 2);
+        assert!(log.is_empty());
     }
 
     #[test]
@@ -2593,6 +2731,7 @@ mod tests {
             now,
             timing,
             None,
+            &mut CopyChecks::default(),
         );
         assert!(stuck.is_empty(), "{stuck:?}");
         let t1_failover = changes
@@ -2617,6 +2756,7 @@ mod tests {
             now,
             timing,
             None,
+            &mut CopyChecks::default(),
         );
         let t2_failover = changes_t2
             .iter()
@@ -2646,6 +2786,7 @@ mod tests {
             now,
             timing,
             None,
+            &mut CopyChecks::default(),
         );
         assert!(
             !ret_changes.iter().any(|c| c.tablet_id == 1),
@@ -2661,6 +2802,7 @@ mod tests {
             now,
             timing,
             None,
+            &mut CopyChecks::default(),
         );
         let t1_return = ret_changes_ok
             .iter()

@@ -142,22 +142,56 @@ impl Paths {
     }
 }
 
+// Failed directions are diagnostic only. Only requests retained in `paths` can
+// authorize a move, and only within this pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PathBlock {
+    NoPass,
+    Expired,
+    Forward(&'static str),
+    Reverse(&'static str),
+}
+
 #[derive(Default)]
 pub(super) struct Checked {
     paths: Paths,
+    missed: BTreeMap<(u64, u64, bool), (Challenge, &'static str)>,
     expires: Option<Instant>,
 }
 
 impl Checked {
-    fn covers(&self, term: u64, version: u64, t: &CpTabletRecord, target: u64, both: bool) -> bool {
-        let valid = |key| {
-            self.paths.requests.get(&key).is_some_and(|q| {
-                q.term == term && q.version == version && q.members.contains(&Member::from(t))
-            })
-        };
-        self.fresh()
-            && valid((t.primary, target, false))
-            && (!both || valid((target, t.primary, true)))
+    // Re-challenge after all initial dials. A different process or connection
+    // never counts as a confirmation.
+    fn probe(
+        mut paths: Paths,
+        end: Instant,
+        mut ask: impl FnMut(&Challenge) -> Option<Proof>,
+    ) -> Self {
+        let mut first = BTreeMap::new();
+        for (key, q) in &paths.requests {
+            if let Some(proof) = ask(q) {
+                first.insert(*key, proof);
+            }
+        }
+        let mut missed = BTreeMap::new();
+        paths.requests.retain(|key, q| {
+            let stage = match first.get(key) {
+                None => "first_unproven",
+                Some(p) if ask(q).as_ref() == Some(p) => return true,
+                Some(_) => "recheck_unproven",
+            };
+            let request = Challenge {
+                members: std::mem::take(&mut q.members),
+                ..*q
+            };
+            missed.insert(*key, (request, stage));
+            false
+        });
+        Self {
+            paths,
+            missed,
+            expires: Some(end),
+        }
     }
 
     fn fresh(&self) -> bool {
@@ -168,15 +202,49 @@ impl Checked {
         self.paths.failures.contains(&Member::from(t))
     }
 
-    pub(super) fn allows(
+    // Sample freshness once. An unevaluated reverse check cannot explain a
+    // refusal on the forward path.
+    pub(super) fn check(
         &self,
         term: u64,
         catalog: &CpReplicatedCatalog,
         t: &CpTabletRecord,
         target: u64,
-    ) -> bool {
+    ) -> Result<(), PathBlock> {
         let both = needs_reverse(catalog, t, target);
-        self.covers(term, catalog.catalog_version, t, target, both)
+        let validate = |q: &Challenge| {
+            if q.term != term {
+                Err("term_changed")
+            } else if q.version != catalog.catalog_version {
+                Err("catalog_version_changed")
+            } else if !q.members.contains(&Member::from(t)) {
+                Err("not_included")
+            } else {
+                Ok(())
+            }
+        };
+        let direction = |key| {
+            if let Some(q) = self.paths.requests.get(&key) {
+                return validate(q);
+            }
+            if let Some((q, stage)) = self.missed.get(&key) {
+                validate(q)?;
+                return Err(*stage);
+            }
+            Err("not_included")
+        };
+        if !self.fresh() {
+            return Err(if self.expires.is_some() {
+                PathBlock::Expired
+            } else {
+                PathBlock::NoPass
+            });
+        }
+        direction((t.primary, target, false)).map_err(PathBlock::Forward)?;
+        if both {
+            direction((target, t.primary, true)).map_err(PathBlock::Reverse)?;
+        }
+        Ok(())
     }
 }
 
@@ -288,25 +356,9 @@ impl socket::SocketControlPlane {
         (proof.path == *q && proof.connection != 0 && proof.instance != 0).then_some(proof)
     }
 
-    // Re-challenge after all initial dials. Any loss, restart, replacement
-    // link or new placement invalidates that direction. Never cache across passes.
-    fn check_paths(&self, mut paths: Paths) -> Checked {
+    fn check_paths(&self, paths: Paths) -> Checked {
         let end = Instant::now() + PASS;
-        let mut first = BTreeMap::new();
-        for (key, q) in &paths.requests {
-            if let Some(proof) = self.ask_path(q, end) {
-                first.insert(*key, proof);
-            }
-        }
-        paths.requests.retain(|key, q| {
-            first
-                .get(key)
-                .is_some_and(|p| self.ask_path(q, end).as_ref() == Some(p))
-        });
-        Checked {
-            paths,
-            expires: Some(end),
-        }
+        Checked::probe(paths, end, |q| self.ask_path(q, end))
     }
 
     pub(super) fn plan_reachable(&self, paths: Paths) -> bool {
@@ -429,6 +481,20 @@ impl socket::SocketControlPlane {
 
 #[cfg(test)]
 impl Checked {
+    pub(super) fn test_join_paths(
+        c: &CpReplicatedCatalog,
+        mut link: impl FnMut(bool) -> Option<u64>,
+    ) -> Self {
+        let paths = Paths::for_plan(c, 0, c.expansion.as_ref().unwrap());
+        Self::probe(paths, Instant::now() + PASS, |q| {
+            Some(Proof {
+                path: q.clone(),
+                instance: 1,
+                connection: link(q.reverse)?,
+            })
+        })
+    }
+
     pub(super) fn test_path(
         c: &CpReplicatedCatalog,
         source: &CpTabletRecord,
@@ -443,6 +509,7 @@ impl Checked {
         }
         Self {
             paths,
+            missed: BTreeMap::new(),
             expires: Some(Instant::now() + PASS),
         }
     }
@@ -451,6 +518,27 @@ impl Checked {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_preflight_expiry_precedes_direction_checks() {
+        let mut c = CpReplicatedCatalog::default();
+        let specs = crate::runtime::build_uniform_shared_specs(3, 4).unwrap();
+        c.insert_tablet_spec(&SerTabletSpec::from(&specs[0]))
+            .unwrap();
+        let t = &c.tablets[&(0, 1)];
+        let mut checked = Checked::test_path(&c, t, 3, false, false);
+        assert_eq!(checked.check(0, &c, t, 3), Ok(()));
+        assert_eq!(
+            checked.check(1, &c, t, 3),
+            Err(PathBlock::Forward("term_changed"))
+        );
+        checked.expires = Some(Instant::now());
+        assert_eq!(checked.check(1, &c, t, 3), Err(PathBlock::Expired));
+        assert_eq!(
+            Checked::default().check(0, &c, t, 3),
+            Err(PathBlock::NoPass)
+        );
+    }
 
     #[test]
     fn legacy_status_has_no_proof_and_extensions_are_optional() {
@@ -592,7 +680,9 @@ mod tests {
         assert_eq!(all.requests.len(), 3);
         let blocked = control.check_paths(all);
         assert_eq!(probes.swap(0, Ordering::Relaxed), 1);
-        assert!(!blocked.allows(term, &before, &before.tablets[&(0, 1)], 2));
+        assert!(blocked
+            .check(term, &before, &before.tablets[&(0, 1)], 2)
+            .is_err());
 
         control.plan_tablet_repairs().unwrap();
         assert_eq!(

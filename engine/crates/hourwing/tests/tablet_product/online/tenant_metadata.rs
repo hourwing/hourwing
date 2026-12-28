@@ -1252,17 +1252,7 @@ fn online_expansion_3_to_4_strict_tenant_metadata_read_write_and_joiner_restart(
         .map(|node| node.child.as_ref().unwrap().id())
         .collect();
     nodes.push(join(root.path(), &tls, &config, 4));
-    eventually("3->4 expansion completed with node 4 primaries", || {
-        let state = raft_disk_state(&nodes[0]);
-        let catalog = &state["catalog"];
-        let ready_nodes = catalog["storage_nodes"].as_object()?.len() == 4;
-        let finished = catalog["expansion"].is_null();
-        let took_primary = catalog["tablets"]
-            .as_array()?
-            .iter()
-            .any(|tablet| tablet["primary"] == 4);
-        (ready_nodes && finished && took_primary).then_some(())
-    });
+    super::exemplar_handoff::wait_for_join(&nodes, module_path!());
     wait_for_ready_ingresses(&nodes);
     let settled = wait_for_dual_coverage(&nodes[0], "both copies verified after 3->4 expansion");
     let settled_version = settled["catalog"]["catalog_version"].as_u64().unwrap();
