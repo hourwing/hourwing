@@ -784,15 +784,18 @@ impl PrimaryWrites {
         owner: &BackupFreezeOwner,
         lease: Duration,
     ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
-        self.reserve_backup_at(owner, lease, Instant::now())
+        self.reserve_backup_at(owner, lease, Instant::now)
     }
 
     fn reserve_backup_at(
         &self,
         owner: &BackupFreezeOwner,
         lease: Duration,
-        now: Instant,
+        mut clock: impl FnMut() -> Instant,
     ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
+        // Lock contention consumes the original lease, but a replay must be
+        // checked against the slot's deadline at the time we acquire the lock.
+        let started = clock();
         let Some(queue) = self.queue.get() else {
             return Err(ClusterHttpError::unavailable(
                 "primary write worker unavailable",
@@ -813,6 +816,7 @@ impl PrimaryWrites {
                 "primary write worker unavailable",
             ));
         }
+        let now = clock();
         state.expire_backup_freeze_if_needed(now);
         if state.is_retired_backup_owner(&owner.cut_id, &owner.attempt) {
             return Err(ClusterHttpError::unavailable(format!(
@@ -837,9 +841,15 @@ impl PrimaryWrites {
                 )));
             }
         }
+        let deadline = started + lease;
+        if now >= deadline {
+            state.retire_backup_owner(&owner.cut_id, &owner.attempt);
+            return Err(ClusterHttpError::unavailable(
+                "backup reservation expired while waiting for the write queue",
+            ));
+        }
         let generation = state.next_backup_generation;
         state.next_backup_generation = state.next_backup_generation.saturating_add(1);
-        let deadline = now + lease;
         state.backup_freeze = Some(BackupFreezeSlot {
             owner: owner.clone(),
             generation,
@@ -849,6 +859,7 @@ impl PrimaryWrites {
         Ok(BackupFreezeReceipt {
             generation,
             phase: BackupFreezePhase::Reserved,
+            // The initial receipt is anchored at admission, before the warm-up checkpoint.
             remaining_ms: lease.as_millis() as u64,
         })
     }
@@ -973,14 +984,14 @@ impl PrimaryWrites {
         owner: &BackupFreezeOwner,
         expected_generation: u64,
     ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
-        self.verify_backup_freeze_active_at(owner, expected_generation, Instant::now())
+        self.verify_backup_freeze_active_at(owner, expected_generation, Instant::now)
     }
 
     fn verify_backup_freeze_active_at(
         &self,
         owner: &BackupFreezeOwner,
         expected_generation: u64,
-        now: Instant,
+        clock: impl FnOnce() -> Instant,
     ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
         let Some(queue) = self.queue.get() else {
             return Err(ClusterHttpError::unavailable(
@@ -993,6 +1004,7 @@ impl PrimaryWrites {
                 "primary write worker unavailable",
             ));
         }
+        let now = clock();
         if state.expire_backup_freeze_if_needed(now) {
             queue.idle_ready.notify_all();
             queue.collect_ready.notify_all();
@@ -1025,14 +1037,14 @@ impl PrimaryWrites {
         owner: &BackupFreezeOwner,
         expected_generation: u64,
     ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
-        self.mark_backup_captured_at(owner, expected_generation, Instant::now())
+        self.mark_backup_captured_at(owner, expected_generation, Instant::now)
     }
 
     fn mark_backup_captured_at(
         &self,
         owner: &BackupFreezeOwner,
         expected_generation: u64,
-        now: Instant,
+        clock: impl FnOnce() -> Instant,
     ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
         let Some(queue) = self.queue.get() else {
             return Err(ClusterHttpError::unavailable(
@@ -1045,6 +1057,7 @@ impl PrimaryWrites {
                 "primary write worker unavailable",
             ));
         }
+        let now = clock();
         if state.expire_backup_freeze_if_needed(now) {
             queue.idle_ready.notify_all();
             queue.collect_ready.notify_all();
@@ -1089,14 +1102,14 @@ impl PrimaryWrites {
         owner: &BackupFreezeOwner,
         expected_generation: u64,
     ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
-        self.check_backup_freeze_at(owner, expected_generation, Instant::now())
+        self.check_backup_freeze_at(owner, expected_generation, Instant::now)
     }
 
     fn check_backup_freeze_at(
         &self,
         owner: &BackupFreezeOwner,
         expected_generation: u64,
-        now: Instant,
+        clock: impl FnOnce() -> Instant,
     ) -> Result<BackupFreezeReceipt, ClusterHttpError> {
         let Some(queue) = self.queue.get() else {
             return Err(ClusterHttpError::unavailable(
@@ -1109,6 +1122,7 @@ impl PrimaryWrites {
                 "primary write worker unavailable",
             ));
         }
+        let now = clock();
         if state.expire_backup_freeze_if_needed(now) {
             queue.idle_ready.notify_all();
             queue.collect_ready.notify_all();
@@ -6390,16 +6404,14 @@ mod tests {
 
         // Reserve -> idempotent replay does not extend deadline; other attempt rejected.
         let r1 = writes
-            .reserve_backup_at(&owner1, Duration::from_millis(500), t0)
+            .reserve_backup_at(&owner1, Duration::from_millis(500), || t0)
             .expect("reserve succeeds");
         assert_eq!(r1.generation, 1);
         assert_eq!(r1.phase, BackupFreezePhase::Reserved);
         let r1_replay = writes
-            .reserve_backup_at(
-                &owner1,
-                Duration::from_secs(60),
-                t0 + Duration::from_millis(100),
-            )
+            .reserve_backup_at(&owner1, Duration::from_secs(60), || {
+                t0 + Duration::from_millis(100)
+            })
             .expect("idempotent reserve replay");
         assert_eq!(r1_replay.generation, 1);
         assert!(
@@ -6409,11 +6421,9 @@ mod tests {
         );
         assert!(
             writes
-                .reserve_backup_at(
-                    &imposter,
-                    Duration::from_secs(1),
+                .reserve_backup_at(&imposter, Duration::from_secs(1), || {
                     t0 + Duration::from_millis(100)
-                )
+                })
                 .is_err(),
             "concurrent different attempt with same cut_id must be rejected"
         );
@@ -6439,16 +6449,16 @@ mod tests {
         assert!(!writes.release_backup(&imposter, None));
         assert!(!writes.release_backup(&owner1, Some(999)));
         assert!(writes
-            .mark_backup_captured_at(&imposter, r1.generation, t0 + Duration::from_millis(200))
+            .mark_backup_captured_at(&imposter, r1.generation, || t0 + Duration::from_millis(200))
             .is_err());
 
         let c1 = writes
-            .mark_backup_captured_at(&owner1, r1.generation, t0 + Duration::from_millis(200))
+            .mark_backup_captured_at(&owner1, r1.generation, || t0 + Duration::from_millis(200))
             .expect("capture succeeds");
         assert_eq!(c1.phase, BackupFreezePhase::Captured);
 
         let k1 = writes
-            .check_backup_freeze_at(&owner1, r1.generation, t0 + Duration::from_millis(250))
+            .check_backup_freeze_at(&owner1, r1.generation, || t0 + Duration::from_millis(250))
             .expect("check succeeds");
         assert_eq!(k1.phase, BackupFreezePhase::Checked);
 
@@ -6462,39 +6472,127 @@ mod tests {
 
         // Released attempt can NEVER be reopened.
         assert!(writes
-            .reserve_backup_at(
-                &owner1,
-                Duration::from_secs(1),
+            .reserve_backup_at(&owner1, Duration::from_secs(1), || {
                 t0 + Duration::from_millis(300)
-            )
+            })
             .is_err());
 
         // New attempt gets strictly higher monotonic generation; expiry at Check fails closed.
         let r2 = writes
-            .reserve_backup_at(
-                &imposter,
-                Duration::from_millis(400),
-                t0 + Duration::from_millis(300),
-            )
+            .reserve_backup_at(&imposter, Duration::from_millis(400), || {
+                t0 + Duration::from_millis(300)
+            })
             .expect("new attempt reserves");
         assert_eq!(r2.generation, 2);
         let _ = writes
             .freeze_backup_at(&imposter, r2.generation, || t0 + Duration::from_millis(350))
             .expect("freeze 2");
+        // A delayed call for the same cut ID cannot advance or release its new generation.
+        let stale = || t0 + Duration::from_millis(375);
+        assert!(writes
+            .verify_backup_freeze_active_at(&owner1, r1.generation, stale)
+            .is_err());
+        assert!(writes
+            .mark_backup_captured_at(&imposter, r1.generation, stale)
+            .is_err());
+        assert!(!writes.release_backup(&owner1, Some(r1.generation)));
+        assert_eq!(
+            writes
+                .verify_backup_freeze_active_at(&imposter, r2.generation, stale)
+                .unwrap()
+                .phase,
+            BackupFreezePhase::Frozen
+        );
         let _ = writes
-            .mark_backup_captured_at(&imposter, r2.generation, t0 + Duration::from_millis(400))
+            .mark_backup_captured_at(&imposter, r2.generation, || t0 + Duration::from_millis(400))
             .expect("capture 2");
+        assert!(writes
+            .check_backup_freeze_at(&imposter, r1.generation, || t0 + Duration::from_millis(401))
+            .is_err());
         // Clock past deadline (t0 + 700ms): Check MUST fail closed and retire attempt.
         assert!(writes
-            .check_backup_freeze_at(&imposter, r2.generation, t0 + Duration::from_millis(701))
+            .check_backup_freeze_at(&imposter, r2.generation, || t0 + Duration::from_millis(701))
             .is_err());
         assert!(writes
-            .reserve_backup_at(
-                &imposter,
-                Duration::from_secs(1),
+            .reserve_backup_at(&imposter, Duration::from_secs(1), || {
                 t0 + Duration::from_millis(800)
-            )
+            })
             .is_err());
+    }
+
+    #[test]
+    fn backup_freeze_checks_expiry_under_the_queue_lock() {
+        use BackupFreezePhase::{Captured, Checked, Expired, Frozen, Reserved};
+
+        let queue = Arc::new(WriteQueue::new(QUEUE_BYTES));
+        let writes = PrimaryWrites::default();
+        assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
+        let lease = Duration::from_millis(500);
+        let tick = Duration::from_nanos(1);
+        // This queue has no other users. A sample before lock acquisition sees
+        // the start of the wait, one inside the critical section sees its end.
+        let sample = |before, locked| {
+            if queue.state.is_locked() {
+                locked
+            } else {
+                before
+            }
+        };
+        let mut start = Instant::now();
+        let late = BackupFreezeOwner {
+            cut_id: "nightly".into(),
+            attempt: "late".into(),
+            nonce: "late".into(),
+        };
+        assert!(writes
+            .reserve_backup_at(&late, lease, || sample(start, start + lease))
+            .is_err());
+        start += lease;
+        assert!(writes.reserve_backup_at(&late, lease, || start).is_err());
+        assert!(queue.state.lock().backup_freeze.is_none());
+
+        for phase in [Reserved, Frozen, Captured, Checked] {
+            let owner = BackupFreezeOwner {
+                cut_id: "nightly".into(),
+                attempt: format!("attempt-{phase:?}"),
+                nonce: format!("nonce-{phase:?}"),
+            };
+            let deadline = start + lease;
+            let before = deadline - tick;
+            let generation = writes
+                .reserve_backup_at(&owner, lease, || sample(start, start + tick))
+                .unwrap()
+                .generation;
+            if phase != Reserved {
+                writes
+                    .freeze_backup_at(&owner, generation, || start + tick)
+                    .unwrap();
+                let valid = writes
+                    .verify_backup_freeze_active_at(&owner, generation, || before)
+                    .unwrap();
+                assert_eq!(valid.remaining_ms, 0); // Sub-millisecond time is still valid.
+            }
+            if phase == Checked {
+                writes
+                    .mark_backup_captured_at(&owner, generation, || before)
+                    .unwrap();
+            }
+            let at_deadline = || sample(before, deadline);
+            let after_deadline = || sample(before, deadline + tick);
+            let result = match phase {
+                Reserved => writes.reserve_backup_at(&owner, lease, at_deadline),
+                Frozen => writes.verify_backup_freeze_active_at(&owner, generation, after_deadline),
+                Captured => writes.mark_backup_captured_at(&owner, generation, at_deadline),
+                Checked => writes.check_backup_freeze_at(&owner, generation, after_deadline),
+                _ => unreachable!(),
+            };
+            assert_eq!(result.unwrap_err().status_code, 503, "{phase:?}");
+            let mut state = queue.state.lock();
+            assert_eq!(state.backup_freeze.as_ref().unwrap().phase, Expired);
+            assert!(state.is_retired_backup_owner(&owner.cut_id, &owner.attempt));
+            assert!(state.backup_freeze_blocks_writes(deadline + tick).is_none());
+            start = deadline + tick;
+        }
     }
 
     #[test]
