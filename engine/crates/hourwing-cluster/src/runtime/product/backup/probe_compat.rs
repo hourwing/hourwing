@@ -56,7 +56,7 @@ const TABLET_COUNT: u16 = 4;
 
 type ObservedCut<T> = (T, Vec<serde_json::Value>);
 
-// Install the subscriber on the actual coordinator worker, never process-wide.
+// Install the subscriber on the actual coordinator or capture worker, never process-wide.
 fn observe_cut<T>(run: impl FnOnce() -> T) -> ObservedCut<T> {
     use std::io::{BufRead, Seek};
     let mut log = tempfile::tempfile().unwrap();
@@ -72,7 +72,10 @@ fn observe_cut<T>(run: impl FnOnce() -> T) -> ObservedCut<T> {
         .map(|line| {
             serde_json::from_str::<serde_json::Value>(&line.unwrap()).unwrap()["fields"].take()
         })
-        .filter(|fields| fields["message"] == "V2 backup cut failed")
+        .filter(|fields| {
+            fields["message"] == "V2 backup cut failed"
+                || fields["message"] == "V2 backup capture failed"
+        })
         .collect();
     (result, warnings)
 }
@@ -173,7 +176,10 @@ struct RecordedBackupRpc {
 enum BackupPeerMode {
     /// Upgraded V2 storage node executing `ClusterRuntime::handle_backup_snapshot_rpc`.
     HealthyV2,
-    UnfreezeMetadataAtPool,
+    ObserveCapture {
+        fault: Option<CaptureFault>,
+        finished: std::sync::mpsc::Sender<ObservedCut<Vec<u8>>>,
+    },
     CancelCut(Arc<CancelCut>),
     HoldHints {
         both_assembled: Arc<tokio::sync::Barrier>,
@@ -199,10 +205,19 @@ enum BackupPeerMode {
     UnexpectedProbeReply,
 }
 
-fn unfreeze_metadata_at_pool(
+#[derive(Clone, Copy)]
+enum CaptureFault {
+    UnfreezeMetadataAtPool,
+    ExistingStore,
+    ExistingFile,
+}
+
+fn observe_peer_capture(
     runtime: &ClusterRuntime,
     peer: u64,
     body: &PeerBody,
+    fault: Option<CaptureFault>,
+    finished: std::sync::mpsc::Sender<ObservedCut<Vec<u8>>>,
 ) -> Result<Vec<u8>, String> {
     let BackupRpcRequest::CaptureV2 {
         cut_id, attempt, ..
@@ -210,30 +225,58 @@ fn unfreeze_metadata_at_pool(
     else {
         return runtime.handle_backup_snapshot_rpc(peer, body);
     };
-    let node = runtime.product_node().unwrap().1;
-    let stream = body.admin.as_deref().unwrap();
-    let reply = std::thread::scope(|scope| {
-        // Wait until the receiver has passed both initial checks, then release
-        // just the metadata freeze while it is blocked acquiring exclusive_pool.
-        let gate = node.wal_gate.read();
-        let capture = scope.spawn(|| runtime.handle_backup_snapshot_rpc(peer, body));
-        while node.exclusive_waiting.load(Ordering::Acquire) == 0 {
-            assert!(!capture.is_finished() && !stream.expired());
-            std::thread::yield_now();
-        }
-        assert!(runtime.unfreeze_local_metadata(&attempt));
-        drop(gate);
-        capture.join().unwrap()
-    });
-    // Check before returning the RPC reply, while AbortV2 cannot have removed the evidence.
+    let product = runtime.product().unwrap();
     let payload = runtime
         .config
         .cluster_dir
         .join(BACKUPS_V2_DIR_NAME)
-        .join(cut_id)
+        .join(&cut_id)
         .join(PAYLOAD_DIR_NAME);
-    assert!(std::fs::read_dir(payload).unwrap().next().is_none());
-    reply
+    let store = payload.join(format!("node-{}", product.rpc.id));
+    let capture = || observe_cut(|| runtime.handle_backup_snapshot_rpc(peer, body));
+    let (reply, warnings) = match fault {
+        Some(CaptureFault::UnfreezeMetadataAtPool) => std::thread::scope(|scope| {
+            // Wait until the receiver has passed both initial checks, then release
+            // just the metadata freeze while it is blocked acquiring exclusive_pool.
+            let node = runtime.product_node().unwrap().1;
+            let stream = body.admin.as_deref().unwrap();
+            let gate = node.wal_gate.read();
+            let worker = scope.spawn(capture);
+            while node.exclusive_waiting.load(Ordering::Acquire) == 0 {
+                assert!(!worker.is_finished() && !stream.expired());
+                std::thread::yield_now();
+            }
+            assert!(runtime.unfreeze_local_metadata(&attempt));
+            drop(gate);
+            let result = worker.join().unwrap();
+            assert!(std::fs::read_dir(&payload).unwrap().next().is_none());
+            result
+        }),
+        Some(CaptureFault::ExistingStore) => {
+            std::fs::create_dir(&store).unwrap();
+            capture()
+        }
+        Some(CaptureFault::ExistingFile) => {
+            let conflict = payload.join("tablet-identity.json");
+            std::fs::write(&conflict, b"existing").unwrap();
+            let result = capture();
+            assert!(std::fs::read_dir(&store).unwrap().next().is_some());
+            assert!(payload.join("tablet-enrolled").is_file());
+            assert_eq!(std::fs::read(conflict).unwrap(), b"existing");
+            result
+        }
+        None => capture(),
+    };
+    // Check while CheckV2/AbortV2 cannot have consumed or removed the evidence.
+    {
+        let v2 = product.backup_v2.lock();
+        let session = &v2.node_sessions[&(cut_id, attempt)];
+        assert_eq!(session.captured.is_some(), fault.is_none());
+        assert!(!session.checked);
+    }
+    let reply = reply?;
+    finished.send((reply.clone(), warnings)).unwrap();
+    Ok(reply)
 }
 
 // Hold one successful follower reply until the leader sees the real gateway
@@ -559,10 +602,10 @@ impl LoopbackBackupCluster {
                                     .cloned()
                                     .unwrap_or(BackupPeerMode::HealthyV2);
                                 match mode {
-                                    BackupPeerMode::UnfreezeMetadataAtPool => {
+                                    BackupPeerMode::ObserveCapture { fault, finished } => {
                                         let scheduler = Arc::clone(&runtime.product().unwrap().scheduler);
                                         scheduler
-                                            .run_backup(move || unfreeze_metadata_at_pool(&runtime, peer, &body))
+                                            .run_backup(move || observe_peer_capture(&runtime, peer, &body, fault, finished))
                                             .await?
                                     }
                                     BackupPeerMode::CancelCut(cut) => {
@@ -1240,13 +1283,21 @@ async fn healthy_v2_cluster_completes_cut_and_preserves_writes_after_phase0_abor
 
     // Now simulate the peer upgraded to V2 and run the normal control cut through the exact
     // same production coordinator entry point.
-    cluster.set_compat_mode(BackupPeerMode::HealthyV2);
+    let (finished, receiver) = std::sync::mpsc::channel();
+    cluster.set_compat_mode(BackupPeerMode::ObserveCapture {
+        fault: None,
+        finished,
+    });
     cluster.reset_observations();
     let cut_id = "cut-healthy-v2-control";
-    let resp = cluster
-        .start_cut(cut_id, 15_000)
-        .await
-        .expect("healthy 3-node V2 cluster must complete online backup cut");
+    let (resp, warnings) = cluster.observe_start_cut(cut_id, 15_000).await;
+    let resp = resp.expect("healthy 3-node V2 cluster must complete online backup cut");
+    let (reply, peer_warnings) = receiver.try_recv().unwrap();
+    assert!(warnings.is_empty() && peer_warnings.is_empty());
+    assert!(matches!(
+        peer_rpc::decode_reply::<BackupRpcReply>(&reply),
+        Ok(BackupRpcReply::CapturedV2(summary)) if summary.node_id == cluster.compat_peer_id
+    ));
     assert_eq!(resp["state"].as_str(), Some("complete"));
     assert_eq!(resp["cut_id"].as_str(), Some(cut_id));
 
@@ -1355,6 +1406,52 @@ async fn healthy_v2_cluster_completes_cut_and_preserves_writes_after_phase0_abor
     }
     assert_eq!(seen_nodes, BTreeSet::from([1u64, 2, 3]));
 
+    // A late local capture for this exact session must still fail at the released
+    // write gate, without attributing any result to the skipped metadata check.
+    let leader = cluster.leader();
+    let local = receipt
+        .nodes
+        .iter()
+        .find(|n| n.node_id == leader.id)
+        .unwrap();
+    let owner = BackupFreezeOwner {
+        cut_id: receipt.cut_id.clone(),
+        attempt: receipt.attempt.clone(),
+        nonce: local.owner.nonce.clone(),
+    };
+    let original = leader
+        .runtime
+        .product()
+        .unwrap()
+        .writes
+        .verify_backup_freeze_active(&owner, local.generation)
+        .unwrap_err();
+    let capture = BackupRpcRequest::CaptureV2 {
+        cut_id: owner.cut_id,
+        attempt: owner.attempt,
+        nonce: owner.nonce,
+        generation: local.generation,
+        expected_hints_sha256: hints_digest_sha256(&[]),
+        expected_cut_point_sha256: local.cut_point_sha256.clone(),
+    };
+    let (result, warnings) = observe_cut(|| leader.runtime.call_cut_rpc(leader.id, &capture));
+    let (failure, error) = result.unwrap_err();
+    assert_eq!(failure.kind, "local_error");
+    assert_eq!(failure.target, Some(leader.id));
+    assert_eq!(error, original.message);
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(
+        warnings[0],
+        json!({
+            "message": "V2 backup capture failed",
+            "local_node": leader.id,
+            "stage": "write_freeze",
+            "stage_ms": warnings[0]["stage_ms"].as_u64().unwrap(),
+            "capture_ms": warnings[0]["capture_ms"].as_u64().unwrap(),
+            "freeze_check": "entry",
+        })
+    );
+
     // Subsequent writes and metadata updates remain fully available after the normal V2 cut.
     cluster
         .assert_write_paths_available("post_healthy_cut")
@@ -1438,40 +1535,104 @@ async fn capture_rechecks_metadata_after_waiting_for_the_pool() {
 
     let mut cluster = LoopbackBackupCluster::start().await;
     let cut_id = "cut-metadata-lost";
-    cluster.set_compat_mode(BackupPeerMode::UnfreezeMetadataAtPool);
-    let (result, warnings) = cluster.observe_start_cut(cut_id, 0).await;
-    let error = result.unwrap_err();
-    assert_eq!(error.status_code, 503);
-    assert!(error
-        .message
-        .contains("metadata freeze not active during CaptureV2"));
-    assert_eq!(warnings.len(), 1);
-    assert_eq!(warnings[0]["stage"], "CaptureV2");
-    assert_eq!(warnings[0]["target_node"], cluster.compat_peer_id);
-    assert_eq!(warnings[0]["failure"], "rpc_error_reply");
-    assert_eq!(warnings[0]["registration"], "before");
-    for id in [cluster.compat_peer_id, cluster.healthy_follower_id] {
+    let peer = cluster.compat_peer_id;
+    for (fault, stage, check) in [
+        (
+            CaptureFault::UnfreezeMetadataAtPool,
+            "metadata_freeze",
+            "after_pool",
+        ),
+        (
+            CaptureFault::ExistingStore,
+            "strict_snapshot_io",
+            "after_pool",
+        ),
+        (CaptureFault::ExistingFile, "copy_file", "after_snapshot"),
+    ] {
+        cluster.reset_observations();
+        let (finished, receiver) = std::sync::mpsc::channel();
+        cluster.set_compat_mode(BackupPeerMode::ObserveCapture {
+            fault: Some(fault),
+            finished,
+        });
+        let (result, warnings) = cluster.observe_start_cut(cut_id, 0).await;
+        let error = result.unwrap_err();
+        let (reply, events) = receiver.try_recv().unwrap();
+        let original = peer_rpc::decode_reply::<BackupRpcReply>(&reply).unwrap_err();
+        assert_eq!(error.status_code, 503);
         assert_eq!(
-            cluster.recorded_phases(id),
-            [
-                ProbeCapabilitiesV2,
-                ReserveV2,
-                FreezeV2,
-                HintsChunkV2,
-                CaptureV2,
-                ReleaseV2,
-                AbortV2,
-            ]
+            error.message,
+            format!("CaptureV2 failed on node-{peer}: node-{peer}: {original}")
         );
+        if matches!(fault, CaptureFault::UnfreezeMetadataAtPool) {
+            assert_eq!(
+                original.to_string(),
+                "metadata freeze not active during CaptureV2"
+            );
+        }
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["stage"], "CaptureV2");
+        assert_eq!(warnings[0]["target_node"], peer);
+        assert_eq!(warnings[0]["failure"], "rpc_error_reply");
+        assert_eq!(warnings[0]["registration"], "before");
+
+        // Exact allowlist on the receiving worker, including failures whose
+        // original RPC reply contains private paths. Unreached work stays absent.
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        let mut expected = json!({
+            "message": "V2 backup capture failed",
+            "local_node": peer,
+            "stage": stage,
+            "stage_ms": event["stage_ms"].as_u64().unwrap(),
+            "capture_ms": event["capture_ms"].as_u64().unwrap(),
+            "freeze_check": check,
+            "metadata_frozen_at_check": !matches!(fault, CaptureFault::UnfreezeMetadataAtPool),
+            "last_verified_remaining_ms": event["last_verified_remaining_ms"].as_u64().unwrap(),
+            "pool_wait_ms": event["pool_wait_ms"].as_u64().unwrap(),
+        });
+        if matches!(fault, CaptureFault::ExistingFile) {
+            for key in ["snapshot_ms", "copy_ms", "file_sync_ms"] {
+                expected[key] = json!(event[key].as_u64().unwrap());
+            }
+        }
+        assert_eq!(event, &expected);
+        let work_ms: u64 = [
+            "stage_ms",
+            "pool_wait_ms",
+            "snapshot_ms",
+            "copy_ms",
+            "file_sync_ms",
+        ]
+        .iter()
+        .filter_map(|&key| event[key].as_u64())
+        .sum();
+        assert!(work_ms <= event["capture_ms"].as_u64().unwrap());
+        for id in [peer, cluster.healthy_follower_id] {
+            assert_eq!(
+                cluster.recorded_phases(id),
+                [
+                    ProbeCapabilitiesV2,
+                    ReserveV2,
+                    FreezeV2,
+                    HintsChunkV2,
+                    CaptureV2,
+                    ReleaseV2,
+                    AbortV2,
+                ]
+            );
+        }
+        for node in cluster.nodes.values() {
+            let product = node.runtime.product().unwrap();
+            let v2 = product.backup_v2.lock();
+            assert!(v2.coordinator_jobs.is_empty());
+            assert!(v2.node_sessions.is_empty());
+            drop(v2);
+            assert!(product.maintenance_gate.try_enter_step().is_some());
+            assert!(!node.dir.join(BACKUPS_V2_DIR_NAME).join(cut_id).exists());
+        }
+        cluster.assert_write_paths_available(stage).await;
     }
-    for node in cluster.nodes.values() {
-        let v2 = node.runtime.product().unwrap().backup_v2.lock();
-        assert!(v2.coordinator_jobs.is_empty());
-        assert!(v2.node_sessions.is_empty());
-        drop(v2);
-        assert!(!node.dir.join(BACKUPS_V2_DIR_NAME).join(cut_id).exists());
-    }
-    cluster.assert_write_paths_available("metadata_lost").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

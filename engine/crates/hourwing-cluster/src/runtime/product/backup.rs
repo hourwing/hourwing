@@ -816,7 +816,8 @@ fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_private_file(src: &Path, dst: &Path) -> Result<u64, String> {
+fn copy_private_file(src: &Path, dst: &Path, diag: &mut CaptureDiagnostic) -> Result<u64, String> {
+    diag.enter("copy_file");
     let meta = std::fs::symlink_metadata(src)
         .map_err(|e| format!("stat backup source {}: {e}", src.display()))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -839,9 +840,12 @@ fn copy_private_file(src: &Path, dst: &Path) -> Result<u64, String> {
         .map_err(|e| format!("create backup file {}: {e}", dst.display()))?;
     let copied = std::io::copy(&mut reader, &mut writer)
         .map_err(|e| format!("copy backup file {}: {e}", dst.display()))?;
+    *diag.copy_time.get_or_insert(Duration::ZERO) += diag.entered.elapsed();
+    diag.enter("sync_file");
     writer
         .sync_all()
         .map_err(|e| format!("fsync backup file {}: {e}", dst.display()))?;
+    *diag.file_sync_time.get_or_insert(Duration::ZERO) += diag.entered.elapsed();
     Ok(copied)
 }
 
@@ -1134,6 +1138,73 @@ fn finalize_node_snapshot_v2(
         bytes: manifest.total_bytes,
         tablet_table_sha256,
     })
+}
+
+// Rechecking a freeze can retire its owner. Keep the last successful write
+// receipt and only the metadata result from the named check. Completed work
+// is timed separately from the failing stage, after which all guards drop.
+struct CaptureDiagnostic {
+    stage: &'static str,
+    entered: Instant,
+    freeze_check: Option<&'static str>,
+    last_verified_remaining_ms: Option<u64>,
+    metadata_frozen: Option<bool>,
+    pool_wait_ms: Option<u64>,
+    snapshot_ms: Option<u64>,
+    copy_time: Option<Duration>,
+    file_sync_time: Option<Duration>,
+    payload_sync_ms: Option<u64>,
+    snapshot_sync_ms: Option<u64>,
+}
+
+impl CaptureDiagnostic {
+    fn run(
+        local_node: u64,
+        capture: impl FnOnce(&mut Self) -> Result<BackupRpcReply, String>,
+    ) -> Result<BackupRpcReply, String> {
+        let started = Instant::now();
+        let mut diag = Self {
+            stage: "validate",
+            entered: started,
+            freeze_check: None,
+            last_verified_remaining_ms: None,
+            metadata_frozen: None,
+            pool_wait_ms: None,
+            snapshot_ms: None,
+            copy_time: None,
+            file_sync_time: None,
+            payload_sync_ms: None,
+            snapshot_sync_ms: None,
+        };
+        capture(&mut diag).inspect_err(|_| {
+            let end = Instant::now();
+            tracing::warn!(
+                local_node,
+                stage = diag.stage,
+                stage_ms = end.duration_since(diag.entered).as_millis() as u64,
+                capture_ms = end.duration_since(started).as_millis() as u64,
+                freeze_check = diag.freeze_check,
+                last_verified_remaining_ms = diag.last_verified_remaining_ms,
+                metadata_frozen_at_check = diag.metadata_frozen,
+                pool_wait_ms = diag.pool_wait_ms,
+                snapshot_ms = diag.snapshot_ms,
+                copy_ms = diag.copy_time.map(|d| d.as_millis() as u64),
+                file_sync_ms = diag.file_sync_time.map(|d| d.as_millis() as u64),
+                payload_sync_ms = diag.payload_sync_ms,
+                snapshot_sync_ms = diag.snapshot_sync_ms,
+                "V2 backup capture failed"
+            );
+        })
+    }
+
+    fn enter(&mut self, stage: &'static str) {
+        self.stage = stage;
+        self.entered = Instant::now();
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.entered.elapsed().as_millis() as u64
+    }
 }
 
 // Keep the diagnostic separate from the caller's error. Only the coordinator
@@ -1721,10 +1792,11 @@ impl ClusterRuntime {
                 generation,
                 expected_hints_sha256,
                 expected_cut_point_sha256,
-            } => {
+            } => CaptureDiagnostic::run(my_id, |diag| {
                 validate_cut_id(&cut_id)?;
                 validate_hex_token("attempt", &attempt)?;
                 validate_hex_token("nonce", &nonce)?;
+                diag.enter("session");
                 self.verify_v2_session_peer(&cut_id, &attempt, &nonce, generation, peer)?;
                 let owner = BackupFreezeOwner {
                     cut_id: cut_id.clone(),
@@ -1732,25 +1804,34 @@ impl ClusterRuntime {
                     nonce: nonce.clone(),
                 };
 
-                let verify_frozen = || -> Result<(), String> {
-                    product
+                let verify_frozen = |diag: &mut CaptureDiagnostic, at: &'static str| {
+                    diag.freeze_check = Some(at);
+                    diag.metadata_frozen = None;
+                    diag.enter("write_freeze");
+                    let receipt = product
                         .writes
                         .verify_backup_freeze_active(&owner, generation)
                         .map_err(|e| e.message)?;
-                    if !self.metadata_gate.is_frozen_by(&attempt) {
-                        return Err("metadata freeze not active during CaptureV2".into());
+                    diag.last_verified_remaining_ms = Some(receipt.remaining_ms);
+                    diag.enter("metadata_freeze");
+                    let frozen = self.metadata_gate.is_frozen_by(&attempt);
+                    diag.metadata_frozen = Some(frozen);
+                    if !frozen {
+                        return Err("metadata freeze not active during CaptureV2".to_owned());
                     }
                     Ok(())
                 };
-                verify_frozen()?;
+                verify_frozen(diag, "entry")?;
 
                 // Extract verified assembled local secondary hints and session paths.
+                diag.enter("load_session");
                 let (snap_dir, local_hints_raw) = {
                     let v2 = product.backup_v2.lock();
                     let session = v2
                         .node_sessions
                         .get(&(cut_id.clone(), attempt.clone()))
                         .ok_or_else(|| "missing V2 backup session for CaptureV2".to_owned())?;
+                    diag.enter("hints");
                     let hints = match &session.hints {
                         Some(asm) => {
                             let Some(merged) = &asm.assembled else {
@@ -1782,6 +1863,7 @@ impl ClusterRuntime {
                     .map(|&(tid, ep, seq)| (TabletId(tid), Epoch(ep), TabletSeq(seq)))
                     .collect();
 
+                diag.enter("pool_wait");
                 let OnlineSnapshotSummary {
                     mut files,
                     mut bytes,
@@ -1789,11 +1871,21 @@ impl ClusterRuntime {
                     published_files,
                 } = {
                     let mut pool = self.exclusive_pool(node)?;
+                    diag.pool_wait_ms = Some(diag.elapsed_ms());
                     // The lock wait can outlive either freeze.
-                    verify_frozen()?;
+                    verify_frozen(diag, "after_pool")?;
+                    diag.enter("strict_snapshot");
                     pool.capture_online_snapshot_strict(&store_dest, &local_hints)
-                        .map_err(|e| format!("capture strict V2 tablet snapshot on node-{my_id}: {e}"))?
+                        .map_err(|e| {
+                            diag.stage = match &e {
+                                ContractError::InvalidArgument(_) => "strict_snapshot_invalid",
+                                ContractError::StorageIo(_) => "strict_snapshot_io",
+                                _ => "strict_snapshot",
+                            };
+                            format!("capture strict V2 tablet snapshot on node-{my_id}: {e}")
+                        })?
                 };
+                diag.snapshot_ms = Some(diag.elapsed_ms());
 
                 let mut expected_files = BTreeMap::new();
                 for PublishedSnapshotFile {
@@ -1807,10 +1899,11 @@ impl ClusterRuntime {
 
                 // The synchronous checkpoint and snapshot can outlive the reservation.
                 // Do not start copying cluster files for a cut that can no longer pass CheckV2.
-                verify_frozen()?;
+                verify_frozen(diag, "after_snapshot")?;
                 let cluster_dir = &self.config.cluster_dir;
                 for name in ["tablet-enrolled", "tablet-identity.json", "raft-state.json"] {
-                    let copied = copy_private_file(&cluster_dir.join(name), &payload_dir.join(name))?;
+                    let copied =
+                        copy_private_file(&cluster_dir.join(name), &payload_dir.join(name), diag)?;
                     files = files.saturating_add(1);
                     bytes = bytes.saturating_add(copied);
                     expected_files.insert(name.to_owned(), copied);
@@ -1818,21 +1911,27 @@ impl ClusterRuntime {
                 for optional_name in ["tablet-joins.json", "cluster_meta.json"] {
                     let src = cluster_dir.join(optional_name);
                     if src.exists() {
-                        let copied = copy_private_file(&src, &payload_dir.join(optional_name))?;
+                        let copied = copy_private_file(&src, &payload_dir.join(optional_name), diag)?;
                         files = files.saturating_add(1);
                         bytes = bytes.saturating_add(copied);
                         expected_files.insert(optional_name.to_owned(), copied);
                     }
                 }
+                diag.enter("sync_payload");
                 RealFs::default()
                     .sync_dir(&payload_dir)
                     .map_err(|e| format!("sync {}: {e}", payload_dir.display()))?;
+                diag.payload_sync_ms = Some(diag.elapsed_ms());
+                diag.enter("sync_snapshot");
                 RealFs::default()
                     .sync_dir(&snap_dir)
                     .map_err(|e| format!("sync {}: {e}", snap_dir.display()))?;
+                diag.snapshot_sync_ms = Some(diag.elapsed_ms());
 
                 // Re-inspect the REAL archived payload/raft-state.json (never a live status call).
+                diag.enter("genesis_peers");
                 let genesis_peers = self.canonical_genesis_peers()?;
+                diag.enter("inspect_archive");
                 let archived_raft = inspect_raft_state_file_for_backup(
                     &payload_dir.join("raft-state.json"),
                     &product.cluster_name,
@@ -1840,6 +1939,7 @@ impl ClusterRuntime {
                     &genesis_peers,
                 )?;
                 if archived_raft.cut_point_sha256 != expected_cut_point_sha256 {
+                    diag.stage = "cut_point_mismatch";
                     return Err(format!(
                         "archived raft-state.json cut point K_file mismatch on node-{my_id} (expected {expected_cut_point_sha256}, got {})",
                         archived_raft.cut_point_sha256
@@ -1870,6 +1970,7 @@ impl ClusterRuntime {
                 // Capture exact cluster_meta.json digest of the copied file (if present).
                 let metadata_snapshot = if let Some(&meta_len) = expected_files.get("cluster_meta.json")
                 {
+                    diag.enter("metadata_snapshot");
                     let (_, meta_sha) = stream_file_sha256(&payload_dir.join("cluster_meta.json"))?;
                     crate::runtime::metadata::MetadataFreezeSnapshot {
                         has_file: true,
@@ -1887,11 +1988,14 @@ impl ClusterRuntime {
                 };
 
                 // Transition write-freeze state machine Frozen -> Captured (verifies still active & non-expired).
-                product
+                diag.enter("mark_captured");
+                let captured = product
                     .writes
                     .mark_backup_captured(&owner, generation)
                     .map_err(|e| e.message)?;
+                diag.last_verified_remaining_ms = Some(captured.remaining_ms);
 
+                diag.enter("store_capture");
                 {
                     let mut v2 = product.backup_v2.lock();
                     let session = v2
@@ -1918,7 +2022,7 @@ impl ClusterRuntime {
                     bytes,
                     tablets: receipt_tablets,
                 }))
-            }
+            }),
 
             BackupRpcRequest::CheckV2 {
                 cut_id,
