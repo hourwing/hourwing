@@ -1,7 +1,7 @@
 # Design Proposal: OTLP Metrics and Exemplars
 
 - **Status**: Implemented: OTLP/HTTP metrics at `/api/v1/otlp/v1/metrics`, exemplars from Remote Write 1.0, Remote Write 2.0 and OTLP, and `/api/v1/query_exemplars`.
-- **Roadmap**: "OTLP Metrics & Exemplars" under Release, Ecosystem & Security in [`ROADMAP.md`](../../ROADMAP.md).
+- [OTLP metrics and exemplars](../configuration.md#8-otlp-metrics--exemplars)
 - **Builds on**: the remote write ingestion path and the [rolling-upgrade design](rolling-upgrades.md) (what needs a cluster version).
 - **Verified in**: unit tests of the decoders, converter, wire codecs and body decoding, storage durability tests (`durable_exemplars.rs`), the process test `tablet_product_otlp_and_exemplars_survive_a_replica_crash`, and the [differential probe against Prometheus](../../bench/product-path/README.md#otlp-compatibility-probe-otlp-compatpy).
 

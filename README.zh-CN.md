@@ -10,7 +10,7 @@
 [![PromQL 3.16.0](https://img.shields.io/badge/PromQL%203.16.0%20Eval-2%2C434%2F2%2C434%20(100%25)-0b6856.svg)](engine/bench/promql/README.md)
 [![Deployment](https://img.shields.io/badge/Deployment-Single%20node%20%7C%20Cluster-0b6856.svg)](docs/configuration.md)
 
-[**试用 PromQL**](https://hourwing.com/console/?lang=zh#query) · [本地启动](#快速开始) · [千万序列实测](docs/evidence/2026-12-18-w1-churn-baseline.md) · [扩容压测](https://hourwing.com/bench/?lang=zh) · [文档](docs/README.md) · [路线图](ROADMAP.md)
+[**试用 PromQL**](https://hourwing.com/console/?lang=zh#query) · [本地启动](#快速开始) · [千万序列实测](docs/evidence/2026-12-18-w1-churn-baseline.md) · [扩容实测](docs/evidence/2026-12-12-online-scale-latency.md) · [文档](docs/README.md) · [进展与路线](https://hourwing.com/roadmap/?lang=zh)
 
 ---
 
@@ -107,13 +107,13 @@ hourwing start --single-node --dir ./hourwing-single
 - 集群缺少第二个能落盘的副本时会拒绝新写（`503`）。路由仍标记副本健康时，精确重试可复用尚未淘汰的有效提交回执，无需再次探测备副本。可在[首页示意图](https://hourwing.com/?lang=zh)上切换副本状态。
 - [有界模型检查](specs/tla/README.md)覆盖特定故障场景。这里引用的[故障试验](bench/product-path/failover-probe.py)在同一台主机上运行三个进程，无法证明集群能抵御整机、磁盘或跨主机网络故障。
 
-Hourwing 目前是**开发预览版**。以下结果来自不同测试，适用范围见各自报告。
+Hourwing 正在准备首个开发预览版。下列实测各有对应版本和负载。
 
-- **升级与恢复**。参见[兼容策略](docs/compatibility.md)。节点回来后[迁回副本](docs/evidence/2026-12-13-planned-return.md)，已启用 Raft Pre-Vote 阻止隔离节点推高任期、相对慢盘检测经既有再均衡有界迁主/疏散（85 ms 慢盘 5.87 秒零主、写 P99 降 93.7%、零丢 ACK），G6 `v3` 矩阵覆盖计划停机、短停回归与长停回填（1,000×30 零违例）。单主机[滚动升级演练](docs/evidence/2026-12-13-rolling-upgrade.md#6-w6-recovery-under-sustained-load-2026-12-20)中，逐台停机 1 秒或 10 秒均未拒写。两个正式版本间的升级要等 `v0.1` 发布后才能验证。[Kubernetes 早期测试](docs/evidence/2026-12-12-helm-elasticity-on-kind.md)观察到的主副本集中问题，还需在迁回功能合入后复测。
+- **升级与恢复**。参见[兼容策略](docs/compatibility.md)、[副本迁回](docs/evidence/2026-12-13-planned-return.md)、[滚动重启与慢盘恢复](docs/evidence/2026-12-13-rolling-upgrade.md)和[本机 Kubernetes 扩容](docs/evidence/2026-12-12-helm-elasticity-on-kind.md)。尚无前序正式版本可用于跨版本升级验证。
 - **故障与运维**。单台 Linux 主机上的[断电、分区和慢盘测试](docs/evidence/2026-12-13-single-host-failure-gate.md)未丢失已确认写入。支持不停机[吊销节点或网关证书](docs/evidence/2026-12-13-certificate-revocation.md)。
 - **指标与链路**。[OTLP 对照测试](docs/evidence/2026-12-13-otlp-and-exemplars.md)在相同输入下对比了 Hourwing 与 Prometheus 3.17 的结果。当前版本把[有效的 exemplar](docs/configuration.md#8-otlp-metrics--exemplars)随样本写入 WAL 和数据文件，重启后仍可查询。完整链路由外部系统保存。
-- **资源与性能**。[最新共享 WAL 微基准](docs/evidence/2026-12-15-engine-performance-and-catalog.md)通过 12 项中的 11 项（单并发写 32 分片为 94.8%，略低于 95%）。热点身份页优化将 `primary_resolve` 降低 74.5%、200 万序列写 P50 降低 13.8%，Linux 复测与 `M1-G3` 剩余 1 项仍待确认。在[配对磁盘字节对照](docs/evidence/2026-12-13-product-path-disk-bytes.md#6-w2c-paired-re-measurement-after-adaptive-leaf-catalog-fix-2026-12-20)中（对照 VictoriaMetrics `v1.158.0-cluster`），64 KiB 自适应目录数据包仅占 `46.4 B/序列`（RF=2，`0.346×` VM 索引，4 小时逻辑跨度 / 618 万样本 0 字节增长），16 分钟真实 15 秒墙钟跨 10 分钟 `RetryLedger` TTL 后总目录稳定在 `148.8 B/序列`（`1.104×` VM 索引），5 万序列分裂后数据包保持 `1.039×` VM。
-- **近期重点。** `v0.1` 开发预览的单机核心能力（Churn 内存、基数治理、分布式告警查询、双模式 PromQL 一致性、存储内租户隔离、目录体积、负载下恢复）已完成单机实现与实测，待独立验收与发版确认（详见[路线图](ROADMAP.md)）。[集群副本数可选](docs/product-design.md#集群副本数如何选择)还在设计阶段。独立主机上的千万序列（`M1-G7`）和从 3 台扩至 6 台（`M1-G8`）在 `v0.1` 之后进行，是 `v1.0` 的条件。
+- **资源与性能**。[共享 WAL 报告](docs/evidence/2026-12-15-engine-performance-and-catalog.md)记录了未达标的单写入者场景。[磁盘用量对照](docs/evidence/2026-12-13-product-path-disk-bytes.md)区分了目录数据块和包含重试记录的完整目录。
+- **使用限制**。集群固定采用双副本。[可选副本数](docs/product-design.md#集群副本数如何选择)仍在设计中。实验性租户调度默认关闭，尚未证实能达到隔离目标。
 
 #### 集群故障时客户端会看到什么
 
@@ -271,5 +271,5 @@ hourwing status --url http://127.0.0.1:9200
 
 ## 文档、贡献与安全
 
-- 文档导航见 [docs/README.md](docs/README.md)，完整配置手册见 [docs/configuration.md](docs/configuration.md)，路线图见 [ROADMAP.md](ROADMAP.md)，变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+- 文档导航见 [docs/README.md](docs/README.md)，完整配置手册见 [docs/configuration.md](docs/configuration.md)，发布条件见 [ROADMAP.md](ROADMAP.md#releases)，变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 - 贡献指南见 [CONTRIBUTING.md](CONTRIBUTING.md)，社区行为准则见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)，安全漏洞披露流程见 [SECURITY.md](SECURITY.md)，项目采用 [Apache-2.0](LICENSE) 开源协议。

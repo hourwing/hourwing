@@ -1,7 +1,7 @@
 # Design Proposal: Single-Node Mode
 
 - **Status**: Implemented: a manifest with one peer, `hourwing start --single-node`, the status fields and the guards that keep a cluster at two replicas.
-- **Roadmap**: "Single-Node Mode" under Release, Ecosystem & Security and the first product promise in [`ROADMAP.md`](../../ROADMAP.md).
+- [Single-node configuration](../configuration.md#single-node-mode)
 - **Builds on**: the [cluster architecture decisions](cluster-architecture-decisions.md) (one engine, one Raft catalog) and the [rolling-upgrade design](rolling-upgrades.md) (what needs a cluster version).
 - **Verified in**: unit tests of the manifest, the voters, the planner, the certificates and the command line, the process test `single_node_mode_keeps_acknowledged_writes_and_never_reinitializes_a_lost_disk`, the G6 seed matrix and the [report](../evidence/2026-12-13-single-node-mode.md).
 

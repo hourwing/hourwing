@@ -6,7 +6,7 @@
 - **[能力选型与技术权衡](capability-selection.zh-CN.html)** — Hourwing and VictoriaMetrics under high cardinality and series churn, with an interactive example and benchmark caveats (中文). Open the HTML file locally in a browser. The file is self-contained and editable without a build step.
 - **[Configuration reference](configuration.md)** — CLI flags, `cluster.json`, Bearer RBAC, cardinality quotas, `RouteKey` routing and Docker variables.
 - **[Docker Compose quickstart](../deploy/docker-compose/README.md)** and **[Helm chart](../deploy/helm/hourwing/README.md)** ([kind test](../deploy/helm/test/README.md)).
-- **[Roadmap](../ROADMAP.md)** · **[Product design (中文)](product-design.md)** · **[Changelog](../CHANGELOG.md)** · **[Compatibility policy](compatibility.md)** · **[Alerting guide](alerting.md)** · **[Online backup](online-backup.md)** · **[Offline backup](offline-backup.md)** · **[Glossary](GLOSSARY.md)**
+- **[Product progress](https://hourwing.com/roadmap/)** · [Release criteria](../ROADMAP.md#releases) · **[Product design (中文)](product-design.md)** · **[Changelog](../CHANGELOG.md)** · **[Compatibility policy](compatibility.md)** · **[Alerting guide](alerting.md)** · **[Online backup](online-backup.md)** · **[Offline backup](offline-backup.md)** · **[Glossary](GLOSSARY.md)**
 
 ## Design
 
@@ -25,7 +25,7 @@
 
 ## Evidence
 
-[`gates.json`](gates.json) is the gate ledger. Each [roadmap](../ROADMAP.md) item links the report that supports it, and every report in [`evidence/`](evidence/) names its revision, environment and receipts. The latest report per topic:
+The [gate ledger](gates.json) records formal verdicts. Use the [reports](evidence/) below to check the tested revision, environment, workload and limitations for each result.
 
 | Topic | Latest report |
 | --- | --- |

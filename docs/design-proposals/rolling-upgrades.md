@@ -1,7 +1,7 @@
 # Design Proposal: Rolling Upgrades
 
 - **Status**: Implemented: per-connection peer protocol negotiation, the replicated cluster version, its barriers and the raise. The public promises are in the [compatibility policy](../compatibility.md).
-- **Roadmap**: M1 P0 availability ([`ROADMAP.md`](../../ROADMAP.md)): "Rolling Upgrades" and the exit criterion "A rolling upgrade from the previous release meets the same bounds".
+- [Rolling restart and recovery tests](../evidence/2026-12-13-rolling-upgrade.md)
 - **Builds on**: [cluster architecture decisions](cluster-architecture-decisions.md) D1 (what the Raft log holds) and the [interim WAL replica design](interim-wal-replicas.md) (planned shutdown and return).
 - **Verified in**: TLA+ `ClusterVersion.tla` (two positive configurations, eight mutations, two reachability probes), unit tests of the handshake, the state machine and the voter image, a three-process rolling upgrade test, a four-process test of an online join across a raise and the [rolling-upgrade probe](../../bench/product-path/README.md#rolling-upgrade-gate-rolling-upgradepy), a release gate ([report](../evidence/2026-12-13-rolling-upgrade.md)).
 

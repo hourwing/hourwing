@@ -10,7 +10,7 @@ English | [简体中文](README.zh-CN.md)
 [![PromQL 3.16.0](https://img.shields.io/badge/PromQL%203.16.0%20Eval-2%2C434%2F2%2C434%20(100%25)-0b6856.svg)](engine/bench/promql/README.md)
 [![Deployment](https://img.shields.io/badge/Deployment-Single%20node%20%7C%20Cluster-0b6856.svg)](docs/configuration.md)
 
-[**Try PromQL**](https://hourwing.com/console/#query) · [Run locally](#quickstart) · [10M-series test](docs/evidence/2026-12-18-w1-churn-baseline.md) · [Scale-out benchmark](https://hourwing.com/bench/) · [Documentation](docs/README.md) · [Roadmap](ROADMAP.md)
+[**Try PromQL**](https://hourwing.com/console/#query) · [Run locally](#quickstart) · [10M-series test](docs/evidence/2026-12-18-w1-churn-baseline.md) · [Scale-out measurements](docs/evidence/2026-12-12-online-scale-latency.md) · [Documentation](docs/README.md) · [Product progress](https://hourwing.com/roadmap/)
 
 ---
 
@@ -107,13 +107,13 @@ An earlier [backfill test](docs/evidence/2026-12-16-replica-memory.md) compared 
 - Fresh cluster writes fail closed (`503`) if a second durable copy is unavailable. An exact retry can reuse a retained commit receipt while routing still marks the replica healthy, without rechecking the secondary. Try the [interactive illustration](https://hourwing.com/).
 - [Bounded model checking](specs/tla/README.md) covers specific failure scenarios. The [failure trials](bench/product-path/failover-probe.py) cited here used three processes on one host. They cannot establish resilience to host loss, disk loss or failures of the network between hosts.
 
-Hourwing is a **developer preview**. Each report covers a specific build and workload.
+The first developer preview is in preparation. Each report covers a specific build and workload.
 
-- **Upgrades and recovery**. See the [compatibility policy](docs/compatibility.md). Returning nodes [take their replicas back](docs/evidence/2026-12-13-planned-return.md), Raft Pre-Vote blocks isolated-follower term inflation, relative slow-disk detection evacuates stalled replicas via existing rebalance handoffs (`5.87 s` to zero primaries, `−93.7%` write p99 under an 85 ms stall, zero acknowledged loss), and the G6 `v3` simulation matrix covers planned stops, short returns and long backfills (`1,000 × 30`, `0` violations). A [single-host upgrade rehearsal](docs/evidence/2026-12-13-rolling-upgrade.md#6-w6-recovery-under-sustained-load-2026-12-20) refused no writes during rolling restarts with one- and ten-second outages. Upgrades between published releases can only be tested after `v0.1`. The [Kubernetes run](docs/evidence/2026-12-12-helm-elasticity-on-kind.md) that left most primaries on one node predates replica return and still needs a rerun.
+- **Upgrades and recovery**. See the [compatibility policy](docs/compatibility.md), [replica return](docs/evidence/2026-12-13-planned-return.md), [rolling restarts and slow disks](docs/evidence/2026-12-13-rolling-upgrade.md) and [local Kubernetes expansion](docs/evidence/2026-12-12-helm-elasticity-on-kind.md). Testing upgrades between releases requires a previous release.
 - **Failures and operations**. On one Linux host, [power cuts, network partitions and a slow disk](docs/evidence/2026-12-13-single-host-failure-gate.md) lost no acknowledged writes. Operators can [revoke a node or gateway certificate](docs/evidence/2026-12-13-certificate-revocation.md) without restarting the cluster.
 - **Metrics and traces**. An [OTLP comparison](docs/evidence/2026-12-13-otlp-and-exemplars.md) checked the same inputs against Prometheus 3.17. The current engine persists only [accepted exemplars](docs/configuration.md#8-otlp-metrics--exemplars) alongside samples in the WAL and data files (invalid or over-budget exemplars are dropped and counted rather than persisted). The links survive restart. Full traces live in an external backend.
-- **Resource use**. The [latest shared WAL benchmark](docs/evidence/2026-12-15-engine-performance-and-catalog.md) passed 11 of 12 checks (single-writer 32 tablets reached 94.8% vs 95%). Hot-mapped identity lookups cut `primary_resolve` by `74.5%` and 2M-series write p50 by `13.8%` on macOS, while Linux 2M-series timed waves and `M1-G3` re-checks remain open. In the [paired disk-bytes comparison](docs/evidence/2026-12-13-product-path-disk-bytes.md#6-w2c-paired-re-measurement-after-adaptive-leaf-catalog-fix-2026-12-20) against VictoriaMetrics `v1.158.0-cluster`, 64 KiB adaptive catalog data packs took `46.4 B/series` RF=2 (`0.346×` VM `indexdb`, `0 B` growth across 4 logical hours / 6.185M samples), total catalog including the 10-minute `RetryLedger` plateaued at `148.8 B/series` (`1.104×` VM `indexdb`), and 50,000-series data packs held `1.039×` VM.
-- **Open work.** Single-host `v0.1` developer-preview capabilities—churn memory, cardinality governance, distributed alert queries, dual-mode PromQL conformance, storage-side tenant isolation, catalog sizing, and recovery under load—are implemented and measured on single-host clusters, pending independent review and `v0.1.0` sign-off (see [roadmap](ROADMAP.md)). The [proposed choice of replica count](docs/design-proposals/ingestion-and-durability.md#proposed-local-wal-policy) is not available today. Independent-host tests for 10 million series (`M1-G7`) and three-to-six-host expansion (`M1-G8`) follow `v0.1` and remain open for `v1.0`.
+- **Resource use**. The [shared WAL report](docs/evidence/2026-12-15-engine-performance-and-catalog.md) records a single-writer case that missed its target. The [disk comparison](docs/evidence/2026-12-13-product-path-disk-bytes.md) distinguishes catalog data packs from the full catalog including retry records.
+- **Limits**. Clusters use two replicas. [Configurable replication](docs/design-proposals/ingestion-and-durability.md#proposed-local-wal-policy) remains a proposal. Experimental tenant scheduling is off by default. Its latency isolation target remains unverified.
 
 #### What clients see during cluster failures
 
@@ -321,7 +321,7 @@ Choose [local memory targets](docs/configuration.md#process-memory-targets) per 
 - `specs/tla/`: TLA+ formal specification and bounded TLC verification runner ([specs/tla/README.md](specs/tla/README.md)).
 - `bench/`: Repeatable benchmark harnesses and product-path comparison scripts ([bench/product-path/README.md](bench/product-path/README.md)).
 - `docs/`: [Documentation index](docs/README.md), [Configuration reference](docs/configuration.md), gate definitions ([docs/gates.json](docs/gates.json)), and evidence reports.
-- `ROADMAP.md` & `CHANGELOG.md`: [Product roadmap](ROADMAP.md) and [release changelog](CHANGELOG.md).
+- `ROADMAP.md` & `CHANGELOG.md`: [Release criteria](ROADMAP.md#releases) and [release changelog](CHANGELOG.md).
 
 ---
 

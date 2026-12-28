@@ -1,7 +1,7 @@
 # Design Proposal: Interim WAL Replicas and Streaming Backfill
 
 - **Status**: Implemented; it replaced the product runtime's whole-tablet rebuild ([report](../evidence/2026-12-12-m1-interim-wal-replicas.md)). The product consolidates the steps of section 4 into one planner on the control-plane leader (`control_plane/repair.rs`) and one reconcile loop per storage node (`runtime/product/repair.rs`). Differences from this text: `ENROLL` asks one primary for all of its tablets at once, the backfill rate limit is fixed at 32 MiB/s per node rather than a cluster setting, primaries are not moved back to a returning node yet, and a tablet that never received a write keeps its interim replica, which is complete at once.
-- **Roadmap**: M1 P0 availability ([`ROADMAP.md`](../../ROADMAP.md)): "Interim WAL Replicas" and "Streaming Backfill".
+- [Interim WAL replicas and streaming backfill](../evidence/2026-12-12-m1-interim-wal-replicas.md)
 - **Builds on**: [cluster architecture decisions](cluster-architecture-decisions.md) D2 rule 4, D3, D5 and D8, the [tablet engine contract](tablet-engine-contract.md) sections 6, 8 and 9, and the [TLA+ specification](../../specs/tla/README.md).
 
 ## 1. Problem
