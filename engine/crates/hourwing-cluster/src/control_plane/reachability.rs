@@ -74,6 +74,12 @@ struct Proof {
     connection: u64,
 }
 
+fn needs_reverse(c: &CpReplicatedCatalog, t: &CpTabletRecord, target: u64) -> bool {
+    c.expansion
+        .as_ref()
+        .is_some_and(|p| p.node == target && p.primaries.contains(&t.tablet_id))
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,10 +175,7 @@ impl Checked {
         t: &CpTabletRecord,
         target: u64,
     ) -> bool {
-        let both = catalog
-            .expansion
-            .as_ref()
-            .is_some_and(|p| p.node == target && p.primaries.contains(&t.tablet_id));
+        let both = needs_reverse(catalog, t, target);
         self.covers(term, catalog.catalog_version, t, target, both)
     }
 }
@@ -371,6 +374,7 @@ impl socket::SocketControlPlane {
                 // Never wait on a speculative dial during emergency failover.
                 return Checked::default();
             }
+            let can_start_copies = c.ready_placement(&up).is_some();
             for (key, t) in &c.tablets {
                 if !up.contains(&t.primary) || !t.secondary.is_some_and(|n| up.contains(&n)) {
                     continue;
@@ -382,11 +386,22 @@ impl socket::SocketControlPlane {
                     .expansion
                     .as_ref()
                     .is_some_and(|p| !p.is_rebalance() && p.includes(t.tablet_id));
+                // Repair can need the same target even when the planned copy is
+                // blocked. Keep the reverse proof for a future primary in that case.
+                let probe = |paths: &mut Paths, target| {
+                    paths.add(
+                        term,
+                        c.catalog_version,
+                        t,
+                        target,
+                        needs_reverse(c, t, target),
+                    );
+                };
                 if !joining && pending.get(key) == Some(&Member::from(t)) {
                     paths.failures.insert(t.into());
                     for &n in &up {
                         if n != t.primary && Some(n) != t.secondary {
-                            paths.add(term, c.catalog_version, t, n, false);
+                            probe(&mut paths, n);
                         }
                     }
                 }
@@ -394,21 +409,17 @@ impl socket::SocketControlPlane {
                     for d in t.retained_donors.values().filter(|d| {
                         d.holds_history() && !d.is_migration_source && up.contains(&d.node_id)
                     }) {
-                        paths.add(term, c.catalog_version, t, d.node_id, false);
+                        probe(&mut paths, d.node_id);
                     }
                 }
-                if let Some(p) = c
-                    .expansion
-                    .as_ref()
-                    .filter(|p| p.needs_copy(t) || p.needs_handoff(t))
-                {
-                    paths.add(
-                        term,
-                        c.catalog_version,
-                        t,
-                        p.node,
-                        p.primaries.contains(&t.tablet_id),
-                    );
+                // All initial probes share PASS with the same-link rechecks.
+                // A copy without both installed epochs cannot use a proof yet.
+                // A revoked handoff can still need a decision during repair.
+                if let Some(p) = c.expansion.as_ref().filter(|p| {
+                    p.needs_handoff(t)
+                        || (can_start_copies && p.needs_copy(t) && vol.pair_installed(t))
+                }) {
+                    probe(&mut paths, p.node);
                 }
             }
         }
@@ -462,5 +473,157 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[&(0, 1)].epoch, 3);
         assert_eq!(pending[&(0, 1)].secondary, Some(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn uninstalled_copies_do_not_starve_ready_drain_path() {
+        use crate::peer_rpc::{self, PeerRpc};
+
+        // One Raft voter, five logical storage members. Only the ready source (1)
+        // has a working Data path to 2. The other two sources accept TCP but
+        // never answer STATUS, costing 300 ms and the rest of PASS if probed.
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow3 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr: std::net::SocketAddr = ([127, 0, 0, 1], 1).into();
+        let rpc = PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1, addr)])));
+        rpc.extend_directory(&BTreeMap::from([
+            (2, target.local_addr().unwrap().into()),
+            (3, slow3.local_addr().unwrap().into()),
+            (4, slow4.local_addr().unwrap().into()),
+        ]));
+        let probes = Arc::new(AtomicU64::new(0));
+        let observed = probes.clone();
+        let server = tokio::spawn(rpc.with_id(2).serve(target, move |from, method, body| {
+            assert_eq!((from, method), (1, peer_rpc::REPLICATE));
+            assert_eq!(&*body, b"[]");
+            observed.fetch_add(1, Ordering::Relaxed);
+            async { peer_rpc::reply(Ok(Vec::<u8>::new())).map_err(|e| e.to_string()) }
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let control = socket::SocketControlPlane::open(
+            rpc,
+            clock.clone(),
+            dir.path().join("raft-state.json"),
+            false,
+            BTreeMap::new(),
+            repair::DEFAULT_DEAD_NODE_DELAY_NS,
+            disk_watermarks::LocalDiskState::new(dir.path().to_owned(), Default::default()),
+        )
+        .unwrap();
+        control.initialize_genesis_voter().await.unwrap();
+        let voter = &control.voter;
+        voter
+            .raft
+            .wait(Some(Duration::from_secs(5)))
+            .metrics(
+                |m| {
+                    m.state == ServerState::Leader
+                        && applied_by(m.last_applied, m.current_term, NodeId(1))
+                },
+                "applied leader entry",
+            )
+            .await
+            .unwrap();
+        let mut specs = crate::runtime::build_uniform_shared_specs(4, 8).unwrap();
+        for index in [0, 2, 3, 4] {
+            specs[index].secondary = Some(NodeId(5));
+        }
+        voter
+            .propose(CpRequest::BootstrapCluster {
+                storage_nodes: vec![1, 2, 3, 4, 5],
+                shared_shuffle_k: DEFAULT_SHARED_SHUFFLE_K,
+                initial_tablets: specs.iter().map(SerTabletSpec::from).collect(),
+            })
+            .unwrap();
+        voter
+            .propose(CpRequest::SetNodeDrain {
+                node_id: 5,
+                draining: true,
+            })
+            .unwrap();
+        voter
+            .propose(CpRequest::BeginRebalance {
+                version: control.applied_catalog_version(),
+                plan: StorageExpansion {
+                    node: 2,
+                    primaries: BTreeSet::new(),
+                    secondaries: BTreeSet::from([1, 3, 4, 5]),
+                },
+            })
+            .unwrap();
+
+        // A leader recovering the intent has heard every node, but still lacks
+        // the primary epoch for 3 and the secondary epochs for 4 and 5.
+        let now = clock.advance_ms(1);
+        let term = voter.current_term();
+        for id in 1..=5 {
+            let node = NodeId(id);
+            let reports: Vec<_> = specs
+                .iter()
+                .filter(|s| s.primary == node || s.secondary == Some(node))
+                .filter(|s| !matches!((id, s.tablet_id.0), (3, 3) | (5, 4 | 5)))
+                .map(|s| ReplicaWatermark {
+                    group: s.scope_group,
+                    tablet: s.tablet_id,
+                    epoch: s.epoch,
+                    committed: 1,
+                })
+                .collect();
+            voter.disk_watermarks.record(
+                node,
+                now,
+                disk_watermarks::DiskUsageReport {
+                    total_bytes: 100,
+                    available_bytes: 90,
+                },
+            );
+            let mut vol = voter.volatile.lock();
+            vol.observe_heartbeat(node, now, &reports);
+            vol.record_placement_presence(node, Some(term), now);
+        }
+        // The previous pass probed three directions for four tablets (1 and 5
+        // share a path). Even a warm link gets no recheck before the deadline.
+        control.rpc.warm_data(2, Duration::from_secs(2)).unwrap();
+        probes.store(0, Ordering::Relaxed);
+        let before = voter.store.catalog_snapshot();
+        let all = Paths::for_plan(&before, term, before.expansion.as_ref().unwrap());
+        assert_eq!(all.requests.len(), 3);
+        let blocked = control.check_paths(all);
+        assert_eq!(probes.swap(0, Ordering::Relaxed), 1);
+        assert!(!blocked.allows(term, &before, &before.tablets[&(0, 1)], 2));
+
+        control.plan_tablet_repairs().unwrap();
+        assert_eq!(
+            probes.load(Ordering::Relaxed),
+            2,
+            "initial dial and recheck"
+        );
+        // Tablet 5 now has both epochs, but tablet 1 still needs coverage.
+        // The next pass cannot start a copy and must not probe 1 -> 2 again.
+        voter.volatile.lock().observe_heartbeat(
+            NodeId(5),
+            now,
+            &[ReplicaWatermark {
+                group: ScopeGroupId::SHARED,
+                tablet: TabletId(5),
+                epoch: Epoch(1),
+                committed: 1,
+            }],
+        );
+        control.plan_tablet_repairs().unwrap();
+        let catalog = voter.store.catalog_snapshot();
+        voter.raft.shutdown().await.unwrap();
+        server.abort();
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+        let moved = &catalog.tablets[&(0, 1)];
+        assert_eq!((moved.epoch, moved.secondary), (2, Some(2)));
+        assert!(moved.backfill_started && moved.retained_donors.contains_key(&5));
+        assert!(!moved.secondary_caught_up && catalog.expansion.is_some());
+        for tid in [3, 4, 5] {
+            let waiting = &catalog.tablets[&(0, tid)];
+            assert_eq!((waiting.epoch, waiting.secondary), (1, Some(5)));
+        }
     }
 }

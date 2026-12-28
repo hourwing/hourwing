@@ -271,6 +271,13 @@ impl CpTabletRecord {
 }
 
 impl LeaderVolatileMemory {
+    pub(super) fn pair_installed(&self, t: &CpTabletRecord) -> bool {
+        let installed = |node| {
+            self.installed.get(&(TabletId(t.tablet_id), NodeId(node))) == Some(&Epoch(t.epoch))
+        };
+        installed(t.primary) && t.secondary.is_some_and(installed)
+    }
+
     /// A returning process announces only once. Its return can overtake a
     /// delayed DEPART. Only a new, explicit current-term placement offer
     /// after a full detector interval and a newer heartbeat can repair that
@@ -512,6 +519,12 @@ impl LeaderVolatileMemory {
 }
 
 impl CpReplicatedCatalog {
+    pub(super) fn ready_placement(&self, up: &BTreeSet<u64>) -> Option<&StorageExpansion> {
+        self.expansion
+            .as_ref()
+            .filter(|_| self.stable_pairs() && self.storage_nodes.keys().all(|id| up.contains(id)))
+    }
+
     /// Whether a tablet that still needs `node` can move to nodes in `up`, as the planner would
     /// move it: a full secondary that stays up takes over a primary, and a spare outside the pair
     /// replaces a secondary while the primary stays up.
@@ -668,10 +681,7 @@ impl CpReplicatedCatalog {
         let absent = |n: u64| missing.contains(&n) || departing.contains(&n);
         let mut planned = Vec::new();
         let mut stuck = Vec::new();
-        let expansion = self
-            .expansion
-            .as_ref()
-            .filter(|_| self.stable_pairs() && self.storage_nodes.keys().all(|id| up.contains(id)));
+        let expansion = self.ready_placement(up);
         let batch_wait = expansion.is_some_and(|plan| eligible_new_targets.contains(&plan.node))
             && !self.handoffs_ready(vol, now);
         let mut copies_left = 32;
@@ -912,8 +922,7 @@ impl CpReplicatedCatalog {
                     && eligible_new_targets.contains(&plan.node)
                     && plan.needs_copy(t)
                     && reachable(plan.node)
-                    && installed(t.primary)
-                    && t.secondary.is_some_and(installed)
+                    && vol.pair_installed(t)
             }) {
                 changes.push(change(t.primary, Some(plan.node), t.secondary, t.primary));
                 copies_left -= 1;
@@ -1045,14 +1054,10 @@ impl socket::SocketControlPlane {
                     changes.is_empty()
                         && catalog.expansion_complete()
                         && catalog.storage_nodes.keys().all(|id| up.contains(id))
-                        && catalog.tablets.values().all(|tablet| {
-                            let installed = |node| {
-                                vol.installed
-                                    .get(&(TabletId(tablet.tablet_id), NodeId(node)))
-                                    == Some(&Epoch(tablet.epoch))
-                            };
-                            installed(tablet.primary) && tablet.secondary.is_some_and(installed)
-                        })
+                        && catalog
+                            .tablets
+                            .values()
+                            .all(|tablet| vol.pair_installed(tablet))
                 })
                 .map(|plan| plan.node);
             let attempt = vol.reserve_reconfigurations(term, catalog, &changes)?;
