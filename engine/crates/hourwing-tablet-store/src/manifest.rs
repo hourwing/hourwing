@@ -257,9 +257,10 @@ impl NodeManifestSnapshot {
         }
         let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
         if version != MANIFEST_FORMAT_VERSION && version != MANIFEST_FORMAT_VERSION_V1 {
-            return Err(ContractError::CorruptFormat(
-                "unsupported HWTBMAN1 format version",
-            ));
+            return Err(ContractError::UnsupportedFormat {
+                format: "HWTBMAN1 manifest format_version",
+                found: version,
+            });
         }
         let manifest_seq = u64::from_le_bytes([
             bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19],

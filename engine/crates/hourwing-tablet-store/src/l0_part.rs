@@ -527,9 +527,10 @@ impl<Fl: File> L0PartReader<Fl> {
             .u32_le()
             .map_err(|_| ContractError::CorruptFormat("L0 directory version"))?;
         if version != L0_FORMAT_VERSION && version != L0_FORMAT_VERSION_V2 {
-            return Err(ContractError::CorruptFormat(
-                "unsupported L0 format version",
-            ));
+            return Err(ContractError::UnsupportedFormat {
+                format: "HWTBL0P1 L0 part format_version",
+                found: version,
+            });
         }
         let part_id = r
             .uvarint()

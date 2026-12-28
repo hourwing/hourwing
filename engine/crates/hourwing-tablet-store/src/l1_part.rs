@@ -403,9 +403,10 @@ impl<Fl: File> L1PartReader<Fl> {
             .u32_le()
             .map_err(|_| ContractError::CorruptFormat("L1 meta version"))?;
         if version != L1_FORMAT_VERSION && version != L1_FORMAT_VERSION_V2 {
-            return Err(ContractError::CorruptFormat(
-                "unsupported L1 format version",
-            ));
+            return Err(ContractError::UnsupportedFormat {
+                format: "HWPART01 L1 part format_version",
+                found: version,
+            });
         }
         let part_id = r
             .uvarint()
