@@ -263,6 +263,10 @@ impl ClusterHttpApp {
             self.runtime.record_write_rejected();
             status_reply(format, code, message)
         };
+        let declared = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok());
         let Some(encoding) = request_encoding(headers) else {
             let mut reply = reject(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -272,12 +276,14 @@ impl ClusterHttpApp {
                 header::ACCEPT_ENCODING,
                 HeaderValue::from_static("gzip, deflate, zstd"),
             );
+            // Closing over a split POST can reset the connection before the client reads
+            // the 415. Only drain bodies that fit the existing 4 KiB rejection budget.
+            // Polling an Expect body would invite the upload with 100 Continue.
+            if matches!(declared, Some(1..=4096)) && !headers.contains_key(header::EXPECT) {
+                Self::drain_bounded_rejected_body(req).await;
+            }
             return reply;
         };
-        let declared = headers
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<usize>().ok());
         if declared.is_some_and(|n| n > MAX_WRITE_BODY_BYTES) {
             return reject(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
         }
@@ -526,5 +532,88 @@ mod tests {
             ])),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn unsupported_encoding_drains_only_small_split_posts_before_415() {
+        use crate::runtime::ClusterRuntimeConfig;
+        use std::task::Poll;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let runtime = ClusterRuntime::open(ClusterRuntimeConfig::new(root.path())).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cases = [
+            ("Content-Length: 2", true),
+            ("Content-Length: 2\r\nExpect: 100-continue", false),
+            ("Content-Length: 4097", false),
+            ("Transfer-Encoding: chunked", false),
+        ];
+        for (framing, split) in cases {
+            let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let send_body = tokio::sync::Notify::new();
+            let svc = service_fn(|req: Request<hyper::body::Incoming>| async {
+                // Only release the second write after polling the real handler on headers
+                // alone. This catches an early return even when TCP delivers the whole 415.
+                let mut reply = std::pin::pin!(app.clone().handle(req));
+                let first = futures_util::poll!(&mut reply);
+                assert_eq!(first.is_pending(), split, "{framing}");
+                let reply = match first {
+                    Poll::Ready(reply) => reply,
+                    Poll::Pending => {
+                        send_body.notify_one();
+                        reply.await
+                    }
+                };
+                Ok::<_, Infallible>(reply)
+            });
+            let conn = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .serve_connection(TokioIo::new(stream), svc);
+            let request = format!(
+                "POST /r/m3-dual-a:checkout{PATH} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Encoding: br\r\n{framing}\r\n\r\n"
+            );
+            let mut wire = String::new();
+            let exchange = async {
+                client.write_all(request.as_bytes()).await.unwrap();
+                if split {
+                    send_body.notified().await;
+                    client.write_all(b"{}").await.unwrap();
+                }
+                client.read_to_string(&mut wire).await.unwrap();
+            };
+            let (served, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(conn, exchange)
+            })
+            .await
+            .expect("HTTP exchange did not close");
+            served.unwrap();
+            let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 415 "), "{wire}");
+            for field in [
+                "content-type: application/json",
+                "accept-encoding: gzip, deflate, zstd",
+                &format!("content-length: {}", body.len()),
+            ] {
+                assert!(
+                    head.lines().any(|s| s.eq_ignore_ascii_case(field)),
+                    "{wire}"
+                );
+            }
+            assert_eq!(
+                body,
+                r#"{"code":3,"message":"OTLP accepts Content-Encoding gzip, deflate, zstd or none"}"#
+            );
+        }
+        let metrics = runtime.metrics_snapshot();
+        assert_eq!(metrics.write_requests, cases.len() as u64);
+        assert_eq!(metrics.write_rejected, metrics.write_requests);
+        assert_eq!(metrics.samples_ingested, 0);
+        assert_eq!(metrics.write_errors, 0);
+        runtime.close().unwrap();
     }
 }

@@ -10,6 +10,8 @@ mod exemplar_upgrade;
 #[path = "otlp/metric_resolution.rs"]
 mod metric_resolution;
 
+const ENCODING_ERROR: &str = "OTLP accepts Content-Encoding gzip, deflate, zstd or none";
+
 fn varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         out.push(value as u8 | 0x80);
@@ -43,25 +45,54 @@ fn send(
         stream,
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{extra}Content-Length: {}\r\n\r\n",
         body.len()
-    )?;
-    stream.write_all(body)?;
+    )
+    .inspect_err(|_| eprintln!("writing HTTP request headers"))?;
+    stream
+        .write_all(body)
+        .inspect_err(|_| eprintln!("writing {} HTTP request body bytes", body.len()))?;
     let mut out = Vec::new();
-    stream.read_to_end(&mut out)?;
-    let end = out
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("headers");
-    let head = String::from_utf8_lossy(&out[..end]).into_owned();
-    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    let content_type = head
-        .lines()
-        .find_map(|l| {
-            let (name, value) = l.split_once(':')?;
-            name.eq_ignore_ascii_case("content-type")
-                .then(|| value.trim().to_owned())
+    // Require a clean close even after a complete 415. Preserve the transport error
+    // and report how much of the HTTP response actually arrived.
+    let read = stream.read_to_end(&mut out);
+    let Some(end) = out.windows(4).position(|w| w == b"\r\n\r\n") else {
+        read.inspect_err(|_| eprintln!("incomplete HTTP headers, bytes_received={}", out.len()))?;
+        panic!("missing HTTP headers");
+    };
+    let head = String::from_utf8_lossy(&out[..end]);
+    let header = |wanted: &str| {
+        head.lines().skip(1).find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case(wanted).then_some(value.trim())
         })
-        .unwrap_or_default();
-    Ok((status, content_type, out[end + 4..].to_vec()))
+    };
+    let status = head.split_whitespace().nth(1);
+    let length = header("content-length");
+    let body = &out[end + 4..];
+    let content_type = header("content-type").unwrap_or_default();
+    read.inspect_err(|_| {
+        let matches_error = match content_type {
+            "application/json" => body == hourwing_remote::otlp::encode_status_json(3, ENCODING_ERROR),
+            "application/x-protobuf" => {
+                body == hourwing_remote::otlp::encode_status_protobuf(3, ENCODING_ERROR)
+            }
+            _ => false,
+        };
+        eprintln!(
+            "reading HTTP reply, status={status:?}, content_length={length:?}, body_bytes={}, \
+             content_type={content_type:?}, accept_encoding={:?}, encoding_error_body={matches_error}",
+            body.len(),
+            header("accept-encoding")
+        )
+    })?;
+    let status = status.unwrap().parse().unwrap();
+    if status == 415 {
+        assert_eq!(
+            length.and_then(|s| s.parse::<usize>().ok()),
+            Some(body.len())
+        );
+        assert!(header("transfer-encoding").is_none());
+    }
+    Ok((status, content_type.to_owned(), body.to_vec()))
 }
 
 /// Retries a request while the cluster answers 503, as after a takeover.
@@ -227,7 +258,7 @@ fn tablet_product_otlp_and_exemplars_survive_a_replica_crash() {
         (status, content_type.as_str(), body.len()),
         (200, "application/x-protobuf", 0)
     );
-    let (status, _, body) = send(
+    let (status, content_type, body) = send(
         &nodes[2],
         "POST",
         path,
@@ -240,6 +271,11 @@ fn tablet_product_otlp_and_exemplars_survive_a_replica_crash() {
     .unwrap();
     // google.rpc.Status { code: INVALID_ARGUMENT }
     assert_eq!((status, &body[..2]), (415, &[0x08, 3][..]));
+    assert_eq!(content_type, "application/x-protobuf");
+    assert_eq!(
+        body,
+        hourwing_remote::otlp::encode_status_protobuf(3, ENCODING_ERROR)
+    );
 
     let seconds = TIME_MS / 1000;
     wait_for_query_readiness(&nodes[1], "", "orders_total", &["5"]);

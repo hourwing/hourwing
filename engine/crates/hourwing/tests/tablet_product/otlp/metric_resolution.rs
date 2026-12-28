@@ -998,6 +998,14 @@ fn send_rejected_rw1_and_otlp_writes(node: &Node, route: &str) {
     });
     assert_eq!(enc_status, 415, "{}", String::from_utf8_lossy(&enc_body));
     assert!(!is_full_otlp_confirmation(enc_status, &enc_ct, &enc_body));
+    assert_eq!(enc_ct, "application/json");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&enc_body).unwrap(),
+        json!({
+            "code": 3,
+            "message": ENCODING_ERROR
+        })
+    );
 }
 
 fn send_unavailable_unconfirmed_writes(node: &Node, route: &str) {
