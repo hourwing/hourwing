@@ -2348,8 +2348,7 @@ impl ClusterRuntime {
         })?;
 
         // Phase 1: per-node exclusive ReserveV2 with unique 128-bit nonce.
-        // A slow read-only probe can outlive RPC 37. Check before the first
-        // side effect, then keep the existing release/abort path intact.
+        // A slow read-only probe can outlive RPC 37.
         check_dispatch()?;
         let mut nonces: BTreeMap<u64, String> = BTreeMap::new();
         for &nid in &nodes {
@@ -2401,10 +2400,16 @@ impl ClusterRuntime {
                 }
             }
         });
+        // Only confirmed reservations belong to this attempt. Finish each round
+        // and preserve its first error before checking the forwarding stream.
+        let abort_reserved = || self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
         if let Some(err) = reserve_err {
-            // Abort ONLY nodes that confirmed ReserveV2 for THIS attempt + nonce.
-            self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
+            abort_reserved();
             return Err(ClusterHttpError::unavailable(err));
+        }
+        if let Err(err) = check_dispatch() {
+            abort_reserved();
+            return Err(err);
         }
 
         // Phase 2: close leader ProposalAdmissionGate, drain in-flight proposals, write_blank -> L & K0.
@@ -2413,7 +2418,7 @@ impl ClusterRuntime {
             match (ctrl.begin_barrier)(&attempt, Duration::from_millis(DEFAULT_FREEZE_LEASE_MS)) {
                 Ok(v) => v,
                 Err(err) => {
-                    self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
+                    abort_reserved();
                     return Err(ClusterHttpError::unavailable(format!(
                         "backup catalog barrier failed: {err}"
                     )));
@@ -2430,6 +2435,8 @@ impl ClusterRuntime {
             release_sent: false,
         };
 
+        // The guard owns release and abort even when the stream is gone.
+        check_dispatch()?;
         let k0_inspect: BackupRaftInspection = (ctrl.local_inspection)(
             &product.cluster_name,
             self.config.tablet_count,
@@ -2444,6 +2451,7 @@ impl ClusterRuntime {
         let barrier_cut_log_id = BackupCutLogId::from(barrier_l);
 
         // Phase 3: FreezeV2 in parallel across all N nodes.
+        check_dispatch()?;
         let mut all_primary_commits: BTreeMap<u64, (u64, u64, u64)> = BTreeMap::new();
         let mut metadata_by_node: BTreeMap<u64, crate::runtime::metadata::MetadataFreezeSnapshot> =
             BTreeMap::new();
@@ -2555,6 +2563,7 @@ impl ClusterRuntime {
             .map_err(ClusterHttpError::internal)?;
             hints_sha_by_node.insert(nid, digest);
             for chunk_req in chunks {
+                check_dispatch()?;
                 match self.call_node_backup_rpc(nid, &chunk_req) {
                     Ok(BackupRpcReply::HintsAckV2 { .. }) => {}
                     Ok(other) => {
@@ -2572,6 +2581,7 @@ impl ClusterRuntime {
         }
 
         // Phase 5: CaptureV2 in parallel across all N nodes.
+        check_dispatch()?;
         let mut captured_by_node: BTreeMap<u64, NodeCapturedSummaryV2> = BTreeMap::new();
         let mut capture_err: Option<String> = None;
         std::thread::scope(|scope| {
@@ -2621,6 +2631,7 @@ impl ClusterRuntime {
 
         // Phase 6: CheckV2 across ALL N nodes (ONLY after ALL nodes finished CaptureV2!),
         // proving continuous freeze from T through the cluster's last Capture + K1 == K0.
+        check_dispatch()?;
         let mut check_err: Option<String> = None;
         std::thread::scope(|scope| {
             let handles: Vec<_> = nodes
@@ -2670,6 +2681,7 @@ impl ClusterRuntime {
         }
 
         // Leader final ReadIndex + term + proposal barrier + L verification.
+        check_dispatch()?;
         if let Err(err) = (ctrl.verify_barrier)(&attempt, leader_term, barrier_l) {
             return Err(ClusterHttpError::unavailable(format!(
                 "leader final barrier verification failed: {err}"
@@ -2690,7 +2702,7 @@ impl ClusterRuntime {
             k0_inspect.rf,
             &captured_by_node,
         ) {
-            self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
+            abort_reserved();
             return Err(ClusterHttpError::unavailable(err));
         }
 
@@ -2714,6 +2726,13 @@ impl ClusterRuntime {
         }
         {
             let mut v2 = product.backup_v2.lock();
+            // Release or this lock may have outlived the caller. Abort needs
+            // the same lock locally. Once registered, Finalize owns the job.
+            if let Err(err) = check_dispatch() {
+                drop(v2);
+                abort_reserved();
+                return Err(err);
+            }
             v2.prune_old_sessions();
             v2.coordinator_jobs.insert(
                 attempt.clone(),

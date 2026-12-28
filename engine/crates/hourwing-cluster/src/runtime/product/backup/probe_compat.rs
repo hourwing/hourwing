@@ -44,7 +44,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -146,10 +146,11 @@ struct RecordedBackupRpc {
     phase: RecordedBackupPhase,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum BackupPeerMode {
     /// Upgraded V2 storage node executing `ClusterRuntime::handle_backup_snapshot_rpc`.
     HealthyV2,
+    CancelCut(Arc<CancelCut>),
     /// Reject only the named phases, exercising the real handler for every other phase.
     RefusePhases {
         phases: Vec<RecordedBackupPhase>,
@@ -168,6 +169,45 @@ enum BackupPeerMode {
     WrongNodeId(u64),
     /// Peer answering `ProbeCapabilitiesV2` with a non-`CapabilitiesV2` reply variant.
     UnexpectedProbeReply,
+}
+
+// Hold one successful follower reply until the leader sees the real gateway
+// CANCEL frame. Capture the worker's result because the stream has gone away.
+struct CancelCut {
+    after: RecordedBackupPhase,
+    cancel: AtomicBool,
+    stream: Mutex<Option<peer_rpc::AdminCall>>,
+    finished: std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+}
+
+impl CancelCut {
+    fn handle(
+        &self,
+        runtime: &ClusterRuntime,
+        peer: u64,
+        phase: RecordedBackupPhase,
+        body: &PeerBody,
+    ) -> Result<Vec<u8>, String> {
+        if phase == RecordedBackupPhase::CoordinateCutV2 {
+            *self.stream.lock() = body.admin.as_deref().cloned();
+            let result = runtime.handle_backup_snapshot_rpc(peer, body);
+            let _ = self.finished.send(result.clone());
+            return result;
+        }
+        let result = runtime.handle_backup_snapshot_rpc(peer, body);
+        if phase == self.after {
+            let stream = self.stream.lock().clone().expect("gateway RPC 37 stream");
+            self.cancel.store(true, Ordering::Release);
+            while !stream.expired() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                Instant::now() < stream.deadline,
+                "gateway CANCEL was not delivered"
+            );
+        }
+        result
+    }
 }
 
 #[derive(Debug, Default)]
@@ -454,6 +494,12 @@ impl LoopbackBackupCluster {
                                     .cloned()
                                     .unwrap_or(BackupPeerMode::HealthyV2);
                                 match mode {
+                                    BackupPeerMode::CancelCut(cut) => {
+                                        let scheduler = Arc::clone(&runtime.product().unwrap().scheduler);
+                                        scheduler
+                                            .run_backup(move || cut.handle(&runtime, peer, phase, &body))
+                                            .await?
+                                    }
                                     BackupPeerMode::HealthyV2 | BackupPeerMode::RefusePhases { .. } => {
                                         if let BackupPeerMode::RefusePhases {
                                             phases,
@@ -1281,6 +1327,125 @@ async fn cut_requires_release_before_registration_and_preserves_the_first_error(
     let recovered = cluster.start_cut(cut_id, 15_000).await.unwrap();
     assert_eq!(recovered["state"], "complete");
     assert_eq!(recovered["receipt"]["nodes"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc37_cancelled_cut_aborts_only_before_registration() {
+    use RecordedBackupPhase::*;
+
+    let mut cluster = LoopbackBackupCluster::start().await;
+    let cut_id = "cut-forwarded-cancel";
+    let leader = cluster.leader_id;
+    let gateway = cluster.leader().rpc.with_id(peer_rpc::GATEWAY_SENDER_ID);
+    let phases = [
+        ProbeCapabilitiesV2,
+        ReserveV2,
+        FreezeV2,
+        HintsChunkV2,
+        CaptureV2,
+        CheckV2,
+        ReleaseV2,
+        FinalizeV2,
+    ];
+    for after in [ReserveV2, CaptureV2, ReleaseV2, FinalizeV2] {
+        cluster.reset_observations();
+        let (finished, result) = std::sync::mpsc::channel();
+        let cut = Arc::new(CancelCut {
+            after: after.clone(),
+            cancel: AtomicBool::new(false),
+            stream: Mutex::new(None),
+            finished,
+        });
+        for id in [leader, cluster.compat_peer_id] {
+            cluster
+                .backup_modes
+                .lock()
+                .insert(id, BackupPeerMode::CancelCut(Arc::clone(&cut)));
+        }
+        let client = gateway.clone();
+        let worker_error = tokio::task::spawn_blocking(move || {
+            let request = BackupRpcRequest::CoordinateCutV2 {
+                cut_id: Some(cut_id.to_owned()),
+                wait_ms: Some(15_000),
+            };
+            let err = client
+                .call_with_cancel::<_, BackupRpcReply>(
+                    leader,
+                    peer_rpc::BACKUP_SNAPSHOT,
+                    &request,
+                    Some(&cut.cancel),
+                )
+                .expect_err("gateway abandoned the stream");
+            assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+            let reply = result
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            peer_rpc::decode_reply::<BackupRpcReply>(&reply).unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert_eq!(worker_error.to_string(), "peer RPC deadline exceeded");
+        assert_eq!(
+            cluster.recorded_backup_rpcs(leader),
+            vec![RecordedBackupRpc {
+                sender: peer_rpc::GATEWAY_SENDER_ID,
+                phase: CoordinateCutV2,
+            }]
+        );
+
+        let last = phases.iter().position(|p| *p == after).unwrap();
+        let mut expected = phases[..=last].to_vec();
+        if after == CaptureV2 {
+            expected.push(ReleaseV2);
+        }
+        if after != FinalizeV2 {
+            expected.push(AbortV2);
+        }
+        for id in [cluster.compat_peer_id, cluster.healthy_follower_id] {
+            assert_eq!(
+                cluster.recorded_phases(id),
+                expected,
+                "node-{id} after {after:?}"
+            );
+        }
+        let (begin, verify, release, _, _) = cluster.leader().counters.snapshot();
+        assert_eq!(begin, usize::from(after != ReserveV2));
+        assert_eq!(release, begin);
+        assert_eq!(verify, usize::from(matches!(after, ReleaseV2 | FinalizeV2)));
+        if after != FinalizeV2 {
+            for node in cluster.nodes.values() {
+                let product = node.runtime.product().unwrap();
+                assert!(product.backup_v2.lock().coordinator_jobs.is_empty());
+                assert!(product.backup_v2.lock().node_sessions.is_empty());
+                assert!(!node.dir.join(BACKUPS_V2_DIR_NAME).join(cut_id).exists());
+                assert!(product.maintenance_gate.try_enter_step().is_some());
+            }
+            cluster.assert_write_paths_available("cancelled_cut").await;
+        }
+    }
+
+    // The same ID was reused successfully. Only the final, registered attempt
+    // may survive cancellation, and it still needs every node's Finalize proof.
+    let runtime = Arc::clone(&cluster.leader().runtime);
+    let attempt = {
+        let v2 = runtime.product().unwrap().backup_v2.lock();
+        assert_eq!(v2.coordinator_jobs.len(), 1);
+        let job = v2.coordinator_jobs.values().next().unwrap();
+        assert_eq!(job.cut_id, cut_id);
+        assert!(matches!(job.outcome, CoordinatorJobOutcome::Pending));
+        job.attempt.clone()
+    };
+    let status = tokio::task::spawn_blocking(move || {
+        poll_finalization_v2(None, None, || {
+            runtime.poll_online_backup_cut_v2(attempt.clone())
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(status["state"], "complete");
+    assert_eq!(status["receipt"]["nodes"].as_array().unwrap().len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
