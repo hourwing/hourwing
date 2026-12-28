@@ -22,6 +22,9 @@ import struct
 import sys
 
 
+BACKUP_FORMAT = "hourwing-managed-offline-v1"
+
+
 class BackupError(Exception):
     """Only constant, operator-safe messages may reach the terminal."""
 
@@ -94,13 +97,14 @@ def small_file(parent, name):
         return data
 
 
-def metadata(parent, name):
-    def unique(pairs):
-        result = dict(pairs)
-        require(len(result) == len(pairs), "duplicate field in managed metadata")
-        return result
+def unique_object(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), "duplicate field in managed metadata")
+    return result
 
-    return json.loads(small_file(parent, name).decode("utf-8"), object_pairs_hook=unique)
+
+def metadata(parent, name):
+    return json.loads(small_file(parent, name).decode("utf-8"), object_pairs_hook=unique_object)
 
 
 def socket_address(value):
@@ -183,14 +187,38 @@ def topology(root, state):
 
 
 RAFT_CHUNK = 256 * 1024
+SUPPORTED_CLUSTER_VERSIONS = (1,)
+
+
+def is_catalog_field(outer, tail, key_literal):
+    if key_literal is None:
+        return False
+    prefix = ("".join(outer) + tail).rstrip(" \t\r\n")
+    if not prefix.endswith(":"):
+        return False
+    before_colon = prefix[:-1].rstrip(" \t\r\n")
+    if not before_colon.endswith(key_literal):
+        return False
+    before_key = before_colon[:-len(key_literal)].rstrip(" \t\r\n")
+    if not before_key or before_key[-1] not in "{,":
+        return False
+    try:
+        return json.loads(key_literal) == "catalog"
+    except ValueError:
+        return False
 
 
 def raft_envelope(stream):
-    """Keep only the outer CpStoreInner object, balancing nested JSON across chunks."""
+    """Keep the outer CpStoreInner and catalog objects, omitting deeper containers."""
     outer, expected = [], []
     size = 0
     quoted = False
     escaped_at = -1
+    in_catalog = False
+    key_chunks = None
+    key_start = 0
+    key_len = 0
+    last_top_key = None
     chunks = iter(lambda: stream.read(RAFT_CHUNK), b"")
     for chunk in codecs.iterdecode(chunks, "utf-8"):
         start = 0
@@ -200,6 +228,17 @@ def raft_envelope(stream):
                 continue
             if char == '"':
                 quoted = not quoted
+                if len(expected) == 1 and not in_catalog:
+                    if quoted:
+                        key_chunks, key_start, key_len = [], pos, 0
+                    elif key_chunks is not None:
+                        part = chunk[key_start:pos + 1]
+                        if key_len + len(part) <= 64:
+                            key_chunks.append(part)
+                            last_top_key = "".join(key_chunks)
+                        else:
+                            last_top_key = None
+                        key_chunks = None
             elif quoted:
                 require(char >= " ", "invalid Raft string")
                 if char == "\\":
@@ -208,16 +247,38 @@ def raft_envelope(stream):
                 require(len(expected) < 128, "excessive Raft nesting")
                 expected.append("}" if char == "{" else "]")
                 if len(expected) == 2:
+                    if char == "{" and is_catalog_field(outer, chunk[start:pos], last_top_key):
+                        in_catalog = True
+                    else:
+                        outer.append(chunk[start:pos + 1])
+                        size += pos + 1 - start
+                    last_top_key = None
+                elif in_catalog and len(expected) == 3:
                     outer.append(chunk[start:pos + 1])
                     size += pos + 1 - start
             elif char in "}]":
                 require(expected and expected.pop() == char, "unbalanced Raft state")
-                if len(expected) == 1:
+                if in_catalog:
+                    if len(expected) == 2:
+                        start = pos
+                    elif len(expected) == 1:
+                        in_catalog = False
+                elif len(expected) == 1:
                     start = pos
             else:
                 require(char in "\t\r\n", "invalid Raft state")
         escaped_at = 0 if escaped_at == len(chunk) else -1
-        if len(expected) <= 1:
+        if quoted and key_chunks is not None:
+            part = chunk[key_start:]
+            key_len += len(part)
+            if key_len <= 64:
+                key_chunks.append(part)
+                key_start = 0
+            else:
+                key_chunks = None
+                last_top_key = None
+        keep = 2 if in_catalog else 1
+        if len(expected) <= keep:
             outer.append(chunk[start:])
             size += len(chunk) - start
         require(size <= 65536, "oversized Raft envelope")
@@ -231,15 +292,25 @@ def check_raft(stream):
     try:
         if len(data) == RAFT_CHUNK:
             stream.seek(0)
-            state = json.loads(raft_envelope(stream))
+            text = raft_envelope(stream)
         else:
-            state = json.loads(data.decode("utf-8"))
+            text = data.decode("utf-8")
+        state = json.loads(text, object_pairs_hook=unique_object)
     except (ValueError, RecursionError):
         raise BackupError("invalid or truncated Raft JSON") from None
     require(isinstance(state, dict) and
             all(isinstance(state.get(key), dict) for key in ("log", "last_membership", "catalog")) and
             all(type(state.get(key)) is int and 0 <= state[key] < 1 << 64
                 for key in ("snapshots_built", "snapshots_installed")),
+            "missing or invalid Raft state fields")
+    catalog = state["catalog"]
+    if "cluster_version" in catalog:
+        version = catalog["cluster_version"]
+        require(type(version) is int and version in SUPPORTED_CLUSTER_VERSIONS,
+                "unsupported or invalid Raft cluster_version")
+    require(type(catalog.get("catalog_version")) is int and 0 <= catalog["catalog_version"] < 1 << 64 and
+            isinstance(catalog.get("storage_nodes"), dict) and
+            isinstance(catalog.get("tablets"), list),
             "missing or invalid Raft state fields")
 
 
@@ -263,8 +334,9 @@ def crc32c(data, previous=0):
 def check_v1(stream, header, size):
     # manifest.rs and codec::compress_framed_block. Leave zstd decoding to the engine.
     version, _, length, checksum, header_crc = struct.unpack_from("<IQIII", header, 8)
-    require(version == 1 and crc32c(header[:28]) == header_crc and
+    require(crc32c(header[:28]) == header_crc and
             length == size - 32 and length > 12, "invalid V1 manifest header")
+    require(version in (1, 2), "unsupported HWTBMAN1 manifest version")
     prefix = stream.read(8)
     require(len(prefix) == 8 and prefix[4:] == b"\x28\xb5\x2f\xfd" and
             6 <= int.from_bytes(prefix[:4], "little") <= 64 << 20,
@@ -362,6 +434,23 @@ def check_tls(state):
                 small_file(peer, "key.pem")
 
 
+def has_entry(parent, name):
+    try:
+        os.stat(name, dir_fd=parent, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def refuse_single_node(state, names):
+    if "cluster.json" in names:
+        config = metadata(state, "cluster.json")
+        if (isinstance(config, dict) and isinstance(config.get("peers"), dict) and
+                len(config["peers"]) == 1):
+            raise BackupError(
+                "single-node directories are not supported by managed-host offline backup")
+
+
 @contextmanager
 def managed(root, *, source=False):
     # Keep all descriptors open through the copy, verification and publication.
@@ -370,12 +459,20 @@ def managed(root, *, source=False):
                 "expected a dedicated, initialized managed host directory")
         lock(stack, root, "host.lock")
         state = stack.enter_context(directory(root, "state", private=True))
-        lock(stack, state, "membership.lock", membership=source)
+        has_membership_lock = has_entry(state, "membership.lock")
+        if has_membership_lock or not source:
+            lock(stack, state, "membership.lock")
         names = set(os.listdir(state))
         require(not any(re.fullmatch(r"bootstrap-[0-9]+\.json", name) for name in names),
                 BOOTSTRAP_ERROR)
+        if "host.json" not in names:
+            refuse_single_node(state, names)
+            raise BackupError("missing managed host settings")
+        require("cluster.json" in names, "missing managed cluster manifest")
         nodes, identity, joins = topology(root, state)
-        expected = {"membership.lock", "host.json", "cluster.json", "tls"}
+        expected = {"host.json", "cluster.json", "tls"}
+        if has_membership_lock or not source:
+            expected.add("membership.lock")
         expected.update(f"node-{i}" for i in nodes)
         require(names == expected, "missing or unexpected state or nonlocal node")
         for number in nodes:
@@ -383,7 +480,15 @@ def managed(root, *, source=False):
             lock(stack, node, "tablet-process.lock")
             check_node(node, number, identity, joins)
         check_tls(state)
-        yield
+        if source and not has_membership_lock:
+            lock(stack, state, "membership.lock", membership=True)
+            names = set(os.listdir(state))
+            require(not any(re.fullmatch(r"bootstrap-[0-9]+\.json", name) for name in names),
+                    BOOTSTRAP_ERROR)
+            require(names == expected | {"membership.lock"} and
+                    topology(root, state) == (nodes, identity, joins),
+                    "cluster state changed while acquiring membership lock")
+        yield nodes
 
 
 def fingerprint(info):
@@ -418,7 +523,7 @@ def entries(src, dst=None, *, private, prefix=""):
     require(fingerprint(os.fstat(src)) == before, "directory changed during backup or verification")
 
 
-def inventory(root, *, copy_to=None, write=None, compare=None, private=True):
+def inventory(root, *, copy_to=None, write=None, compare=None, private=True, on_file=None):
     """Canonical JSON Lines, including empty directories and a final digest."""
     digest = hashlib.sha256()
     files = size = 0
@@ -431,12 +536,14 @@ def inventory(root, *, copy_to=None, write=None, compare=None, private=True):
             require(compare.read(len(data)) == data, "backup manifest or payload mismatch")
         digest.update(data)
 
-    line({"format": "hourwing-managed-offline-v1"})
+    line({"format": BACKUP_FORMAT})
     for entry in entries(root, copy_to, private=private):
         line(entry)
         if "file" in entry:
             files += 1
             size += entry["size"]
+            if on_file is not None:
+                on_file(entry["file"], entry["size"])
     checksum = digest.hexdigest()
     line({"sha256": checksum})
     if compare is not None:
@@ -444,13 +551,55 @@ def inventory(root, *, copy_to=None, write=None, compare=None, private=True):
     return checksum, files, size
 
 
-def verify(bundle, expected=None, copy_to=None):
+class RestorePlan:
+    """Count the verified payload without retaining file names or reading it again."""
+
+    def __init__(self, nodes):
+        # Only managed storage roots count. TLS provisions all six slots in advance.
+        self.nodes = {f"state/node-{n}/": {"node_id": n, "files": 0, "payload_bytes": 0}
+                      for n in nodes}
+        self.shared = {"files": 0, "payload_bytes": 0}
+
+    def count(self, path, size):
+        bucket = next((row for prefix, row in self.nodes.items() if path.startswith(prefix)),
+                      self.shared)
+        bucket["files"] += 1
+        bucket["payload_bytes"] += size
+
+    def report(self, digest, files, size):
+        return {
+            "command": "restore-plan",
+            "backup_format": BACKUP_FORMAT,
+            "sha256": digest,
+            "restore_scope": "whole_host_original_layout",
+            "nodes": list(self.nodes.values()),
+            "shared": self.shared,
+            "files": files,
+            "payload_bytes": size,
+            "additional_space_required_bytes": None,
+            "space_verified": False,
+            "stopped_verified": False,
+            "restore_performed": False,
+            "restore_requires": {
+                "--dir": "new managed host directory",
+                "--stopped": "confirm the supervisor, all nodes and joins have stopped",
+            },
+        }
+
+
+def verify(bundle, expected=None, copy_to=None, *, restore_plan=False):
+    if restore_plan:
+        require(copy_to is None and isinstance(expected, str) and
+                re.fullmatch("[0-9a-f]{64}", expected),
+                "restore-plan requires an independently recorded SHA-256 and no destination")
     require(set(os.listdir(bundle)) == {"manifest.jsonl", "data"}, "invalid backup layout")
     with regular(bundle, "manifest.jsonl", private=True) as manifest, \
-            directory(bundle, "data", private=True) as data, managed(data):
-        result = inventory(data, compare=manifest, copy_to=copy_to)
+            directory(bundle, "data", private=True) as data, managed(data) as nodes:
+        plan = RestorePlan(nodes) if restore_plan else None
+        result = inventory(data, compare=manifest, copy_to=copy_to,
+                           on_file=plan.count if plan else None)
         require(expected is None or expected == result[0], "backup differs from expected SHA-256")
-        return result
+        return plan.report(*result) if plan else result
 
 
 def check_entry(parent, name, fd):
@@ -540,6 +689,8 @@ def run(args):
                 return verify(bundle, result[0])
         if args.command == "verify":
             return verify(root, args.sha256)
+        if args.command == "restore-plan":
+            return verify(root, args.sha256, restore_plan=True)
         with staging(root, args.dir) as target:
             result = verify(root, args.sha256, copy_to=target)
             require(inventory(target) == result, "restored data differs from backup")
@@ -558,9 +709,23 @@ def main(argv=None):
                              help="confirm all cluster processes and joins have stopped")
         if command != "create":
             sub.add_argument("--sha256", help="expected digest reported by create")
-    args = parser.parse_args(argv)
+    plan = commands.add_parser(
+        "restore-plan", allow_abbrev=False,
+        description="Verify a backup and print a read-only JSON inventory for whole-host "
+                    "restore in the original layout. Space and shutdown are not checked.",
+    )
+    plan.add_argument("--backup", required=True, type=Path, help="backup directory")
+    plan.add_argument("--sha256", required=True, help="independently recorded digest from create")
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] == "restore-plan":
+        args, extra = parser.parse_known_args(argv)
+        if extra:
+            # Do not echo unsupported restore options or their values.
+            plan.error("restore-plan accepts only --backup and --sha256")
+    else:
+        args = parser.parse_args(argv)
     try:
-        digest, files, size = run(args)
+        result = run(args)
     except BackupError as error:
         print(f"offline: {error}", file=sys.stderr)
         return 1
@@ -571,7 +736,11 @@ def main(argv=None):
     except (ValueError, TypeError, AttributeError, KeyError, RecursionError, RuntimeError):
         print("offline: invalid managed metadata or directory structure", file=sys.stderr)
         return 1
-    print(f"{args.command} OK files={files} bytes={size} sha256={digest}")
+    if args.command == "restore-plan":
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        digest, files, size = result
+        print(f"{args.command} OK files={files} bytes={size} sha256={digest}")
     return 0
 
 
