@@ -1976,7 +1976,12 @@ impl ClusterRuntime {
                         has_file: true,
                         sha256: Some(meta_sha),
                         bytes: meta_len,
-                        scopes: self.local_all_metadata().len(),
+                        scopes: self
+                            .metadata_by_scope
+                            .read()
+                            .values()
+                            .filter(|catalog| !catalog.families().is_empty())
+                            .count(),
                     }
                 } else {
                     crate::runtime::metadata::MetadataFreezeSnapshot {

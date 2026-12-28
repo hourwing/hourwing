@@ -1281,6 +1281,19 @@ async fn healthy_v2_cluster_completes_cut_and_preserves_writes_after_phase0_abor
         .assert_write_paths_available("between_abort_and_healthy")
         .await;
 
+    // The phase-0 probe persisted one scope on each node. Give one peer a second
+    // scope with the same families and an empty catalog as can occur on reload.
+    let peer = &cluster.nodes[&cluster.compat_peer_id];
+    let families = peer.runtime.local_metadata(ScopeId::DEFAULT, None);
+    peer.runtime
+        .apply_local_metadata(ScopeId::FIRST_ALLOCATABLE, &families)
+        .unwrap();
+    peer.runtime
+        .metadata_by_scope
+        .write()
+        .entry(ScopeId::PLATFORM)
+        .or_default();
+
     // Now simulate the peer upgraded to V2 and run the normal control cut through the exact
     // same production coordinator entry point.
     let (finished, receiver) = std::sync::mpsc::channel();
@@ -1386,6 +1399,21 @@ async fn healthy_v2_cluster_completes_cut_and_preserves_writes_after_phase0_abor
         assert!(payload_dir.join("tablet-identity.json").is_file());
         assert!(payload_dir.join("raft-state.json").is_file());
         assert!(payload_dir.join(format!("node-{}", rn.node_id)).is_dir());
+
+        let meta = std::fs::read(payload_dir.join("cluster_meta.json")).unwrap();
+        assert_eq!(
+            meta,
+            std::fs::read(node.dir.join("cluster_meta.json")).unwrap()
+        );
+        assert_eq!(
+            manifest.metadata_snapshot,
+            crate::runtime::metadata::MetadataFreezeSnapshot {
+                has_file: true,
+                sha256: Some(crate::peer_tls::sha256_hex(&meta)),
+                bytes: meta.len() as u64,
+                scopes: if rn.node_id == peer.id { 2 } else { 1 },
+            }
+        );
 
         let archived = inspect_raft_state_file_for_backup(
             &payload_dir.join("raft-state.json"),
