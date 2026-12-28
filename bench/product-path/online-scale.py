@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Exercise an actual 3 -> 4 -> 5 -> 6 join on one machine. No client request retries."""
+"""Exercise an actual 3 -> 4 -> 5 -> 6 join on one machine. No client request retries.
+
+With --new-series N, write N fresh IDs once after each joined steady stage, outside
+the timed waves. Report local G8-3 observations separately from the fixed load.
+"""
 
 import argparse
 import importlib.util
@@ -7,6 +11,7 @@ import json
 import subprocess
 import tempfile
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlencode
@@ -61,14 +66,23 @@ def ready(data, count):
                 for tablet in data["tablets"]))
 
 
-def verify_replicas(cluster, data, expected=64):
+def verify_replicas(cluster, data, expected=64, *, active_scope=None):
     """Inspect both disks' local watermarks between stages, after the last write ACK."""
     peers = json.loads((cluster.work / "layout.json").read_text())["peer"]
     copies = {}
+    if active_scope is not None:
+        active = {n["node_id"]: n["active_series"] for n in data["nodes"]}
     for node, proc in cluster.procs.items():
         storage = peer_status(cluster.work / "tls", node, peers[str(node)])["storage"]
         if storage["node"] != node or storage["pid"] != proc.pid or storage["poisoned"]:
             raise RuntimeError(f"storage identity or durability failure on {node}")
+        if active_scope is not None:
+            # HTTP cluster status can substitute zero for a missing storage counter.
+            # STATUS omits zero-count scopes, but must supply the map and the total.
+            count = active[node]
+            scopes = {str(active_scope): count} if count else {}
+            if (storage["active_series"] != count or storage["active_series_by_scope"] != scopes):
+                raise RuntimeError(f"G8-3 inconsistent peer active counts on node {node}")
         for tablet in storage["tablets"]:
             role = tablet["role"].lower()
             if role not in ("primary", "secondary"):
@@ -91,14 +105,109 @@ def verify_replicas(cluster, data, expected=64):
     return len(verified)
 
 
+def primary_snapshot(cluster, count, expected):
+    """Sample a quiescent, single-tenant cluster. Only primaries own active counts."""
+    try:
+        data = status(cluster)
+        if (data["mode"] != "product" or data["replication_factor"] != 2
+                or not ready(data, count)):
+            raise RuntimeError("G8-3 missing converged RF=2 coverage")
+        nodes = sorted(data["nodes"], key=lambda n: n["node_id"])
+        ids = [n["node_id"] for n in nodes]
+        if ids != list(range(1, count + 1)) or any(type(i) is not int for i in ids):
+            raise RuntimeError(f"G8-3 missing or duplicate node: {ids}")
+        active = [n["active_series"] for n in nodes]
+        summary = data["summary"]
+        routes = summary["active_series_by_route"]
+        if (any(type(n) is not int or n < 0 for n in active) or sum(active) != expected
+                or summary["total_active_series"] != expected or len(routes) != 1
+                or routes[0]["route_key"] != "large" or routes[0]["active_series"] != expected
+                or type(routes[0]["scope_id"]) is not int):
+            raise RuntimeError(f"G8-3 expected {expected} active IDs on large, observed {active}")
+        tablets = data["tablets"]
+        for role in ("primary", "secondary"):
+            assigned = Counter(t[role + "_node"] for t in tablets)
+            if (assigned.keys() - set(ids)
+                    or any(n[role + "_tablets"] != assigned[n["node_id"]] for n in nodes)):
+                raise RuntimeError(f"G8-3 inconsistent {role} assignments")
+        # Counts by node alone cannot rule out a swap between two tablets.
+        placement = sorted((t["tablet_id"], t["epoch"], t["primary_node"], t["secondary_node"],
+                            t["scope_group"], t["slot_start"], t["slot_end"]) for t in tablets)
+        pairs = verify_replicas(cluster, data, active_scope=routes[0]["scope_id"])
+        return active, (routes[0]["scope_id"], placement), pairs
+    except (KeyError, TypeError, IndexError, ValueError) as exc:
+        raise RuntimeError(f"G8-3 incomplete cluster or peer status: {exc}") from exc
+
+
+def distribution(active):
+    total = sum(active)
+    size = len(active)
+    if not size or total <= 0 or any(n < 0 for n in active):
+        raise RuntimeError(f"G8-3 cannot attribute active counts: {active}")
+    # Compare exact integers at both inclusive thresholds, before any display rounding.
+    return {"active_series": active, "total": total, "mean": total / size,
+            "ratios": [n * size / total for n in active],
+            "within_bounds": all(9 * total <= 10 * n * size <= 11 * total for n in active)}
+
+
+def cohort_distributions(before, after):
+    """All earlier IDs, including previous additions, belong to this step's existing set."""
+    if len(before) != len(after):
+        raise RuntimeError("G8-3 membership changed between observations")
+    existing = distribution(before)
+    added = distribution([end - begin for begin, end in zip(before, after)])
+    return {"existing": existing, "new": added, "after_active_series": after,
+            "within_bounds": existing["within_bounds"] and added["within_bounds"]}
+
+
+def measure_addition(cluster, count, first_id, new_series, batch, start, wave):
+    """Between stages only this disjoint ID range writes. No rates use a single point."""
+    if new_series <= 0 or new_series % batch:
+        raise ValueError("new series must fill whole batches")
+    before, placement, pairs = primary_snapshot(cluster, count, first_id)
+    point = mixed.sample(wave, start)
+    for index, chunk in enumerate(mixed.batches(new_series, start, batch, first_id=first_id)):
+        mixed.write(cluster.http[1 + index % count], chunk, point, time.monotonic())
+    end_id = first_id + new_series
+    after, final_placement, final_pairs = primary_snapshot(cluster, count, end_id)
+    if placement != final_placement:
+        raise RuntimeError("G8-3 placement changed during the new writes; repeat with stable owners")
+    # In fresh test directories all earlier IDs were active before the first ACK.
+    # The exact totals on both sides exclude expiry or missing IDs during the delta.
+    return {"nodes": count, "node_ids": list(range(1, count + 1)), "scope_id": placement[0],
+            "verified_pairs_before": pairs, "verified_pairs_after": final_pairs,
+            "first_id": first_id, "end_id_exclusive": end_id, "sample_wave": wave,
+            "timestamp_ms": (start + wave * mixed.STEP) * 1000, "write_batches": new_series // batch,
+            **cohort_distributions(before, after)}
+
+
+def unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise RuntimeError("duplicate JSON field")
+    return result
+
+
 def verify_history(port, series, start, waves, *, archive_from=None, archive_age=0, rotate=False,
-                   metric="dashboard_requests_total"):
+                   metric="dashboard_requests_total", new_series=0, added_waves=(), through_node=None):
     """Read raw timestamps and values, including every wave before and during each move."""
+    if new_series or added_waves or through_node is not None:
+        # External checkpoints can include later fixed-load waves. The local
+        # probe still requires the third addition on the very last wave.
+        count = 6 if through_node is None else through_node
+        if (new_series <= 0 or archive_from is not None or count not in (4, 5, 6)
+                or len(added_waves) != count - 3
+                or any(type(w) is not int or not 0 <= w < waves for w in added_waves)
+                or sorted(set(added_waves)) != list(added_waves)
+                or (through_node is None and added_waves[-1] != waves - 1)):
+            raise RuntimeError("G8-3 requires distinct first-write waves for every completed addition")
     seen = set()
     times = [(start + wave * mixed.STEP) * 1000 for wave in range(waves)]
     previous = [stamp - archive_age * 1000 for stamp in times]
     values = [wave * mixed.STEP for wave in range(waves)]
     total = archive_from + (series - archive_from) * waves if rotate else series
+    extra = new_series * len(added_waves)
+    total += extra
     for group in range(mixed.GROUPS):
         match = f'{metric}{{instance="{group}"}}'
         params = urlencode({"match[]": match, "start": start - archive_age, "end": times[-1] // 1000})
@@ -106,14 +215,25 @@ def verify_history(port, series, start, waves, *, archive_from=None, archive_age
         if code != 200:
             raise RuntimeError(f"history HTTP {code}: {body[:180]!r}")
         for line in body.splitlines():
-            row = json.loads(line)
+            row = json.loads(line, object_pairs_hook=unique_keys)
             index = int(row["metric"]["id"])
             expected_times = previous if archive_from is not None and index >= archive_from else times
             expected_values = values
-            if rotate and archive_from <= index < total:
+            if extra and series <= index < total:
+                first_wave = added_waves[(index - series) // new_series]
+                expected_times = [times[first_wave]]
+                expected_values = [values[first_wave]]
+            elif rotate and archive_from <= index < total:
                 generation = (index - archive_from) // (series - archive_from)
                 expected_times = [previous[generation]]
                 expected_values = [values[generation]]
+            if extra:
+                if row["metric"] != {"__name__": metric, "id": str(index),
+                                     "instance": str(group), "namespace": str(index % 4)}:
+                    raise RuntimeError(f"wrong labels for series {index}")
+                if (any(type(t) is not int for t in row["timestamps"])
+                        or any(type(v) not in (int, float) for v in row["values"])):
+                    raise RuntimeError(f"wrong sample type for series {index}")
             if (row["metric"]["__name__"] != metric or index in seen
                     or not 0 <= index < total or index % mixed.GROUPS != group
                     or row["timestamps"] != expected_times or row["values"] != expected_values):
@@ -121,7 +241,7 @@ def verify_history(port, series, start, waves, *, archive_from=None, archive_age
             seen.add(index)
     if len(seen) != total:
         raise RuntimeError(f"expected {total} histories, found {len(seen)}")
-    return series * waves
+    return series * waves + extra
 
 
 def wait_join(cluster, count):
@@ -137,7 +257,8 @@ def wait_join(cluster, count):
     raise RuntimeError(f"storage node {count} did not converge")
 
 
-def stage(cluster, args, start, chunks, first, target, expanding, writers, readers, control):
+def stage(cluster, args, start, chunks, first, target, expanding, writers, readers, control,
+          *, expected_active=None):
     ports = list(cluster.http.values())
     panels = ("single", "instance", "range")
     started = time.monotonic()
@@ -179,7 +300,8 @@ def stage(cluster, args, start, chunks, first, target, expanding, writers, reade
         raise RuntimeError(f"stage ended without full coverage at {target} nodes")
     active = [node["active_series"] for node in data["nodes"]]
     primary = [node["primary_tablets"] for node in data["nodes"]]
-    if sum(active) != args.series or sum(primary) != 64 or not min(active):
+    expected = args.series if expected_active is None else expected_active
+    if sum(active) != expected or sum(primary) != 64 or not min(active):
         raise RuntimeError(f"unexpected distribution: {primary=} {active=}")
     report = {
         "nodes": target, "join_s": join_s, "duration_s": round(elapsed, 3),
@@ -191,7 +313,7 @@ def stage(cluster, args, start, chunks, first, target, expanding, writers, reade
                    for kind in panels},
         "active_series": active, "primaries": primary,
         "secondaries": [node["secondary_tablets"] for node in data["nodes"]],
-        "max_imbalance_pct": round(100 * max(abs(n * target / args.series - 1) for n in active), 2),
+        "max_imbalance_pct": round(100 * max(abs(n * target / expected - 1) for n in active), 2),
         "telemetry": mixed.telemetry(cluster.http.values()),
         "verified_pairs": verify_replicas(cluster, data),
     }
@@ -209,6 +331,9 @@ def run(cluster, args):
     start = int(time.time()) - 5400
     chunks = list(mixed.batches(args.series, start, args.batch))
     stages = []
+    new_series = getattr(args, "new_series", 0)
+    expected_active = args.series
+    additions = []
     with (ThreadPoolExecutor(12) as writers, ThreadPoolExecutor(12) as readers,
           ThreadPoolExecutor(1) as control):
         for wave in (0, 1):
@@ -222,11 +347,26 @@ def run(cluster, args):
         for target in range(3, 7):
             for expanding in ([True, False] if target > 3 else [False]):
                 report, wave = stage(cluster, args, start, chunks, wave, target, expanding,
-                                     writers, readers, control)
+                                     writers, readers, control, expected_active=expected_active)
                 stages.append(report)
+            if target > 3 and new_series:
+                additions.append(measure_addition(cluster, target, expected_active, new_series,
+                                                  args.batch, start, wave - 1))
+                expected_active += new_series
             if original != [cluster.procs[node].pid for node in (1, 2, 3)]:
                 raise RuntimeError("a genesis process restarted")
-    points = verify_history(cluster.http[6], args.series, start, wave)
+    points = verify_history(cluster.http[6], args.series, start, wave, new_series=new_series,
+                            added_waves=[step["sample_wave"] for step in additions])
+    balance = {"new_series_per_addition": new_series, "min": 0.9, "max": 1.1,
+               "additions": additions, "within_bounds": None}
+    if new_series:
+        if [step["nodes"] for step in additions] != [4, 5, 6]:
+            raise RuntimeError("G8-3 missing an addition")
+        balance.update(route_key="large", replication_factor=2,
+                       within_bounds=all(step["within_bounds"] for step in additions))
+    else:
+        balance["missing_evidence"] = ("Fixed IDs only. Rerun with --new-series N, "
+                                       "a positive multiple of --batch, to measure G8-3.")
     transitions = [stage for stage in stages if stage["join_s"] is not None]
     return {"series": args.series, "step_s": mixed.STEP, "period_s": args.period,
             "batch": args.batch, "tablets": 64,
@@ -234,7 +374,8 @@ def run(cluster, args):
                 [ms for phase in transitions for ms in phase[kind + "_ms"]])
                 for kind in ("read", "write")},
             "offered_samples_s": args.series / args.period, "qps": args.qps, "stages": stages,
-            "acknowledged_points": args.series * wave, "verified_points": points,
+            "g8_3": balance, "acknowledged_points": args.series * wave + new_series * len(additions),
+            "verified_points": points,
             "query_errors": 0, "write_errors": 0,
             "within_deadlines": all(stage["late_waves"] == 0 for stage in stages)}
 
@@ -244,6 +385,9 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--series", type=int, default=20_000)
     parser.add_argument("--batch", type=int, default=5_000)
+    parser.add_argument("--new-series", type=int, default=0,
+                        help="new IDs per completed addition, in whole batches (0 keeps fixed IDs); "
+                             "save the receipt and fail if either G8-3 cohort exceeds ±10%%")
     parser.add_argument("--waves", type=int, default=6)
     parser.add_argument("--period", type=int, default=2)
     parser.add_argument("--sample-step", type=int, default=mixed.STEP, choices=(5, 15),
@@ -258,6 +402,8 @@ def main():
     if (min(args.period, args.waves, args.qps, args.batch, args.series) < 1
             or args.series % args.batch or args.series % mixed.GROUPS):
         parser.error("use positive parameters and a series count divisible by batch and 20")
+    if args.new_series < 0 or args.new_series % args.batch:
+        parser.error("--new-series must be zero or a positive multiple of --batch")
     with tempfile.TemporaryDirectory(prefix="online-scale-") as scratch:
         root = args.work or Path(scratch)
         if args.work:
@@ -270,6 +416,10 @@ def main():
         finally:
             cluster.stop()
         args.out.write_text(json.dumps(result, indent=2) + "\n")
+        if result["g8_3"]["within_bounds"] is False:
+            raise SystemExit("G8-3 local series distribution outside [0.9, 1.1]; see receipt")
+        if result["g8_3"]["within_bounds"] is None:
+            print(result["g8_3"]["missing_evidence"])
         if args.fail_on_late and not result["within_deadlines"]:
             raise SystemExit("write wave missed its scheduled deadline")
         print(f'Verified {result["verified_points"]} acknowledged points')

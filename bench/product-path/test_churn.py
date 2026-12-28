@@ -46,19 +46,32 @@ def capacity_receipt():
 class ChurnTests(unittest.TestCase):
     def test_capacity_deadline_exit_preserves_schedule_and_both_audits(self):
         clock = Clock()
-        epoch = clock.now
+        start = clock.now
+        ports = [11, 12, 13]
+        epoch = start + len(ports)  # One second per baseline scrape, outside the timed waves.
         metrics = dict.fromkeys(capacity.REQUIRED_METRICS, 0)
         metrics["hourwing_memory_target_bytes"] = 1024 * capacity.MIB
+        counter = 'hourwing_operation_seconds_count{stage="verify_routing"}'
+        samples, results = [], []
         state = {"nodes": [{"active_series": capacity.COHORT}]}
         delays = iter([0, 0, 5.00001, 0])
+
+        def scrape(port):
+            # Warmups and then timed work must drain before each snapshot.
+            self.assertTrue(all(result.called for result in results))
+            status.assert_not_called()
+            samples.append((port, clock.now - start, send.call_count, read.call_count))
+            clock.pause(1)
+            return {**metrics, counter: port * (11 if read.call_count else 10)}
 
         def write(*args):
             clock.pause(next(delays))
             return (1, 0, 0, 1)
 
         def submit(fn, *args):
-            value = fn(*args)
-            return SimpleNamespace(result=lambda: value)
+            result = Mock(return_value=fn(*args))
+            results.append(result)
+            return SimpleNamespace(result=result)
 
         pool = SimpleNamespace(submit=submit)
         with (capacity_receipt() as (cluster, receipt),
@@ -68,12 +81,12 @@ class ChurnTests(unittest.TestCase):
               patch.object(capacity, "sys", platform="test"),
               patch.object(capacity.shutil, "disk_usage", return_value=Mock(free=2**40)),
               patch.object(capacity.latency, "rss_bytes", side_effect=lambda pid: pid * capacity.MIB),
-              patch.object(capacity.latency, "metrics", return_value=metrics) as scrape,
+              patch.object(capacity.latency, "metrics", side_effect=scrape),
               patch.object(capacity.mixed, "batches", return_value=[[]]),
               patch.object(capacity.mixed, "pause", side_effect=lambda due: clock.pause(due - clock.now)),
               patch.object(capacity.mixed, "read", return_value=("single", 1, None)) as read,
               patch.object(capacity, "write", side_effect=write) as send,
-              patch.object(capacity.online, "status", return_value=state),
+              patch.object(capacity.online, "status", return_value=state) as status,
               patch.object(capacity.online, "ready", return_value=True),
               patch.object(capacity.online, "verify_replicas", return_value=64),
               patch.object(capacity.online, "verify_history", return_value=4 * capacity.COHORT) as verify,
@@ -83,9 +96,18 @@ class ChurnTests(unittest.TestCase):
         self.assertTrue(report["completed"])
         self.assertFalse(report["passed"])
         self.assertEqual(report["failure_reasons"], ["write deadline missed"])
-        self.assertEqual([c.args[-1] - epoch for c in send.call_args_list], [0, 0, 0, 5])
+        self.assertEqual(samples, [(port, i, 2, 0) for i, port in enumerate(ports)] +
+                         [(port, len(ports) + 10 + i, 4, 20) for i, port in enumerate(ports)])
+        self.assertEqual([s[counter] for s in report["storage_metrics"]], [11 * p for p in ports])
+        self.assertEqual([s[counter] for s in report["timed_metric_deltas"]], ports)
+        for delta in report["timed_metric_deltas"]:
+            self.assertNotIn("hourwing_memory_target_bytes", delta)
+        self.assertEqual([c.args[-1] for c in send.call_args_list], [start, start, epoch, epoch + 5])
         self.assertEqual([c.args[-1] - epoch for c in read.call_args_list], [i / 2 for i in range(20)])
-        self.assertEqual((verify.call_count, scrape.call_count, cluster.stop.call_count), (2, 3, 2))
+        self.assertEqual(report["ack_samples_s"], capacity.COHORT // 5)
+        self.assertGreater(report["waves"][2]["lag_ms"], 0)
+        self.assertEqual(report["waves"][3]["lag_ms"], 0)
+        self.assertEqual((verify.call_count, cluster.stop.call_count), (2, 2))
         self.assertEqual(report["memory"]["round_end_mib"], [6, 6])
         self.assertNotIn("tail_slope_mib_per_10k_cold_ids", report["memory"])
         for phase, peak in (("fresh", 12), ("restart", 22)):
