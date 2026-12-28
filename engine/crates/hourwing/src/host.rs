@@ -79,6 +79,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
             return Err(USAGE.into());
         }
         crate::single::refuse_cluster_use(&dir)?;
+        hourwing_cluster::logging::init(None, None)?;
         let memory =
             MemoryBudget::detect(options.memory_percent.unwrap_or(60), options.memory_mib)?;
         let member = managed::join_node(

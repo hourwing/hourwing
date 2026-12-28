@@ -9,12 +9,16 @@ struct Task {
 
 impl Task {
     fn run(root: &Path, label: &str, args: &[&str]) -> Self {
+        Self::run_with_env(root, label, args, &[])
+    }
+    fn run_with_env(root: &Path, label: &str, args: &[&str], env: &[(&str, &str)]) -> Self {
         let log = root.join(format!("{label}.log"));
         let output = File::create(&log).unwrap();
         let process = spawn(
             Command::new(root.join("hourwing-test-server"))
                 .current_dir(root)
                 .env("HOURWING_LOG", write_log_filter())
+                .envs(env.iter().copied())
                 .args(args)
                 .stdout(output.try_clone().unwrap())
                 .stderr(output),
@@ -24,11 +28,19 @@ impl Task {
     fn output(&self) -> String {
         fs::read_to_string(&self.log).unwrap()
     }
+    // Keep addresses and invitation details from the process logs out of test failures.
+    fn diagnostic(&self) -> String {
+        format!(
+            "{} (pid {})",
+            self.log.file_stem().unwrap().to_string_lossy(),
+            self.process.id()
+        )
+    }
     fn completed(&mut self, success: bool) -> bool {
         let Some(status) = self.process.try_wait().unwrap() else {
             return false;
         };
-        assert_eq!(status.success(), success, "{status}: {}", self.output());
+        assert_eq!(status.success(), success, "{}: {status}", self.diagnostic());
         true
     }
     fn wait(&mut self, success: bool) {
@@ -36,9 +48,22 @@ impl Task {
     }
     fn ready(&mut self) {
         eventually("supervisor reported all RF=2 leases", || {
-            assert!(!self.completed(false), "{}", self.output());
+            assert!(!self.completed(false), "{}", self.diagnostic());
             self.output().contains("Hourwing ready").then_some(())
         });
+    }
+    fn assert_storage_serving(&self, node: u64) {
+        // This lifecycle event is synchronous, unlike the queued write attempts.
+        let id = format!("node={node}");
+        let pid = format!("pid={}", self.process.id());
+        assert!(
+            self.output().lines().any(|line| {
+                line.contains("INFO hourwing_cluster::product: storage node serving ")
+                    && line.split_ascii_whitespace().any(|field| field == id)
+                    && line.split_ascii_whitespace().any(|field| field == pid)
+            }),
+            "missing local serving event for node {node}"
+        );
     }
     fn terminate(&mut self) {
         assert!(Command::new("kill")
@@ -283,7 +308,22 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
         "--memory-budget-mib",
         "192",
     ];
-    let mut learner = Task::run(root, "learner", &incoming);
+    let mut invalid = Task::run_with_env(
+        root,
+        "invalid-log",
+        &incoming,
+        &[("HOURWING_LOG", "invalid-level")],
+    );
+    invalid.wait(false);
+    assert!(invalid.output().contains("hourwing: log filter"));
+    assert!(!root.join("other").exists());
+
+    let filter = format!("{},hourwing_cluster::product=info", write_log_filter());
+    let logging = [
+        ("HOURWING_LOG", filter.as_str()),
+        ("HOURWING_LOG_FORMAT", "text"),
+    ];
+    let mut learner = Task::run_with_env(root, "learner", &incoming, &logging);
     for count in 4..=6 {
         let target = count.to_string();
         let args = ["join", "--cluster", "host", "--node", &target];
@@ -292,15 +332,18 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
         while !join.completed(true) {
             assert!(
                 Instant::now() < until,
-                "{}\n{}\n{}",
-                join.output(),
-                host.output(),
-                learner.output()
+                "waiting for {count} nodes with {}, {}, {}",
+                join.diagnostic(),
+                host.diagnostic(),
+                learner.diagnostic()
             );
             wave(&mut times, count as u64, "managed-joining");
             thread::sleep(Duration::from_millis(180));
         }
         Task::run(root, &format!("again-{count}"), &args).wait(true);
+        if count == 4 {
+            learner.assert_storage_serving(4);
+        }
         let members = &nodes[..count];
         assert_eq!(originals, pids(&nodes[..3]));
         for node in members {
@@ -341,8 +384,9 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
     )
     .wait(false);
     let mut second = Task::run(root, "restart", &["start", "--dir", "host"]);
-    let mut fourth = Task::run(root, "restart-other", &incoming);
+    let mut fourth = Task::run_with_env(root, "restart-other", &incoming, &logging);
     second.ready();
+    fourth.assert_storage_serving(4);
     assert_metric_history(gateway, &times, "online_total");
     wave(&mut times, 6, "managed-restarted");
     assert_metric_history(gateway, &times, "online_total");
