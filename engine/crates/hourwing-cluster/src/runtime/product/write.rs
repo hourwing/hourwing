@@ -2357,6 +2357,31 @@ impl ClusterRuntime {
             }));
         }
 
+        let reject = |index: usize,
+                      error: ClusterHttpError,
+                      entered_append: bool,
+                      verified_tablets: usize| {
+            if let Some(Some(job)) = jobs.as_ref().and_then(|jobs| jobs.get(index)) {
+                // Only this primary's part of this attempt can be ruled out
+                // before append. A sibling or an earlier attempt may have committed.
+                tracing::trace!(target: WRITE_TRACE, parent: None,
+                    job = *job, primary = id.0, stage = ?error.placement,
+                    entered_append, verified_tablets, status = error.status_code, "primary rejected");
+            }
+            PrimaryGroupReply::Ready(Err(error))
+        };
+        // If admission or prefix recovery rejected every request, an empty
+        // append would wait on the handoff's WAL gate with no tickets to issue.
+        if flattened.is_empty() && sizes.iter().all(Result::is_err) {
+            let replies = sizes
+                .into_iter()
+                .filter_map(Result::err)
+                .enumerate()
+                .map(|(index, error)| reject(index, error, false, 0))
+                .collect();
+            return Ok((replies, Instant::now(), false));
+        }
+
         writes.pressure.verify_partial_replicas(
             &product.rpc,
             node,
@@ -2424,20 +2449,8 @@ impl ClusterRuntime {
         let mut results = results.into_iter().enumerate();
         let mut replies = Vec::with_capacity(sizes.len());
         for (index, size) in sizes.into_iter().enumerate() {
-            let reject = |error: ClusterHttpError,
-                          entered_append: bool,
-                          verified_tablets: usize| {
-                if let Some(Some(job)) = jobs.as_ref().and_then(|jobs| jobs.get(index)) {
-                    // Only this primary's part of this attempt can be ruled out
-                    // before append. A sibling or an earlier attempt may have committed.
-                    tracing::trace!(target: WRITE_TRACE, parent: None,
-                        job = *job, primary = id.0, stage = ?error.placement,
-                        entered_append, verified_tablets, status = error.status_code, "primary rejected");
-                }
-                PrimaryGroupReply::Ready(Err(error))
-            };
             replies.push(match size {
-                Err(err) => reject(err, false, 0),
+                Err(err) => reject(index, err, false, 0),
                 Ok(size) => {
                     let mut first_err = None;
                     let mut first_deferred: Option<PendingQuotaExplain> = None;
@@ -2498,7 +2511,7 @@ impl ClusterRuntime {
                                 }))
                             }
                         }
-                        Some(error) => reject(error, true, leases.len()),
+                        Some(error) => reject(index, error, true, leases.len()),
                     }
                 }
             });
@@ -3208,6 +3221,55 @@ mod tests {
             assert_eq!(plan.targets.len(), 1);
             assert_eq!(plan.targets[&live.tablet_id].2, live.secondary);
         }
+    }
+
+    #[test]
+    fn handoff_rejected_primary_request_does_not_wait_for_the_wal_gate() {
+        let temp = tempfile::tempdir().unwrap();
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let rpc = PeerRpc::for_test(
+            1,
+            Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)])),
+        );
+        let specs = build_uniform_shared_specs(3, 8).unwrap();
+        let mut advertised = specs.clone();
+        advertised[3].epoch = Epoch(2);
+        let control = LocalControlPlane::new(
+            &[NodeId(1), NodeId(2), NodeId(3)],
+            &advertised,
+            &[],
+            LeaseTimingConfig::default(),
+        )
+        .unwrap();
+        let primary = open_node(
+            temp.path(),
+            rpc,
+            Arc::new(control),
+            Arc::new(SystemMonoClock::new()),
+            &specs,
+            false,
+        );
+        let (id, node) = primary.product_node().unwrap();
+        primary.renew_node_leases(id, node).unwrap();
+
+        // Tablet 1 is current, but tablet 4 has not installed the requested epoch.
+        // The worker must return the admission error while the gate is still held.
+        let mut ahead = sub(2, 2);
+        ahead.tablet_id = specs[3].tablet_id;
+        ahead.series[0].slot = SlotId(specs[3].slot_range.start);
+        ahead.epoch = advertised[3].epoch;
+        let _gate = node.wal_gate.write();
+        let error = primary
+            .product_write(id, vec![sub(1, 1), ahead])
+            .err()
+            .unwrap();
+        assert_eq!(error.status_code, 503);
+        assert_eq!(error.placement, Some(PlacementStage::Admission));
+        assert_eq!(watermarks(&primary), (TabletSeq::ZERO, TabletSeq::ZERO));
+        assert_eq!(
+            primary.product().unwrap().writes.status()["replica_calls"],
+            0
+        );
     }
 
     #[test]
