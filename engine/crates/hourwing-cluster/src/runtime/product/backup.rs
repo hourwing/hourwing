@@ -1141,54 +1141,75 @@ fn finalize_node_snapshot_v2(
 
 struct ReleaseGuardV2<'a> {
     runtime: &'a ClusterRuntime,
-    cut_id: String,
-    attempt: String,
-    node_owners: Vec<(u64, String, Option<u64>)>,
-    barrier_held: bool,
-    released: bool,
+    control: &'a BackupControlCallbacks,
+    cut_id: &'a str,
+    attempt: &'a str,
+    reserved: &'a BTreeMap<u64, (u64, String)>,
+    nonces: &'a BTreeMap<u64, String>,
+    release_sent: bool,
 }
 
-impl<'a> ReleaseGuardV2<'a> {
-    fn release_now(&mut self) {
-        if self.released {
-            return;
-        }
-        self.released = true;
-        // 1) Release primary writes, metadata freeze, and maintenance pause on all nodes first.
+impl ReleaseGuardV2<'_> {
+    fn release_nodes(&self) -> Result<(), String> {
         let runtime = self.runtime;
         std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(self.node_owners.len());
-            for (nid, nonce, generation) in &self.node_owners {
-                let nid = *nid;
+            let mut handles = Vec::with_capacity(self.reserved.len());
+            for (&nid, &(generation, _)) in self.reserved {
                 let req = BackupRpcRequest::ReleaseV2 {
-                    cut_id: self.cut_id.clone(),
-                    attempt: self.attempt.clone(),
-                    nonce: nonce.clone(),
-                    generation: *generation,
+                    cut_id: self.cut_id.to_owned(),
+                    attempt: self.attempt.to_owned(),
+                    nonce: self.nonces[&nid].clone(),
+                    generation: Some(generation),
                 };
-                handles.push(scope.spawn(move || {
-                    let _ = runtime.call_node_backup_rpc(nid, &req);
-                }));
+                handles.push((
+                    nid,
+                    scope.spawn(move || runtime.call_node_backup_rpc(nid, &req)),
+                ));
             }
-            for h in handles {
-                let _ = h.join();
-            }
-        });
-        // 2) Release leader catalog proposal admission barrier after data/metadata release.
-        if self.barrier_held {
-            if let Ok(product) = self.runtime.product() {
-                if let Some(ctrl) = &product.backup_control {
-                    let _ = (ctrl.release_barrier)(&self.attempt);
+            // Join every release, even if an earlier node refused or lost its reply.
+            let mut result = Ok(());
+            for (nid, handle) in handles {
+                let reason = match handle.join() {
+                    Ok(Ok(BackupRpcReply::ReleasedV2 { released: true })) => continue,
+                    Ok(Ok(BackupRpcReply::ReleasedV2 { released: false })) => {
+                        "no matching freeze released".to_owned()
+                    }
+                    Ok(Ok(_)) => "unexpected reply".to_owned(),
+                    Ok(Err(err)) => err,
+                    Err(_) => "worker panicked".to_owned(),
+                };
+                if result.is_ok() {
+                    result = Err(format!("ReleaseV2 failed on node-{nid}: {reason}"));
                 }
             }
-            self.barrier_held = false;
+            result
+        })
+    }
+
+    fn abort(&self) {
+        self.runtime
+            .abort_reserved_nodes_v2(self.cut_id, self.attempt, self.reserved, self.nonces);
+    }
+
+    // Only the post-Check success path can hand the captured payloads to Finalize.
+    fn finish(mut self) -> Result<(), String> {
+        self.release_sent = true;
+        let result = self.release_nodes();
+        if result.is_err() {
+            self.abort();
         }
+        result
     }
 }
 
 impl Drop for ReleaseGuardV2<'_> {
     fn drop(&mut self) {
-        self.release_now();
+        // Earlier failures keep their original error and still release/abort all reservations.
+        if !self.release_sent {
+            let _ = self.release_nodes();
+            self.abort();
+        }
+        (self.control.release_barrier)(self.attempt);
     }
 }
 
@@ -1858,10 +1879,14 @@ impl ClusterRuntime {
                 let released_at = Instant::now();
                 let m_rel = self.unfreeze_local_metadata(&attempt);
                 let maint_rel = product.maintenance_gate.resume(&attempt);
-                let b_rel = product
-                    .backup_control
-                    .as_ref()
-                    .is_some_and(|ctrl| (ctrl.release_barrier)(&attempt));
+                // The coordinator dispatches its own ReleaseV2 locally. Its guard owns
+                // the proposal barrier until all node releases have joined. A remote
+                // standalone BarrierV2 still pairs with a remote ReleaseV2.
+                let b_rel = peer != my_id
+                    && product
+                        .backup_control
+                        .as_ref()
+                        .is_some_and(|ctrl| (ctrl.release_barrier)(&attempt));
                 if w_rel {
                     metrics::record_release(product, &owner, released_at);
                 }
@@ -2395,33 +2420,23 @@ impl ClusterRuntime {
                 }
             };
 
-        let mut release_guard = ReleaseGuardV2 {
+        let release_guard = ReleaseGuardV2 {
             runtime: self,
-            cut_id: cut_id.clone(),
-            attempt: attempt.clone(),
-            node_owners: nodes
-                .iter()
-                .map(|&nid| (nid, nonces[&nid].clone(), Some(reserved[&nid].0)))
-                .collect(),
-            barrier_held: true,
-            released: false,
+            control: ctrl,
+            cut_id: &cut_id,
+            attempt: &attempt,
+            reserved: &reserved,
+            nonces: &nonces,
+            release_sent: false,
         };
 
-        let k0_inspect: BackupRaftInspection = match (ctrl.local_inspection)(
+        let k0_inspect: BackupRaftInspection = (ctrl.local_inspection)(
             &product.cluster_name,
             self.config.tablet_count,
             &genesis_peers,
-        ) {
-            Ok(ins) => ins,
-            Err(err) => {
-                release_guard.release_now();
-                self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
-                return Err(ClusterHttpError::unavailable(err));
-            }
-        };
+        )
+        .map_err(ClusterHttpError::unavailable)?;
         if k0_inspect.cut_point.active_node_ids != nodes {
-            release_guard.release_now();
-            self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
             return Err(ClusterHttpError::unavailable(
                 "active storage node set changed between probe and barrier; retry",
             ));
@@ -2491,8 +2506,6 @@ impl ClusterRuntime {
             }
         });
         if let Some(err) = freeze_err {
-            release_guard.release_now();
-            self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
             return Err(ClusterHttpError::unavailable(err));
         }
 
@@ -2505,16 +2518,12 @@ impl ClusterRuntime {
             nodes.iter().map(|&nid| (nid, Vec::new())).collect();
         for exp in &k0_inspect.expected_tablets {
             let Some(&(sender, ep, seq)) = all_primary_commits.get(&exp.tablet_id) else {
-                release_guard.release_now();
-                self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
                 return Err(ClusterHttpError::unavailable(format!(
                     "missing frozen primary watermark for expected tablet {}",
                     exp.tablet_id
                 )));
             };
             if sender != exp.primary || ep != exp.epoch || seq < exp.committed_seq {
-                release_guard.release_now();
-                self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
                 return Err(ClusterHttpError::unavailable(format!(
                     "frozen primary watermark mismatch for tablet {}: got (node={sender}, epoch={ep}, seq={seq}), expected (node={}, epoch={}, seq>={})",
                     exp.tablet_id, exp.primary, exp.epoch, exp.committed_seq
@@ -2527,8 +2536,6 @@ impl ClusterRuntime {
             }
         }
         if all_primary_commits.len() != k0_inspect.expected_tablets.len() {
-            release_guard.release_now();
-            self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
             return Err(ClusterHttpError::unavailable(
                 "unexpected extra primary watermarks outside expected catalog tablets",
             ));
@@ -2538,34 +2545,24 @@ impl ClusterRuntime {
         let mut hints_sha_by_node: BTreeMap<u64, String> = BTreeMap::new();
         for (&nid, list) in &mut hints_by_node {
             list.sort_unstable_by_key(|&(tid, _, _)| tid);
-            let (digest, chunks) = match build_sharded_hints_chunks(
+            let (digest, chunks) = build_sharded_hints_chunks(
                 &cut_id,
                 &attempt,
                 &nonces[&nid],
                 reserved[&nid].0,
                 list,
-            ) {
-                Ok(v) => v,
-                Err(err) => {
-                    release_guard.release_now();
-                    self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
-                    return Err(ClusterHttpError::internal(err));
-                }
-            };
+            )
+            .map_err(ClusterHttpError::internal)?;
             hints_sha_by_node.insert(nid, digest);
             for chunk_req in chunks {
                 match self.call_node_backup_rpc(nid, &chunk_req) {
                     Ok(BackupRpcReply::HintsAckV2 { .. }) => {}
                     Ok(other) => {
-                        release_guard.release_now();
-                        self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
                         return Err(ClusterHttpError::unavailable(format!(
                             "unexpected HintsChunkV2 reply from node-{nid}: {other:?}"
                         )));
                     }
                     Err(err) => {
-                        release_guard.release_now();
-                        self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
                         return Err(ClusterHttpError::unavailable(format!(
                             "HintsChunkV2 failed on node-{nid}: {err}"
                         )));
@@ -2619,8 +2616,6 @@ impl ClusterRuntime {
             }
         });
         if let Some(err) = capture_err {
-            release_guard.release_now();
-            self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
             return Err(ClusterHttpError::unavailable(err));
         }
 
@@ -2671,22 +2666,20 @@ impl ClusterRuntime {
             }
         });
         if let Some(err) = check_err {
-            release_guard.release_now();
-            self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
             return Err(ClusterHttpError::unavailable(err));
         }
 
         // Leader final ReadIndex + term + proposal barrier + L verification.
         if let Err(err) = (ctrl.verify_barrier)(&attempt, leader_term, barrier_l) {
-            release_guard.release_now();
-            self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
             return Err(ClusterHttpError::unavailable(format!(
                 "leader final barrier verification failed: {err}"
             )));
         }
 
         // Phase 7: immediately release writes, metadata, maintenance, and catalog barrier BEFORE hashing.
-        release_guard.release_now();
+        release_guard
+            .finish()
+            .map_err(ClusterHttpError::unavailable)?;
         let unfrozen_at_ms = now_unix_ms();
         let freeze_ms = freeze_started.elapsed().as_millis() as u64;
         observation.released(freeze_ms);

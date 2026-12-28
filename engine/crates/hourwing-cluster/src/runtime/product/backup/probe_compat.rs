@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Mixed-version Phase 0 capability-probe compatibility regressions for V2 online consistent
+//! Capability-probe compatibility and release regressions for V2 online consistent
 //! backup (`RPC 37`, `BACKUP_SNAPSHOT`) along the real production coordinator entry point
 //! [`ClusterRuntime::start_online_backup_cut_v2`] over loopback mTLS [`PeerRpc`].
 //!
@@ -150,6 +150,12 @@ struct RecordedBackupRpc {
 enum BackupPeerMode {
     /// Upgraded V2 storage node executing `ClusterRuntime::handle_backup_snapshot_rpc`.
     HealthyV2,
+    /// Reject only the named phases, exercising the real handler for every other phase.
+    RefusePhases {
+        phases: Vec<RecordedBackupPhase>,
+        leader: Arc<BarrierCounters>,
+        releases_at_abort: Arc<AtomicUsize>,
+    },
     /// Pre-RPC-37 storage node returning `unknown peer RPC method` on RPC 37.
     LegacyPreRpc37,
     /// Legacy V1-only RPC 37 storage node whose decoder rejects `probe_capabilities_v2`.
@@ -164,7 +170,7 @@ enum BackupPeerMode {
     UnexpectedProbeReply,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct BarrierCounters {
     begin_barrier: AtomicUsize,
     verify_barrier: AtomicUsize,
@@ -440,7 +446,7 @@ impl LoopbackBackupCluster {
                                     .or_default()
                                     .push(RecordedBackupRpc {
                                         sender: peer,
-                                        phase,
+                                        phase: phase.clone(),
                                     });
                                 let mode = backup_modes
                                     .lock()
@@ -448,7 +454,25 @@ impl LoopbackBackupCluster {
                                     .cloned()
                                     .unwrap_or(BackupPeerMode::HealthyV2);
                                 match mode {
-                                    BackupPeerMode::HealthyV2 => {
+                                    BackupPeerMode::HealthyV2 | BackupPeerMode::RefusePhases { .. } => {
+                                        if let BackupPeerMode::RefusePhases {
+                                            phases,
+                                            leader,
+                                            releases_at_abort,
+                                        } = mode {
+                                            if phases.contains(&phase) {
+                                                return peer_rpc::reply::<BackupRpcReply>(Err(format!(
+                                                    "injected refusal of {phase:?}"
+                                                )))
+                                                .map_err(|e| e.to_string());
+                                            }
+                                            if phase == RecordedBackupPhase::AbortV2 {
+                                                releases_at_abort.store(
+                                                    leader.release_barrier.load(Ordering::SeqCst),
+                                                    Ordering::SeqCst,
+                                                );
+                                            }
+                                        }
                                         tokio::task::spawn_blocking(move || {
                                             runtime.handle_backup_snapshot_rpc(peer, &body)
                                         })
@@ -1091,10 +1115,7 @@ async fn healthy_v2_cluster_completes_cut_and_preserves_writes_after_phase0_abor
     let (begin, verify, release, wait_applied, _inspect) = cluster.leader().counters.snapshot();
     assert_eq!(begin, 1, "leader must acquire catalog barrier once");
     assert_eq!(verify, 1, "leader must verify final barrier once");
-    assert!(
-        release >= 1,
-        "leader must release catalog barrier before finalize"
-    );
+    assert_eq!(release, 1, "only the guard may release the leader barrier");
     assert_eq!(
         wait_applied, 1,
         "leader local FreezeV2 must settle at barrier log L once"
@@ -1173,6 +1194,93 @@ async fn healthy_v2_cluster_completes_cut_and_preserves_writes_after_phase0_abor
     cluster
         .assert_write_paths_available("post_healthy_cut")
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cut_requires_release_before_registration_and_preserves_the_first_error() {
+    use RecordedBackupPhase::*;
+
+    let mut cluster = LoopbackBackupCluster::start().await;
+    let cut_id = "cut-release-refused";
+    let peer = cluster.compat_peer_id;
+    cluster
+        .assert_write_paths_available("before_release_refusal")
+        .await;
+
+    // A refused release leaves this peer Checked and still frozen. Previously the
+    // coordinator ignored the refusal and sent FinalizeV2 anyway. On an earlier
+    // CheckV2 failure, release is still mandatory but cannot replace the first error.
+    for (refused, first, verify_count) in [
+        (vec![ReleaseV2], "ReleaseV2", 1),
+        (vec![CheckV2, ReleaseV2], "CheckV2", 0),
+    ] {
+        cluster.reset_observations();
+        let releases_at_abort = Arc::new(AtomicUsize::new(usize::MAX));
+        cluster.set_compat_mode(BackupPeerMode::RefusePhases {
+            phases: refused,
+            leader: Arc::clone(&cluster.leader().counters),
+            releases_at_abort: Arc::clone(&releases_at_abort),
+        });
+        let err = cluster
+            .start_cut(cut_id, 0)
+            .await
+            .expect_err("cut must abort");
+        assert_eq!(err.status_code, 503);
+        assert!(
+            err.message
+                .contains(&format!("{first} failed on node-{peer}")),
+            "{err:?}"
+        );
+        assert!(
+            err.message
+                .contains(&format!("injected refusal of {first}")),
+            "{err:?}"
+        );
+        let (begin, verify, release, _, _) = cluster.leader().counters.snapshot();
+        // Observe the explicit reopen, independently of automatic lease expiration.
+        assert_eq!(releases_at_abort.load(Ordering::SeqCst), 0);
+        assert_eq!((begin, verify, release), (1, verify_count, 1));
+
+        for nid in [peer, cluster.healthy_follower_id] {
+            assert_eq!(
+                cluster.recorded_phases(nid),
+                vec![
+                    ProbeCapabilitiesV2,
+                    ReserveV2,
+                    FreezeV2,
+                    HintsChunkV2,
+                    CaptureV2,
+                    CheckV2,
+                    ReleaseV2,
+                    AbortV2,
+                ],
+                "node-{nid} must abort before FinalizeV2"
+            );
+        }
+        for node in cluster.nodes.values() {
+            let product = node.runtime.product().unwrap();
+            {
+                let v2 = product.backup_v2.lock();
+                assert!(v2.coordinator_jobs.is_empty());
+                assert!(v2.node_sessions.is_empty());
+            }
+            assert!(!node.dir.join(BACKUPS_V2_DIR_NAME).join(cut_id).exists());
+            assert!(product.maintenance_gate.try_enter_step().is_some());
+        }
+        assert!(cluster
+            .leader()
+            .control
+            .voter
+            .try_acquire_proposal_permit()
+            .is_ok());
+        cluster.assert_write_paths_available(first).await;
+    }
+
+    // Reusing the cut ID needs all original directory owners and freezes gone.
+    cluster.set_compat_mode(BackupPeerMode::HealthyV2);
+    let recovered = cluster.start_cut(cut_id, 15_000).await.unwrap();
+    assert_eq!(recovered["state"], "complete");
+    assert_eq!(recovered["receipt"]["nodes"].as_array().unwrap().len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
