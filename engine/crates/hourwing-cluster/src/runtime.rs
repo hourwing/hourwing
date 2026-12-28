@@ -11,6 +11,7 @@ mod read_selection;
 mod window_cost;
 
 use self::handoff_timing::{Phase as WritePhase, RetryStop, WriteKind, WriteTiming};
+use self::product::write::{RejectBranch, RejectPhase};
 use self::query_attempt::{Evaluation, QueryAttempt};
 use self::query_memory::*;
 use crate::memory::{QueryBusy, QueryMemory, QueryOutput, QueryReservation, QUERY_BUSY};
@@ -179,6 +180,7 @@ pub struct ClusterHttpError {
     pub(crate) written: WriteSummary,
     // Local to the primary. The peer error and HTTP response stay unchanged.
     placement: Option<product::write::PlacementStage>,
+    rejection: Option<Box<product::write::WriteRejection>>,
 }
 
 impl ClusterHttpError {
@@ -196,6 +198,7 @@ impl ClusterHttpError {
             rejected: WriteCounts::default(),
             written: WriteSummary::default(),
             placement: None,
+            rejection: None,
         }
     }
 
@@ -1084,29 +1087,59 @@ impl StorageNode {
         &self,
         ticket: &ReadExecutionTicket,
         clock: &dyn Clock,
+        phase: RejectPhase,
     ) -> Result<hourwing_tablet_store::TabletFenceSnapshotEntry, ClusterHttpError> {
+        let reject = |message, branch, installed| {
+            ClusterHttpError::unavailable(message).rejected_at(
+                phase,
+                branch,
+                ticket.tablet_id,
+                ticket.watermark.epoch,
+                installed,
+            )
+        };
         if self.poisoned.load(Ordering::Acquire) {
-            return Err(ClusterHttpError::unavailable(
-                "local primary storage poisoned",
-            ));
+            return Err(
+                ClusterHttpError::unavailable("local primary storage poisoned").write_rejection(
+                    phase,
+                    RejectBranch::Poisoned,
+                    None,
+                ),
+            );
         }
         let fence = self
             .fences
             .get(ticket.tablet_id)
-            .ok_or_else(|| ClusterHttpError::unavailable("tablet fence unavailable"))?;
+            .ok_or_else(|| reject("tablet fence unavailable", RejectBranch::FenceMissing, None))?;
         if fence.tablet_id != ticket.tablet_id
             || fence.role != TabletRole::Primary
             || fence.installed_epoch != ticket.watermark.epoch
             || fence.fenced_epoch != ticket.watermark.epoch
         {
-            return Err(ClusterHttpError::unavailable("local primary fence changed"));
+            return Err(reject(
+                "local primary fence changed",
+                RejectBranch::FenceChanged,
+                Some(fence.installed_epoch),
+            ));
         }
         self.leases
             .read()
             .get(&ticket.tablet_id)
-            .ok_or_else(|| ClusterHttpError::unavailable("primary lease missing"))?
+            .ok_or_else(|| {
+                reject(
+                    "primary lease missing",
+                    RejectBranch::LeaseMissing,
+                    Some(fence.installed_epoch),
+                )
+            })?
             .check_before_return(ticket, clock)
-            .map_err(|_| ClusterHttpError::unavailable("primary lease unavailable"))?;
+            .map_err(|e| {
+                reject(
+                    "primary lease unavailable",
+                    RejectBranch::lease(&e),
+                    Some(fence.installed_epoch),
+                )
+            })?;
         Ok(fence)
     }
 
@@ -1116,22 +1149,61 @@ impl StorageNode {
         ticket: &ReadExecutionTicket,
         clock: &dyn Clock,
     ) -> Result<&'a TabletFenceState, ClusterHttpError> {
+        self.check_primary_ticket_at(pool, ticket, clock, None)
+    }
+
+    fn check_primary_ticket_at<'a>(
+        &self,
+        pool: &'a PersistentTabletPool<RealFs, SystemMonoClock>,
+        ticket: &ReadExecutionTicket,
+        clock: &dyn Clock,
+        phase: Option<RejectPhase>,
+    ) -> Result<&'a TabletFenceState, ClusterHttpError> {
+        let reject = |message, branch, installed| {
+            let error = ClusterHttpError::unavailable(message);
+            match phase {
+                Some(phase) => error.rejected_at(
+                    phase,
+                    branch,
+                    ticket.tablet_id,
+                    ticket.watermark.epoch,
+                    installed,
+                ),
+                None => error,
+            }
+        };
         let fence = pool
             .tablet_fence_state(ticket.tablet_id)
-            .map_err(|_| ClusterHttpError::unavailable("tablet fence unavailable"))?;
+            .map_err(|_| reject("tablet fence unavailable", RejectBranch::FenceMissing, None))?;
         if fence.tablet_id != ticket.tablet_id
             || fence.role != TabletRole::Primary
             || fence.installed_epoch != ticket.watermark.epoch
             || fence.fenced_epoch != ticket.watermark.epoch
         {
-            return Err(ClusterHttpError::unavailable("local primary fence changed"));
+            return Err(reject(
+                "local primary fence changed",
+                RejectBranch::FenceChanged,
+                Some(fence.installed_epoch),
+            ));
         }
         self.leases
             .read()
             .get(&ticket.tablet_id)
-            .ok_or_else(|| ClusterHttpError::unavailable("primary lease missing"))?
+            .ok_or_else(|| {
+                reject(
+                    "primary lease missing",
+                    RejectBranch::LeaseMissing,
+                    Some(fence.installed_epoch),
+                )
+            })?
             .check_before_return(ticket, clock)
-            .map_err(|_| ClusterHttpError::unavailable("primary lease unavailable"))?;
+            .map_err(|e| {
+                reject(
+                    "primary lease unavailable",
+                    RejectBranch::lease(&e),
+                    Some(fence.installed_epoch),
+                )
+            })?;
         Ok(fence)
     }
 
@@ -3276,9 +3348,13 @@ impl ClusterRuntime {
                     }).collect::<Vec<_>>(), "dispatch");
             }
             let mut first_err = None;
+            let mut returned_by_primary = Vec::new();
             let mut collect = |primary: NodeId, result: product::ProductWriteResult| {
                 let error = match result {
                     Ok((tickets, quota)) => {
+                        if trace.is_some() && returned_by_primary.len() < 8 {
+                            returned_by_primary.push((primary.0, tickets.len()));
+                        }
                         final_tickets.extend(tickets);
                         quota
                     }
@@ -3337,6 +3413,7 @@ impl ClusterRuntime {
                 if let Some((tag, done)) = trace {
                     tracing::trace!(target: WRITE_TRACE, parent: None,
                         tag, attempt = done + 1, returned_tickets = final_tickets.len(),
+                        returned_by_primary = ?returned_by_primary,
                         "dispatch failed");
                 }
                 if error.status_code == 429 {
@@ -4044,7 +4121,12 @@ impl ClusterRuntime {
                 let paused = local_pressure || peer_paused;
                 let require_proof = peer_paused && !caught_up_tablets.contains(&sub.tablet_id);
                 let ticket = &write_tickets[&(primary_nid, sub.tablet_id)];
-                let fence = primary_node.check_primary_ticket(pool, ticket, self.clock.as_ref())?;
+                let fence = primary_node.check_primary_ticket_at(
+                    pool,
+                    ticket,
+                    self.clock.as_ref(),
+                    Some(RejectPhase::Append),
+                )?;
                 let committed = fence.committed_seq;
                 let pre_epoch_matches =
                     pre.epoch == fence.installed_epoch && frame_size == ReplicaFrameSize::Fits;
@@ -4445,22 +4527,35 @@ impl ClusterRuntime {
             for (input, pre) in planned_subs.into_iter().zip(preresolved) {
                 let all_resolved = pre.all_resolved;
                 let mut slot = None;
-                prepared.push(if product_snapshot.is_some() && !all_resolved {
+                let (tablet, requested) = (input.sub.tablet_id, input.sub.epoch);
+                let result = if product_snapshot.is_some() && !all_resolved {
                     pool.with_series_reservations(input.sub.tablet_id, |pool| {
                         prepare(pool, input, pre, &mut slot)
                     })
                 } else {
                     prepare(&mut pool, input, pre, &mut slot)
-                });
+                };
+                prepared.push(result.map_err(|e| {
+                    e.rejected_at(
+                        RejectPhase::Append,
+                        RejectBranch::Prepare,
+                        tablet,
+                        requested,
+                        write_tickets
+                            .get(&(primary_nid, tablet))
+                            .map(|t| t.watermark.epoch),
+                    )
+                }));
                 prepared_deferred.push(slot);
             }
             drop(cardinality_guard);
             for (entry, deferred_slot) in prepared.drain(..).zip(prepared_deferred) {
                 let ready = entry.and_then(|(write, starts, pre, meta)| {
-                    primary_node.check_primary_ticket(
+                    primary_node.check_primary_ticket_at(
                         &pool,
                         &write_tickets[&(primary_nid, write.tablet_id)],
                         self.clock.as_ref(),
+                        Some(RejectPhase::Append),
                     )?;
                     Ok((write, starts, pre, meta))
                 });
@@ -4625,10 +4720,22 @@ impl ClusterRuntime {
         let mut results = outcome.results.into_iter().zip(replicate_payloads);
         for meta in sub_metas {
             primary_durable.push(meta.and_then(|(sub, committed, known_defs, _, _)| {
-                let (ack_res, extracted) = results
-                    .next()
-                    .ok_or_else(|| ClusterHttpError::internal("missing primary WAL receipt"))?;
-                let ack = ack_res.map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                let receipt_error = |error: ClusterHttpError| {
+                    error.rejected_at(
+                        RejectPhase::Append,
+                        RejectBranch::WalReceipt,
+                        sub.tablet_id,
+                        sub.epoch,
+                        write_tickets
+                            .get(&(primary_nid, sub.tablet_id))
+                            .map(|t| t.watermark.epoch),
+                    )
+                };
+                let (ack_res, extracted) = results.next().ok_or_else(|| {
+                    receipt_error(ClusterHttpError::internal("missing primary WAL receipt"))
+                })?;
+                let ack = ack_res
+                    .map_err(|e| receipt_error(ClusterHttpError::unavailable(e.to_string())))?;
                 let seq = ack.receipt.tablet_seq;
                 // A primary can remember a batch whose secondary write failed. Its local
                 // WAL receipt is eligible for replay only after dual-disk commit covers it.

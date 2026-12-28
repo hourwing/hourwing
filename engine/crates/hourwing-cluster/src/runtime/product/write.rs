@@ -1848,6 +1848,203 @@ pub(in crate::runtime) enum PlacementStage {
     Reply,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum RejectPhase {
+    Admission,
+    Prefix,
+    Append,
+    Replication,
+    Verify,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum RejectBranch {
+    Group,
+    Snapshot,
+    Plan,
+    Pair,
+    Route,
+    FenceMissing,
+    FenceChanged,
+    LeaseMissing,
+    LeaseRevoked,
+    LeaseEpoch,
+    LeaseNoGrant,
+    LeaseExpired,
+    LeaseUnavailable,
+    PendingFrames,
+    Prepare,
+    WalReceipt,
+    ReplicaEncode,
+    ReplicaRpc,
+    ReplicaReply,
+    ReceiptCount,
+    ReceiptMismatch,
+    ReceiptNegative,
+    ReceiptWatermark,
+    CommitPrefix,
+    Uncommitted,
+    Poisoned,
+}
+
+impl RejectBranch {
+    pub(in crate::runtime) fn lease(error: &ContractError) -> Self {
+        match error {
+            ContractError::LeaseRevoked { .. } => Self::LeaseRevoked,
+            ContractError::StaleEpoch { .. } => Self::LeaseEpoch,
+            ContractError::ReadLeaseExpiredDuringExecution { .. } => Self::LeaseExpired,
+            _ => Self::LeaseUnavailable,
+        }
+    }
+}
+
+// Keep the evidence on the error selected by remember_write_error. Neither
+// the first job key nor another tablet's successful ticket identifies a failure.
+#[derive(Clone, Debug)]
+pub(in crate::runtime) struct WriteRejection {
+    phase: RejectPhase,
+    branch: RejectBranch,
+    location: Option<(TabletId, Epoch, Option<Epoch>)>,
+}
+
+impl ClusterHttpError {
+    pub(in crate::runtime) fn rejected_at(
+        self,
+        phase: RejectPhase,
+        branch: RejectBranch,
+        tablet: TabletId,
+        requested: Epoch,
+        installed: Option<Epoch>,
+    ) -> Self {
+        self.write_rejection(phase, branch, Some((tablet, requested, installed)))
+    }
+
+    pub(in crate::runtime) fn write_rejection(
+        mut self,
+        phase: RejectPhase,
+        branch: RejectBranch,
+        location: Option<(TabletId, Epoch, Option<Epoch>)>,
+    ) -> Self {
+        if self.rejection.is_none()
+            && tracing::event_enabled!(target: WRITE_TRACE, tracing::Level::TRACE)
+        {
+            self.rejection = Some(Box::new(WriteRejection {
+                phase,
+                branch,
+                location,
+            }));
+        }
+        self
+    }
+}
+
+struct PrimaryTrace {
+    jobs: Vec<Option<u64>>,
+    phase: RejectPhase,
+    since: Option<Instant>,
+    elapsed: [u64; 5],
+}
+
+impl PrimaryTrace {
+    fn new(requests: &[Vec<PrimaryWriteInput>]) -> Self {
+        let since =
+            tracing::event_enabled!(target: WRITE_TRACE, tracing::Level::TRACE).then(Instant::now);
+        let jobs = if since.is_some() {
+            requests
+                .iter()
+                .map(|subs| subs.first().map(|s| s.sub.trace_tag()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            jobs,
+            phase: RejectPhase::Admission,
+            since,
+            elapsed: [0; 5],
+        }
+    }
+
+    fn enter(&mut self, phase: RejectPhase) {
+        if let Some(since) = self.since.as_mut() {
+            let now = Instant::now();
+            self.elapsed[self.phase as usize] = now.duration_since(*since).as_micros() as u64;
+            *since = now;
+        }
+        self.phase = phase;
+    }
+
+    fn group_error(
+        &self,
+        id: NodeId,
+        error: &ClusterHttpError,
+        branch: RejectBranch,
+        sizes: &[Result<usize, ClusterHttpError>],
+    ) {
+        for index in 0..self.jobs.len() {
+            self.rejected(
+                index,
+                id,
+                error,
+                sizes.get(index).is_some_and(Result::is_ok),
+                0,
+                branch,
+            );
+        }
+    }
+
+    fn reject(
+        &self,
+        index: usize,
+        id: NodeId,
+        error: ClusterHttpError,
+        entered_append: bool,
+        verified_tablets: usize,
+    ) -> PrimaryGroupReply {
+        self.rejected(
+            index,
+            id,
+            &error,
+            entered_append,
+            verified_tablets,
+            RejectBranch::Group,
+        );
+        PrimaryGroupReply::Ready(Err(error))
+    }
+
+    fn rejected(
+        &self,
+        index: usize,
+        id: NodeId,
+        error: &ClusterHttpError,
+        entered_append: bool,
+        verified_tablets: usize,
+        fallback: RejectBranch,
+    ) {
+        let Some(Some(job)) = self.jobs.get(index) else {
+            return;
+        };
+        let failure = error.rejection.as_deref();
+        let location = failure.and_then(|r| r.location);
+        let mut elapsed = self.elapsed;
+        if let Some(since) = self.since {
+            elapsed[self.phase as usize] = since.elapsed().as_micros() as u64;
+        }
+        let [admission_us, prefix_us, append_us, replication_us, verify_us] = elapsed;
+        // Group timings up to this decision. A sibling or earlier attempt may have committed.
+        tracing::trace!(target: WRITE_TRACE, parent: None,
+            job = *job, primary = id.0, stage = ?error.placement,
+            entered_append, verified_tablets, status = error.status_code,
+            phase = ?failure.map_or(self.phase, |r| r.phase),
+            branch = ?failure.map_or(fallback, |r| r.branch),
+            tablet = location.map(|(tablet, _, _)| tablet.0),
+            requested_epoch = location.map(|(_, requested, _)| requested.0),
+            installed_epoch = location.and_then(|(_, _, installed)| installed).map(|e| e.0),
+            admission_us, prefix_us, append_us, replication_us, verify_us,
+            "primary rejected");
+    }
+}
+
 // Copy only the first rejected fence in a group. Inspect the same immutable
 // route and write to stderr after releasing the storage and lease locks.
 struct RejectedPlacement {
@@ -2152,24 +2349,63 @@ impl ClusterRuntime {
                 let mut planned = Vec::with_capacity(subs.len());
                 let result: Result<(), ClusterHttpError> = subs.iter().try_for_each(|input| {
                     let sub = &input.sub;
+                    let refuse = |error: ClusterHttpError, branch, installed| {
+                        error.rejected_at(
+                            RejectPhase::Admission,
+                            branch,
+                            sub.tablet_id,
+                            sub.epoch,
+                            installed,
+                        )
+                    };
                     if sub.primary_node != id || (sub.secondary_node.is_none() && !single) {
-                        return Err(ClusterHttpError::unavailable("RF=2 secondary required"));
+                        return Err(refuse(
+                            ClusterHttpError::unavailable("RF=2 secondary required"),
+                            RejectBranch::Pair,
+                            None,
+                        ));
                     }
                     let secondary = sub.secondary_node;
                     let fence = pool
                         .tablet_fence_state(sub.tablet_id)
-                        .map_err(storage_error)?;
+                        .map_err(|e| refuse(storage_error(e), RejectBranch::FenceMissing, None))?;
+                    let installed = Some(fence.installed_epoch);
                     let ticket = || {
-                        leases
-                            .get(&sub.tablet_id)
-                            .ok_or_else(|| ClusterHttpError::unavailable("primary lease missing"))?
+                        let lease = leases.get(&sub.tablet_id).ok_or_else(|| {
+                            refuse(
+                                ClusterHttpError::unavailable("primary lease missing"),
+                                RejectBranch::LeaseMissing,
+                                installed,
+                            )
+                        })?;
+                        lease
                             .check_before_read(
                                 sub.epoch,
                                 fence.committed_seq,
                                 None,
                                 self.clock.as_ref(),
                             )
-                            .map_err(storage_error)
+                            .map_err(|e| {
+                                // With no watermark, an unavailable grant at the matching
+                                // epoch has either been withdrawn or reached its deadline.
+                                let branch = match &e {
+                                    ContractError::ReadLeaseUnavailable { .. }
+                                        if lease.epoch() != sub.epoch =>
+                                    {
+                                        RejectBranch::LeaseEpoch
+                                    }
+                                    ContractError::ReadLeaseUnavailable { .. }
+                                        if lease.expires_at().is_none() =>
+                                    {
+                                        RejectBranch::LeaseNoGrant
+                                    }
+                                    ContractError::ReadLeaseUnavailable { .. } => {
+                                        RejectBranch::LeaseExpired
+                                    }
+                                    _ => RejectBranch::lease(&e),
+                                };
+                                refuse(storage_error(e), branch, installed)
+                            })
                     };
                     if let Err(mut error) = check_route(
                         id,
@@ -2187,7 +2423,7 @@ impl ClusterRuntime {
                         rejected.get_or_insert_with(|| {
                             RejectedPlacement::capture(fence, sub.scope_group, sub.epoch, secondary)
                         });
-                        return Err(error);
+                        return Err(refuse(error, RejectBranch::Route, installed));
                     }
                     // No secondary can miss a series definition in single-node mode.
                     let secondary_caught_up = secondary.is_none()
@@ -2269,22 +2505,28 @@ impl ClusterRuntime {
         if requests.len() > 1 {
             writes.multi_job_groups.fetch_add(1, Ordering::Relaxed);
         }
-        let snapshot = self.ensure_node_leases(
-            id,
-            node,
-            requests.iter().flatten().map(|input| input.sub.tablet_id),
-        )?;
+        let mut trace = PrimaryTrace::new(&requests);
+        let snapshot = self
+            .ensure_node_leases(
+                id,
+                node,
+                requests.iter().flatten().map(|input| input.sub.tablet_id),
+            )
+            .inspect_err(|e| trace.group_error(id, e, RejectBranch::Snapshot, &[]))?;
         let PrimaryWritePlan {
             snapshot,
             admissions,
             tickets,
             targets,
             caught_up_tablets,
-        } = self.plan_primary_writes(id, node, &requests, snapshot, || {
-            self.control_plane
-                .current_routing_snapshot(self.clock.now())
-        })?;
+        } = self
+            .plan_primary_writes(id, node, &requests, snapshot, || {
+                self.control_plane
+                    .current_routing_snapshot(self.clock.now())
+            })
+            .inspect_err(|e| trace.group_error(id, e, RejectBranch::Plan, &[]))?;
 
+        trace.enter(RejectPhase::Prefix);
         // A lost group reply can leave several durable frames on one tablet.
         // Fetch the prefix independently of which client happens to retry first.
         let mut failed = TabletFailures::new();
@@ -2294,10 +2536,23 @@ impl ClusterRuntime {
             for (&tablet, &(group, epoch, secondary)) in &targets {
                 let ticket = &tickets[&(id, tablet)];
                 let result = node
-                    .check_primary_ticket(&pool, ticket, self.clock.as_ref())
-                    .and_then(|_| {
+                    .check_primary_ticket_at(
+                        &pool,
+                        ticket,
+                        self.clock.as_ref(),
+                        Some(RejectPhase::Prefix),
+                    )
+                    .and_then(|fence| {
                         pool.pending_primary_replication(tablet, epoch)
-                            .map_err(storage_error)
+                            .map_err(|e| {
+                                storage_error(e).rejected_at(
+                                    RejectPhase::Prefix,
+                                    RejectBranch::PendingFrames,
+                                    tablet,
+                                    epoch,
+                                    Some(fence.installed_epoch),
+                                )
+                            })
                     });
                 match result {
                     Ok(frames) => {
@@ -2326,16 +2581,18 @@ impl ClusterRuntime {
                 }
             }
         }
-        let (recovery_failed, _) =
-            self.replicate_primary_prefix(id, node, &tickets, recovery, colocated::Collect::Off)?;
+        let (recovery_failed, _) = self
+            .replicate_primary_prefix(
+                id,
+                node,
+                &tickets,
+                recovery,
+                colocated::Collect::Off,
+                &trace,
+            )
+            .inspect_err(|e| trace.group_error(id, e, RejectBranch::Group, &[]))?;
         failed.extend(recovery_failed);
 
-        let jobs = tracing::event_enabled!(target: WRITE_TRACE, tracing::Level::TRACE).then(|| {
-            requests
-                .iter()
-                .map(|subs| subs.first().map(|input| input.sub.trace_tag()))
-                .collect::<Vec<_>>()
-        });
         let mut sizes = Vec::with_capacity(requests.len());
         let mut flattened = Vec::new();
         for (admission, subs) in admissions.into_iter().zip(requests) {
@@ -2357,19 +2614,6 @@ impl ClusterRuntime {
             }));
         }
 
-        let reject = |index: usize,
-                      error: ClusterHttpError,
-                      entered_append: bool,
-                      verified_tablets: usize| {
-            if let Some(Some(job)) = jobs.as_ref().and_then(|jobs| jobs.get(index)) {
-                // Only this primary's part of this attempt can be ruled out
-                // before append. A sibling or an earlier attempt may have committed.
-                tracing::trace!(target: WRITE_TRACE, parent: None,
-                    job = *job, primary = id.0, stage = ?error.placement,
-                    entered_append, verified_tablets, status = error.status_code, "primary rejected");
-            }
-            PrimaryGroupReply::Ready(Err(error))
-        };
         // If admission or prefix recovery rejected every request, an empty
         // append would wait on the handoff's WAL gate with no tickets to issue.
         if flattened.is_empty() && sizes.iter().all(Result::is_err) {
@@ -2377,11 +2621,12 @@ impl ClusterRuntime {
                 .into_iter()
                 .filter_map(Result::err)
                 .enumerate()
-                .map(|(index, error)| reject(index, error, false, 0))
+                .map(|(index, error)| trace.reject(index, id, error, false, 0))
                 .collect();
             return Ok((replies, Instant::now(), false));
         }
 
+        trace.enter(RejectPhase::Append);
         writes.pressure.verify_partial_replicas(
             &product.rpc,
             node,
@@ -2397,14 +2642,17 @@ impl ClusterRuntime {
         if join != colocated::Collect::Off {
             writes.shared_flush_hints.fetch_add(1, Ordering::Relaxed);
         }
-        let (mut results, mut deferred_quota_map) = self.append_primary_by_sub_deferred(
-            id,
-            flattened,
-            &tickets,
-            &caught_up_tablets,
-            Some(&snapshot),
-            || writes.traffic.before_append(join),
-        )?;
+        let (mut results, mut deferred_quota_map) = self
+            .append_primary_by_sub_deferred(
+                id,
+                flattened,
+                &tickets,
+                &caught_up_tablets,
+                Some(&snapshot),
+                || writes.traffic.before_append(join),
+            )
+            .inspect_err(|e| trace.group_error(id, e, RejectBranch::Group, &sizes))?;
+        trace.enter(RejectPhase::Replication);
         let mut replication = ReplicaBatches::new();
         let mut had_new_series = false;
         for item in results.iter_mut().filter_map(|result| result.as_mut().ok()) {
@@ -2434,23 +2682,27 @@ impl ClusterRuntime {
                 },
             );
         }
-        let (failed, post_commit_snapshot) =
-            self.replicate_primary_prefix(id, node, &tickets, replication, join)?;
+        let (failed, post_commit_snapshot) = self
+            .replicate_primary_prefix(id, node, &tickets, replication, join, &trace)
+            .inspect_err(|e| trace.group_error(id, e, RejectBranch::Group, &sizes))?;
+        trace.enter(RejectPhase::Verify);
         let snapshot = match post_commit_snapshot {
             Some(snapshot) => snapshot,
-            None => self.refresh_snapshot()?,
+            None => self
+                .refresh_snapshot()
+                .inspect_err(|e| trace.group_error(id, e, RejectBranch::Snapshot, &sizes))?,
         };
         if node.poisoned.load(Ordering::Acquire) {
-            return Err(ClusterHttpError::unavailable(
-                "local primary storage poisoned",
-            ));
+            let error = ClusterHttpError::unavailable("local primary storage poisoned");
+            trace.group_error(id, &error, RejectBranch::Poisoned, &sizes);
+            return Err(error);
         }
         let lease_anchor = Instant::now();
         let mut results = results.into_iter().enumerate();
         let mut replies = Vec::with_capacity(sizes.len());
         for (index, size) in sizes.into_iter().enumerate() {
             replies.push(match size {
-                Err(err) => reject(index, err, false, 0),
+                Err(err) => trace.reject(index, id, err, false, 0),
                 Ok(size) => {
                     let mut first_err = None;
                     let mut first_deferred: Option<PendingQuotaExplain> = None;
@@ -2458,8 +2710,20 @@ impl ClusterRuntime {
                     for (sub_idx, result) in results.by_ref().take(size) {
                         let mapped = result.and_then(|item| {
                             let ticket = tickets[&(id, item.tablet_id)];
-                            let fence =
-                                node.check_primary_ticket_snapshot(&ticket, self.clock.as_ref())?;
+                            let fence = node.check_primary_ticket_snapshot(
+                                &ticket,
+                                self.clock.as_ref(),
+                                RejectPhase::Verify,
+                            )?;
+                            let refuse = |error: ClusterHttpError, branch| {
+                                error.rejected_at(
+                                    RejectPhase::Verify,
+                                    branch,
+                                    item.tablet_id,
+                                    item.epoch,
+                                    Some(fence.installed_epoch),
+                                )
+                            };
                             check_route_snapshot(
                                 id,
                                 &snapshot,
@@ -2468,12 +2732,16 @@ impl ClusterRuntime {
                                 item.epoch,
                                 item.secondary_node,
                                 single,
-                            )?;
+                            )
+                            .map_err(|e| refuse(e, RejectBranch::Route))?;
                             if fence.committed_seq < item.tablet_seq {
                                 return Err(failed.get(&item.tablet_id).cloned().unwrap_or_else(
                                     || {
-                                        ClusterHttpError::unavailable(
-                                            "write has no committed dual-disk receipt",
+                                        refuse(
+                                            ClusterHttpError::unavailable(
+                                                "write has no committed dual-disk receipt",
+                                            ),
+                                            RejectBranch::Uncommitted,
                                         )
                                     },
                                 ));
@@ -2511,7 +2779,7 @@ impl ClusterRuntime {
                                 }))
                             }
                         }
-                        Some(error) => reject(index, error, true, leases.len()),
+                        Some(error) => trace.reject(index, id, error, true, leases.len()),
                     }
                 }
             });
@@ -2528,6 +2796,7 @@ impl ClusterRuntime {
         tickets: &WriteTickets,
         batches: ReplicaBatches,
         join: colocated::Collect,
+        trace: &PrimaryTrace,
     ) -> Result<(TabletFailures, Option<Arc<RoutingTableSnapshot>>), ClusterHttpError> {
         fn warn_rejected_receipt(
             id: NodeId,
@@ -2535,7 +2804,7 @@ impl ClusterRuntime {
             index: usize,
             frame: &ReplicateWrite,
             ack: &DurableReplica,
-        ) {
+        ) -> RejectBranch {
             #[derive(Clone, Copy, Debug)]
             enum Rejection {
                 Mismatch,
@@ -2569,6 +2838,11 @@ impl ClusterRuntime {
                     "RF=2 replica receipt rejected"
                 );
             }
+            match reason {
+                Rejection::Mismatch => RejectBranch::ReceiptMismatch,
+                Rejection::Negative => RejectBranch::ReceiptNegative,
+                Rejection::Watermark => RejectBranch::ReceiptWatermark,
+            }
         }
 
         let mut failed = TabletFailures::new();
@@ -2577,6 +2851,16 @@ impl ClusterRuntime {
         }
         let product = self.product()?;
         type DurableMap = BTreeMap<TabletId, (ScopeGroupId, Epoch, Option<NodeId>, Vec<TabletSeq>)>;
+        // Capture the checked fence before fanout. A worker may not have the
+        // caller's subscriber, and the installation can change during the RPC.
+        type Observed = Option<BTreeMap<TabletId, Epoch>>;
+        type PeerBatch = (
+            Option<NodeId>,
+            Vec<ReplicateWrite>,
+            TabletFailures,
+            Observed,
+        );
+        let phase = trace.phase;
         let mut per_peer = Vec::with_capacity(batches.len());
         {
             if node.poisoned.load(Ordering::Acquire) {
@@ -2587,36 +2871,59 @@ impl ClusterRuntime {
             for (secondary, frames) in batches {
                 let batch: Vec<_> = frames.into_values().collect();
                 let mut peer_failed = TabletFailures::new();
+                let mut installed = trace.since.map(|_| BTreeMap::new());
                 let mut last_tid = None;
                 for frame in &batch {
                     if last_tid == Some(frame.tablet) {
                         continue;
                     }
                     last_tid = Some(frame.tablet);
-                    if let Err(error) = node.check_primary_ticket_snapshot(
+                    match node.check_primary_ticket_snapshot(
                         &tickets[&(id, frame.tablet)],
                         self.clock.as_ref(),
+                        phase,
                     ) {
-                        peer_failed.insert(frame.tablet, error);
+                        Ok(fence) => {
+                            if let Some(epochs) = &mut installed {
+                                epochs.insert(frame.tablet, fence.installed_epoch);
+                            }
+                        }
+                        Err(error) => {
+                            peer_failed.insert(frame.tablet, error);
+                        }
                     }
                 }
-                per_peer.push((secondary, batch, peer_failed));
+                per_peer.push((secondary, batch, peer_failed, installed));
             }
         }
 
         let single = self.single_replica();
         let send_peer = move |rpc: PeerRpc,
-                              secondary: Option<NodeId>,
-                              batch: Vec<ReplicateWrite>,
-                              mut peer_failed: TabletFailures|
+                              peer_batch: PeerBatch|
               -> (TabletFailures, DurableMap, u64, Option<NodeId>) {
+            let (secondary, batch, mut peer_failed, installed) = peer_batch;
+            let refuse = |mut error: ClusterHttpError, branch, frame: Option<&ReplicateWrite>| {
+                if let Some(epochs) = &installed {
+                    error.rejection = Some(Box::new(WriteRejection {
+                        phase,
+                        branch,
+                        location: frame
+                            .map(|f| (f.tablet, f.epoch, epochs.get(&f.tablet).copied())),
+                    }));
+                }
+                error
+            };
             let mut peer_durable = DurableMap::new();
             let Some(peer) = secondary else {
                 // Only a single-node cluster may count the primary's own fdatasync as durable.
                 for frame in batch {
                     if !single {
                         peer_failed.entry(frame.tablet).or_insert_with(|| {
-                            ClusterHttpError::unavailable("RF=2 secondary required")
+                            refuse(
+                                ClusterHttpError::unavailable("RF=2 secondary required"),
+                                RejectBranch::Pair,
+                                Some(&frame),
+                            )
                         });
                     } else if !peer_failed.contains_key(&frame.tablet) {
                         peer_durable
@@ -2654,24 +2961,30 @@ impl ClusterRuntime {
                     pending.push(first);
                     continue;
                 }
+                let mut branch = RejectBranch::ReplicaEncode;
                 let receipts = encoded.and_then(|frame| {
                     replica_calls += 1;
                     let _rpc = crate::latency::REPLICA_RPC.timer();
                     // Decode application errors separately. A failed DNS lookup
                     // can have ErrorKind::Other just like a remote rejection.
+                    branch = RejectBranch::ReplicaRpc;
                     let bytes = rpc.call_frame_bytes(peer.0, frame).inspect_err(|_| {
                         for f in &frames {
                             rpc.failures
                                 .record(f.group.0, f.tablet.0, f.epoch.0, id.0, peer.0);
                         }
                     })?;
+                    branch = RejectBranch::ReplicaReply;
                     peer_rpc::decode_reply::<Vec<DurableReplica>>(&bytes)
                 });
                 let receipts = match receipts {
                     Ok(receipts) if receipts.len() == frames.len() => Ok(receipts),
-                    Ok(_) => Err(ClusterHttpError::unavailable(
-                        "secondary durable receipt count mismatch",
-                    )),
+                    Ok(_) => {
+                        branch = RejectBranch::ReceiptCount;
+                        Err(ClusterHttpError::unavailable(
+                            "secondary durable receipt count mismatch",
+                        ))
+                    }
                     Err(error) => Err(ClusterHttpError::unavailable(format!(
                         "secondary durability RPC: {error}"
                     ))),
@@ -2688,12 +3001,12 @@ impl ClusterRuntime {
                                 || ack.committed < frame.seq
                                 || ack.committed > ack.durable
                             {
-                                warn_rejected_receipt(id, peer, index, frame, &ack);
+                                let branch = warn_rejected_receipt(id, peer, index, frame, &ack);
                                 peer_failed.insert(
                                     frame.tablet,
-                                    ClusterHttpError::unavailable(
+                                    refuse(ClusterHttpError::unavailable(
                                         "secondary did not confirm a contiguous dual-disk prefix",
-                                    ),
+                                    ), branch, Some(frame)),
                                 );
                                 continue;
                             }
@@ -2710,6 +3023,12 @@ impl ClusterRuntime {
                         }
                     }
                     Err(error) => {
+                        // A failed RPC only identifies a tablet when the whole
+                        // call was for that tablet. Frames are ordered by tablet.
+                        let tablet = frames.first().zip(frames.last()).and_then(|(first, last)| {
+                            (first.tablet == last.tablet).then_some(*first)
+                        });
+                        let error = refuse(error, branch, tablet);
                         for frame in frames {
                             peer_failed.insert(frame.tablet, error.clone());
                         }
@@ -2735,30 +3054,21 @@ impl ClusterRuntime {
             }
         };
         if per_peer.len() <= 1 {
-            for (secondary, batch, peer_failed) in per_peer {
-                collect(send_peer(
-                    product.rpc.clone(),
-                    secondary,
-                    batch,
-                    peer_failed,
-                ));
+            for batch in per_peer {
+                collect(send_peer(product.rpc.clone(), batch));
             }
         } else {
             let mut iter = per_peer.into_iter();
             let first = iter.next();
             let mut tasks = Vec::new();
-            for (secondary, batch, peer_failed) in iter {
+            for batch in iter {
                 let rpc = product.rpc.clone();
-                tasks.push(move || send_peer(rpc, secondary, batch, peer_failed));
+                tasks.push(move || send_peer(rpc, batch));
             }
             let (first_res, rest_res) = product
                 .fanout
                 .execute(
-                    || {
-                        first.map(|(secondary, batch, peer_failed)| {
-                            send_peer(product.rpc.clone(), secondary, batch, peer_failed)
-                        })
-                    },
+                    || first.map(|batch| send_peer(product.rpc.clone(), batch)),
                     tasks,
                 )
                 .map_err(|_| ClusterHttpError::internal("secondary replicate worker panicked"))?;
@@ -2792,10 +3102,11 @@ impl ClusterRuntime {
             let mut advances = Vec::new();
             for (tablet, (group, epoch, secondary, seqs)) in durable {
                 let result = (|| {
-                    let fence = node.check_primary_ticket(
+                    let fence = node.check_primary_ticket_at(
                         &pool,
                         &tickets[&(id, tablet)],
                         self.clock.as_ref(),
+                        Some(phase),
                     )?;
                     check_route(id, &snapshot, fence, group, epoch, secondary, single).map_err(
                         |mut error| {
@@ -2803,7 +3114,13 @@ impl ClusterRuntime {
                             rejected.get_or_insert_with(|| {
                                 RejectedPlacement::capture(fence, group, epoch, secondary)
                             });
-                            error
+                            error.rejected_at(
+                                phase,
+                                RejectBranch::Route,
+                                tablet,
+                                epoch,
+                                Some(fence.installed_epoch),
+                            )
                         },
                     )?;
                     let mut prefix = fence.committed_seq;
@@ -2826,7 +3143,16 @@ impl ClusterRuntime {
                     Ok(())
                 })();
                 if let Err(error) = result {
-                    failed.insert(tablet, error);
+                    failed.insert(
+                        tablet,
+                        error.rejected_at(
+                            phase,
+                            RejectBranch::CommitPrefix,
+                            tablet,
+                            epoch,
+                            Some(tickets[&(id, tablet)].watermark.epoch),
+                        ),
+                    );
                 }
             }
             let prepared = if !advances.is_empty() {
@@ -2998,12 +3324,41 @@ mod tests {
     }
 
     fn replica_warnings<T>(run: impl FnOnce() -> T) -> (T, Vec<serde_json::Value>) {
+        let (result, mut events) = capture_events(tracing::level_filters::LevelFilter::WARN, run);
+        events.retain(|fields| {
+            fields["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("RF=2 replica "))
+        });
+        (result, events)
+    }
+
+    fn write_events<T>(run: impl FnOnce() -> T) -> (T, Vec<serde_json::Value>) {
+        // Other tests assert the sampled replica warnings. Do not consume them.
+        capture_events(tracing::level_filters::LevelFilter::OFF, run)
+    }
+
+    fn capture_events<T>(
+        level: tracing::level_filters::LevelFilter,
+        run: impl FnOnce() -> T,
+    ) -> (T, Vec<serde_json::Value>) {
         use std::io::{BufRead, Seek};
+        use tracing_subscriber::layer::SubscriberExt as _;
+        // Callsite interest is global. Keep the unobserved dispatcher in
+        // the registry too, so parallel worker threads use their own filters.
+        let _off = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let mut log = tempfile::tempfile().unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .with_writer(log.try_clone().unwrap())
-            .finish();
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::filter::Targets::new()
+                    .with_default(level)
+                    .with_target(WRITE_TRACE, tracing::Level::TRACE),
+            )
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .json()
+                    .with_writer(log.try_clone().unwrap()),
+            );
         let result = tracing::subscriber::with_default(subscriber, run);
         log.rewind().unwrap();
         let events = io::BufReader::new(log)
@@ -3011,13 +3366,151 @@ mod tests {
             .map(|line| {
                 serde_json::from_str::<serde_json::Value>(&line.unwrap()).unwrap()["fields"].take()
             })
-            .filter(|fields| {
-                fields["message"]
-                    .as_str()
-                    .is_some_and(|m| m.starts_with("RF=2 replica "))
-            })
             .collect();
         (result, events)
+    }
+
+    #[test]
+    fn primary_rejection_reports_the_failed_sub_and_omits_unknown_tablets() {
+        let root = tempfile::tempdir().unwrap();
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let specs = build_uniform_shared_specs(3, 8).unwrap();
+        let control = LocalControlPlane::new(
+            &[NodeId(1), NodeId(2), NodeId(3)],
+            &specs,
+            &[],
+            LeaseTimingConfig::default(),
+        )
+        .unwrap();
+        let primary = open_node(
+            root.path(),
+            PeerRpc::for_test(
+                1,
+                Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)])),
+            ),
+            Arc::new(control),
+            Arc::new(SystemMonoClock::new()),
+            &specs,
+            false,
+        );
+        let (id, node) = primary.product_node().unwrap();
+        primary.renew_node_leases(id, node).unwrap();
+        node.leases
+            .write()
+            .get_mut(&TabletId(4))
+            .unwrap()
+            .revoke(Epoch(1));
+        let run = || {
+            let mut other = sub(2, 2);
+            other.tablet_id = TabletId(4);
+            other.series[0].slot = SlotId(specs[3].slot_range.start);
+            let mut stale = sub(3, 3);
+            stale.epoch = Epoch(2);
+            primary
+                .run_primary_group(vec![vec![sub(1, 1), other, stale]
+                    .into_iter()
+                    .map(PrimaryWriteInput::measure)
+                    .collect()])
+                .unwrap()
+                .0
+                .remove(0)
+                .err()
+                .unwrap()
+        };
+        let plain =
+            tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::new(), run);
+        assert!(plain.rejection.is_none());
+        let (error, events) = write_events(run);
+        assert_eq!(plain.status_code, 503);
+        assert_eq!(
+            plain.message,
+            ContractError::LeaseRevoked {
+                tablet_id: TabletId(4),
+                revoked_epoch: Epoch(1)
+            }
+            .to_string()
+        );
+        assert_eq!(
+            (error.status_code, &error.message),
+            (plain.status_code, &plain.message)
+        );
+        assert_eq!(error.placement, None);
+        assert_eq!(watermarks(&primary), (TabletSeq::ZERO, TabletSeq::ZERO));
+        let event = events
+            .iter()
+            .find(|e| e["message"] == "primary rejected")
+            .unwrap();
+        assert_eq!(event["job"], sub(1, 1).trace_tag());
+        assert_eq!(event["phase"], "Admission");
+        assert_eq!(event["branch"], "LeaseRevoked");
+        assert_eq!(event["tablet"], 4);
+        assert_eq!(event["requested_epoch"], 1);
+        assert_eq!(event["installed_epoch"], 1);
+        assert_eq!(event["entered_append"], false);
+        assert_eq!(event["stage"], "None");
+        assert_eq!(event["append_us"], 0);
+        assert!(!event.to_string().contains(&error.message));
+
+        let mut ahead = sub(4, 4);
+        ahead.tablet_id = TabletId(7);
+        ahead.epoch = Epoch(2);
+        ahead.series[0].slot = SlotId(specs[6].slot_range.start);
+        let (result, events) = write_events(|| {
+            primary.run_primary_group(vec![vec![
+                PrimaryWriteInput::measure(sub(1, 1)),
+                PrimaryWriteInput::measure(ahead),
+            ]])
+        });
+        assert_eq!(
+            result.unwrap().0[0].as_ref().err().unwrap().placement,
+            Some(PlacementStage::Admission)
+        );
+        let event = events
+            .iter()
+            .find(|e| e["message"] == "primary rejected")
+            .unwrap();
+        assert_eq!(event["stage"], "Some(Admission)");
+        assert_eq!(event["branch"], "Route");
+        assert_eq!(event["tablet"], 7);
+        assert_eq!(event["requested_epoch"], 2);
+        assert_eq!(event["installed_epoch"], 1);
+
+        let (result, events) = write_events(|| {
+            primary.run_primary_group(vec![vec![PrimaryWriteInput::measure_with_limit(
+                sub(6, 6),
+                1,
+            )]])
+        });
+        assert_eq!(
+            result.unwrap().0[0].as_ref().err().unwrap().status_code,
+            503
+        );
+        let event = events
+            .iter()
+            .find(|e| e["message"] == "primary rejected")
+            .unwrap();
+        assert_eq!(event["phase"], "Append");
+        assert_eq!(event["branch"], "Prepare");
+        assert_eq!(event["entered_append"], true);
+        assert_eq!(event["tablet"], 1);
+        assert_eq!(watermarks(&primary), (TabletSeq::ZERO, TabletSeq::ZERO));
+
+        let mut missing = sub(5, 5);
+        missing.scope_id = ScopeId(123456);
+        let (result, events) =
+            write_events(|| primary.run_primary_group(single_tablet_requests([missing])));
+        assert_eq!(
+            result.err().unwrap().message,
+            "primary quota route unavailable"
+        );
+        let event = events
+            .iter()
+            .find(|e| e["message"] == "primary rejected")
+            .unwrap();
+        assert_eq!(event["branch"], "Plan");
+        assert!(event.get("tablet").is_none());
+        assert!(event.get("installed_epoch").is_none());
+        assert!(event.get("requested_epoch").is_none());
     }
 
     #[test]
@@ -4250,6 +4743,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn primary_rejection_keeps_request_order_and_verified_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rpc = PeerRpc::for_test(
+            1,
+            Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)])),
+        );
+        let specs = build_uniform_shared_specs(3, 8).unwrap();
+        let control = Arc::new(
+            LocalControlPlane::new(
+                &[NodeId(1), NodeId(2), NodeId(3)],
+                &specs,
+                &[],
+                LeaseTimingConfig::default(),
+            )
+            .unwrap(),
+        );
+        // The expansion workload uses all 32 macro-segments. The default
+        // four-segment scope has no quota slice on some of these tablets.
+        control
+            .state
+            .write()
+            .placements
+            .insert(ScopeId::DEFAULT, ScopePlacement::Shared { k: 32 });
+        let clock = Arc::new(SystemMonoClock::new());
+        let primary = open_node(
+            &root.path().join("a"),
+            rpc.clone(),
+            control.clone(),
+            clock.clone(),
+            &specs,
+            false,
+        );
+        let secondary = open_node(
+            &root.path().join("b"),
+            rpc.with_id(2),
+            control,
+            clock,
+            &specs,
+            false,
+        );
+        *primary.product().unwrap().cardinality.write() = cardinality::PrimaryCardinality::new(
+            hourwing_router::QuotaLimits::default(),
+            Default::default(),
+            None,
+        );
+        let server = tokio::spawn(rpc.with_id(2).serve(listener, {
+            let primary = primary.clone();
+            move |peer, method, body| {
+                let primary = primary.clone();
+                let secondary = secondary.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let data = secondary.receive_product_rpc(peer, method, &body)?;
+                        if method != peer_rpc::REPLICATE {
+                            return Ok(data);
+                        }
+                        let mut receipts =
+                            peer_rpc::decode_reply::<Vec<DurableReplica>>(&data).unwrap();
+                        // Fail two different tablets after the real secondary sync.
+                        assert_eq!(
+                            receipts.iter().map(|r| r.tablet.0).collect::<Vec<_>>(),
+                            [1, 4, 7]
+                        );
+                        let refused = receipts
+                            .iter_mut()
+                            .find(|r| r.tablet == TabletId(4))
+                            .unwrap();
+                        refused.committed = TabletSeq::ZERO;
+                        refused.durable = TabletSeq::ZERO;
+                        primary
+                            .product_node()
+                            .unwrap()
+                            .1
+                            .leases
+                            .write()
+                            .get_mut(&TabletId(7))
+                            .unwrap()
+                            .revoke(Epoch(1));
+                        Ok(peer_rpc::reply(Ok(receipts)).unwrap())
+                    })
+                    .await
+                    .unwrap()
+                }
+            }
+        }));
+        tokio::task::spawn_blocking(move || {
+            let input = |n: u8| {
+                let mut s = sub(n, n);
+                let spec = &specs[usize::from(n) - 1];
+                s.tablet_id = spec.tablet_id;
+                s.series[0].slot = SlotId(spec.slot_range.start);
+                PrimaryWriteInput::measure(s)
+            };
+            let (outcome, events) = write_events(|| {
+                primary
+                    .run_primary_group(vec![
+                        vec![input(1), input(7), input(4)],
+                        vec![input(4), input(1), input(7)],
+                        vec![input(1)],
+                    ])
+                    .unwrap()
+                    .0
+            });
+            assert_eq!(
+                outcome[0]
+                    .as_ref()
+                    .err()
+                    .expect("tablet 7 must fail final verification")
+                    .message,
+                "primary lease unavailable"
+            );
+            assert_eq!(
+                outcome[1]
+                    .as_ref()
+                    .err()
+                    .expect("tablet 4 must lack a receipt")
+                    .message,
+                "secondary did not confirm a contiguous dual-disk prefix"
+            );
+            assert!(matches!(&outcome[2], Ok(PrimaryReply::Accepted(t)) if t.len() == 1));
+            assert_eq!(watermarks(&primary), (TabletSeq(1), TabletSeq(1)));
+            let rejected: Vec<_> = events
+                .iter()
+                .filter(|e| e["message"] == "primary rejected")
+                .collect();
+            assert_eq!(rejected.len(), 2);
+            for (event, job, tablet, phase, branch) in [
+                (rejected[0], 1, 7, "Verify", "LeaseRevoked"),
+                (rejected[1], 4, 4, "Replication", "ReceiptNegative"),
+            ] {
+                assert_eq!(event["job"], sub(job, job).trace_tag());
+                assert_eq!(event["tablet"], tablet);
+                assert_eq!(event["phase"], phase);
+                assert_eq!(event["branch"], branch);
+                assert_eq!(event["entered_append"], true);
+                assert_eq!(event["verified_tablets"], 1);
+                assert_eq!(event["status"], 503);
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn replica_prefix_rejects_short_mismatched_and_negative_receipts() {
         let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4320,25 +4960,43 @@ mod tests {
                     .unwrap()
                     .0
             };
-            let refused = |reply: &WriteReply| {
+            let refused = |reply: &WriteReply, phase, branch| {
                 let err = reply.as_ref().err().unwrap();
                 assert_eq!(err.status_code, 503);
                 assert_eq!(
                     err.message,
                     "secondary did not confirm a contiguous dual-disk prefix"
                 );
+                let failure = err.rejection.as_ref().unwrap();
+                assert_eq!((failure.phase, failure.branch), (phase, branch));
+                assert_eq!(
+                    failure.location,
+                    Some((TabletId(1), Epoch(1), Some(Epoch(1))))
+                );
             };
             let (_, events) = replica_warnings(|| {
                 let replies = send(&[1, 2, 3]);
                 assert!(matches!(&replies[0], Ok(PrimaryReply::Accepted(_))));
-                refused(&replies[1]);
-                refused(&replies[2]);
+                refused(
+                    &replies[1],
+                    RejectPhase::Replication,
+                    RejectBranch::ReceiptWatermark,
+                );
+                refused(
+                    &replies[2],
+                    RejectPhase::Replication,
+                    RejectBranch::ReceiptWatermark,
+                );
                 assert_eq!(watermarks(&primary), (TabletSeq(3), TabletSeq(1)));
                 assert_eq!(watermarks(&secondary), (TabletSeq(3), TabletSeq(3)));
                 // A normal retry recovers both outstanding records in sequence.
                 assert!(matches!(&send(&[3])[0], Ok(PrimaryReply::Accepted(_))));
                 assert_eq!(watermarks(&primary), (TabletSeq(3), TabletSeq(3)));
-                refused(&send(&[4])[0]);
+                refused(
+                    &send(&[4])[0],
+                    RejectPhase::Replication,
+                    RejectBranch::ReceiptMismatch,
+                );
                 assert_eq!(watermarks(&primary), (TabletSeq(4), TabletSeq(3)));
                 // The next recovery attempt gets an actual negative receipt.
                 secondary
@@ -4349,7 +5007,11 @@ mod tests {
                     .write()
                     .fence_tablet(TabletId(1), Epoch(2))
                     .unwrap();
-                refused(&send(&[4])[0]);
+                refused(
+                    &send(&[4])[0],
+                    RejectPhase::Prefix,
+                    RejectBranch::ReceiptNegative,
+                );
                 assert_eq!(watermarks(&primary), (TabletSeq(4), TabletSeq(3)));
             });
             assert_eq!(events.len(), 3, "{events:?}");
