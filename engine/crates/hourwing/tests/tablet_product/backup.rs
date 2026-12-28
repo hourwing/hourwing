@@ -11,9 +11,39 @@
 //! - `v2_backup_b2_isolated_ca_rejects_source_ca_and_cross_ca_mtls`: mandatory `--isolation` &
 //!   `--new-tls-dir` enforcement, source-CA rejection, zero `ca.key`/sibling-key leakage, and
 //!   verification that a node using the old CA cannot form mTLS with the restored new-CA cluster.
+//! - `compat`: V2 cuts on both sides of a cluster version raise (simulated debug builds).
 
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+#[cfg(all(unix, debug_assertions))]
+#[path = "backup/compat.rs"]
+mod compat;
+
+#[path = "backup/missing_peer.rs"]
+mod missing_peer;
+
+#[path = "backup/exemplar_restore.rs"]
+mod exemplar_restore;
+
+#[path = "backup/export_after_restart.rs"]
+mod export_after_restart;
+
+#[path = "backup/cleanup_generation.rs"]
+mod cleanup_generation;
+
+#[path = "backup/expanded_restore.rs"]
+mod expanded_restore;
+
+#[cfg(all(unix, debug_assertions))]
+#[path = "backup/histogram_restore.rs"]
+mod histogram_restore;
+
+#[path = "backup/relocated_restore.rs"]
+mod relocated_restore;
+
+#[path = "backup/quota_restore.rs"]
+mod quota_restore;
 
 fn repo_online_py() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -41,6 +71,60 @@ fn issue_fresh_ca(out: &Path, nodes: usize) {
         "hourwing cert failed for {}",
         out.display()
     );
+}
+
+// Node::kill waits for the process to exit. Do this before promising source-stopped
+// to the restore tool, including when testing an expected refusal.
+pub(super) fn stop_source(nodes: &mut [Node]) {
+    for node in nodes {
+        node.kill();
+    }
+}
+
+pub(super) fn start_restored(
+    source: &[Node],
+    bin: &Path,
+    out: &Path,
+    ca: &Path,
+    envs: &[(&str, &str)],
+) -> Vec<Node> {
+    assert!(source.iter().all(|node| node.child.is_none()));
+    assert!(!out.join("tls/ca.key").exists());
+    source
+        .iter()
+        .map(|node| {
+            let id = node.id;
+            let dir = out.join(format!("node-{id}"));
+            let identity = out.join(format!("tls/node-{id}"));
+            assert!(!identity.join("ca.key").exists());
+            let log = File::create(out.with_extension(format!("node-{id}.log"))).unwrap();
+            let mut cmd = Command::new(bin);
+            cmd.arg("--tablet-cluster-dir")
+                .arg(&dir)
+                .arg("--tablet-config")
+                .arg(out.join("cluster.json"))
+                .arg("--peer-tls-dir")
+                .arg(identity)
+                .arg("--tablet-node")
+                .arg(id.to_string())
+                .arg("--listen")
+                .arg(node.external.to_string())
+                .args(["--threads", "2"])
+                .envs(envs.iter().copied())
+                .stdout(Stdio::null())
+                .stderr(log);
+            Node {
+                id,
+                external: node.external,
+                peer: node.peer,
+                dir,
+                // The restored node identities contain no gateway key. Use the issuer's
+                // fresh gateway identity for STATUS against the restored peer sockets.
+                tls: ca.to_owned(),
+                child: Some(spawn(&mut cmd)),
+            }
+        })
+        .collect()
 }
 
 fn encode_metric_metadata(raw: &mut Vec<u8>, family: &str, help: &str, unit: &str) {
@@ -271,6 +355,7 @@ fn s5_online_consistent_backup_verify_and_restore_under_writes() {
     );
 
     // Issue a fresh independent CA for B2-isolated restore.
+    stop_source(&mut nodes);
     let new_ca_dir = root.join("new-ca");
     issue_fresh_ca(&new_ca_dir, 3);
 
@@ -300,50 +385,13 @@ fn s5_online_consistent_backup_verify_and_restore_under_writes() {
         String::from_utf8_lossy(&restore_out.stdout),
         String::from_utf8_lossy(&restore_out.stderr)
     );
-    assert!(!restored_dir.join("tls").join("ca.key").exists());
 
-    // Stop and completely wipe the original cluster's disks to prove zero shared state.
-    let original_addrs: Vec<(u64, SocketAddr, SocketAddr)> =
-        nodes.iter().map(|n| (n.id, n.external, n.peer)).collect();
-    for node in &mut nodes {
-        node.kill();
+    // Wipe the original disks before booting to prove zero shared state.
+    for node in &nodes {
         fs::remove_dir_all(node.dir.join("disk")).unwrap();
     }
-
-    // Boot a fresh 3-node cluster directly from the restored bundle + fresh CA directories.
-    let restored_config = restored_dir.join("cluster.json");
-    let restored_tls = restored_dir.join("tls");
-    let mut restored_nodes = Vec::new();
-    for (id, external, peer) in original_addrs {
-        assert!(!restored_tls
-            .join(format!("node-{id}"))
-            .join("ca.key")
-            .exists());
-        let log = File::create(root.join(format!("restored-node-{id}.log"))).unwrap();
-        let mut cmd = Command::new(config.with_file_name("hourwing-test-server"));
-        cmd.arg("--tablet-cluster-dir")
-            .arg(restored_dir.join(format!("node-{id}")))
-            .arg("--tablet-config")
-            .arg(&restored_config)
-            .arg("--peer-tls-dir")
-            .arg(restored_tls.join(format!("node-{id}")))
-            .arg("--tablet-node")
-            .arg(id.to_string())
-            .arg("--listen")
-            .arg(external.to_string())
-            .args(["--threads", "2"])
-            .stdout(Stdio::null())
-            .stderr(log);
-        let child = spawn(&mut cmd);
-        restored_nodes.push(Node {
-            id,
-            external,
-            peer,
-            dir: restored_dir.join(format!("node-{id}")),
-            tls: restored_tls.clone(),
-            child: Some(child),
-        });
-    }
+    let server = config.with_file_name("hourwing-test-server");
+    let restored_nodes = start_restored(&nodes, &server, &restored_dir, &new_ca_dir, &[]);
     wait_for_ready_ingresses(&restored_nodes);
 
     // Verify 100% of every sample acknowledged BEFORE the online cut reads back identically.
@@ -575,6 +623,7 @@ fn v2_backup_b1_r1_metadata_b3_and_legacy_v1_rejection() {
         .expect("bundle sha256")
         .to_owned();
 
+    stop_source(&mut nodes);
     let new_ca = root.join("fresh-ca-meta");
     issue_fresh_ca(&new_ca, 3);
     let restored = root.join("restored-meta");
@@ -604,38 +653,8 @@ fn v2_backup_b1_r1_metadata_b3_and_legacy_v1_rejection() {
         String::from_utf8_lossy(&restore_out.stderr)
     );
 
-    let addrs: Vec<(u64, SocketAddr, SocketAddr)> =
-        nodes.iter().map(|n| (n.id, n.external, n.peer)).collect();
-    for node in &mut nodes {
-        node.kill();
-    }
-    let mut restored_nodes = Vec::new();
-    for (id, external, peer) in addrs {
-        let log = File::create(root.join(format!("meta-restored-{id}.log"))).unwrap();
-        let mut cmd = Command::new(config.with_file_name("hourwing-test-server"));
-        cmd.arg("--tablet-cluster-dir")
-            .arg(restored.join(format!("node-{id}")))
-            .arg("--tablet-config")
-            .arg(restored.join("cluster.json"))
-            .arg("--peer-tls-dir")
-            .arg(restored.join("tls").join(format!("node-{id}")))
-            .arg("--tablet-node")
-            .arg(id.to_string())
-            .arg("--listen")
-            .arg(external.to_string())
-            .args(["--threads", "2"])
-            .stdout(Stdio::null())
-            .stderr(log);
-        let child = spawn(&mut cmd);
-        restored_nodes.push(Node {
-            id,
-            external,
-            peer,
-            dir: restored.join(format!("node-{id}")),
-            tls: restored.join("tls"),
-            child: Some(child),
-        });
-    }
+    let server = config.with_file_name("hourwing-test-server");
+    let restored_nodes = start_restored(&nodes, &server, &restored, &new_ca, &[]);
     wait_for_ready_ingresses(&restored_nodes);
 
     // Restored cluster returns exact metric metadata for t:alpha and zero cross-tenant leakage on t:beta.
@@ -663,6 +682,102 @@ fn v2_backup_b1_r1_metadata_b3_and_legacy_v1_rejection() {
     );
 }
 
+pub(super) fn online_command(action: &str) -> Command {
+    let mut cmd = Command::new("python3");
+    cmd.arg("-B").arg(repo_online_py()).arg(action);
+    cmd
+}
+
+fn checked_output(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{cmd:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+pub(super) fn backup_digest(cmd: &mut Command, field: &str) -> String {
+    let stdout = checked_output(cmd);
+    let digest = stdout
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix(field))
+        .unwrap_or_else(|| panic!("missing {field} in {stdout}"));
+    assert_eq!(digest.len(), 64, "{stdout}");
+    digest.to_owned()
+}
+
+// B4 keeps the independent receipt digest and each node export available to an offline
+// assembler. The same inputs can be checked by more than one build.
+pub(super) struct ExportedCut {
+    url: String,
+    pub(super) receipt: PathBuf,
+    receipt_sha256: String,
+    exports: Vec<(u64, PathBuf)>,
+}
+
+impl ExportedCut {
+    pub(super) fn take(root: &Path, nodes: &[Node], cut_id: &str) -> Self {
+        let url = format!("http://{}", nodes[0].external);
+        let receipt = root.join("cut.json");
+        let receipt_sha256 = backup_digest(
+            online_command("cut")
+                .args(["--url", &url, "--cut-id", cut_id, "--receipt"])
+                .arg(&receipt),
+            "receipt_sha256=",
+        );
+        let mut cut = Self {
+            url,
+            receipt,
+            receipt_sha256,
+            exports: Vec::new(),
+        };
+        for node in nodes {
+            let export = root.join(format!("export-{}", node.id));
+            checked_output(
+                cut.command("export-node")
+                    .arg("--node")
+                    .arg(node.id.to_string())
+                    .arg("--snapshot")
+                    .arg(node.dir.join("disk/backups-v2").join(cut_id))
+                    .arg("--out")
+                    .arg(&export),
+            );
+            cut.exports.push((node.id, export));
+        }
+        cut
+    }
+
+    fn command(&self, action: &str) -> Command {
+        let mut cmd = online_command(action);
+        cmd.arg("--receipt")
+            .arg(&self.receipt)
+            .arg("--receipt-sha256")
+            .arg(&self.receipt_sha256);
+        cmd
+    }
+
+    pub(super) fn assemble(&self, config: &Path, bin: &Path, bundle: &Path) -> Command {
+        let mut cmd = self.command("assemble");
+        cmd.arg("--config")
+            .arg(config)
+            .arg("--backup")
+            .arg(bundle)
+            .arg("--hourwing-bin")
+            .arg(bin);
+        for (id, dir) in &self.exports {
+            cmd.arg("--node-dir").arg(format!("{id}={}", dir.display()));
+        }
+        cmd
+    }
+
+    fn cleanup(&self, bin: &Path, bundle: &Path, digest: &str) -> Command {
+        let mut cmd = self.command("cleanup");
+        cmd.args(["--url", &self.url, "--backup"])
+            .arg(bundle)
+            .args(["--sha256", digest, "--hourwing-bin"])
+            .arg(bin);
+        cmd
+    }
+}
+
 #[test]
 fn v2_backup_b4_multihost_cut_export_assemble_verify_single_node_restore_and_cleanup() {
     let temp = tempfile::tempdir().unwrap();
@@ -680,139 +795,21 @@ fn v2_backup_b4_multihost_cut_export_assemble_verify_single_node_restore_and_cle
     }
     wait_for_ready_ingresses(&nodes);
 
-    let online_py = repo_online_py();
+    let cut = ExportedCut::take(root, &nodes, "mh-01");
     let bin = hourwing_bin();
-    let url = format!("http://{}", nodes[0].external);
-    let receipt = root.join("cut.json");
-
-    // 1. cut
-    let cut_out = Command::new("python3")
-        .args(["-B"])
-        .arg(&online_py)
-        .args([
-            "cut",
-            "--url",
-            &url,
-            "--cut-id",
-            "mh-01",
-            "--receipt",
-            receipt.to_str().unwrap(),
-        ])
-        .output()
-        .expect("cut");
-    assert!(
-        cut_out.status.success(),
-        "cut failed: {}",
-        String::from_utf8_lossy(&cut_out.stderr)
-    );
-    let r_sha = String::from_utf8_lossy(&cut_out.stdout)
-        .split_whitespace()
-        .find_map(|tok| tok.strip_prefix("receipt_sha256="))
-        .expect("receipt_sha256")
-        .to_owned();
-
-    // 2. export-node on each node locally
-    let mut exports = Vec::new();
-    for node in &nodes {
-        let exp_dir = root.join(format!("export-{}", node.id));
-        let snap = node.dir.join("disk/backups-v2/mh-01");
-        let exp_out = Command::new("python3")
-            .args(["-B"])
-            .arg(&online_py)
-            .args([
-                "export-node",
-                "--receipt",
-                receipt.to_str().unwrap(),
-                "--receipt-sha256",
-                &r_sha,
-                "--node",
-                &node.id.to_string(),
-                "--snapshot",
-                snap.to_str().unwrap(),
-                "--out",
-                exp_dir.to_str().unwrap(),
-            ])
-            .output()
-            .expect("export-node");
-        assert!(
-            exp_out.status.success(),
-            "export-node {} failed: {}",
-            node.id,
-            String::from_utf8_lossy(&exp_out.stderr)
-        );
-        exports.push((node.id, exp_dir));
-    }
-
-    // 3. assemble
     let bundle = root.join("bundle-mh");
-    let mut cmd = Command::new("python3");
-    cmd.args(["-B"]).arg(&online_py).args([
-        "assemble",
-        "--receipt",
-        receipt.to_str().unwrap(),
-        "--receipt-sha256",
-        &r_sha,
-        "--config",
-        config.to_str().unwrap(),
-        "--backup",
-        bundle.to_str().unwrap(),
-        "--hourwing-bin",
-        bin.to_str().unwrap(),
-    ]);
-    for (id, dir) in &exports {
-        cmd.args(["--node-dir", &format!("{id}={}", dir.display())]);
-    }
-    let asm_out = cmd.output().expect("assemble");
-    assert!(
-        asm_out.status.success(),
-        "assemble failed: {}",
-        String::from_utf8_lossy(&asm_out.stderr)
-    );
-    let d_sha = String::from_utf8_lossy(&asm_out.stdout)
-        .split_whitespace()
-        .find_map(|tok| tok.strip_prefix("sha256="))
-        .expect("sha256")
-        .to_owned();
-
-    // 4. cleanup using verified receipt R + bundle D
-    let clean_out = Command::new("python3")
-        .args(["-B"])
-        .arg(&online_py)
-        .args([
-            "cleanup",
-            "--url",
-            &url,
-            "--receipt",
-            receipt.to_str().unwrap(),
-            "--receipt-sha256",
-            &r_sha,
-            "--backup",
-            bundle.to_str().unwrap(),
-            "--sha256",
-            &d_sha,
-            "--hourwing-bin",
-            bin.to_str().unwrap(),
-        ])
-        .output()
-        .expect("cleanup");
-    assert!(
-        clean_out.status.success(),
-        "cleanup failed: {}",
-        String::from_utf8_lossy(&clean_out.stderr)
-    );
+    let d_sha = backup_digest(&mut cut.assemble(&config, &bin, &bundle), "sha256=");
+    checked_output(&mut cut.cleanup(&bin, &bundle, &d_sha));
     for node in &nodes {
         assert!(!node.dir.join("disk/backups-v2/mh-01").exists());
     }
 
-    // 5. single-node restore publishes ONLY node-2 and its own new-CA identity
+    // Single-node restore publishes ONLY node-2 and its own new-CA identity.
     let new_ca = root.join("new-ca-mh");
     issue_fresh_ca(&new_ca, 3);
     let single_out = root.join("recovered-node-2");
-    let rest_out = Command::new("python3")
-        .args(["-B"])
-        .arg(&online_py)
+    let rest_out = online_command("restore")
         .args([
-            "restore",
             "--backup",
             bundle.to_str().unwrap(),
             "--sha256",
@@ -921,6 +918,7 @@ fn v2_backup_b2_isolated_ca_rejects_source_ca_and_cross_ca_mtls() {
     assert!(!bad_restore.exists());
 
     // B2: restore with fresh CA succeeds, and cross-CA verification in Rust confirms isolation.
+    stop_source(&mut nodes);
     let new_ca = root.join("new-ca-b2");
     issue_fresh_ca(&new_ca, 3);
     let restored = root.join("restored-b2");
@@ -950,6 +948,10 @@ fn v2_backup_b2_isolated_ca_rejects_source_ca_and_cross_ca_mtls() {
         String::from_utf8_lossy(&ok_out.stderr)
     );
 
+    assert_isolated_tls(&source_tls, &restored);
+}
+
+pub(super) fn assert_isolated_tls(source_tls: &Path, restored: &Path) {
     let src_fp =
         hourwing_cluster::product::inspect_peer_tls_fingerprints(&source_tls.join("node-1"))
             .expect("source CA fingerprints");
@@ -1141,6 +1143,59 @@ fn v2_backup_cut_status_and_cleanup_via_gateway() {
     );
 }
 
+fn stop_for_restart(node: &mut Node) {
+    let mut child = node.child.take().unwrap();
+    let sig = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sig.success());
+    let exit = child.wait().unwrap();
+    assert!(exit.success(), "node {} graceful stop: {exit:?}", node.id);
+}
+
+fn expand_cluster_to_four(root: &Path, tls: &Path, config: &Path, nodes: &mut Vec<Node>) {
+    issue_for_nodes(&root.join("hourwing-test-server"), tls, 4);
+    let dir4 = root.join("process-4");
+    fs::create_dir(&dir4).unwrap();
+    let sockets = [0, 1].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let mut node4 = Node {
+        id: 4,
+        external: sockets[0].local_addr().unwrap(),
+        peer: sockets[1].local_addr().unwrap(),
+        dir: dir4,
+        tls: tls.to_owned(),
+        child: None,
+    };
+    let mut topology: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    topology["join_peers"]["4"] = json!(node4.peer);
+    let staged = root.join("next-expand.json");
+    fs::write(&staged, serde_json::to_vec(&topology).unwrap()).unwrap();
+    fs::rename(&staged, config).unwrap();
+    drop(sockets);
+    node4.start(config, true);
+    nodes.push(node4);
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let state = raft_disk_state(&nodes[0]);
+        let catalog = &state["catalog"];
+        if catalog["storage_nodes"].as_object().unwrap().len() == 4
+            && catalog["expansion"].is_null()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "3->4 expansion stalled: {}",
+            catalog["expansion"]
+        );
+        thread::sleep(Duration::from_millis(150));
+    }
+    wait_for_ready_ingresses(nodes);
+    wait_for_dual_coverage(&nodes[0], "dual coverage after 3->4 expansion");
+}
+
 #[test]
 fn v2_backup_succeeds_after_rolling_restart_and_expansion() {
     let temp = tempfile::tempdir().unwrap();
@@ -1243,16 +1298,7 @@ fn v2_backup_succeeds_after_rolling_restart_and_expansion() {
     write_batch(&gateway, TIME_MS, 1.0);
 
     // 1. Graceful rolling restart of node 3 while writes continue, then wait for return & catch-up.
-    {
-        let mut child = nodes[2].child.take().unwrap();
-        let sig = Command::new("kill")
-            .args(["-TERM", &child.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(sig.success());
-        let exit = child.wait().unwrap();
-        assert!(exit.success(), "node 3 graceful stop: {exit:?}");
-    }
+    stop_for_restart(&mut nodes[2]);
     write_batch(&gateway, TIME_MS + 1_000, 2.0);
     nodes[2].start(&config, false);
     wait_for_ready_ingresses(&nodes);
@@ -1262,45 +1308,7 @@ fn v2_backup_succeeds_after_rolling_restart_and_expansion() {
     cut_and_cleanup_via_gateway(&gateway, "after-rolling-restart", 3);
 
     // 2. Online 3 -> 4 expansion, wait for convergence & dual coverage, then take V2 backup.
-    issue_for_nodes(&root.join("hourwing-test-server"), &tls, 4);
-    let dir4 = root.join("process-4");
-    fs::create_dir(&dir4).unwrap();
-    let sockets = [0, 1].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
-    let mut node4 = Node {
-        id: 4,
-        external: sockets[0].local_addr().unwrap(),
-        peer: sockets[1].local_addr().unwrap(),
-        dir: dir4,
-        tls: tls.clone(),
-        child: None,
-    };
-    let mut topology: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    topology["join_peers"]["4"] = json!(node4.peer);
-    let staged = root.join("next-expand.json");
-    fs::write(&staged, serde_json::to_vec(&topology).unwrap()).unwrap();
-    fs::rename(&staged, &config).unwrap();
-    drop(sockets);
-    node4.start(&config, true);
-    nodes.push(node4);
-
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        let state = raft_disk_state(&nodes[0]);
-        let catalog = &state["catalog"];
-        if catalog["storage_nodes"].as_object().unwrap().len() == 4
-            && catalog["expansion"].is_null()
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "3->4 expansion stalled: {}",
-            catalog["expansion"]
-        );
-        thread::sleep(Duration::from_millis(150));
-    }
-    wait_for_ready_ingresses(&nodes);
-    wait_for_dual_coverage(&nodes[0], "dual coverage after 3->4 expansion");
+    expand_cluster_to_four(root, &tls, &config, &mut nodes);
     write_batch(&gateway, TIME_MS + 2_000, 3.0);
 
     // V2 backup must succeed after 3->4 expansion catch-up across all 4 storage nodes.

@@ -5,6 +5,9 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "drain/relocation_generation.rs"]
+mod relocation_generation;
+
 #[test]
 fn s5_graceful_node_drain_and_undrain_under_writes() {
     let temp = tempfile::tempdir().unwrap();

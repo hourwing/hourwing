@@ -3,7 +3,32 @@
 use super::*;
 use hourwing_remote::histogram::{encode_sample, Histogram, HistogramCounts, ResetHint};
 
-fn quota_write(ingress: &Node, timestamp: i64) -> (usize, usize) {
+#[path = "receipts/restart.rs"]
+mod restart;
+
+struct QuotaReceipt {
+    samples: usize,
+    histograms: usize,
+    exemplars: usize,
+    body: String,
+}
+
+fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 128 {
+        out.push(value as u8 | 128);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn quota_write_with(
+    ingress: &Node,
+    sample_timestamp: impl Fn(u8) -> i64,
+    sample_value: impl Fn(u8) -> f64,
+    histogram_for: impl Fn(u8) -> Histogram,
+    exemplar_timestamp: impl Fn(u8) -> i64,
+    exemplar_value: impl Fn(u8) -> f64,
+) -> QuotaReceipt {
     let mut raw = Vec::new();
     let mut symbols = vec![
         String::new(),
@@ -16,9 +41,119 @@ fn quota_write(ingress: &Node, timestamp: i64) -> (usize, usize) {
     let trace_key = symbols.len() as u8;
     symbols.push("trace_id".into());
     for symbol in symbols {
-        raw.extend([0x22, symbol.len() as u8]);
+        raw.push(0x22);
+        push_varint(&mut raw, symbol.len() as u64);
         raw.extend(symbol.as_bytes());
     }
+    for index in 0..64u8 {
+        let mut sample = Vec::new();
+        let (metric, field) = if index % 2 == 0 {
+            sample.push(9);
+            sample.extend(sample_value(index).to_le_bytes());
+            sample.push(16);
+            push_varint(&mut sample, sample_timestamp(index) as u64);
+            (2, 18)
+        } else {
+            let histogram = histogram_for(index);
+            histogram.validate().expect("valid RW2 native histogram");
+            encode_sample(sample_timestamp(index), &histogram, &mut sample);
+            (3, 26)
+        };
+        let mut exemplar = vec![0x0a, 2, trace_key, 5 + index, 0x11];
+        exemplar.extend(exemplar_value(index).to_le_bytes());
+        exemplar.push(0x18);
+        push_varint(&mut exemplar, exemplar_timestamp(index) as u64);
+
+        let mut series = vec![10, 4, 1, metric, 4, 5 + index, field];
+        push_varint(&mut series, sample.len() as u64);
+        series.extend(sample);
+        series.push(0x22);
+        push_varint(&mut series, exemplar.len() as u64);
+        series.extend(exemplar);
+
+        raw.push(0x2a);
+        push_varint(&mut raw, series.len() as u64);
+        raw.extend(series);
+    }
+    let body = snappy_compress(&raw);
+    let mut connection =
+        TcpStream::connect_timeout(&ingress.external, Duration::from_secs(2)).unwrap();
+    connection
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        connection,
+        "POST /r/limited/api/v1/write HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Encoding: snappy\r\nContent-Type: application/x-protobuf;proto=io.prometheus.write.v2.Request\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    connection.write_all(&body).unwrap();
+    let mut response = String::new();
+    connection.read_to_string(&mut response).unwrap();
+    let (head, reply_body) = response
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("incomplete HTTP 429 receipt response:\n{response}"));
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    assert!(status_line.starts_with("HTTP/1.1 429"), "{response}");
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = line
+            .split_once(':')
+            .unwrap_or_else(|| panic!("malformed HTTP header {line:?} in:\n{response}"));
+        headers.push((key.trim(), value.trim()));
+    }
+    let content_lengths: Vec<&str> = headers
+        .iter()
+        .filter_map(|&(key, value)| key.eq_ignore_ascii_case("content-length").then_some(value))
+        .collect();
+    assert!(
+        content_lengths.len() <= 1,
+        "duplicate Content-Length header in 429 receipt: {content_lengths:?}\n{response}"
+    );
+    if let Some(&len_str) = content_lengths.first() {
+        let expected_len = len_str
+            .parse::<usize>()
+            .unwrap_or_else(|err| panic!("invalid Content-Length {len_str:?}: {err}\n{response}"));
+        assert_eq!(
+            reply_body.len(),
+            expected_len,
+            "truncated HTTP 429 receipt body (got {}, expected {expected_len}):\n{response}",
+            reply_body.len()
+        );
+    }
+    let header = |name: &str| {
+        let matches: Vec<&str> = headers
+            .iter()
+            .filter_map(|&(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected exactly one {name} header in 429 receipt, got {matches:?}\n{response}"
+        );
+        matches[0].parse::<usize>().unwrap_or_else(|err| {
+            panic!(
+                "invalid integer for {name}={:?}: {err}\n{response}",
+                matches[0]
+            )
+        })
+    };
+    let samples = header("x-prometheus-remote-write-samples-written");
+    let histograms = header("x-prometheus-remote-write-histograms-written");
+    let exemplars = header("x-prometheus-remote-write-exemplars-written");
+    QuotaReceipt {
+        samples,
+        histograms,
+        exemplars,
+        body: reply_body.to_owned(),
+    }
+}
+
+fn quota_write(ingress: &Node, timestamp: i64) -> (usize, usize) {
     let histogram = Histogram {
         schema: 0,
         zero_threshold: 0.0,
@@ -34,76 +169,16 @@ fn quota_write(ingress: &Node, timestamp: i64) -> (usize, usize) {
             negative_deltas: vec![],
         },
     };
-    for index in 0..64u8 {
-        let mut sample = Vec::new();
-        let (metric, field) = if index % 2 == 0 {
-            sample.push(9);
-            sample.extend(f64::from(index + 1).to_le_bytes());
-            sample.push(16);
-            let mut remaining = timestamp as u64;
-            while remaining >= 128 {
-                sample.push(remaining as u8 | 128);
-                remaining >>= 7;
-            }
-            sample.push(remaining as u8);
-            (2, 18)
-        } else {
-            encode_sample(timestamp, &histogram, &mut sample);
-            (3, 26)
-        };
-        let mut exemplar = vec![0x0a, 2, trace_key, 5 + index, 0x11];
-        exemplar.extend(f64::from(index + 1).to_le_bytes());
-        exemplar.push(0x18);
-        let mut remaining = timestamp as u64;
-        while remaining >= 128 {
-            exemplar.push(remaining as u8 | 128);
-            remaining >>= 7;
-        }
-        exemplar.push(remaining as u8);
-        raw.extend([
-            0x2a,
-            10 + sample.len() as u8 + exemplar.len() as u8,
-            10,
-            4,
-            1,
-            metric,
-            4,
-            5 + index,
-            field,
-            sample.len() as u8,
-        ]);
-        raw.extend(sample);
-        raw.extend([0x22, exemplar.len() as u8]);
-        raw.extend(exemplar);
-    }
-    let body = snappy_compress(&raw);
-    let mut connection =
-        TcpStream::connect_timeout(&ingress.external, Duration::from_secs(2)).unwrap();
-    connection
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    write!(connection, "POST /r/limited/api/v1/write HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Encoding: snappy\r\nContent-Type: application/x-protobuf;proto=io.prometheus.write.v2.Request\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
-    connection.write_all(&body).unwrap();
-    let mut response = String::new();
-    connection.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 429"), "{response}");
-    let header = |name: &str| {
-        response
-            .lines()
-            .find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                key.eq_ignore_ascii_case(name)
-                    .then(|| value.trim().parse::<usize>().unwrap())
-            })
-            .unwrap()
-    };
-    let written = header("x-prometheus-remote-write-samples-written");
-    let histograms = header("x-prometheus-remote-write-histograms-written");
-    assert_eq!(
-        header("x-prometheus-remote-write-exemplars-written"),
-        written + histograms
+    let receipt = quota_write_with(
+        ingress,
+        |_| timestamp,
+        |index| f64::from(index + 1),
+        |_| histogram.clone(),
+        |_| timestamp,
+        |index| f64::from(index + 1),
     );
-    (written, histograms)
+    assert_eq!(receipt.exemplars, receipt.samples + receipt.histograms);
+    (receipt.samples, receipt.histograms)
 }
 
 #[test]

@@ -3,6 +3,13 @@
 
 use super::*;
 
+#[cfg(all(unix, debug_assertions))]
+#[path = "otlp/exemplar_upgrade.rs"]
+mod exemplar_upgrade;
+
+#[path = "otlp/metric_resolution.rs"]
+mod metric_resolution;
+
 fn varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         out.push(value as u8 | 0x80);
