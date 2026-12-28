@@ -1147,6 +1147,7 @@ impl StorageNode {
         }
         {
             let mut leases = self.leases.write();
+            let mut first_revocation = None;
             let reported = watermarks.iter().map(|wm| (wm.group, wm.tablet));
             for (group, tid) in reported.chain(extra_tablets) {
                 let fence = self
@@ -1178,14 +1179,23 @@ impl StorageNode {
                         .map_err(|_| ClusterHttpError::unavailable("invalid primary lease"))?,
                     ),
                 };
-                lease
-                    .install_heartbeat_grant(
-                        fence.installed_epoch,
-                        sent,
-                        grant.granted_local_lease_ns,
-                        clock,
-                    )
-                    .map_err(|_| ClusterHttpError::unavailable("primary lease renewal failed"))?;
+                if let Err(error) = lease.install_heartbeat_grant(
+                    fence.installed_epoch,
+                    sent,
+                    grant.granted_local_lease_ns,
+                    clock,
+                ) {
+                    let failure = ClusterHttpError::unavailable("primary lease renewal failed");
+                    if !matches!(error, ContractError::LeaseRevoked { .. }) {
+                        return Err(failure);
+                    }
+                    // A handoff can revoke locally before the leader sees DEPART.
+                    // Finish installing or clearing the other tablets' grants.
+                    first_revocation.get_or_insert(failure);
+                }
+            }
+            if let Some(error) = first_revocation {
+                return Err(error);
             }
         }
         control_plane

@@ -2905,6 +2905,90 @@ mod tests {
     }
 
     #[test]
+    fn handoff_revocation_does_not_skip_other_primary_grants_or_withdrawals() {
+        // Node 1 owns tablets 1, 4 and 7. The fence snapshot reports them in ID order.
+        let mut specs = build_uniform_shared_specs(3, 8).unwrap();
+        for spec in &mut specs {
+            spec.epoch = Epoch(2);
+        }
+        let live = &specs[3];
+        for (revoked, withdrawn) in [(&specs[0], &specs[6]), (&specs[6], &specs[0])] {
+            let temp = tempfile::tempdir().unwrap();
+            let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+            let rpc = PeerRpc::for_test(
+                1,
+                Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)])),
+            );
+            let clock = Arc::new(SystemMonoClock::new());
+            let control = Arc::new(
+                LocalControlPlane::new(
+                    &[NodeId(1), NodeId(2), NodeId(3)],
+                    &specs,
+                    &[],
+                    LeaseTimingConfig::default(),
+                )
+                .unwrap(),
+            );
+            let primary = open_node(
+                temp.path(),
+                rpc,
+                control.clone(),
+                clock.clone(),
+                &specs,
+                false,
+            );
+            let (id, node) = primary.product_node().unwrap();
+            let cached = primary.renew_node_leases(id, node).unwrap();
+            let old_deadline = node.leases.read()[&live.tablet_id].expires_at().unwrap();
+
+            // The outgoing primary has revoked locally. The leader still grants
+            // that epoch but has already withdrawn a different tablet's grant.
+            node.leases
+                .write()
+                .get_mut(&revoked.tablet_id)
+                .unwrap()
+                .revoke(revoked.epoch);
+            control
+                .confirm_lease_revoked(id, withdrawn.tablet_id, withdrawn.epoch, clock.now())
+                .unwrap();
+            clock.floor_ns.fetch_add(1_000_000_000, Ordering::SeqCst);
+            let error = primary.renew_node_leases(id, node).unwrap_err();
+            assert_eq!(error.status_code, 503);
+            assert_eq!(error.message, "primary lease renewal failed");
+
+            // All three routes still look valid in the pre-handoff snapshot.
+            // Admission must use the updated local authority for each request.
+            let requests = single_tablet_requests([revoked, live, withdrawn].map(|spec| {
+                let mut request = sub(1, 1);
+                request.tablet_id = spec.tablet_id;
+                request.epoch = spec.epoch;
+                request.series[0].slot = SlotId(spec.slot_range.start);
+                request
+            }));
+            let plan = primary
+                .plan_primary_writes(id, node, &requests, cached, || panic!("matching routes"))
+                .unwrap();
+            let refusal = plan.admissions[0].as_ref().unwrap_err();
+            assert_eq!(refusal.status_code, 503);
+            assert_eq!(
+                refusal.message,
+                ContractError::LeaseRevoked {
+                    tablet_id: revoked.tablet_id,
+                    revoked_epoch: revoked.epoch,
+                }
+                .to_string()
+            );
+            assert!(plan.admissions[1].is_ok());
+            assert_eq!(plan.tickets.len(), 1);
+            assert!(plan.tickets[&(id, live.tablet_id)].deadline > old_deadline);
+            assert_eq!(plan.admissions[2].as_ref().unwrap_err().status_code, 503);
+            assert_eq!(node.leases.read()[&withdrawn.tablet_id].expires_at(), None);
+            assert_eq!(plan.targets.len(), 1);
+            assert_eq!(plan.targets[&live.tablet_id].2, live.secondary);
+        }
+    }
+
+    #[test]
     fn primary_write_refreshes_a_route_older_than_the_installed_grant_before_wal() {
         let temp = tempfile::tempdir().unwrap();
         let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
