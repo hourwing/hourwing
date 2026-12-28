@@ -1,0 +1,19 @@
+{
+  "tablet_id": 1,
+  "slots": [0, 127],
+  "watermark": {"epoch": 1, "committed_seq": 1},
+  "series": [
+    {
+      "scope_id": 2,
+      "series_id": 1,
+      "canonical_labels": [
+        {"name": "__name__", "value": "http_requests_total"},
+        {"name": "cluster", "value": "east"},
+        {"name": "instance", "value": "192.0.2.8:8080"},
+        {"name": "namespace", "value": "prod"},
+        {"name": "pod", "value": "checkout-pod"}
+      ],
+      "first_origin": {"epoch": 1, "tablet_seq": 1, "ordinal": 0}
+    }
+  ]
+}

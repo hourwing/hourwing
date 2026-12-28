@@ -6,6 +6,9 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "membership/founding_move.rs"]
+mod founding_move;
+
 #[test]
 fn s5_drain_and_remove_storage_learner_under_writes() {
     let temp = tempfile::tempdir().unwrap();

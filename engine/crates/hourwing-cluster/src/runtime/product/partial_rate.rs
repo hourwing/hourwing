@@ -12,7 +12,9 @@ use std::mem::size_of;
 
 mod extrema;
 mod node;
+mod query_timing;
 mod replies;
+use query_timing::{Phase, QueryTiming};
 pub(in crate::runtime) use replies::RateReplies;
 
 const RATE_WINDOW_MS: i64 = 300_000;
@@ -530,6 +532,25 @@ impl ClusterRuntime {
         deadline: Instant,
         cancel: &Arc<AtomicBool>,
     ) -> Result<ProductPartialOutcome, ClusterHttpError> {
+        QueryTiming::observe(|timing| {
+            self.product_partials_with_timing(
+                auth, snapshot, expression, expr, grid, deadline, cancel, timing,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn product_partials_with_timing(
+        &self,
+        auth: &AuthorizedReadContext,
+        snapshot: &RoutingTableSnapshot,
+        expression: &str,
+        expr: &parser::Expr,
+        grid: QueryGrid,
+        deadline: Instant,
+        cancel: &Arc<AtomicBool>,
+        timing: &mut QueryTiming,
+    ) -> Result<ProductPartialOutcome, ClusterHttpError> {
         check_deadline_or_cancel(deadline, cancel)?;
         if self.product.is_none() || expression.len() > MAX_PLAN_BYTES {
             return Ok(ProductPartialOutcome::Ineligible);
@@ -553,6 +574,7 @@ impl ClusterRuntime {
             if plan.ordinary() {
                 // The ordinary read performs its own authorization, fanout,
                 // coverage, matcher checks and ticket verification.
+                timing.enter(Phase::PlannerBypass);
                 return Ok(ProductPartialOutcome::Ordinary(plan));
             }
             Some(plan)
@@ -634,12 +656,14 @@ impl ClusterRuntime {
         if owners.is_empty() {
             return Ok(ProductPartialOutcome::Ineligible);
         }
+        timing.enter(Phase::Fanout);
         let inline = owners.swap_remove(
             owners
                 .iter()
                 .position(|n| n.target_node.0 == product.rpc.id)
                 .unwrap_or(0),
         );
+        let has_workers = !owners.is_empty();
         let tasks = owners
             .into_iter()
             .map(|owner| {
@@ -649,8 +673,19 @@ impl ClusterRuntime {
             .collect();
         let (first, others) = product
             .fanout
-            .execute(|| work.read(inline, Some(self)), tasks)
+            .execute(
+                || {
+                    timing.enter(Phase::Inline);
+                    let result = work.read(inline, Some(self));
+                    if has_workers {
+                        timing.enter(Phase::Wait);
+                    }
+                    result
+                },
+                tasks,
+            )
             .map_err(|_| ClusterHttpError::internal("rate partial worker stopped"))?;
+        timing.enter(Phase::Collect);
         let node_results = std::iter::once(first).chain(others);
         let budget = &work.budget;
         let batches_held = &work.batches_held;
@@ -668,6 +703,7 @@ impl ClusterRuntime {
         if needs_evaluator {
             // Older peers and low-reduction windows should take exactly the
             // same pinned-view path as a coordinator without this extension.
+            timing.enter(Phase::Declined);
             return Ok(if let Some(plan) = window {
                 plan.declined(&self.window_planner);
                 ProductPartialOutcome::Ordinary(plan)
@@ -678,6 +714,7 @@ impl ClusterRuntime {
         if exceeds_partial_budget {
             // A small selection can still fit the existing read path when a
             // tablet's broader physical scan would exceed the partial budget.
+            timing.enter(Phase::PartialBudget);
             return Ok(if let Some(plan) = window {
                 plan.declined(&self.window_planner);
                 ProductPartialOutcome::Ordinary(plan)
@@ -686,6 +723,7 @@ impl ClusterRuntime {
             });
         }
         check_deadline_or_cancel(deadline, cancel)?;
+        timing.enter(Phase::Merge);
         results.sort_unstable_by_key(|(group, tablet, _, _)| (*group, *tablet));
         let mut tickets = Vec::with_capacity(results.len());
         let mut batches = Vec::new();
@@ -719,7 +757,8 @@ impl ClusterRuntime {
         let (merged, counts) = match merged {
             Ok(pair) => pair,
             Err(PushdownError::MemoryBudgetExceeded { .. }) => {
-                return Ok(ProductPartialOutcome::Ineligible)
+                timing.enter(Phase::MergeBudget);
+                return Ok(ProductPartialOutcome::Ineligible);
             }
             Err(error) => return Err(map_pushdown_error(error)),
         };
@@ -1960,3 +1999,6 @@ mod tests {
         check_group_payload(&decoded, PartialAggOp::Group, &["instance".into()], 1).unwrap();
     }
 }
+
+#[cfg(test)]
+mod window_compat;

@@ -2,6 +2,10 @@
 
 use super::*;
 
+#[cfg(all(unix, debug_assertions))]
+#[path = "strict_metadata/upgrade.rs"]
+mod upgrade;
+
 #[test]
 fn strict_routes_and_durable_metadata_across_ingresses() {
     let temp = tempfile::tempdir().unwrap();

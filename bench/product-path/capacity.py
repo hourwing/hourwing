@@ -3,6 +3,9 @@
 
 The number of metrics grows with total cardinality. One dashboard always scans
 one complete 200k-series metric. Every wave refreshes every ID in every metric.
+
+For an existing three-host cluster use --external --help. That live preflight
+has its own receipt and does not perform the local restart or judge G7.
 """
 import argparse
 import hashlib
@@ -311,6 +314,11 @@ def run(args, cluster, report):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if any(arg.split("=", 1)[0] in ("--external", "--endpoint") for arg in argv):
+        from capacity_external import main as external_main
+        return external_main(argv)
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--out", type=Path, required=True)

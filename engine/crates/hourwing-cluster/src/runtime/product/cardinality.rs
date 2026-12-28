@@ -97,6 +97,7 @@ impl ShardLedgerEntry {
     }
 }
 
+pub(crate) mod activation;
 mod blocks;
 pub(crate) mod governance;
 pub(crate) mod scheduler;

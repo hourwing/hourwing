@@ -17,6 +17,9 @@ use std::fmt::Write as _;
 pub(crate) mod backup;
 pub(crate) mod cardinality;
 mod fanout;
+#[cfg(test)]
+mod governance_compat;
+mod move_evidence;
 mod partial_rate;
 pub(crate) mod repair;
 pub(crate) mod scheduler;

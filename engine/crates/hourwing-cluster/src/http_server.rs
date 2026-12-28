@@ -908,6 +908,7 @@ impl ClusterHttpApp {
         self.runtime.append_exemplar_metrics(&mut out);
         crate::peer_tls::append_metrics(&mut out);
         self.runtime.append_product_maintenance_metrics(&mut out);
+        self.runtime.append_backup_v2_metrics(&mut out);
         crate::latency::append(&mut out);
         let mut resp = plain_reply(StatusCode::OK, out);
         resp.headers_mut().insert(

@@ -1,0 +1,36 @@
+[
+  {
+    "scope": 2, "cluster": "east", "namespace": "prod", "source": "export-a",
+    "event_id": "vip-only", "at_ms": 10, "protocol": "TCP",
+    "caller": {"pod_uid": "pod-a", "instance": "192.0.2.8:8080"},
+    "service": {"vip": "10.96.0.42:80"}
+  },
+  {
+    "scope": 2, "cluster": "east", "namespace": "prod", "source": "export-a",
+    "event_id": "paired", "at_ms": 19, "protocol": "TCP",
+    "caller": {"pod_uid": "pod-a", "instance": "192.0.2.8:8080"},
+    "service": {"vip": "10.96.0.42:80", "service_uid": "service-1"},
+    "backend": {"pod_uid": "pod-a", "instance": "192.0.2.8:8080"}
+  },
+  {
+    "scope": 2, "cluster": "east", "namespace": "prod", "source": "export-a",
+    "event_id": "gap", "at_ms": 20, "protocol": "TCP",
+    "caller": {"pod_uid": "pod-a", "instance": "192.0.2.8:8080"},
+    "service": {"vip": "10.96.0.42:80", "service_uid": "service-1"},
+    "backend": {"pod_uid": "pod-a", "instance": "192.0.2.8:8080"}
+  },
+  {
+    "scope": 2, "cluster": "east", "namespace": "prod", "source": "export-a",
+    "event_id": "reused", "at_ms": 30, "protocol": "TCP",
+    "caller": {"pod_uid": "pod-b", "instance": "192.0.2.8:8080"},
+    "service": {"vip": "10.96.0.42:80", "service_uid": "service-1"},
+    "backend": {"pod_uid": "pod-b", "instance": "192.0.2.8:8080"}
+  },
+  {
+    "scope": 2, "cluster": "east", "namespace": "prod", "source": "export-a",
+    "event_id": "stale", "at_ms": 30, "protocol": "TCP",
+    "caller": {"pod_uid": "pod-b", "instance": "192.0.2.8:8080"},
+    "service": {"vip": "10.96.0.42:80", "service_uid": "service-1"},
+    "backend": {"pod_uid": "pod-a", "instance": "192.0.2.8:8080"}
+  }
+]

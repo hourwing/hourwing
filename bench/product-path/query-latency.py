@@ -11,6 +11,10 @@ hashes each query's canonical answer so the comparison also proves equal results
                              [--max-active-series N] [--dataset DIR]
     query-latency.py measure --binary B --loadgen L --work DIR --label NAME [--qps 40]
     query-latency.py restart --binary B --work DIR [--rounds 5]
+    query-latency.py external --help
+
+The opt-in external workflow freezes queries, reads one existing Hourwing or VictoriaMetrics
+tenant at a time and compares the two receipts offline. It never manages a cluster.
 
 Above 2 million series per node, pass `--max-active-series` to raise the default scope's
 cardinality quota. While a cluster runs, `pids.json` in the work directory lists its node PIDs.
@@ -400,7 +404,12 @@ def restart(args):
     (work / f'restart-{args.label}.json').write_text(json.dumps(receipt, indent=2) + '\n')
 
 
-def main():
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ['external']:
+        from query_external import main as external_main
+        return external_main(argv[1:], query_mix)
+
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -426,7 +435,7 @@ def main():
             p.add_argument('--qps', type=float, default=40)
             p.add_argument('--duration', type=float, default=60)
             p.add_argument('--warmup', type=float, default=10)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     {'ingest': ingest, 'measure': measure, 'restart': restart}[args.command](args)
 
 

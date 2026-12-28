@@ -16,6 +16,9 @@
 //!   28..32: footer_crc32c = crc32c(0..28): u32 LE
 //! ```
 
+pub mod cold;
+pub mod tiered_read;
+
 use crate::codec::{
     append_framed_block, build_encoded_sample_section_slice, compact_exemplar_versions,
     decode_exemplar_block_visit, decode_origin_seq, decode_page_index, decode_part_series_index,
@@ -400,9 +403,10 @@ impl<Fl: File> L1PartReader<Fl> {
             .u32_le()
             .map_err(|_| ContractError::CorruptFormat("L1 meta version"))?;
         if version != L1_FORMAT_VERSION && version != L1_FORMAT_VERSION_V2 {
-            return Err(ContractError::CorruptFormat(
-                "unsupported L1 format version",
-            ));
+            return Err(ContractError::UnsupportedFormat {
+                format: "HWPART01 L1 part format_version",
+                found: version,
+            });
         }
         let part_id = r
             .uvarint()

@@ -5,6 +5,8 @@
 //! and renders a clean cluster topology, Raft consensus, node health, tablet placement (RF=2, or
 //! RF=1 in single-node mode, which the output warns about), and self-monitoring summary.
 
+mod move_preflight;
+
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -584,8 +586,12 @@ pub fn run_relocate_voter(mut args: impl Iterator<Item = String>) -> Result<(), 
 
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut url = DEFAULT_URL.to_owned();
+    let mut url_explicit = false;
     let mut json_output = false;
     let mut token_file = None;
+    let mut move_preflight_node: Option<u64> = None;
+    let mut status_file: Option<String> = None;
+    let mut redact = false;
 
     while let Some(arg) = args.next() {
         let (key, val_opt) = match arg.split_once('=') {
@@ -597,6 +603,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 url = val_opt
                     .or_else(|| args.next())
                     .ok_or_else(|| "missing value for --url".to_owned())?;
+                url_explicit = true;
             }
             "--bearer-token-file" => {
                 token_file = Some(
@@ -606,16 +613,113 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 );
             }
             "--json" if val_opt.is_none() => json_output = true,
+            "--move-preflight-node" => {
+                if move_preflight_node.is_some() {
+                    return Err("duplicate --move-preflight-node flag".to_owned());
+                }
+                let raw = val_opt
+                    .or_else(|| args.next())
+                    .ok_or_else(|| "missing value for --move-preflight-node".to_owned())?;
+                let id = raw.parse::<u64>().map_err(|_| {
+                    format!("invalid --move-preflight-node '{raw}': expected integer >= 1")
+                })?;
+                if id == 0 {
+                    return Err(format!(
+                        "invalid --move-preflight-node '{raw}': expected integer >= 1"
+                    ));
+                }
+                move_preflight_node = Some(id);
+            }
+            "--status-file" => {
+                if status_file.is_some() {
+                    return Err("duplicate --status-file flag".to_owned());
+                }
+                status_file = Some(
+                    val_opt
+                        .or_else(|| args.next())
+                        .ok_or_else(|| "missing value for --status-file".to_owned())?,
+                );
+            }
+            "--redact" if val_opt.is_none() => redact = true,
             "-h" | "--help" => {
-                eprintln!("usage: hourwing status [--url http://127.0.0.1:9201] [--json] [--bearer-token-file PATH]");
+                eprintln!(
+                    "usage: hourwing status [--url http://127.0.0.1:9201] [--json] [--bearer-token-file PATH]"
+                );
+                eprintln!(
+                    "       hourwing status --move-preflight-node ID [--url http://127.0.0.1:9201] [--bearer-token-file PATH] [--status-file PATH] [--redact] [--json]"
+                );
+                eprintln!(
+                    "  --move-preflight-node ID  Read-only preflight check for moving active voter node ID one host at a time."
+                );
+                eprintln!(
+                    "                            Uses only GET /api/v1/status/cluster (or offline --status-file), never mutates"
+                );
+                eprintln!(
+                    "                            cluster state or runs DNS probes, and never issues an unconditional go."
+                );
+                eprintln!(
+                    "  --status-file PATH        Evaluate an existing status JSON snapshot offline (requires --move-preflight-node)."
+                );
+                eprintln!(
+                    "  --redact                  Redact source URL/path, cluster name, and peer endpoints in preflight output."
+                );
                 return Ok(());
             }
             other => {
                 return Err(format!(
-                    "unknown status flag '{other}'; expected --url URL, --json or --bearer-token-file PATH"
+                    "unknown status flag '{other}'; expected --url URL, --json, --bearer-token-file PATH, --move-preflight-node ID, --status-file PATH or --redact"
                 ));
             }
         }
+    }
+
+    if let Some(target_node_id) = move_preflight_node {
+        if status_file.is_some() && (url_explicit || token_file.is_some()) {
+            return Err(
+                "--status-file cannot be combined with --url or --bearer-token-file".to_owned(),
+            );
+        }
+        let (doc, source) = if let Some(path) = status_file {
+            let bytes = move_preflight::read_status_file(&path, MAX_STATUS_BYTES)?;
+            let doc: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("parse status JSON from '{path}': {e}"))?;
+            (doc, format!("file://{path}"))
+        } else {
+            let token = load_bearer_token(token_file)?;
+            let (status_code, body) = fetch_cluster_status(&url, token.as_deref())?;
+            if status_code != 200 {
+                let snippet = String::from_utf8_lossy(&body);
+                let target_label = if redact { "<redacted>" } else { url.as_str() };
+                return Err(format!(
+                    "GET {target_label}/api/v1/status/cluster returned HTTP {status_code}: {}",
+                    snippet.trim()
+                ));
+            }
+            let doc: Value = serde_json::from_slice(&body)
+                .map_err(|e| format!("parse cluster status JSON: {e}"))?;
+            (
+                doc,
+                format!("{}/api/v1/status/cluster", url.trim_end_matches('/')),
+            )
+        };
+
+        let report =
+            move_preflight::evaluate_move_preflight(&doc, target_node_id, &source, redact)?;
+        if json_output {
+            let pretty = serde_json::to_string_pretty(&report.to_json())
+                .map_err(|e| format!("format move preflight JSON: {e}"))?;
+            println!("{pretty}");
+        } else {
+            print!("{}", report.format_human());
+        }
+        return report.exit_result();
+    }
+
+    if status_file.is_some() {
+        return Err("--status-file requires --move-preflight-node ID".to_owned());
+    }
+    if redact {
+        return Err("--redact requires --move-preflight-node ID".to_owned());
     }
 
     let token = load_bearer_token(token_file)?;

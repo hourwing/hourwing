@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod codec;
+pub mod cold_s3;
 pub mod compaction;
 pub mod l0_part;
 pub mod l1_part;

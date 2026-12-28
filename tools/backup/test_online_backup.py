@@ -153,7 +153,9 @@ def _make_v2_manifest_and_catalog(store_dir: Path) -> None:
     os.chmod(manifest_path, 0o600)
 
 
-def _make_node_snapshot(node_dir: Path, node_id: int, manifest: dict | None = None) -> None:
+def _make_node_snapshot(
+    node_dir: Path, node_id: int, manifest: dict | None = None, *, removed_ids: tuple[int, ...] = (),
+) -> None:
     node_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     (node_dir / "tablet-enrolled").write_bytes(b"hourwing-tablet-v1\n")
     os.chmod(node_dir / "tablet-enrolled", 0o600)
@@ -167,7 +169,13 @@ def _make_node_snapshot(node_dir: Path, node_id: int, manifest: dict | None = No
             {
                 "log": {},
                 "last_membership": {},
-                "catalog": {},
+                # Legacy catalogs omit cluster_version, which defaults to version 1.
+                "catalog": {
+                    "catalog_version": 1,
+                    "storage_nodes": {},
+                    **({"removed_nodes": removed_ids} if removed_ids else {}),
+                    "tablets": [],
+                },
                 "snapshots_built": 0,
                 "snapshots_installed": 0,
             }
@@ -184,6 +192,7 @@ def _make_v2_fixture(
     """Create V2 source snapshots and a matching receipt, retaining retired peer IDs."""
     genesis = {"cluster": "t", "tablets": 8, "peers": {str(i): f"127.0.0.1:{9300+i}" for i in (1, 2, 3)}}
     joins = {str(i): f"127.0.0.1:{9300+i}" for i in range(4, max(active_ids) + 1)}
+    removed_ids = tuple(i for i in range(1, max(active_ids) + 1) if i not in active_ids)
     attempt = "a" * 32
     ca_sha = "1" * 64
     cut_point = {
@@ -211,7 +220,7 @@ def _make_v2_fixture(
         sdir = root / f"src-node-{nid}"
         sdir.mkdir(mode=0o700)
         payload = sdir / "payload"
-        _make_node_snapshot(payload, nid, genesis)
+        _make_node_snapshot(payload, nid, genesis, removed_ids=removed_ids)
         if joins:
             (payload / "tablet-joins.json").write_text(json.dumps(joins), encoding="utf-8")
             os.chmod(payload / "tablet-joins.json", 0o600)
@@ -464,6 +473,9 @@ class OnlineBackupTests(unittest.TestCase):
                 1,
                 "verify must refuse V1 bundle by default",
             )
+            self.assertEqual(online.main([
+                "restore-plan", "--backup", str(bundle), "--sha256", checksum, "--hourwing-bin", sys.executable,
+            ]), 1)
             # Explicit --legacy-integrity-only succeeds for file integrity only.
             self.assertEqual(
                 online.main([
@@ -535,10 +547,48 @@ class OnlineBackupTests(unittest.TestCase):
                     1,
                 )
 
-                # Full restore merges node-1 + node-2 cluster_meta.json into all founding nodes
-                # and emits separate derived-metadata-manifest.json without modifying bundle.
                 new_tls = root / "fresh-ca"
                 new_ca_sha, _ = _make_synthetic_tls_dir(new_tls, b"fresh-independent-ca-seed")
+                plan = ["restore-plan", "--backup", str(bundle), "--hourwing-bin", str(fake_bin)]
+                with mock.patch.object(offline, "staging", side_effect=AssertionError), \
+                        mock.patch.object(online, "request_json", side_effect=AssertionError), \
+                        mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                    self.assertEqual(online.main([*plan, "--sha256", checksum]), 0)
+                report = json.loads(stdout.getvalue())
+                sizes = {
+                    str(n): sum(p.stat().st_size for p in (bundle / f"data/node-{n}").rglob("*") if p.is_file())
+                    for n in (1, 2, 3)
+                }
+                self.assertEqual(report["sha256"], checksum)
+                self.assertEqual(report["selected_node_ids"], [1, 2, 3])
+                self.assertEqual(report["removed_node_ids"], [])
+                self.assertEqual(report["payload_bytes_by_node"], sizes)
+                self.assertEqual(report["selected_payload_bytes"], sum(sizes.values()))
+                self.assertIsNone(report["additional_space_required_bytes"])
+                self.assertFalse(report["space_verified"])
+                self.assertFalse(report["new_tls_checked"])
+                self.assertFalse(report["isolation_verified"])
+                self.assertFalse(report["restore_performed"])
+                self.assertEqual(report["restore_requires"]["--isolation"], ["source-stopped", "isolated-network"])
+                self.assertIn("fresh independent CA", report["restore_requires"]["--new-tls-dir"])
+                single = [*plan, "--sha256", checksum, "--node", "3", "--new-tls-dir"]
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                    self.assertEqual(online.main([*single, str(new_tls / "node-3")]), 0)
+                report = json.loads(stdout.getvalue())
+                self.assertTrue(report["new_tls_checked"])
+                self.assertEqual(report["selected_node_ids"], [3])
+                self.assertEqual(report["selected_payload_bytes"], sizes["3"])
+                self.assertNotIn(str(root), stdout.getvalue())
+                self.assertNotIn("127.0.0.1", stdout.getvalue())
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                        mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    self.assertEqual(online.main([*single, str(new_tls / "node-2")]), 1)
+                    self.assertEqual(online.main([*plan, "--sha256", "0" * 64]), 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertNotIn(str(root), stderr.getvalue())
+
+                # Full restore merges node-1 + node-2 cluster_meta.json into all founding nodes
+                # and emits separate derived-metadata-manifest.json without modifying bundle.
                 restored_all = root / "restored-all"
                 self.assertEqual(
                     online.main([
@@ -652,7 +702,7 @@ class OnlineBackupTests(unittest.TestCase):
             root = Path(tmp)
             path, sha, receipt, sources, config = _make_v2_fixture(root, active_ids=(1, 2, 4, 6))
             bundle = root / "bundle"
-            with mock.patch.object(online, "run_backup_inspect", side_effect=_fake_inspect_for(receipt)):
+            with mock.patch.object(online, "run_backup_inspect", side_effect=_fake_inspect_for(receipt)) as inspect:
                 _, digest, _, _ = online.assemble_v2_bundle(
                     receipt_path=path, receipt_sha256=sha, node_dirs=sources, config_path=config,
                     backup_path=bundle, hourwing_bin=Path(sys.executable),
@@ -660,6 +710,25 @@ class OnlineBackupTests(unittest.TestCase):
                 self.assertEqual(online.main([
                     "verify", "--backup", str(bundle), "--sha256", digest, "--hourwing-bin", sys.executable,
                 ]), 0)
+                plan = ["restore-plan", "--backup", str(bundle), "--sha256", digest, "--hourwing-bin", sys.executable]
+                inspect.reset_mock()
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                    self.assertEqual(online.main([*plan, "--node", "6"]), 0)
+                self.assertEqual(
+                    [call.args[1].name for call in inspect.call_args_list],
+                    ["node-1", "node-2", "node-4", "node-6"],
+                )
+                report = json.loads(stdout.getvalue())
+                self.assertEqual(report["founding_node_ids"], [1, 2, 3])
+                self.assertEqual(report["active_node_ids"], [1, 2, 4, 6])
+                self.assertEqual(report["removed_node_ids"], [3, 5])
+                self.assertEqual(report["selected_node_ids"], [6])
+                self.assertEqual(set(report["payload_bytes_by_node"]), {"1", "2", "4", "6"})
+                for retired in ("3", "5"):
+                    self.assertEqual(online.main([*plan, "--node", retired]), 1)
+                # A single-node plan still needs every other active node's proof.
+                (bundle / "data/proofs/node-2.json").unlink()
+                self.assertEqual(online.main([*plan, "--node", "6"]), 1)
             self.assertEqual((bundle / "data/cluster.json").read_bytes(), config.read_bytes())
             self.assertFalse((bundle / "data/node-3").exists())
             self.assertFalse((bundle / "data/node-5").exists())

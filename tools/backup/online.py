@@ -19,11 +19,18 @@ Supports multi-host and single-host workflows over the V2 online backup protocol
   every proof/payload digest, and runs `hourwing backup-inspect` across all nodes.
 - `cleanup`: verifies both `--receipt-sha256 R` and `--backup` against `--sha256 D`,
   then invokes owner-scoped `POST /api/v1/cluster/backup/v2/cleanup` for receipt nodes `N`.
+- `restore-plan`: verifies the full V2 bundle offline and prints a read-only JSON
+  plan for all active nodes or one `--node`, optionally checking fresh TLS identities.
 - `restore`: verifies `--backup` against `--sha256 D`, merges founding peers'
   `cluster_meta.json` offline with a separate `derived-metadata-manifest.json` (never
   modifying the verified bundle), and atomically publishes either all active nodes or a
   single `--node <id>`.
 - `create`: single-host convenience wrapper composing `cut -> assemble -> verify -> cleanup`.
+
+Use --wait-ms 0 with cut or create to skip the server's inline Finalize wait.
+A pending attempt is reported on stderr before polling. Only a
+completed, validated receipt permits publication. Use --ca-file for a private
+HTTPS CA, independently of the cluster fingerprints checked with --tls-dir.
 """
 
 from __future__ import annotations
@@ -32,12 +39,14 @@ import argparse
 import errno
 import fcntl
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -64,6 +73,10 @@ CUT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX_TOKEN_RE = re.compile(r"^[0-9a-f]{16,64}$")
 MAX_JSON_DOC_BYTES = 128 * 1024 * 1024  # Supports large 4096-tablet complete.json manifests.
+MAX_WAIT_MS = 25_000
+CUT_WAIT_MS = 5_000
+CREATE_WAIT_MS = 10_000
+HTTP_TIMEOUT = 30
 
 
 def is_strict_int(value: object) -> bool:
@@ -203,12 +216,48 @@ def check_no_alias_or_nesting(inputs: list[Path], output: Path) -> None:
 def load_bearer_token(path: Path | None) -> str | None:
     if path is None:
         return None
-    raw = read_regular_bytes(None, path, max_bytes=4096, allow_hardlinks=True).decode("utf-8").rstrip("\r\n")
+    raw = read_regular_bytes(None, path, max_bytes=4096, allow_hardlinks=True).rstrip(b"\r\n")
     offline.require(
-        bool(raw) and all(33 <= ord(c) <= 126 for c in raw),
+        bool(raw) and all(33 <= c <= 126 for c in raw),
         "invalid bearer token file",
     )
-    return raw
+    return raw.decode("ascii")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # Never forward an admin bearer token or replay an operation at another URL.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _transport_options(args: argparse.Namespace) -> dict[str, urllib.request.OpenerDirector]:
+    try:
+        parsed = urllib.parse.urlsplit(args.url)
+        valid = (
+            parsed.scheme in ("http", "https") and parsed.hostname
+            and parsed.username is None and parsed.port != 0 and not parsed.netloc.endswith(":")
+            and not re.search(r"[\s\\?#\x00-\x1f\x7f]", args.url)
+        )
+    except ValueError:
+        valid = False
+    offline.require(valid, "invalid --url: expected HTTP(S) without credentials, query or fragment")
+    ca_file = getattr(args, "ca_file", None)
+    if ca_file is None:
+        return {}
+    offline.require(parsed.scheme == "https", "--ca-file requires an HTTPS --url")
+    try:
+        pem = read_regular_bytes(None, ca_file, max_bytes=4 * 1024 * 1024, allow_hardlinks=True)
+        # Only the supplied trust roots, with certificate and hostname checks enabled.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cadata=pem.decode("ascii"))
+        offline.require(context.cert_store_stats()["x509_ca"] > 0, "no CA certificates")
+    except (OSError, ValueError, offline.BackupError):
+        raise offline.BackupError("invalid --ca-file: expected a readable PEM CA bundle") from None
+    return {"opener": urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=context))}
+
+
+def _unknown_attempt(detail: object) -> bool:
+    return isinstance(detail, str) and bool(re.search(r"\bunknown (?:backup v2 )?attempt\b", detail, re.I))
 
 
 def request_json(
@@ -218,7 +267,8 @@ def request_json(
     method: str = "POST",
     payload: dict | None = None,
     token: str | None = None,
-    timeout: int = 30,
+    timeout: float = HTTP_TIMEOUT,
+    opener: urllib.request.OpenerDirector | None = None,
 ) -> dict:
     target = url.rstrip("/") + endpoint
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -227,27 +277,53 @@ def request_json(
         headers["Content-Type"] = "application/json"
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(target, data=body, headers=headers, method=method)
+    if opener is None:
+        opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(16 * 1024 * 1024)
+        req = urllib.request.Request(target, data=body, headers=headers, method=method)
+        with opener.open(req, timeout=timeout) as resp:
+            limit = 16 * 1024 * 1024
+            raw = resp.read(limit + 1)
+            offline.require(len(raw) <= limit, f"response too large from {endpoint}")
     except urllib.error.HTTPError as err:
-        detail = err.read(2048).decode("utf-8", errors="replace").strip()
-        raise offline.BackupError(
-            f"HTTP {err.code} from {endpoint}: {detail or err.reason}"
-        ) from None
-    except urllib.error.URLError as err:
-        raise offline.BackupError(f"cannot reach {endpoint}: {err.reason}") from None
-    doc = parse_json_strict(raw, f"HTTP response from {endpoint}")
+        # A proxy or server can echo Authorization in the reason, body or JSON keys.
+        message = f"HTTP {err.code} from {endpoint}"
+        try:
+            with err:
+                if "/status?" in endpoint and _unknown_attempt(err.read(4096).decode("utf-8", errors="replace")):
+                    message += " (unknown backup V2 attempt, possible leader change)"
+        except (OSError, http.client.HTTPException, ValueError):
+            pass  # Preserve the HTTP status even when the diagnostic body was interrupted.
+        raise offline.BackupError(message) from None
+    except (OSError, http.client.HTTPException, ValueError) as err:
+        reason = err.reason if isinstance(err, urllib.error.URLError) else err
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            raise offline.BackupError(f"TLS certificate verification failed for {endpoint}") from None
+        if isinstance(reason, TimeoutError):
+            message = f"timed out requesting {endpoint}"
+            if endpoint.endswith("/cut"):
+                message += " (cut outcome unknown, check the cluster before retrying)"
+            raise offline.BackupError(message) from None
+        raise offline.BackupError(f"cannot reach {endpoint}") from None
+    try:
+        doc = parse_json_strict(raw, f"HTTP response from {endpoint}")
+    except (offline.BackupError, ValueError, RecursionError):
+        raise offline.BackupError(f"invalid JSON from {endpoint}") from None
+    if isinstance(doc, dict) and _unknown_attempt(doc.get("error")):
+        raise offline.BackupError(f"unknown backup V2 attempt from {endpoint} (possible leader change)")
     offline.require(
-        isinstance(doc, dict) and doc.get("status") == "success" and isinstance(doc.get("data"), dict),
+        isinstance(doc, dict) and doc.get("status") == "success"
+        and doc.get("error") is None and isinstance(doc.get("data"), dict),
         f"unexpected response from {endpoint}",
     )
     return doc["data"]
 
 
-def post_json(url: str, endpoint: str, payload: dict | None, token: str | None) -> dict:
-    return request_json(url, endpoint, method="POST", payload=payload, token=token)
+def post_json(
+    url: str, endpoint: str, payload: dict | None, token: str | None,
+    *, opener: urllib.request.OpenerDirector | None = None,
+) -> dict:
+    return request_json(url, endpoint, method="POST", payload=payload, token=token, opener=opener)
 
 
 def resolve_hourwing_bin(explicit: Path | None, forbidden_roots: list[Path]) -> Path:
@@ -934,36 +1010,80 @@ def merge_founding_cluster_meta(
 # ===========================================================================
 
 
-def cmd_cut(args: argparse.Namespace) -> int:
-    token = load_bearer_token(args.bearer_token_file)
-    if args.cut_id is not None:
-        offline.require(bool(CUT_ID_RE.fullmatch(args.cut_id)), "invalid --cut-id")
-    offline.require(
-        not args.receipt.exists() and not args.receipt.is_symlink(),
-        f"receipt output path already exists: {args.receipt}",
-    )
-    payload: dict[str, object] = {"wait_ms": 5000}
-    if args.cut_id:
-        payload["cut_id"] = args.cut_id
-    resp = post_json(args.url, "/api/v1/cluster/backup/v2/cut", payload, token)
+def _cut_and_wait(
+    args: argparse.Namespace, token: str | None, transport: dict, *, default_wait_ms: int,
+) -> tuple[dict, list[dict]]:
+    wait_ms = getattr(args, "wait_ms", default_wait_ms)
+    timeout = getattr(args, "timeout", 300)
+    offline.require(is_strict_int(wait_ms) and 0 <= wait_ms <= MAX_WAIT_MS, f"--wait-ms must be 0..{MAX_WAIT_MS}")
+    offline.require(is_strict_int(timeout) and 0 < timeout <= sys.maxsize, "invalid --timeout: expected positive seconds")
+    payload: dict[str, object] = {"wait_ms": wait_ms}
+    cut_id = args.cut_id
+    if cut_id is not None:
+        offline.require(bool(CUT_ID_RE.fullmatch(cut_id)) and ".." not in cut_id, "invalid --cut-id")
+        payload["cut_id"] = cut_id
+
+    # POST exactly once. Even wait_ms=0 can return an already-complete or failed job.
+    resp = post_json(args.url, "/api/v1/cluster/backup/v2/cut", payload, token, **transport)
     attempt = require_hex_token(resp.get("attempt"), "response attempt")
-    deadline = time.monotonic() + max(5, args.timeout)
-    while resp.get("state") == "pending":
-        offline.require(time.monotonic() < deadline, f"timed out waiting for V2 finalize attempt={attempt}")
-        time.sleep(0.25)
-        query = urllib.parse.urlencode({"attempt": attempt})
+    offline.require(attempt != token, "invalid response attempt")
+    query = urllib.parse.urlencode({"attempt": attempt})
+    deadline = None
+    timed_out = f"timed out waiting for V2 finalize attempt={attempt}"
+    while True:
+        state = resp.get("state")
+        if _unknown_attempt(resp.get("error")) or state == "unknown":
+            raise offline.BackupError(f"unknown backup V2 attempt={attempt} (possible leader change)")
+        offline.require(resp.get("attempt") == attempt, f"V2 status attempt mismatch for attempt={attempt}")
+        if "cut_id" in resp:
+            actual = resp["cut_id"]
+            offline.require(
+                isinstance(actual, str) and CUT_ID_RE.fullmatch(actual) and ".." not in actual
+                and (cut_id is None or cut_id == actual),
+                f"invalid or mismatched V2 cut_id for attempt={attempt}",
+            )
+            cut_id = actual
+        if state == "failed":
+            raise offline.BackupError(f"backup V2 cut failed for attempt={attempt}")
+        offline.require(resp.get("error") is None, f"unexpected V2 error for attempt={attempt}")
+        if state == "complete":
+            receipt = resp.get("receipt")
+            offline.require(
+                isinstance(receipt, dict) and receipt.get("attempt") == attempt
+                and (cut_id is None or receipt.get("cut_id") == cut_id),
+                f"missing or mismatched V2 receipt for attempt={attempt}",
+            )
+            return receipt, validate_v2_receipt(receipt)
+        offline.require(
+            state == "pending" and resp.get("receipt") is None,
+            f"unexpected V2 cut state for attempt={attempt}",
+        )
+        if deadline is None:
+            deadline = time.monotonic() + timeout
+            print(f"cut pending attempt={attempt}", file=sys.stderr, flush=True)
+        remaining = deadline - time.monotonic()
+        offline.require(remaining > 0, timed_out)
+        time.sleep(min(0.25, remaining))
+        remaining = deadline - time.monotonic()
+        offline.require(remaining > 0, timed_out)
         resp = request_json(
             args.url,
             f"/api/v1/cluster/backup/v2/status?{query}",
             method="GET",
             token=token,
+            timeout=min(HTTP_TIMEOUT, remaining),
+            **transport,
         )
+        offline.require(time.monotonic() < deadline, timed_out)
+
+
+def cmd_cut(args: argparse.Namespace) -> int:
     offline.require(
-        resp.get("state") == "complete" and isinstance(resp.get("receipt"), dict),
-        f"backup V2 cut did not complete: {resp.get('error') or resp.get('state')}",
+        not args.receipt.exists() and not args.receipt.is_symlink(),
+        f"receipt output path already exists: {args.receipt}",
     )
-    receipt = resp["receipt"]
-    validate_v2_receipt(receipt)
+    token = load_bearer_token(args.bearer_token_file)
+    receipt, _ = _cut_and_wait(args, token, _transport_options(args), default_wait_ms=CUT_WAIT_MS)
     receipt_bytes = (json.dumps(receipt, sort_keys=True, indent=2) + "\n").encode("utf-8")
     receipt_sha256 = sha256_bytes(receipt_bytes)
     write_private_file_atomic(args.receipt, receipt_bytes)
@@ -1472,7 +1592,22 @@ def cmd_verify(args: argparse.Namespace) -> int:
         return 0
 
 
+def _cleanup_snapshots(
+    url: str, token: str | None, transport: dict, receipt: dict, nodes: list[dict],
+) -> dict:
+    payload = {
+        "cut_id": receipt["cut_id"],
+        "attempt": receipt["attempt"],
+        "nodes": [
+            {"node_id": n["node_id"], "nonce": n["owner"]["nonce"]}
+            for n in nodes
+        ],
+    }
+    return post_json(url, "/api/v1/cluster/backup/v2/cleanup", payload, token, **transport)
+
+
 def cmd_cleanup(args: argparse.Namespace) -> int:
+    transport = _transport_options(args)
     token = load_bearer_token(args.bearer_token_file)
     receipt_bytes, receipt, nodes = _load_verified_receipt(args.receipt, args.receipt_sha256)
     offline.require(not args.backup.is_symlink(), "expected a real backup directory")
@@ -1487,16 +1622,92 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                 and bundle_receipt_bytes == receipt_bytes,
                 "bundle cut-receipt.json does not match --receipt / --receipt-sha256",
             )
-    payload = {
-        "cut_id": receipt["cut_id"],
-        "attempt": receipt["attempt"],
-        "nodes": [
-            {"node_id": n["node_id"], "nonce": n["owner"]["nonce"]}
-            for n in nodes
-        ],
-    }
-    resp = post_json(args.url, "/api/v1/cluster/backup/v2/cleanup", payload, token)
+    resp = _cleanup_snapshots(args.url, token, transport, receipt, nodes)
     print(f"cleanup OK cut={receipt['cut_id']} attempt={receipt['attempt']} nodes={len(resp.get('nodes', []))}")
+    return 0
+
+
+def _restore_node_ids(
+    inspections: dict[int, dict], node: int | None,
+) -> tuple[list[int], list[int], list[int]]:
+    active_ids = sorted(inspections)
+    founding_ids = sorted(int(k) for k in inspections[active_ids[0]]["genesis_peers"])
+    if node is not None:
+        offline.require(
+            node in active_ids,
+            f"--node {node} is not an active node in this backup (active={active_ids})",
+        )
+    return founding_ids, active_ids, active_ids if node is None else [node]
+
+
+def _removed_node_ids(data_fd: int, active_ids: list[int]) -> list[int]:
+    # All inspections agree on K's catalog digest. A configured join address
+    # alone cannot distinguish a retired ID from a future join.
+    with offline.directory(data_fd, f"node-{active_ids[0]}", private=True) as node_fd:
+        raft = read_regular_bytes(node_fd, "raft-state.json", private=True)
+    removed = parse_json_strict(raft, "raft-state.json")["catalog"].get("removed_nodes", [])
+    offline.require(
+        isinstance(removed, list)
+        and all(is_strict_int(n) and n > 0 and n not in active_ids for n in removed)
+        and len(set(removed)) == len(removed),
+        "invalid removed nodes",
+    )
+    return sorted(removed)
+
+
+def cmd_restore_plan(args: argparse.Namespace) -> int:
+    # Native tools and malformed metadata can include paths or private data in errors.
+    failure = "restore-plan requires a complete V2 backup, matching --sha256 and trusted --hourwing-bin"
+    try:
+        offline.require(not args.backup.is_symlink(), "expected a real backup directory")
+        backup_path = args.backup.resolve(strict=True)
+        roots = [backup_path]
+        if args.new_tls_dir is not None:
+            roots.append(args.new_tls_dir)
+        with offline.directory(None, backup_path, private=True) as bundle_fd:
+            offline.require(peek_bundle_format(bundle_fd) == FORMAT_V2, "expected a V2 backup")
+            receipt, inspections, (digest, _, _) = verify_v2_bundle(
+                backup_path, bundle_fd, args.sha256,
+                hourwing_bin=resolve_hourwing_bin(args.hourwing_bin, roots),
+            )
+            failure = f"--node must be an active node in this backup (active={sorted(inspections)})"
+            founding, active, selected = _restore_node_ids(inspections, args.node)
+            failure = "restore-plan could not validate the restore metadata"
+            with offline.directory(bundle_fd, "data", private=True) as data_fd:
+                merge_founding_cluster_meta(data_fd, founding, active)
+                removed = _removed_node_ids(data_fd, active)
+        if args.new_tls_dir is not None:
+            failure = "restore-plan failed fresh CA and identity checks for --new-tls-dir"
+            validate_new_tls_dir_for_restore(
+                args.new_tls_dir, selected, receipt, single_node_mode=(args.node is not None),
+            )
+    except (offline.BackupError, ValueError, TypeError, AttributeError, KeyError, RuntimeError):
+        raise offline.BackupError(failure) from None
+
+    # Each receipt total was matched against complete.json and the actual payload files.
+    payload = {entry["node_id"]: entry["bytes"] for entry in receipt["nodes"]}
+    print(json.dumps({
+        "command": "restore-plan",
+        "backup_format": FORMAT_V2,
+        "cut_id": receipt["cut_id"],
+        "sha256": digest,
+        "founding_node_ids": founding,
+        "active_node_ids": active,
+        "removed_node_ids": removed,
+        "selected_node_ids": selected,
+        "payload_bytes_by_node": payload,
+        "selected_payload_bytes": sum(payload[n] for n in selected),
+        "additional_space_required_bytes": None,
+        "space_verified": False,
+        "restore_requires": {
+            "--isolation": ["source-stopped", "isolated-network"],
+            "--new-tls-dir": "fresh independent CA and new identities for selected nodes",
+            "--out": "new destination directory",
+        },
+        "new_tls_checked": args.new_tls_dir is not None,
+        "isolation_verified": False,
+        "restore_performed": False,
+    }, indent=2, sort_keys=True))
     return 0
 
 
@@ -1523,18 +1734,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
         receipt, inspections, (digest, files, total_bytes) = verify_v2_bundle(
             backup_path, bundle_fd, args.sha256, hourwing_bin=hourwing_bin
         )
-        active_ids = sorted(inspections.keys())
-        first_ins = inspections[active_ids[0]]
-        founding_ids = sorted(int(k) for k in first_ins["genesis_peers"].keys())
-
-        if args.node is not None:
-            offline.require(
-                args.node in active_ids,
-                f"--node {args.node} is not an active node in this backup (active={active_ids})",
-            )
-            publish_ids = [args.node]
-        else:
-            publish_ids = active_ids
+        founding_ids, active_ids, publish_ids = _restore_node_ids(inspections, args.node)
 
         # B2 technical isolation: validate fresh independent CA + per-node identities BEFORE staging.
         new_ca_sha256, tls_ident_dirs = validate_new_tls_dir_for_restore(
@@ -1602,38 +1802,16 @@ def cmd_restore(args: argparse.Namespace) -> int:
 
 
 def create_online_backup(args: argparse.Namespace) -> tuple[str, str, int, int]:
-    token = load_bearer_token(args.bearer_token_file)
     offline.require(not args.config.is_symlink() and args.config.is_file(), "invalid --config file")
-    if args.cut_id is not None:
-        offline.require(bool(CUT_ID_RE.fullmatch(args.cut_id)), "invalid --cut-id")
     snapshot_root = None
     if getattr(args, "snapshot_root", None) is not None:
         offline.require(not args.snapshot_root.is_symlink(), "invalid --snapshot-root symlink")
         snapshot_root = args.snapshot_root.resolve(strict=True)
         offline.require(snapshot_root.is_dir(), "invalid --snapshot-root directory")
 
-    payload: dict[str, object] = {"wait_ms": 10000}
-    if args.cut_id:
-        payload["cut_id"] = args.cut_id
-    resp = post_json(args.url, "/api/v1/cluster/backup/v2/cut", payload, token)
-    attempt = require_hex_token(resp.get("attempt"), "response attempt")
-    deadline = time.monotonic() + getattr(args, "timeout", 300)
-    while resp.get("state") == "pending":
-        offline.require(time.monotonic() < deadline, f"timed out waiting for V2 finalize attempt={attempt}")
-        time.sleep(0.25)
-        query = urllib.parse.urlencode({"attempt": attempt})
-        resp = request_json(
-            args.url,
-            f"/api/v1/cluster/backup/v2/status?{query}",
-            method="GET",
-            token=token,
-        )
-    offline.require(
-        resp.get("state") == "complete" and isinstance(resp.get("receipt"), dict),
-        f"backup V2 cut failed: {resp.get('error') or resp.get('state')}",
-    )
-    receipt = resp["receipt"]
-    nodes = validate_v2_receipt(receipt)
+    transport = _transport_options(args)
+    token = load_bearer_token(args.bearer_token_file)
+    receipt, nodes = _cut_and_wait(args, token, transport, default_wait_ms=CREATE_WAIT_MS)
 
     node_dirs: dict[int, Path] = {}
     for node_entry in nodes:
@@ -1677,23 +1855,33 @@ def create_online_backup(args: argparse.Namespace) -> tuple[str, str, int, int]:
         verify_v2_bundle(published, pub_fd, checksum, hourwing_bin=hourwing_bin)
 
     if not args.keep_node_snapshots:
-        cleanup_payload = {
-            "cut_id": cut_id,
-            "attempt": receipt["attempt"],
-            "nodes": [
-                {"node_id": n["node_id"], "nonce": n["owner"]["nonce"]}
-                for n in nodes
-            ],
-        }
         try:
-            post_json(args.url, "/api/v1/cluster/backup/v2/cleanup", cleanup_payload, token)
+            _cleanup_snapshots(args.url, token, transport, receipt, nodes)
         except offline.BackupError as cleanup_err:
             raise offline.BackupError(
                 f"bundle published and verified (cut={cut_id} sha256={checksum} path={published}), "
-                f"but temporary node snapshot cleanup failed: {cleanup_err}; "
-                f"retry cleanup with `online.py cleanup --url {args.url} --backup {published} --sha256 {checksum}`"
+                f"but temporary node snapshot cleanup failed: {cleanup_err}. "
+                f"Retry online.py cleanup with the same connection options, --backup {published} "
+                f"--sha256 {checksum} --receipt {published / 'data' / 'cut-receipt.json'} "
+                f"--receipt-sha256 {receipt_sha256}"
             ) from None
     return cut_id, checksum, files, total_bytes
+
+
+def _add_connection_options(parser: argparse.ArgumentParser, *, wait_ms: int | None = None) -> None:
+    parser.add_argument("--url", required=True, help="Node or gateway HTTP(S) URL")
+    parser.add_argument("--bearer-token-file", type=Path, default=None)
+    parser.add_argument("--ca-file", type=Path, help="PEM CA bundle for the HTTPS endpoint (default: system trust)")
+    if wait_ms is not None:
+        parser.add_argument("--cut-id", default=None, help="Optional explicit cut identifier")
+        parser.add_argument(
+            "--wait-ms", type=int, default=wait_ms,
+            help=f"Initial server wait, 0..{MAX_WAIT_MS} ms (default: {wait_ms}). Use 0 to poll asynchronously.",
+        )
+        parser.add_argument(
+            "--timeout", type=int, default=300,
+            help="Seconds to poll Finalize after a pending response (default: 300)",
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1701,11 +1889,8 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     p_cut = commands.add_parser("cut", allow_abbrev=False)
-    p_cut.add_argument("--url", required=True, help="Node or gateway HTTP URL")
+    _add_connection_options(p_cut, wait_ms=CUT_WAIT_MS)
     p_cut.add_argument("--receipt", required=True, type=Path, help="New file path to save V2 cut receipt")
-    p_cut.add_argument("--cut-id", default=None, help="Optional explicit cut identifier")
-    p_cut.add_argument("--bearer-token-file", type=Path, default=None)
-    p_cut.add_argument("--timeout", type=int, default=300, help="Async finalize poll timeout in seconds")
 
     p_export = commands.add_parser("export-node", allow_abbrev=False)
     p_export.add_argument("--receipt", required=True, type=Path, help="V2 cut receipt JSON path")
@@ -1724,15 +1909,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_assemble.add_argument("--hourwing-bin", type=Path, default=None, help="Trusted hourwing binary for backup-inspect")
 
     p_create = commands.add_parser("create", allow_abbrev=False)
-    p_create.add_argument("--url", required=True, help="Node or gateway HTTP URL")
+    _add_connection_options(p_create, wait_ms=CREATE_WAIT_MS)
     p_create.add_argument("--config", required=True, type=Path, help="Path to cluster.json")
     p_create.add_argument("--tls-dir", type=Path, default=None, help="Optional public CA dir for fingerprint check only")
     p_create.add_argument("--backup", required=True, type=Path, help="New backup bundle directory")
-    p_create.add_argument("--cut-id", default=None, help="Optional explicit cut identifier")
     p_create.add_argument("--snapshot-root", type=Path, default=None, help="Trusted local root constraining snapshot_dir")
     p_create.add_argument("--hourwing-bin", type=Path, default=None, help="Trusted hourwing binary for backup-inspect")
-    p_create.add_argument("--bearer-token-file", type=Path, default=None)
-    p_create.add_argument("--timeout", type=int, default=300)
     p_create.add_argument(
         "--keep-node-snapshots",
         action="store_true",
@@ -1750,13 +1932,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_cleanup = commands.add_parser("cleanup", allow_abbrev=False)
-    p_cleanup.add_argument("--url", required=True, help="Node or gateway HTTP URL")
-    p_cleanup.add_argument("--bearer-token-file", type=Path, default=None)
+    _add_connection_options(p_cleanup)
     p_cleanup.add_argument("--receipt", required=True, type=Path, help="V2 cut receipt JSON path")
     p_cleanup.add_argument("--receipt-sha256", required=True, help="Independent expected SHA-256 of receipt")
     p_cleanup.add_argument("--backup", required=True, type=Path, help="Published V2 backup bundle directory")
     p_cleanup.add_argument("--sha256", required=True, help="Expected V2 bundle SHA-256 digest")
     p_cleanup.add_argument("--hourwing-bin", type=Path, default=None, help="Trusted hourwing binary for backup-inspect")
+
+    p_plan = commands.add_parser(
+        "restore-plan", allow_abbrev=False,
+        description="Verify the whole V2 backup offline and print a JSON plan without restoring. "
+                    "Payload bytes exclude extra space needed for restore (unknown, reported as null). "
+                    "Operational isolation must be confirmed separately at restore time.",
+    )
+    p_plan.add_argument("--backup", required=True, type=Path, help="V2 backup bundle directory")
+    p_plan.add_argument("--sha256", required=True, help="Independent expected V2 bundle SHA-256 digest")
+    p_plan.add_argument("--node", type=int, help="Plan for one original active node ID (default: all active nodes)")
+    p_plan.add_argument("--new-tls-dir", type=Path, help="Optionally check fresh CA and selected node identities")
+    p_plan.add_argument("--hourwing-bin", type=Path, help="Trusted hourwing binary for backup-inspect")
 
     p_restore = commands.add_parser("restore", allow_abbrev=False)
     p_restore.add_argument("--backup", required=True, type=Path, help="V2 backup bundle directory")
@@ -1797,6 +1990,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_verify(args)
         if args.command == "cleanup":
             return cmd_cleanup(args)
+        if args.command == "restore-plan":
+            return cmd_restore_plan(args)
         if args.command == "restore":
             return cmd_restore(args)
         raise offline.BackupError(f"unknown command: {args.command}")

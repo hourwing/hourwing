@@ -5,6 +5,14 @@
 
 use super::*;
 
+#[cfg(all(unix, debug_assertions))]
+#[path = "upgrade/learner_raise.rs"]
+mod learner_raise;
+
+#[cfg(all(unix, debug_assertions))]
+#[path = "upgrade/native_histograms.rs"]
+pub(super) mod native_histograms;
+
 const NEXT: &str = "peer=1..=2,cluster=1..=2";
 
 /// Starts `node` on its existing disk as this release (`None`) or as the one `versions` names.

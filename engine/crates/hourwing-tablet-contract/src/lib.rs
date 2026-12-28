@@ -8,6 +8,9 @@
 
 pub mod coverage;
 pub mod engine;
+pub mod entity_events;
+pub mod entity_resolution;
+pub mod equipment_history;
 pub mod error;
 pub mod fence;
 pub mod format;

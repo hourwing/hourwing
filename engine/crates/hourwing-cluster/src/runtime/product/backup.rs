@@ -21,6 +21,10 @@
 //!    (outside `payload/`, non-self-hashed), polled idempotently by `attempt` until full `V2CutReceipt`.
 //! 10. `AbortV2` / `CleanupV2`: owner/nonce/inode/symlink-verified atomic trash-move + unlink strictly
 //!     for the exact receipt nodes `N`. Legacy V1 RPC/HTTP stages are explicitly rejected (no silent fallback).
+//!
+//! Set `HOURWING_BACKUP_V2_METRICS=1` at startup to expose process-local observations on `/metrics`.
+
+mod metrics;
 
 use super::*;
 use crate::control_plane::{
@@ -583,6 +587,7 @@ struct CoordinatorV2Job {
     freeze_ms: u64,
     nodes: BTreeMap<u64, CoordinatorPendingNode>,
     outcome: CoordinatorJobOutcome,
+    observation: metrics::CoordinatorAttempt,
 }
 
 enum CoordinatorJobOutcome {
@@ -597,6 +602,7 @@ pub(crate) struct BackupV2RuntimeState {
     node_sessions: BTreeMap<(String, String), NodeBackupV2Session>,
     /// Coordinator async Finalize jobs keyed by `attempt`.
     coordinator_jobs: BTreeMap<String, CoordinatorV2Job>,
+    metrics: metrics::BackupMetrics,
 }
 
 impl BackupV2RuntimeState {
@@ -1345,6 +1351,7 @@ impl ClusterRuntime {
                 };
 
                 // Reserve monotonic non-reopenable write-freeze generation.
+                let reserved_at = Instant::now();
                 let receipt = match product
                     .writes
                     .reserve_backup(&owner, Duration::from_millis(clamped_ms))
@@ -1371,7 +1378,9 @@ impl ClusterRuntime {
                     pool.checkpoint_for_backup_prepare()
                         .map_err(|e| format!("prepare backup checkpoint on node-{my_id}: {e}"))
                 })() {
-                    product.writes.release_backup(&owner, Some(receipt.generation));
+                    if product.writes.release_backup(&owner, Some(receipt.generation)) {
+                        metrics::record_release(product, &owner, Instant::now());
+                    }
                     let _op = product.backup_op_lock.lock();
                     let _ = remove_owned_v2_dir(
                         cluster_dir,
@@ -1390,6 +1399,7 @@ impl ClusterRuntime {
                 {
                     let mut v2 = product.backup_v2.lock();
                     v2.prune_old_sessions();
+                    v2.metrics.reserved(&owner, &receipt, reserved_at);
                     v2.node_sessions.insert(
                         (cut_id, attempt),
                         NodeBackupV2Session {
@@ -1468,7 +1478,8 @@ impl ClusterRuntime {
                     .backup_control
                     .as_ref()
                     .ok_or_else(|| "backup control callbacks unavailable".to_owned())?;
-                self.verify_v2_session_peer(&cut_id, &attempt, &nonce, generation, peer)?;
+                let observation =
+                    self.verify_v2_session_peer(&cut_id, &attempt, &nonce, generation, peer)?;
 
                 let clamped_ms = lease_ms.clamp(MIN_FREEZE_LEASE_MS, MAX_FREEZE_LEASE_MS);
                 let deadline = Instant::now() + Duration::from_millis(clamped_ms);
@@ -1515,6 +1526,7 @@ impl ClusterRuntime {
                     }
                 };
 
+                observation.frozen(&freeze_receipt, Instant::now());
                 let primary_commits = node.pool.read().primary_commit_watermarks();
                 Ok(BackupRpcReply::FrozenV2 {
                     node_id: my_id,
@@ -1842,12 +1854,16 @@ impl ClusterRuntime {
                     nonce,
                 };
                 let w_rel = product.writes.release_backup(&owner, generation);
+                let released_at = Instant::now();
                 let m_rel = self.unfreeze_local_metadata(&attempt);
                 let maint_rel = product.maintenance_gate.resume(&attempt);
                 let b_rel = product
                     .backup_control
                     .as_ref()
                     .is_some_and(|ctrl| (ctrl.release_barrier)(&attempt));
+                if w_rel {
+                    metrics::record_release(product, &owner, released_at);
+                }
                 Ok(BackupRpcReply::ReleasedV2 {
                     released: w_rel || m_rel || maint_rel || b_rel,
                 })
@@ -1972,11 +1988,15 @@ impl ClusterRuntime {
                     attempt: attempt.clone(),
                     nonce: nonce.clone(),
                 };
-                let _ = product.writes.release_backup(&owner, None);
+                let released = product.writes.release_backup(&owner, None);
+                let released_at = Instant::now();
                 let _ = self.unfreeze_local_metadata(&attempt);
                 let _ = product.maintenance_gate.resume(&attempt);
                 let expected_inode = {
                     let mut v2 = product.backup_v2.lock();
+                    if released {
+                        v2.metrics.released(&owner, released_at);
+                    }
                     v2.node_sessions
                         .remove(&(cut_id.clone(), attempt.clone()))
                         .filter(|s| s.owner.nonce == nonce)
@@ -2086,7 +2106,7 @@ impl ClusterRuntime {
         nonce: &str,
         generation: u64,
         peer: u64,
-    ) -> Result<(), String> {
+    ) -> Result<metrics::BackupMetrics, String> {
         let product = self.product().map_err(|e| e.message)?;
         let v2 = product.backup_v2.lock();
         let session = v2
@@ -2102,7 +2122,8 @@ impl ClusterRuntime {
                 session.coordinator_node_id
             ));
         }
-        Ok(())
+        // Reuse this lookup. Freezing must not reacquire the session lock after draining writes.
+        Ok(v2.metrics.clone())
     }
 
     fn find_backup_leader(&self) -> Result<u64, ClusterHttpError> {
@@ -2218,6 +2239,9 @@ impl ClusterRuntime {
             };
         }
 
+        // Forwarding and status requests never own an attempt. Until registration, any
+        // early exit here is a local coordination failure, including a failed pre-check.
+        let observation = metrics::CoordinatorAttempt::start(product);
         let ctrl = product.backup_control.as_ref().ok_or_else(|| {
             ClusterHttpError::internal("backup control callbacks missing on leader")
         })?;
@@ -2644,6 +2668,7 @@ impl ClusterRuntime {
         release_guard.release_now();
         let unfrozen_at_ms = now_unix_ms();
         let freeze_ms = freeze_started.elapsed().as_millis() as u64;
+        observation.released(freeze_ms);
 
         // Cross-check captured tablet alignment against expected_tablets before triggering Finalize.
         if let Err(err) = validate_captured_tablets_v2(
@@ -2696,6 +2721,7 @@ impl ClusterRuntime {
                     freeze_ms,
                     nodes: pending_nodes,
                     outcome: CoordinatorJobOutcome::Pending,
+                    observation: observation.pending(),
                 },
             );
         }
@@ -2861,6 +2887,7 @@ impl ClusterRuntime {
                         }
                     }
                 }
+                job.observation.observe(&job.outcome);
             }
         }
 
@@ -2932,6 +2959,7 @@ impl ClusterRuntime {
                 );
                 job.outcome = CoordinatorJobOutcome::Complete(Box::new(receipt));
             }
+            job.observation.observe(&job.outcome);
         }
 
         match &job.outcome {
@@ -3556,3 +3584,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod probe_compat;

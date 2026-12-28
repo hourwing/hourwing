@@ -5,6 +5,14 @@
 use super::*;
 use std::os::unix::fs::DirBuilderExt;
 
+#[cfg(unix)]
+#[path = "single/equipment_history.rs"]
+mod equipment_history;
+
+#[cfg(unix)]
+#[path = "single/service_history.rs"]
+mod service_history;
+
 /// A `hourwing start --single-node` process for `root/data`, not yet started.
 fn single_node(root: &Path) -> (Node, PathBuf) {
     // Start and restart from one copy, as `start_storage_cluster_named` does.

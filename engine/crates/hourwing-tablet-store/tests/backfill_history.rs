@@ -17,6 +17,9 @@ use hourwing_tablet_store::{
 use parking_lot::Mutex;
 use std::sync::Arc;
 
+#[path = "backfill_history/rejoin_overlap.rs"]
+mod rejoin_overlap;
+
 type Pool = PersistentTabletPool<CrashFs, SimClock>;
 const T: TabletId = TabletId(1);
 const G: ScopeGroupId = ScopeGroupId::SHARED;

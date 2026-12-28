@@ -2,7 +2,9 @@
 """Replace each process of a fresh loopback 3-process cluster in turn while writes continue.
 
     rolling-upgrade.py FROM TO WORK [--down SECONDS] [--drain SECONDS] [--balance step|final]
-                       [--max-burst SECONDS] [--timeout SECONDS]
+                       [--max-burst SECONDS] [--timeout SECONDS] [--gateway] [--check-reads]
+                       [--check-exemplars] [--check-native-histograms] [--check-metadata]
+                       [--check-start-timestamps]
 
 FROM and TO are hourwing binaries. Pass the same binary twice for a rolling restart.
 
@@ -35,6 +37,57 @@ restart bound in ROADMAP.md), a process does not exit cleanly, a step does not e
 or the acknowledgement or replica check fails. All processes share one host, disk and kernel.
 With --gateway a separate stateless gateway handles all writes. writes.jsonl records monotonic
 and UTC nanoseconds, writer, sequence, sample timestamp, HTTP status and full base64 response body.
+
+With --check-reads a concurrent reader uses the same ingress as the writers (rotating nodes or
+the FROM gateway). It alternates early and recent acknowledged samples throughout warmup,
+replacement and cooldown. Each PromQL request has a 2 s timeout, with a 50 ms pause between
+requests. reads.jsonl records every attempt without retries. See reads in rolling-upgrade.json
+for coverage and outcomes. This optional check requires correct reads before and after the
+roll and during each departure (including between SIGTERM and launch) and return.
+
+With --check-exemplars an opt-in durable exemplar probe runs in direct 3-node mode only
+(--gateway is rejected). It is intended strictly for explicitly compatible builds that both
+use the durable exemplar format (see docs/compatibility.md); do not mix older pre-release
+best-effort builds. Compatibility is never guessed from version strings, and a same-binary
+rolling restart is rejected as dual-binary evidence. Before the first replacement (FROM),
+after each node replacement converges, and on the settled final TO cluster, it writes
+distinguishable OTLP/JSON points to an isolated metric (`rolling_upgrade_exemplar_total`)
+and verifies the write receipt, every confirmed raw sample via /api/v1/export, and every
+confirmed exemplar (labels, timestamp, value, trace_id, span_id) via /api/v1/query_exemplars
+on all three nodes. exemplars.jsonl and exemplars in rolling-upgrade.json hold the receipts.
+
+With --check-native-histograms an opt-in RW1 schema-0 native histogram probe runs in direct
+3-node mode only (--gateway is rejected). It is intended strictly for explicitly compatible
+builds supplied by the caller (see docs/compatibility.md). Compatibility is never guessed from
+version strings, and a same-binary rolling restart is rejected as dual-binary evidence. Before
+the first replacement (FROM), after each node replacement converges, and on the settled final
+TO cluster, it appends distinguishable RW1 schema-0 native histograms (distinct bucket bounds,
+counts, and sums) to an isolated metric (`rolling_upgrade_native_histogram`) and verifies every
+confirmed raw point via unaggregated PromQL raw matrix queries on all three nodes.
+histograms.jsonl and native_histograms in rolling-upgrade.json hold the receipts.
+
+With --check-metadata an opt-in RW1 metric metadata probe runs in direct 3-node mode only
+(--gateway is rejected). It is intended strictly for explicitly compatible builds supplied by
+the caller (see docs/compatibility.md). Compatibility is never guessed from version strings, and
+a same-binary rolling restart is rejected as dual-binary evidence. Before the first replacement
+(FROM), after each node replacement converges, and on the settled final TO cluster, it sends
+metadata-only RW1 MetricMetadata records (isolated `rolling_upgrade_meta_*` families covering
+old records, incremental shared-family appends, duplicate re-send deduplication, and isolation
+between `/r/large/api/v1` and `/api/v1`) and verifies exact `(type, help, unit)` entries and
+route isolation via native `/api/v1/metadata` queries on all three nodes. metadata.jsonl and
+metadata in rolling-upgrade.json hold the receipts.
+
+With --check-start-timestamps an opt-in RW2 observation-timestamp and counter start_timestamp
+probe runs in direct 3-node mode only (--gateway is rejected). It is intended strictly for
+explicitly compatible builds supplied by the caller (see docs/compatibility.md). Compatibility is
+never guessed from version strings, and a same-binary rolling restart is rejected as dual-binary
+evidence. Before the first replacement (FROM), after each node replacement converges, and on the
+settled final TO cluster, it writes distinguishable RW2 scalar samples (including same-series
+cross-stage start_timestamp changes and an independent unset start_timestamp control) to an
+isolated metric (`rolling_upgrade_rw2_start_total`), requires HTTP 204 with exact Written receipt
+headers, and verifies cumulative raw /api/v1/export, `start_timestamp(...)` and `timestamp(...)`
+under `X-Prometheus-Use-Start-Timestamps` at shifted evaluation times on all three nodes.
+starts.jsonl and start_timestamps in rolling-upgrade.json hold the receipts.
 WORK holds generated credentials. Do not publish it.
 """
 import argparse
@@ -156,6 +209,16 @@ def failures(result):
         found.append('gateway did not exit cleanly')
     if result.get('shutdown_error'):
         found.append(f"shutdown: {result['shutdown_error']}")
+    for key, label in (('exemplars', 'exemplar'),
+                       ('native_histograms', 'native histogram'),
+                       ('metadata', 'metadata'),
+                       ('start_timestamps', 'start timestamp')):
+        if key in result:
+            probe_result = result[key]
+            if (not isinstance(probe_result, dict) or not probe_result.get('passed')
+                    or probe_result.get('issues')):
+                issues = probe_result.get('issues') if isinstance(probe_result, dict) else None
+                found.extend(issues or [f'{label} verification failed or incomplete'])
     return found
 
 
@@ -422,7 +485,20 @@ def verify_acknowledgements(port, acknowledged, base_s):
     return {'verified': len(acknowledged), 'unacknowledged_visible': len(actual - acknowledged)}
 
 
-def finish(cluster, writers, nodes, args, complete):
+def _run_stage_probes(probes, stage_name, cluster, *, write_node, replaced_node=None):
+    for stage_probe in probes:
+        stage_probe.run_stage(
+            stage_name,
+            cluster.http,
+            write_node=write_node,
+            replaced_node=replaced_node,
+            status_fn=lambda: cluster_status(cluster),
+            builds_fn=lambda: builds(cluster),
+        )
+
+
+def finish(cluster, writers, nodes, args, complete, exemplar_probe=None, histogram_probe=None,
+           metadata_probe=None, start_probe=None):
     final = {}
     if complete:
         settled, _ = wait_placement(cluster, nodes, args.timeout,
@@ -430,6 +506,10 @@ def finish(cluster, writers, nodes, args, complete):
         final['settled_after_last_step'] = settled is not None
     time.sleep(5)
     writers.stop()
+    stage_probes = [p for p in (exemplar_probe, histogram_probe, metadata_probe, start_probe)
+                    if p is not None]
+    if stage_probes and complete and final.get('settled_after_last_step'):
+        _run_stage_probes(stage_probes, 'final', cluster, write_node=nodes[0])
     data = cluster_status(cluster)
     (cluster.work / 'status-after.json').write_text(json.dumps(data))
     final['placement'] = placement(data['tablets'], nodes)
@@ -448,7 +528,7 @@ def finish(cluster, writers, nodes, args, complete):
     return final
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('old', type=Path, metavar='FROM')
@@ -456,6 +536,31 @@ def main():
     parser.add_argument('work', type=Path, metavar='WORK')
     parser.add_argument('--gateway', action='store_true',
                         help='send writes through a separate gateway running FROM')
+    parser.add_argument('--check-reads', action='store_true',
+                        help='check acknowledged samples concurrently via the same PromQL ingress')
+    parser.add_argument(
+        '--check-exemplars', action='store_true',
+        help='write and verify durable OTLP/JSON exemplar samples on FROM, after each step, and '
+             'on final TO (direct 3-node mode only; compatible durable-format builds only; '
+             'rejects --gateway and same-binary restarts)')
+    parser.add_argument(
+        '--check-native-histograms', action='store_true',
+        help='write and verify RW1 schema-0 native histogram samples on FROM, after each step, and '
+             'on final TO via raw PromQL matrix readback (direct 3-node mode only; compatible '
+             'builds only; rejects --gateway and same-binary restarts)')
+    parser.add_argument(
+        '--check-metadata', action='store_true',
+        help='write and verify RW1 MetricMetadata append, deduplication, and route isolation on '
+             'FROM, after each step, and on final TO via native /api/v1/metadata readback '
+             '(direct 3-node mode only; compatible builds only; rejects --gateway and '
+             'same-binary restarts)')
+    parser.add_argument(
+        '--check-start-timestamps', action='store_true',
+        help='write and verify RW2 scalar observation timestamps and counter start_timestamps '
+             '(including cross-stage changes and unset control) on FROM, after each step, and on '
+             'final TO via /api/v1/export and X-Prometheus-Use-Start-Timestamps PromQL readback '
+             '(direct 3-node mode only; compatible builds only; rejects --gateway and '
+             'same-binary restarts)')
     parser.add_argument('--down', type=float, default=1.0,
                         help='seconds between the exit and the restart (default 1)')
     parser.add_argument('--drain', type=float, default=1.0,
@@ -467,23 +572,93 @@ def main():
                         help='seconds for a step to end (default 120)')
     parser.add_argument('--pause', type=float, default=5.0,
                         help='seconds between steps (default 5)')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.check_exemplars and args.gateway:
+        parser.error('--check-exemplars only supports direct 3-node mode and cannot be '
+                     'combined with --gateway')
+    if args.check_native_histograms and args.gateway:
+        parser.error('--check-native-histograms only supports direct 3-node mode and cannot be '
+                     'combined with --gateway')
+    if args.check_metadata and args.gateway:
+        parser.error('--check-metadata only supports direct 3-node mode and cannot be '
+                     'combined with --gateway')
+    if args.check_start_timestamps and args.gateway:
+        parser.error('--check-start-timestamps only supports direct 3-node mode and cannot be '
+                     'combined with --gateway')
+    return args
+
+
+def main():
+    args = parse_args()
     work = args.work
     if work.exists() and any(work.iterdir()):
         sys.exit(f'{work} must be empty or absent')
-    work.mkdir(parents=True, exist_ok=True)
     old, new = args.old.resolve(), args.new.resolve()
     result = {'from': describe(old), 'to': describe(new), 'down_s': args.down,
               'drain_s': args.drain, 'balance': args.balance, 'max_burst_s': args.max_burst,
               'steps': []}
+    exemplar_probe = None
+    if args.check_exemplars:
+        from rolling_exemplars import ExemplarProbe, validate_binary_pair
+        pair_issues = validate_binary_pair(result['from'], result['to'], gateway=args.gateway)
+        if pair_issues:
+            sys.exit('exemplar upgrade check refused:\n  ' + '\n  '.join(pair_issues))
+    histogram_probe = None
+    if args.check_native_histograms:
+        from rolling_histograms import (
+            NativeHistogramProbe,
+            validate_binary_pair as validate_histogram_pair,
+        )
+        pair_issues = validate_histogram_pair(result['from'], result['to'], gateway=args.gateway)
+        if pair_issues:
+            sys.exit('native histogram upgrade check refused:\n  ' + '\n  '.join(pair_issues))
+    metadata_probe = None
+    if args.check_metadata:
+        from rolling_metadata import (
+            MetadataProbe,
+            validate_binary_pair as validate_metadata_pair,
+        )
+        pair_issues = validate_metadata_pair(result['from'], result['to'], gateway=args.gateway)
+        if pair_issues:
+            sys.exit('metadata upgrade check refused:\n  ' + '\n  '.join(pair_issues))
+    start_probe = None
+    if args.check_start_timestamps:
+        from rolling_starts import (
+            StartTimestampProbe,
+            validate_binary_pair as validate_start_pair,
+        )
+        pair_issues = validate_start_pair(result['from'], result['to'], gateway=args.gateway)
+        if pair_issues:
+            sys.exit('start timestamp upgrade check refused:\n  ' + '\n  '.join(pair_issues))
+    work.mkdir(parents=True, exist_ok=True)
     ql.Cluster.create(work, route_key_shared_k={'large': TABLETS})
     cluster = ql.Cluster(work, old, 2)
     nodes = sorted(cluster.http)
     result['nodes'] = nodes
+    if args.check_exemplars:
+        exemplar_probe = ExemplarProbe(
+            API, nodes, result['from'], result['to'], gateway=args.gateway)
+    if args.check_native_histograms:
+        histogram_probe = NativeHistogramProbe(
+            API, nodes, result['from'], result['to'], gateway=args.gateway)
+    if args.check_metadata:
+        metadata_probe = MetadataProbe(
+            API, nodes, result['from'], result['to'], gateway=args.gateway)
+    if args.check_start_timestamps:
+        start_probe = StartTimestampProbe(
+            API, nodes, result['from'], result['to'], gateway=args.gateway)
+    stage_probes = [
+        p for p in (exemplar_probe, histogram_probe, metadata_probe, start_probe)
+        if p is not None
+    ]
     gateway = None
     port = ql.free_ports(1)[0] if args.gateway else None
     writers = Writers({0: port} if args.gateway else cluster.http)
     result['gateway'] = args.gateway
+    reader = None
+    if args.check_reads:
+        from rolling_reads import Reader
+        reader = Reader(writers, ql.get, API, METRIC, TABLETS, gateway=args.gateway)
     windows = []
     try:
         cluster.start(True, 'boot')
@@ -491,6 +666,8 @@ def main():
                                     lambda data, counts: covered(data) and even(counts))
         if settled is None:
             raise RuntimeError('the new cluster did not settle')
+        if stage_probes:
+            _run_stage_probes(stage_probes, 'from', cluster, write_node=nodes[0])
         if args.gateway:
             with open(work / 'gateway.log', 'ab') as log:
                 gateway = subprocess.Popen(
@@ -508,6 +685,8 @@ def main():
             else:
                 raise RuntimeError('gateway did not become ready')
         writers.start()
+        if reader is not None:
+            reader.start()
         time.sleep(10)
         remaining = list(nodes)
         while remaining:
@@ -520,13 +699,23 @@ def main():
             windows.append(window)
             if step.get('error'):
                 break
+            if stage_probes:
+                write_node = remaining[0] if len(remaining) == 1 else node
+                _run_stage_probes(stage_probes, f"step-{step['index']}", cluster,
+                                  write_node=write_node, replaced_node=node)
             if remaining:
                 time.sleep(args.pause)
-        result['final'] = finish(cluster, writers, nodes, args, not remaining)
+        result['final'] = finish(cluster, writers, nodes, args, not remaining,
+                                 exemplar_probe=exemplar_probe,
+                                 histogram_probe=histogram_probe,
+                                 metadata_probe=metadata_probe,
+                                 start_probe=start_probe)
     except Exception as error:
         result['final'] = {'error': f'{type(error).__name__}: {error}'}
     finally:
         writers.stop()
+        if reader is not None and reader.is_alive():
+            reader.join()
         if gateway is not None and gateway.poll() is None:
             gateway.terminate()
             result['gateway_exit'], _ = ql.reap(gateway, timeout=60)
@@ -556,7 +745,33 @@ def main():
         ok, total = buckets.get(int((start - origin) // BUCKET_S), (0, 0))
         buckets[int((start - origin) // BUCKET_S)] = (ok + (code == 204), total + 1)
     timeline = [[round(b * BUCKET_S, 1), ok, total] for b, (ok, total) in sorted(buckets.items())]
+    if exemplar_probe is not None:
+        with (work / 'exemplars.jsonl').open('w') as out:
+            for row in exemplar_probe.events:
+                print(json.dumps(row), file=out)
+        result['exemplars'] = exemplar_probe.report()
+    if histogram_probe is not None:
+        with (work / 'histograms.jsonl').open('w') as out:
+            for row in histogram_probe.events:
+                print(json.dumps(row), file=out)
+        result['native_histograms'] = histogram_probe.report()
+    if metadata_probe is not None:
+        with (work / 'metadata.jsonl').open('w') as out:
+            for row in metadata_probe.events:
+                print(json.dumps(row), file=out)
+        result['metadata'] = metadata_probe.report()
+    if start_probe is not None:
+        with (work / 'starts.jsonl').open('w') as out:
+            for row in start_probe.events:
+                print(json.dumps(row), file=out)
+        result['start_timestamps'] = start_probe.report()
     result['failures'] = failures(result)
+    if reader is not None:
+        with (work / 'reads.jsonl').open('w') as out:
+            for row in reader.records:
+                print(json.dumps(row), file=out)
+        result['reads'] = reader.report(result['steps'], windows)
+        result['failures'].extend(result['reads']['issues'])
     (work / 'rolling-upgrade.json').write_text(
         json.dumps({'result': result, 'timeline': timeline}, indent=1))
     print(json.dumps(result))

@@ -2,6 +2,11 @@
 
 use super::*;
 
+#[path = "scale/query_timing.rs"]
+mod query_timing;
+#[path = "scale/write_timing.rs"]
+mod write_timing;
+
 const ROUTE: &str = "/r/large";
 
 pub(super) fn gateway(root: &Path, manifest: &Path, tls: &Path) -> Node {

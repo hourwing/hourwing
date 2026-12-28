@@ -5,6 +5,19 @@ use super::*;
 #[path = "online/managed.rs"]
 mod managed;
 
+#[path = "online/exemplar_handoff.rs"]
+mod exemplar_handoff;
+
+#[path = "online/tenant_metadata.rs"]
+mod tenant_metadata;
+
+#[cfg(all(unix, debug_assertions))]
+#[path = "online/histogram_handoff.rs"]
+mod histogram_handoff;
+
+#[path = "online/quota_handoff.rs"]
+mod quota_handoff;
+
 const ROUTE: &str = "/r/large";
 const SERIES: usize = 1024;
 const TABLETS: u16 = 16;

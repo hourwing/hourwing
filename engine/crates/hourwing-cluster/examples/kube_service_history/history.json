@@ -1,0 +1,72 @@
+[
+  {
+    "scope": 2, "cluster": "east", "namespace": "prod",
+    "complete_for_interval": true, "from_ms": 9, "until_ms": 22,
+    "services": [
+      {
+        "apiVersion": "v1", "kind": "Service",
+        "metadata": {"namespace": "prod", "name": "checkout", "uid": "service-1", "resourceVersion": "svc-rv"},
+        "spec": {
+          "type": "ClusterIP", "clusterIP": "10.96.0.42", "clusterIPs": ["10.96.0.42", "fd00::42"],
+          "ipFamilies": ["IPv4", "IPv6"],
+          "ports": [{"name": "http", "protocol": "TCP", "port": 80, "targetPort": 8080}]
+        }
+      }
+    ],
+    "endpoint_slices": [
+      {
+        "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+        "metadata": {
+          "namespace": "prod", "name": "checkout-x9gdb", "uid": "slice-1", "resourceVersion": "z",
+          "labels": {"kubernetes.io/service-name": "checkout"},
+          "ownerReferences": [
+            {"apiVersion": "v1", "kind": "Service", "name": "checkout", "uid": "service-1", "controller": true}
+          ]
+        },
+        "addressType": "IPv4",
+        "ports": [{"name": "http", "protocol": "TCP", "port": 8080}],
+        "endpoints": [
+          {
+            "addresses": ["192.0.2.8"], "conditions": {"ready": true},
+            "targetRef": {"kind": "Pod", "namespace": "prod", "name": "checkout-pod", "uid": "pod-a"}
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "scope": 2, "cluster": "east", "namespace": "prod",
+    "complete_for_interval": true, "from_ms": 27, "until_ms": 41,
+    "services": [
+      {
+        "apiVersion": "v1", "kind": "Service",
+        "metadata": {"namespace": "prod", "name": "checkout", "uid": "service-1", "resourceVersion": "svc-rv"},
+        "spec": {
+          "type": "ClusterIP", "clusterIP": "10.96.0.42", "clusterIPs": ["10.96.0.42", "fd00::42"],
+          "ipFamilies": ["IPv4", "IPv6"],
+          "ports": [{"name": "http", "protocol": "TCP", "port": 80, "targetPort": 8080}]
+        }
+      }
+    ],
+    "endpoint_slices": [
+      {
+        "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+        "metadata": {
+          "namespace": "prod", "name": "checkout-x9gdb", "uid": "slice-1", "resourceVersion": "a",
+          "labels": {"kubernetes.io/service-name": "checkout"},
+          "ownerReferences": [
+            {"apiVersion": "v1", "kind": "Service", "name": "checkout", "uid": "service-1", "controller": true}
+          ]
+        },
+        "addressType": "IPv4",
+        "ports": [{"name": "http", "protocol": "TCP", "port": 8080}],
+        "endpoints": [
+          {
+            "addresses": ["192.0.2.8"], "conditions": {"ready": false},
+            "targetRef": {"kind": "Pod", "namespace": "prod", "name": "checkout-pod", "uid": "pod-b"}
+          }
+        ]
+      }
+    ]
+  }
+]

@@ -1007,6 +1007,30 @@ fn v2_backup_relocated_voters_remove_founding_node1_and_fresh_ca_restore() {
     );
     assert_eq!(verified_sha256, bundle_sha256);
 
+    let plan_for = |node: &str| {
+        let mut cmd = online_command("restore-plan");
+        cmd.arg("--backup")
+            .arg(&bundle)
+            .args(["--sha256", &bundle_sha256, "--hourwing-bin"])
+            .arg(&bin)
+            .args(["--node", node]);
+        cmd
+    };
+    let plan: Value = serde_json::from_str(&checked_output(&mut plan_for("4"))).unwrap();
+    assert_eq!(plan["sha256"], bundle_sha256);
+    assert_eq!(plan["founding_node_ids"], json!([1, 2, 3]));
+    assert_eq!(plan["active_node_ids"], json!([2, 3, 4]));
+    assert_eq!(plan["removed_node_ids"], json!([1]));
+    assert_eq!(plan["selected_node_ids"], json!([4]));
+    let rejected = plan_for("1").output().expect("plan for removed node 1");
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("--node must be an active node"));
+    eprintln!(
+        "restore-plan active={} removed={} selected={} rejected_node=1",
+        plan["active_node_ids"], plan["removed_node_ids"], plan["selected_node_ids"]
+    );
+
     let mut inspected_primaries = BTreeMap::new();
     let mut inspected_secondaries = BTreeMap::new();
     for &nid in &[2u64, 3, 4] {
@@ -1067,9 +1091,7 @@ fn v2_backup_relocated_voters_remove_founding_node1_and_fresh_ca_restore() {
 
     // 8. Stop remaining source processes [2, 3, 4], confirm source-CA and removed-node-1 restores
     //    fail closed, issue a fresh CA, and restore ONLY active nodes [2, 3, 4].
-    for node in &mut nodes[1..=3] {
-        node.kill();
-    }
+    stop_source(&mut nodes[1..=3]);
     for node in &nodes {
         assert!(node.child.is_none());
         assert!(node.status().is_err());
@@ -1195,7 +1217,7 @@ fn v2_backup_relocated_voters_remove_founding_node1_and_fresh_ca_restore() {
     // 9. Boot ONLY the three restored surviving processes [2, 3, 4] under the fresh CA (node 1 is
     //    never started), verify membership, cross-CA rejection, exact pre-cut watermarks/samples,
     //    post-cut exclusion, and restored founding-majority metadata.
-    let restored_nodes = start_restored(&nodes[1..=3], &bin, &restored_dir, &fresh_ca);
+    let restored_nodes = start_restored(&nodes[1..=3], &bin, &restored_dir, &fresh_ca, &[]);
     assert_eq!(
         restored_nodes.iter().map(|n| n.id).collect::<Vec<_>>(),
         vec![2, 3, 4]

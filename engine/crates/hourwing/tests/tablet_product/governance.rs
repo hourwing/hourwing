@@ -5,6 +5,10 @@ use super::*;
 #[path = "governance/burst_promotion.rs"]
 mod burst_promotion;
 
+#[cfg(all(unix, debug_assertions))]
+#[path = "governance/quota_upgrade.rs"]
+mod quota_upgrade;
+
 type LabeledSample<'a> = (Vec<(&'a str, String)>, i64, f64);
 
 fn push_labeled(
