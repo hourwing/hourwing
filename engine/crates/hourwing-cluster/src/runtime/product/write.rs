@@ -1826,6 +1826,76 @@ impl PrimaryWrites {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PlacementStage {
+    Admission,
+    RefreshedAdmission,
+    Commit,
+    Reply,
+}
+
+// Copy only the first rejected fence in a group. Inspect the same immutable
+// route and write to stderr after releasing the storage and lease locks.
+struct RejectedPlacement {
+    group: ScopeGroupId,
+    tablet: TabletId,
+    slots: SlotRange,
+    role: TabletRole,
+    installed: Epoch,
+    fenced: Epoch,
+    requested: Epoch,
+    secondary: Option<NodeId>,
+}
+
+impl RejectedPlacement {
+    fn capture(
+        fence: &TabletFenceState,
+        group: ScopeGroupId,
+        requested: Epoch,
+        secondary: Option<NodeId>,
+    ) -> Self {
+        Self {
+            group,
+            tablet: fence.tablet_id,
+            slots: fence.slot_range,
+            role: fence.role,
+            installed: fence.installed_epoch,
+            fenced: fence.fenced_epoch,
+            requested,
+            secondary,
+        }
+    }
+
+    fn warn(self, stage: PlacementStage, id: NodeId, snapshot: &RoutingTableSnapshot) {
+        static LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        if !crate::control_plane::sample_routing_rejection(&LAST[stage as usize]) {
+            return;
+        }
+        let route = snapshot
+            .group_topology(self.group)
+            .and_then(|topology| topology.tablet_for_slot(SlotId(self.slots.start)))
+            .ok();
+        let secondary = route.and_then(|r| r.secondary.as_ref());
+        tracing::warn!(
+            parent: None,
+            stage = ?stage,
+            catalog_version = snapshot.catalog_version(),
+            requested_epoch = self.requested.0,
+            installed_epoch = self.installed.0,
+            fenced_epoch = self.fenced.0,
+            local_primary = self.role == TabletRole::Primary,
+            route_epoch = ?route.map(|r| r.epoch.0),
+            tablet_matches = route.is_some_and(|r| r.tablet_id == self.tablet && r.slot_range == self.slots),
+            primary_matches = route.is_some_and(|r| r.primary.node_id == id),
+            primary_healthy = route.is_some_and(|r| r.primary.healthy),
+            lease_valid = route.is_some_and(|r| r.primary.read_lease_valid),
+            secondary_matches = secondary.map(|r| r.node_id) == self.secondary,
+            secondary_healthy = ?secondary.map(|r| r.healthy),
+            "RF=2 write placement unavailable"
+        );
+    }
+}
+
 fn check_route_snapshot(
     id: NodeId,
     snap: &RoutingTableSnapshot,
@@ -1851,6 +1921,17 @@ fn check_route_snapshot(
         _ => false,
     });
     if fence.installed_epoch != epoch || !placed {
+        RejectedPlacement {
+            group,
+            tablet: fence.tablet_id,
+            slots: fence.slot_range,
+            role: fence.role,
+            installed: fence.installed_epoch,
+            fenced: fence.fenced_epoch,
+            requested: epoch,
+            secondary,
+        }
+        .warn(PlacementStage::Reply, id, snap);
         return Err(ClusterHttpError::unavailable(
             "RF=2 write placement unavailable",
         ));
@@ -2044,6 +2125,7 @@ impl ClusterRuntime {
         };
         let plan = |snapshot: Arc<RoutingTableSnapshot>| {
             let mut behind = false;
+            let mut rejected = None;
             let mut tickets = WriteTickets::new();
             let mut admissions = Vec::with_capacity(requests.len());
             let mut targets = BTreeMap::new();
@@ -2086,6 +2168,9 @@ impl ClusterRuntime {
                         behind |= !single
                             && primary_route_behind(&snapshot, fence, sub)
                             && ticket().is_ok();
+                        rejected.get_or_insert_with(|| {
+                            RejectedPlacement::capture(fence, sub.scope_group, sub.epoch, secondary)
+                        });
                         return Err(error);
                     }
                     // No secondary can miss a series definition in single-node mode.
@@ -2124,12 +2209,15 @@ impl ClusterRuntime {
                 targets,
                 caught_up_tablets,
             };
-            Ok::<_, ClusterHttpError>((plan, behind))
+            Ok::<_, ClusterHttpError>((plan, behind, rejected))
         };
 
         if !missing_route(&snapshot) {
-            let (cached, behind) = plan(snapshot)?;
+            let (cached, behind, rejected) = plan(snapshot)?;
             if !behind {
+                if let Some(rejected) = rejected {
+                    rejected.warn(PlacementStage::Admission, id, &cached.snapshot);
+                }
                 return Ok(cached);
             }
         }
@@ -2142,7 +2230,11 @@ impl ClusterRuntime {
                 "primary quota route unavailable",
             ));
         }
-        plan(snapshot).map(|(checked, _)| checked)
+        let (checked, _, rejected) = plan(snapshot)?;
+        if let Some(rejected) = rejected {
+            rejected.warn(PlacementStage::RefreshedAdmission, id, &checked.snapshot);
+        }
+        Ok(checked)
     }
 
     fn run_primary_group_split(
@@ -2600,6 +2692,7 @@ impl ClusterRuntime {
             durable.keys().copied(),
         );
         let snapshot = self.refresh_snapshot()?;
+        let mut rejected = None;
         let gate_wait = crate::latency::WAL_GATE.timer();
         let _wal = node.wal_gate.read();
         drop(gate_wait);
@@ -2614,7 +2707,12 @@ impl ClusterRuntime {
                         &tickets[&(id, tablet)],
                         self.clock.as_ref(),
                     )?;
-                    check_route(id, &snapshot, fence, group, epoch, secondary, single)?;
+                    check_route(id, &snapshot, fence, group, epoch, secondary, single)
+                        .inspect_err(|_| {
+                            rejected.get_or_insert_with(|| {
+                                RejectedPlacement::capture(fence, group, epoch, secondary)
+                            });
+                        })?;
                     let mut prefix = fence.committed_seq;
                     for seq in seqs {
                         if seq <= prefix {
@@ -2673,6 +2771,10 @@ impl ClusterRuntime {
                 }
             }
             node.commit_notify.notify();
+        }
+        if let Some(rejected) = rejected {
+            drop(_wal);
+            rejected.warn(PlacementStage::Commit, id, &snapshot);
         }
         Ok((failed, Some(snapshot)))
     }

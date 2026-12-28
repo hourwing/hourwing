@@ -3476,6 +3476,14 @@ enum QuorumSource {
     Socket(socket::QuorumContacts),
 }
 
+// Each rejection category gets one warning per one-second bucket, without
+// tracking individual requests or tablets.
+pub(crate) fn sample_routing_rejection(last_second: &AtomicU64) -> bool {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    let second = START.elapsed().as_secs() + 1;
+    last_second.fetch_max(second, Ordering::Relaxed) < second
+}
+
 impl OpenRaftVoterHandle {
     #[inline]
     pub const fn voter_id(&self) -> NodeId {
@@ -3564,18 +3572,47 @@ impl OpenRaftVoterHandle {
     /// Refreshes D3 leader term state & majority check-quorum contact timestamps against
     /// reachable peers that have NOT voted for any higher term.
     pub fn refresh_quorum_contact(&self, now_mono: MonoInstant) -> (bool, u64, u64) {
+        self.refresh_quorum_contact_for(now_mono, None)
+    }
+
+    fn refresh_quorum_contact_for(
+        &self,
+        now_mono: MonoInstant,
+        routing_stage: Option<&'static str>,
+    ) -> (bool, u64, u64) {
         let (applied_in_term, fresh_quorum, term, silence_rem) =
-            self.refresh_quorum_contact_detail(now_mono);
+            self.refresh_quorum_contact_detail(now_mono, routing_stage);
         (applied_in_term && fresh_quorum, term, silence_rem)
     }
 
-    fn refresh_quorum_contact_detail(&self, now_mono: MonoInstant) -> (bool, bool, u64, u64) {
+    fn refresh_quorum_contact_detail(
+        &self,
+        now_mono: MonoInstant,
+        routing_stage: Option<&'static str>,
+    ) -> (bool, bool, u64, u64) {
         let mut vol = self.volatile.lock();
         let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.state != ServerState::Leader
             || self.store.disk.as_ref().is_some_and(|d| d.is_failed())
         {
             vol.reset_on_step_down();
+            drop(vol);
+            if let Some(stage) = routing_stage {
+                static LAST: AtomicU64 = AtomicU64::new(0);
+                if sample_routing_rejection(&LAST) {
+                    tracing::warn!(
+                        parent: None,
+                        stage,
+                        term = metrics.current_term,
+                        reason = if metrics.state == ServerState::Leader {
+                            "storage failed"
+                        } else {
+                            "stepped down"
+                        },
+                        "routing requires a current majority"
+                    );
+                }
+            }
             return (false, false, metrics.current_term, 0);
         }
 
@@ -3663,6 +3700,52 @@ impl OpenRaftVoterHandle {
         let silence_rem = vol.silence_remaining_ns(now_mono);
         let applied_in_term = vol.applied_as_leader(self.voter_id, metrics.last_applied);
         let fresh_quorum = self.fresh_quorum(&vol, checked_at, &voter_configs);
+        if let Some(stage) = routing_stage.filter(|_| !applied_in_term || !fresh_quorum) {
+            // Keep election warm-up and expired contacts independently visible.
+            static LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+            let reason = usize::from(applied_in_term) * 2 + usize::from(fresh_quorum);
+            if sample_routing_rejection(&LAST[reason]) {
+                // Same observation as the decision, including both sets during
+                // relocation. Report send ages only, never voter addresses.
+                let ack_ages = |cfg: &BTreeSet<u64>| {
+                    cfg.iter()
+                        .take(crate::product::VOTERS.len())
+                        .map(|id| {
+                            vol.quorum_ack_sent_mono
+                                .get(id)
+                                .map(|ack| checked_at.0.saturating_sub(ack.0))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let ack_ages_ns = voter_configs.first().map(ack_ages);
+                let joint_ack_ages_ns = voter_configs.get(1).map(ack_ages);
+                let observed_term_age_ns = checked_at.0.saturating_sub(vol.elected_at.0);
+                drop(vol);
+                // A later, nonblocking sample of the published store can show
+                // apply progress not yet reflected in the Raft metrics.
+                let stored_in_term = self
+                    .store
+                    .inner
+                    .try_read()
+                    .map(|s| applied_by(s.last_applied_log, term, self.voter_id));
+                tracing::warn!(
+                    parent: None,
+                    stage,
+                    term,
+                    applied_in_term,
+                    fresh_quorum,
+                    committed_term = ?metrics.committed.map(|id| id.leader_id.term),
+                    applied_term = ?metrics.last_applied.map(|id| id.leader_id.term),
+                    stored_in_term = ?stored_in_term,
+                    observed_term_age_ns,
+                    request_age_ns = checked_at.0.saturating_sub(now_mono.0),
+                    ack_budget_ns = self.quorum_lease_budget_ns(),
+                    ack_ages_ns = ?ack_ages_ns,
+                    joint_ack_ages_ns = ?joint_ack_ages_ns,
+                    "routing requires a current majority"
+                );
+            }
+        }
         (applied_in_term, fresh_quorum, term, silence_rem)
     }
 
@@ -3743,8 +3826,9 @@ impl OpenRaftVoterHandle {
                 leader_hint: metrics.current_leader.map(NodeId),
             });
         }
-        let (quorum_ok, term, _) = self.refresh_quorum_contact(now_mono);
         let product = matches!(self.quorum_source, QuorumSource::Socket(_));
+        let (quorum_ok, term, _) =
+            self.refresh_quorum_contact_for(now_mono, product.then_some("probe"));
         if product && !quorum_ok {
             return Err(ControlPlaneError::QuorumUnavailable(
                 "routing requires a current majority".into(),
@@ -3784,7 +3868,9 @@ impl OpenRaftVoterHandle {
                 leader_hint: metrics.current_leader.map(NodeId),
             });
         }
-        let (quorum_ok, term, _) = self.refresh_quorum_contact(now_mono);
+        let product = matches!(self.quorum_source, QuorumSource::Socket(_));
+        let (quorum_ok, term, _) =
+            self.refresh_quorum_contact_for(now_mono, product.then_some("snapshot"));
         let (last_applied_index, catalog) = {
             let inner = self.store.inner.read();
             (
@@ -3793,7 +3879,6 @@ impl OpenRaftVoterHandle {
             )
         };
 
-        let product = matches!(self.quorum_source, QuorumSource::Socket(_));
         if product && !quorum_ok {
             return Err(ControlPlaneError::QuorumUnavailable(
                 "routing requires a current majority".into(),
@@ -3870,7 +3955,8 @@ impl OpenRaftVoterHandle {
                 leader_hint: metrics.current_leader.map(NodeId),
             });
         }
-        let (applied_in_term, fresh_quorum, term, _) = self.refresh_quorum_contact_detail(now_mono);
+        let (applied_in_term, fresh_quorum, term, _) =
+            self.refresh_quorum_contact_detail(now_mono, None);
         if !applied_in_term {
             return Err(ControlPlaneError::QuorumUnavailable(format!(
                 "leader {:?} in term {} has not yet applied its current-term entry",
@@ -5684,6 +5770,35 @@ mod quorum_contact_tests {
             matches!(err, ControlPlaneError::QuorumUnavailable(ref msg) if msg.contains("lost check-quorum majority contact")),
             "expected lost check-quorum majority contact error, got {err:?}"
         );
+        cluster.shutdown().unwrap();
+    }
+
+    #[test]
+    fn routing_probe_and_rebuild_reject_expired_contacts_even_after_apply() {
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let cluster =
+            OpenRaftCluster::bootstrap_with_sim_clock(clock.clone(), &[], 1, &[]).unwrap();
+        let mut leader = cluster.wait_for_leader(Duration::from_secs(4)).unwrap();
+        let received = clock.now();
+        assert!(leader.refresh_quorum_contact(received).0);
+        leader.quorum_source = QuorumSource::Socket(socket::QuorumContacts::default());
+        clock.advance_ns(leader.quorum_lease_budget_ns());
+        assert!(leader.leader_routing_probe(received).is_ok());
+        assert!(leader.routing_state_with_deadline(received).is_ok());
+
+        clock.advance_ns(1);
+        let (applied, fresh, _, _) = leader.refresh_quorum_contact_detail(received, None);
+        assert!(applied && !fresh);
+        for result in [
+            leader.leader_routing_probe(received).map(|_| ()),
+            leader.routing_state_with_deadline(received).map(|_| ()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(ControlPlaneError::QuorumUnavailable(msg))
+                    if msg == "routing requires a current majority"
+            ));
+        }
         cluster.shutdown().unwrap();
     }
 
