@@ -54,6 +54,29 @@ use tokio::task::AbortHandle;
 const CLUSTER_NAME: &str = "backup-v2-probe-compat";
 const TABLET_COUNT: u16 = 4;
 
+type ObservedCut<T> = (T, Vec<serde_json::Value>);
+
+// Install the subscriber on the actual coordinator worker, never process-wide.
+fn observe_cut<T>(run: impl FnOnce() -> T) -> ObservedCut<T> {
+    use std::io::{BufRead, Seek};
+    let mut log = tempfile::tempfile().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(log.try_clone().unwrap())
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, run);
+    log.rewind().unwrap();
+    let warnings = std::io::BufReader::new(log)
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(&line.unwrap()).unwrap()["fields"].take()
+        })
+        .filter(|fields| fields["message"] == "V2 backup cut failed")
+        .collect();
+    (result, warnings)
+}
+
 /// Strictly V1-only RPC 37 request decoder representing an older storage node that supports
 /// legacy backup V1 phases but does not recognize `probe_capabilities_v2` or any V2 phase.
 #[derive(Debug, Deserialize)]
@@ -181,7 +204,7 @@ struct CancelCut {
     after: RecordedBackupPhase,
     cancel: AtomicBool,
     stream: Mutex<Option<peer_rpc::AdminCall>>,
-    finished: std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+    finished: std::sync::mpsc::Sender<ObservedCut<Result<Vec<u8>, String>>>,
 }
 
 impl CancelCut {
@@ -194,8 +217,8 @@ impl CancelCut {
     ) -> Result<Vec<u8>, String> {
         if phase == RecordedBackupPhase::CoordinateCutV2 {
             *self.stream.lock() = body.admin.as_deref().cloned();
-            let result = runtime.handle_backup_snapshot_rpc(peer, body);
-            let _ = self.finished.send(result.clone());
+            let (result, warnings) = observe_cut(|| runtime.handle_backup_snapshot_rpc(peer, body));
+            let _ = self.finished.send((result.clone(), warnings));
             return result;
         }
         let result = runtime.handle_backup_snapshot_rpc(peer, body);
@@ -777,10 +800,18 @@ impl LoopbackBackupCluster {
         cut_id: &str,
         wait_ms: u64,
     ) -> Result<serde_json::Value, ClusterHttpError> {
+        self.observe_start_cut(cut_id, wait_ms).await.0
+    }
+
+    async fn observe_start_cut(
+        &self,
+        cut_id: &str,
+        wait_ms: u64,
+    ) -> ObservedCut<Result<serde_json::Value, ClusterHttpError>> {
         let runtime = Arc::clone(&self.leader().runtime);
         let cut_id = cut_id.to_owned();
         tokio::task::spawn_blocking(move || {
-            runtime.start_online_backup_cut_v2(Some(cut_id), Some(wait_ms))
+            observe_cut(|| runtime.start_online_backup_cut_v2(Some(cut_id), Some(wait_ms)))
         })
         .await
         .expect("join start_online_backup_cut_v2")
@@ -1116,10 +1147,17 @@ async fn phase0_aborts_before_reserve_or_freeze_on_capability_mismatch() {
         cluster.set_compat_mode(mode);
         cluster.reset_observations();
 
-        let err = cluster
-            .start_cut(cut_id, 5_000)
-            .await
+        let (result, warnings) = cluster.observe_start_cut(cut_id, 5_000).await;
+        let err = result
             .expect_err("Phase 0 probe must reject capability mismatch before ReserveV2/FreezeV2");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["stage"], "ProbeCapabilitiesV2");
+        assert!(warnings[0].get("cleanup_ms").is_none());
+        // Never trust the reply's self-reported ID, or assign a mixed CA to one side.
+        assert_eq!(
+            warnings[0]["target_node"].as_u64(),
+            (tag != "mixed_ca").then_some(cluster.compat_peer_id)
+        );
         assert_eq!(
             err.status_code, 503,
             "Phase 0 capability mismatch must return 503 unavailable ({tag}): {err:?}"
@@ -1304,7 +1342,12 @@ async fn hints_reach_both_followers_before_either_reply_and_abort_on_refusal() {
     };
 
     hold_replies(true);
-    let err = cluster.start_cut(cut_id, 0).await.unwrap_err();
+    let (result, warnings) = cluster.observe_start_cut(cut_id, 0).await;
+    let err = result.unwrap_err();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["stage"], "HintsChunkV2");
+    assert_eq!(warnings[0]["target_node"], first);
+    assert_eq!(warnings[0]["failure"], "rpc_error_reply");
     assert_eq!(err.status_code, 503);
     assert!(
         err.message
@@ -1370,10 +1413,8 @@ async fn cut_requires_release_before_registration_and_preserves_the_first_error(
             leader: Arc::clone(&cluster.leader().counters),
             releases_at_abort: Arc::clone(&releases_at_abort),
         });
-        let err = cluster
-            .start_cut(cut_id, 0)
-            .await
-            .expect_err("cut must abort");
+        let (result, warnings) = cluster.observe_start_cut(cut_id, 0).await;
+        let err = result.expect_err("cut must abort");
         assert_eq!(err.status_code, 503);
         assert!(
             err.message
@@ -1385,6 +1426,23 @@ async fn cut_requires_release_before_registration_and_preserves_the_first_error(
                 .contains(&format!("injected refusal of {first}")),
             "{err:?}"
         );
+        // Exact field set: no returned error, peer payload, or owner identifiers.
+        assert_eq!(warnings.len(), 1);
+        let mut expected = json!({
+            "message": "V2 backup cut failed",
+            "local_node": cluster.leader_id,
+            "status_code": 503,
+            "stage": first,
+            "stage_ms": warnings[0]["stage_ms"].as_u64().unwrap(),
+            "registration": "before",
+            "failure": "rpc_error_reply",
+            "target_node": peer,
+            "cleanup_ms": warnings[0]["cleanup_ms"].as_u64().unwrap(),
+        });
+        if first == "CheckV2" {
+            expected["cleanup_release_failed_node"] = json!(peer);
+        }
+        assert_eq!(warnings[0], expected);
         let (begin, verify, release, _, _) = cluster.leader().counters.snapshot();
         // Observe the explicit reopen, independently of automatic lease expiration.
         assert_eq!(releases_at_abort.load(Ordering::SeqCst), 0);
@@ -1427,7 +1485,9 @@ async fn cut_requires_release_before_registration_and_preserves_the_first_error(
 
     // Reusing the cut ID needs all original directory owners and freezes gone.
     cluster.set_compat_mode(BackupPeerMode::HealthyV2);
-    let recovered = cluster.start_cut(cut_id, 15_000).await.unwrap();
+    let (result, warnings) = cluster.observe_start_cut(cut_id, 15_000).await;
+    let recovered = result.unwrap();
+    assert!(warnings.is_empty());
     assert_eq!(recovered["state"], "complete");
     assert_eq!(recovered["receipt"]["nodes"].as_array().unwrap().len(), 3);
 }
@@ -1466,7 +1526,7 @@ async fn rpc37_cancelled_cut_aborts_only_before_registration() {
                 .insert(id, BackupPeerMode::CancelCut(Arc::clone(&cut)));
         }
         let client = gateway.clone();
-        let worker_error = tokio::task::spawn_blocking(move || {
+        let (worker_error, warnings) = tokio::task::spawn_blocking(move || {
             let request = BackupRpcRequest::CoordinateCutV2 {
                 cut_id: Some(cut_id.to_owned()),
                 wait_ms: Some(15_000),
@@ -1480,15 +1540,32 @@ async fn rpc37_cancelled_cut_aborts_only_before_registration() {
                 )
                 .expect_err("gateway abandoned the stream");
             assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
-            let reply = result
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap()
-                .unwrap();
-            peer_rpc::decode_reply::<BackupRpcReply>(&reply).unwrap_err()
+            let (reply, warnings) = result.recv_timeout(Duration::from_secs(10)).unwrap();
+            let error = peer_rpc::decode_reply::<BackupRpcReply>(&reply.unwrap()).unwrap_err();
+            (error, warnings)
         })
         .await
         .unwrap();
         assert_eq!(worker_error.to_string(), "peer RPC deadline exceeded");
+        assert_eq!(warnings.len(), 1);
+        let warning = &warnings[0];
+        assert_eq!(warning["failure"], "outer_cancelled");
+        assert!(warning.get("target_node").is_none());
+        assert!(warning["stage_ms"].is_u64());
+        let registered = after == FinalizeV2;
+        assert_eq!(
+            warning["registration"],
+            if registered { "after" } else { "before" }
+        );
+        assert_eq!(warning["cleanup_ms"].is_u64(), !registered);
+        let stage = match after {
+            ReserveV2 => "ReserveV2",
+            CaptureV2 => "CaptureV2",
+            ReleaseV2 => "register",
+            FinalizeV2 => "FinalizeV2",
+            _ => unreachable!(),
+        };
+        assert_eq!(warning["stage"], stage);
         assert_eq!(
             cluster.recorded_backup_rpcs(leader),
             vec![RecordedBackupRpc {

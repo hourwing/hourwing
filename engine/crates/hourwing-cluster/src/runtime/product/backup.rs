@@ -36,6 +36,7 @@ use hourwing_faultfs::{Fs, RealFs};
 use hourwing_tablet_store::{OnlineSnapshotSummary, PublishedSnapshotFile};
 use rand::rngs::OsRng;
 use rand::RngCore;
+use std::cell::Cell;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1135,6 +1136,103 @@ fn finalize_node_snapshot_v2(
     })
 }
 
+// Keep the diagnostic separate from the caller's error. Only the coordinator
+// selects a failure, in the same join order as the returned error.
+#[derive(Clone, Copy)]
+struct CutFailure {
+    kind: &'static str,
+    target: Option<u64>,
+}
+
+impl CutFailure {
+    fn node(kind: &'static str, target: u64) -> Self {
+        Self {
+            kind,
+            target: (target != 0).then_some(target),
+        }
+    }
+
+    fn expired(call: Option<&peer_rpc::AdminCall>) -> Self {
+        let kind = if call.is_some_and(|c| Instant::now() >= c.deadline) {
+            "outer_deadline"
+        } else {
+            "outer_cancelled"
+        };
+        Self { kind, target: None }
+    }
+}
+
+// The release guard and explicit abort paths share these observations on the
+// coordinator thread. Stop the failed stage's clock before either cleanup RPC.
+#[derive(Default)]
+struct CutCleanup {
+    started: Cell<Option<Instant>>,
+    release_failed: Cell<Option<u64>>,
+    abort_failed: Cell<Option<u64>>,
+}
+
+struct CutDiagnostic {
+    stage: &'static str,
+    started: Instant,
+    registration: &'static str,
+    failure: CutFailure,
+}
+
+impl CutDiagnostic {
+    fn start(stage: &'static str) -> Self {
+        Self {
+            stage,
+            started: Instant::now(),
+            registration: "before",
+            failure: CutFailure {
+                kind: "rejected",
+                target: None,
+            },
+        }
+    }
+
+    fn enter(&mut self, stage: &'static str) {
+        self.stage = stage;
+        self.started = Instant::now();
+    }
+
+    fn warn(
+        &self,
+        local: u64,
+        status_code: u16,
+        call: Option<&peer_rpc::AdminCall>,
+        cleanup: &CutCleanup,
+    ) {
+        let now = Instant::now();
+        let end = cleanup.started.get().unwrap_or(now);
+        // An inner error can win even though the outer stream expires during cleanup.
+        let deadline_elapsed = call.filter(|c| now >= c.deadline).map(|c| {
+            if c.deadline > end {
+                "during_cleanup"
+            } else {
+                "by_stage_end"
+            }
+        });
+        tracing::warn!(
+            local_node = (local != 0).then_some(local),
+            status_code,
+            stage = self.stage,
+            stage_ms = end.duration_since(self.started).as_millis() as u64,
+            registration = self.registration,
+            failure = self.failure.kind,
+            target_node = self.failure.target,
+            outer_deadline_elapsed = deadline_elapsed,
+            cleanup_ms = cleanup
+                .started
+                .get()
+                .map(|t| now.duration_since(t).as_millis() as u64),
+            cleanup_release_failed_node = cleanup.release_failed.get(),
+            cleanup_abort_failed_node = cleanup.abort_failed.get(),
+            "V2 backup cut failed"
+        );
+    }
+}
+
 // ===========================================================================
 // RAII Release Guard (Releases data/metadata/maintenance FIRST, then barrier)
 // ===========================================================================
@@ -1146,11 +1244,12 @@ struct ReleaseGuardV2<'a> {
     attempt: &'a str,
     reserved: &'a BTreeMap<u64, (u64, String)>,
     nonces: &'a BTreeMap<u64, String>,
+    cleanup: &'a CutCleanup,
     release_sent: bool,
 }
 
 impl ReleaseGuardV2<'_> {
-    fn release_nodes(&self) -> Result<(), String> {
+    fn release_nodes(&self) -> Result<(), (CutFailure, String)> {
         let runtime = self.runtime;
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(self.reserved.len());
@@ -1161,25 +1260,29 @@ impl ReleaseGuardV2<'_> {
                     nonce: self.nonces[&nid].clone(),
                     generation: Some(generation),
                 };
-                handles.push((
-                    nid,
-                    scope.spawn(move || runtime.call_node_backup_rpc(nid, &req)),
-                ));
+                handles.push((nid, scope.spawn(move || runtime.call_cut_rpc(nid, &req))));
             }
             // Join every release, even if an earlier node refused or lost its reply.
             let mut result = Ok(());
             for (nid, handle) in handles {
-                let reason = match handle.join() {
+                let (failure, reason) = match handle.join() {
                     Ok(Ok(BackupRpcReply::ReleasedV2 { released: true })) => continue,
-                    Ok(Ok(BackupRpcReply::ReleasedV2 { released: false })) => {
-                        "no matching freeze released".to_owned()
-                    }
-                    Ok(Ok(_)) => "unexpected reply".to_owned(),
+                    Ok(Ok(BackupRpcReply::ReleasedV2 { released: false })) => (
+                        CutFailure::node("not_released", nid),
+                        "no matching freeze released".to_owned(),
+                    ),
+                    Ok(Ok(_)) => (
+                        CutFailure::node("unexpected_reply", nid),
+                        "unexpected reply".to_owned(),
+                    ),
                     Ok(Err(err)) => err,
-                    Err(_) => "worker panicked".to_owned(),
+                    Err(_) => (
+                        CutFailure::node("worker_panic", nid),
+                        "worker panicked".to_owned(),
+                    ),
                 };
                 if result.is_ok() {
-                    result = Err(format!("ReleaseV2 failed on node-{nid}: {reason}"));
+                    result = Err((failure, format!("ReleaseV2 failed on node-{nid}: {reason}")));
                 }
             }
             result
@@ -1187,12 +1290,17 @@ impl ReleaseGuardV2<'_> {
     }
 
     fn abort(&self) {
-        self.runtime
-            .abort_reserved_nodes_v2(self.cut_id, self.attempt, self.reserved, self.nonces);
+        self.runtime.abort_reserved_nodes_v2(
+            self.cut_id,
+            self.attempt,
+            self.reserved,
+            self.nonces,
+            self.cleanup,
+        );
     }
 
     // Only the post-Check success path can hand the captured payloads to Finalize.
-    fn finish(mut self) -> Result<(), String> {
+    fn finish(mut self) -> Result<(), (CutFailure, String)> {
         self.release_sent = true;
         let result = self.release_nodes();
         if result.is_err() {
@@ -1206,7 +1314,10 @@ impl Drop for ReleaseGuardV2<'_> {
     fn drop(&mut self) {
         // Earlier failures keep their original error and still release/abort all reservations.
         if !self.release_sent {
-            let _ = self.release_nodes();
+            self.cleanup.started.set(Some(Instant::now()));
+            if let Err((failure, _)) = self.release_nodes() {
+                self.cleanup.release_failed.set(failure.target);
+            }
             self.abort();
         }
         (self.control.release_barrier)(self.attempt);
@@ -2202,16 +2313,57 @@ impl ClusterRuntime {
         target: u64,
         req: &BackupRpcRequest,
     ) -> Result<BackupRpcReply, String> {
+        self.call_cut_rpc(target, req).map_err(|(_, err)| err)
+    }
+
+    fn call_cut_rpc(
+        &self,
+        target: u64,
+        req: &BackupRpcRequest,
+    ) -> Result<BackupRpcReply, (CutFailure, String)> {
         let Some(product) = &self.product else {
-            return Err("online backup requires multi-process product mode".into());
+            return Err((
+                CutFailure::node("no_product", target),
+                "online backup requires multi-process product mode".into(),
+            ));
         };
         if target == product.rpc.id && self.nodes.contains_key(&NodeId(target)) {
-            return self.execute_local_backup_rpc(product.rpc.id, req.clone(), None);
+            return self
+                .execute_local_backup_rpc(product.rpc.id, req.clone(), None)
+                .map_err(|err| (CutFailure::node("local_error", target), err));
         }
-        product
+        // Split PeerRpc::call at the decode boundary so a transport error
+        // cannot be mistaken for a refusal from the requested node.
+        let body = product
             .rpc
-            .call(target, peer_rpc::BACKUP_SNAPSHOT, req)
-            .map_err(|e| format!("node-{target}: {e}"))
+            .call_reply_bytes(target, peer_rpc::BACKUP_SNAPSHOT, req)
+            .map_err(|e| {
+                let kind = if e.kind() == io::ErrorKind::TimedOut {
+                    "rpc_timeout"
+                } else {
+                    "rpc_io_error"
+                };
+                (
+                    CutFailure::node(kind, target),
+                    format!("node-{target}: {e}"),
+                )
+            })?;
+        peer_rpc::decode_reply(&body).map_err(|e| {
+            // A deadline reply can also mean cancellation. Only the receiving
+            // coordinator observes its own stream and registration boundary.
+            let detail = e.to_string();
+            let kind = match e.kind() {
+                io::ErrorKind::Other if detail == "peer RPC deadline exceeded" => {
+                    "rpc_deadline_reply"
+                }
+                io::ErrorKind::Other => "rpc_error_reply",
+                _ => "invalid_reply",
+            };
+            (
+                CutFailure::node(kind, target),
+                format!("node-{target}: {detail}"),
+            )
+        })
     }
 
     pub(crate) fn fanout_backup_rpc(
@@ -2259,31 +2411,64 @@ impl ClusterRuntime {
         if let Some(id) = &requested_cut_id {
             validate_cut_id(id).map_err(ClusterHttpError::bad_data)?;
         }
-        let check_dispatch = || {
+        let mut diag = CutDiagnostic::start("dispatch");
+        let cleanup = CutCleanup::default();
+        self.run_cut_v2(
+            product,
+            requested_cut_id,
+            wait_ms,
+            call,
+            &mut diag,
+            &cleanup,
+        )
+        .inspect_err(|err| diag.warn(product.rpc.id, err.status_code, call, &cleanup))
+    }
+
+    fn run_cut_v2(
+        &self,
+        product: &ProductRuntime,
+        requested_cut_id: Option<String>,
+        wait_ms: Option<u64>,
+        call: Option<&peer_rpc::AdminCall>,
+        diag: &mut CutDiagnostic,
+        cleanup: &CutCleanup,
+    ) -> Result<serde_json::Value, ClusterHttpError> {
+        let check_dispatch = |failure: &mut CutFailure| {
             if call.is_some_and(peer_rpc::AdminCall::expired) {
+                *failure = CutFailure::expired(call);
                 return Err(ClusterHttpError::unavailable("peer RPC deadline exceeded"));
             }
             Ok(())
         };
-        check_dispatch()?;
+        check_dispatch(&mut diag.failure)?;
+        diag.enter("find_leader");
         let leader = self.find_backup_leader()?;
-        check_dispatch()?;
+        check_dispatch(&mut diag.failure)?;
         if leader != product.rpc.id || !self.nodes.contains_key(&NodeId(product.rpc.id)) {
+            diag.enter("CoordinateCutV2");
+            diag.registration = "unknown";
             let req = BackupRpcRequest::CoordinateCutV2 {
                 cut_id: requested_cut_id,
                 wait_ms,
             };
-            return match self.call_node_backup_rpc(leader, &req) {
+            return match self.call_cut_rpc(leader, &req) {
                 Ok(BackupRpcReply::CoordinatedV2(data)) => Ok(data),
-                Ok(other) => Err(ClusterHttpError::internal(format!(
-                    "unexpected V2 coordination reply from leader node-{leader}: {other:?}"
-                ))),
-                Err(err) => Err(ClusterHttpError::unavailable(err)),
+                Ok(other) => {
+                    diag.failure = CutFailure::node("unexpected_reply", leader);
+                    Err(ClusterHttpError::internal(format!(
+                        "unexpected V2 coordination reply from leader node-{leader}: {other:?}"
+                    )))
+                }
+                Err((failure, err)) => {
+                    diag.failure = failure;
+                    Err(ClusterHttpError::unavailable(err))
+                }
             };
         }
 
         // Forwarding and status requests never own an attempt. Until registration, any
         // early exit here is a local coordination failure, including a failed pre-check.
+        diag.enter("pre_inspection");
         let observation = metrics::CoordinatorAttempt::start(product);
         let ctrl = product.backup_control.as_ref().ok_or_else(|| {
             ClusterHttpError::internal("backup control callbacks missing on leader")
@@ -2304,6 +2489,7 @@ impl ClusterRuntime {
         let nodes = pre_inspect.cut_point.active_node_ids.clone();
 
         // Phase 0: zero-side-effect V2 capability probe across all active nodes N.
+        diag.enter("ProbeCapabilitiesV2");
         let mut source_ca_sha256: Option<String> = None;
         let mut leaf_spki_by_node = BTreeMap::new();
         for (nid, res) in self.fanout_backup_rpc(&nodes, &BackupRpcRequest::ProbeCapabilitiesV2) {
@@ -2316,12 +2502,14 @@ impl ClusterRuntime {
                     ..
                 }) => {
                     if protocol_version != BACKUP_PROTOCOL_V2 || node_id != nid {
+                        diag.failure = CutFailure::node("capability_mismatch", nid);
                         return Err(ClusterHttpError::unavailable(format!(
                             "node-{nid} does not support backup V2 protocol (version={protocol_version}, id={node_id})"
                         )));
                     }
                     if let Some(existing_ca) = &source_ca_sha256 {
                         if existing_ca != &ca_sha256 {
+                            diag.failure.kind = "mixed_ca";
                             return Err(ClusterHttpError::unavailable(format!(
                                 "mixed CA detected on node-{nid} during backup V2 probe"
                             )));
@@ -2332,11 +2520,13 @@ impl ClusterRuntime {
                     leaf_spki_by_node.insert(nid, leaf_spki_sha256);
                 }
                 Ok(other) => {
+                    diag.failure = CutFailure::node("unexpected_reply", nid);
                     return Err(ClusterHttpError::unavailable(format!(
                         "unexpected capability probe reply from node-{nid}: {other:?}"
                     )));
                 }
                 Err(err) => {
+                    diag.failure = CutFailure::node("rpc_error", nid);
                     return Err(ClusterHttpError::unavailable(format!(
                         "node-{nid} failed V2 capability probe (mixed version or unreachable; refusing fallback): {err}"
                     )));
@@ -2349,7 +2539,8 @@ impl ClusterRuntime {
 
         // Phase 1: per-node exclusive ReserveV2 with unique 128-bit nonce.
         // A slow read-only probe can outlive RPC 37.
-        check_dispatch()?;
+        check_dispatch(&mut diag.failure)?;
+        diag.enter("ReserveV2");
         let mut nonces: BTreeMap<u64, String> = BTreeMap::new();
         for &nid in &nodes {
             nonces.insert(nid, random_hex_128());
@@ -2368,7 +2559,7 @@ impl ClusterRuntime {
                         coordinator_node_id: leader,
                         lease_ms: DEFAULT_FREEZE_LEASE_MS,
                     };
-                    scope.spawn(move || (nid, self.call_node_backup_rpc(nid, &req)))
+                    scope.spawn(move || (nid, self.call_cut_rpc(nid, &req)))
                 })
                 .collect();
             for h in handles {
@@ -2386,33 +2577,40 @@ impl ClusterRuntime {
                     }
                     Ok((nid, Ok(other))) => {
                         reserve_err.get_or_insert_with(|| {
+                            diag.failure = CutFailure::node("unexpected_reply", nid);
                             format!("unexpected ReserveV2 reply from node-{nid}: {other:?}")
                         });
                     }
-                    Ok((nid, Err(err))) => {
+                    Ok((nid, Err((failure, err)))) => {
                         reserve_err.get_or_insert_with(|| {
+                            diag.failure = failure;
                             format!("ReserveV2 failed on node-{nid}: {err}")
                         });
                     }
                     Err(_) => {
-                        reserve_err.get_or_insert_with(|| "ReserveV2 worker panicked".to_owned());
+                        reserve_err.get_or_insert_with(|| {
+                            diag.failure.kind = "worker_panic";
+                            "ReserveV2 worker panicked".to_owned()
+                        });
                     }
                 }
             }
         });
         // Only confirmed reservations belong to this attempt. Finish each round
         // and preserve its first error before checking the forwarding stream.
-        let abort_reserved = || self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces);
+        let abort_reserved =
+            || self.abort_reserved_nodes_v2(&cut_id, &attempt, &reserved, &nonces, cleanup);
         if let Some(err) = reserve_err {
             abort_reserved();
             return Err(ClusterHttpError::unavailable(err));
         }
-        if let Err(err) = check_dispatch() {
+        if let Err(err) = check_dispatch(&mut diag.failure) {
             abort_reserved();
             return Err(err);
         }
 
         // Phase 2: close leader ProposalAdmissionGate, drain in-flight proposals, write_blank -> L & K0.
+        diag.enter("begin_barrier");
         let freeze_started = Instant::now();
         let (leader_term, barrier_l) =
             match (ctrl.begin_barrier)(&attempt, Duration::from_millis(DEFAULT_FREEZE_LEASE_MS)) {
@@ -2432,11 +2630,13 @@ impl ClusterRuntime {
             attempt: &attempt,
             reserved: &reserved,
             nonces: &nonces,
+            cleanup,
             release_sent: false,
         };
 
         // The guard owns release and abort even when the stream is gone.
-        check_dispatch()?;
+        check_dispatch(&mut diag.failure)?;
+        diag.enter("barrier_inspection");
         let k0_inspect: BackupRaftInspection = (ctrl.local_inspection)(
             &product.cluster_name,
             self.config.tablet_count,
@@ -2451,7 +2651,8 @@ impl ClusterRuntime {
         let barrier_cut_log_id = BackupCutLogId::from(barrier_l);
 
         // Phase 3: FreezeV2 in parallel across all N nodes.
-        check_dispatch()?;
+        check_dispatch(&mut diag.failure)?;
+        diag.enter("FreezeV2");
         let mut all_primary_commits: BTreeMap<u64, (u64, u64, u64)> = BTreeMap::new();
         let mut metadata_by_node: BTreeMap<u64, crate::runtime::metadata::MetadataFreezeSnapshot> =
             BTreeMap::new();
@@ -2470,7 +2671,7 @@ impl ClusterRuntime {
                         expected_cut_point_sha256: k0_inspect.cut_point_sha256.clone(),
                         lease_ms: DEFAULT_FREEZE_LEASE_MS,
                     };
-                    scope.spawn(move || (nid, self.call_node_backup_rpc(nid, &req)))
+                    scope.spawn(move || (nid, self.call_cut_rpc(nid, &req)))
                 })
                 .collect();
             for h in handles {
@@ -2500,15 +2701,21 @@ impl ClusterRuntime {
                     }
                     Ok((nid, Ok(other))) => {
                         freeze_err.get_or_insert_with(|| {
+                            diag.failure = CutFailure::node("unexpected_reply", nid);
                             format!("unexpected FreezeV2 reply from node-{nid}: {other:?}")
                         });
                     }
-                    Ok((nid, Err(err))) => {
-                        freeze_err
-                            .get_or_insert_with(|| format!("FreezeV2 failed on node-{nid}: {err}"));
+                    Ok((nid, Err((failure, err)))) => {
+                        freeze_err.get_or_insert_with(|| {
+                            diag.failure = failure;
+                            format!("FreezeV2 failed on node-{nid}: {err}")
+                        });
                     }
                     Err(_) => {
-                        freeze_err.get_or_insert_with(|| "FreezeV2 worker panicked".to_owned());
+                        freeze_err.get_or_insert_with(|| {
+                            diag.failure.kind = "worker_panic";
+                            "FreezeV2 worker panicked".to_owned()
+                        });
                     }
                 }
             }
@@ -2522,6 +2729,7 @@ impl ClusterRuntime {
 
         // Validate every expected tablet has an authoritative primary watermark from the right node
         // and construct per-node local secondary hints.
+        diag.enter("validate_watermarks");
         let mut hints_by_node: BTreeMap<u64, Vec<(u64, u64, u64)>> =
             nodes.iter().map(|&nid| (nid, Vec::new())).collect();
         for exp in &k0_inspect.expected_tablets {
@@ -2532,6 +2740,7 @@ impl ClusterRuntime {
                 )));
             };
             if sender != exp.primary || ep != exp.epoch || seq < exp.committed_seq {
+                diag.failure = CutFailure::node("watermark_mismatch", sender);
                 return Err(ClusterHttpError::unavailable(format!(
                     "frozen primary watermark mismatch for tablet {}: got (node={sender}, epoch={ep}, seq={seq}), expected (node={}, epoch={}, seq>={})",
                     exp.tablet_id, exp.primary, exp.epoch, exp.committed_seq
@@ -2551,21 +2760,29 @@ impl ClusterRuntime {
 
         // Phase 4: each frozen node owns its assembler. Keep one ordered stream per
         // nonempty node and compute the full-list digests one at a time here.
+        diag.enter("HintsChunkV2");
         let mut hints_sha_by_node = BTreeMap::new();
         let stopped = AtomicBool::new(false);
-        let send_chunk = |nid, chunk: Result<BackupRpcRequest, String>| {
-            let req = chunk.map_err(ClusterHttpError::internal)?;
-            check_dispatch()?;
-            match self.call_node_backup_rpc(nid, &req) {
-                Ok(BackupRpcReply::HintsAckV2 { .. }) => Ok(()),
-                Ok(other) => Err(ClusterHttpError::unavailable(format!(
-                    "unexpected HintsChunkV2 reply from node-{nid}: {other:?}"
-                ))),
-                Err(err) => Err(ClusterHttpError::unavailable(format!(
-                    "HintsChunkV2 failed on node-{nid}: {err}"
-                ))),
-            }
-        };
+        let send_chunk =
+            |nid, chunk: Result<BackupRpcRequest, String>, failure: &mut CutFailure| {
+                let req = chunk.map_err(ClusterHttpError::internal)?;
+                check_dispatch(failure)?;
+                match self.call_cut_rpc(nid, &req) {
+                    Ok(BackupRpcReply::HintsAckV2 { .. }) => Ok(()),
+                    Ok(other) => {
+                        failure.kind = "unexpected_reply";
+                        Err(ClusterHttpError::unavailable(format!(
+                            "unexpected HintsChunkV2 reply from node-{nid}: {other:?}"
+                        )))
+                    }
+                    Err((cause, err)) => {
+                        *failure = cause;
+                        Err(ClusterHttpError::unavailable(format!(
+                            "HintsChunkV2 failed on node-{nid}: {err}"
+                        )))
+                    }
+                }
+            };
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(hints_by_node.len());
             let stopped = &stopped;
@@ -2586,28 +2803,37 @@ impl ClusterRuntime {
                     continue;
                 }
                 let worker = scope.spawn(move || {
-                    chunks
+                    let mut failure = CutFailure::node("encode", nid);
+                    let sent = chunks
                         .take_while(|_| !stopped.load(Ordering::Acquire))
-                        .try_for_each(|req| send_chunk(nid, req))
-                        .inspect_err(|_| stopped.store(true, Ordering::Release))
+                        .try_for_each(|req| send_chunk(nid, req, &mut failure))
+                        .inspect_err(|_| stopped.store(true, Ordering::Release));
+                    (failure, sent)
                 });
                 handles.push((nid, worker));
             }
             // Join in node order before Capture or guard cleanup, retaining the first error.
             let mut result = Ok(());
             for (nid, worker) in handles {
-                let sent = worker.join().unwrap_or_else(|_| {
-                    Err(ClusterHttpError::unavailable(format!(
-                        "HintsChunkV2 worker panicked on node-{nid}"
-                    )))
+                let (failure, sent) = worker.join().unwrap_or_else(|_| {
+                    (
+                        CutFailure::node("worker_panic", nid),
+                        Err(ClusterHttpError::unavailable(format!(
+                            "HintsChunkV2 worker panicked on node-{nid}"
+                        ))),
+                    )
                 });
+                if result.is_ok() && sent.is_err() {
+                    diag.failure = failure;
+                }
                 result = result.and(sent);
             }
             result
         })?;
 
         // Phase 5: CaptureV2 in parallel across all N nodes.
-        check_dispatch()?;
+        check_dispatch(&mut diag.failure)?;
+        diag.enter("CaptureV2");
         let mut captured_by_node: BTreeMap<u64, NodeCapturedSummaryV2> = BTreeMap::new();
         let mut capture_err: Option<String> = None;
         std::thread::scope(|scope| {
@@ -2623,7 +2849,7 @@ impl ClusterRuntime {
                         expected_hints_sha256: hints_sha_by_node[&nid].clone(),
                         expected_cut_point_sha256: k0_inspect.cut_point_sha256.clone(),
                     };
-                    scope.spawn(move || (nid, self.call_node_backup_rpc(nid, &req)))
+                    scope.spawn(move || (nid, self.call_cut_rpc(nid, &req)))
                 })
                 .collect();
             for h in handles {
@@ -2637,16 +2863,21 @@ impl ClusterRuntime {
                     }
                     Ok((nid, Ok(other))) => {
                         capture_err.get_or_insert_with(|| {
+                            diag.failure = CutFailure::node("unexpected_reply", nid);
                             format!("unexpected CaptureV2 reply from node-{nid}: {other:?}")
                         });
                     }
-                    Ok((nid, Err(err))) => {
+                    Ok((nid, Err((failure, err)))) => {
                         capture_err.get_or_insert_with(|| {
+                            diag.failure = failure;
                             format!("CaptureV2 failed on node-{nid}: {err}")
                         });
                     }
                     Err(_) => {
-                        capture_err.get_or_insert_with(|| "CaptureV2 worker panicked".to_owned());
+                        capture_err.get_or_insert_with(|| {
+                            diag.failure.kind = "worker_panic";
+                            "CaptureV2 worker panicked".to_owned()
+                        });
                     }
                 }
             }
@@ -2657,7 +2888,8 @@ impl ClusterRuntime {
 
         // Phase 6: CheckV2 across ALL N nodes (ONLY after ALL nodes finished CaptureV2!),
         // proving continuous freeze from T through the cluster's last Capture + K1 == K0.
-        check_dispatch()?;
+        check_dispatch(&mut diag.failure)?;
+        diag.enter("CheckV2");
         let mut check_err: Option<String> = None;
         std::thread::scope(|scope| {
             let handles: Vec<_> = nodes
@@ -2671,7 +2903,7 @@ impl ClusterRuntime {
                         generation: reserved[&nid].0,
                         expected_cut_point_sha256: k0_inspect.cut_point_sha256.clone(),
                     };
-                    scope.spawn(move || (nid, self.call_node_backup_rpc(nid, &req)))
+                    scope.spawn(move || (nid, self.call_cut_rpc(nid, &req)))
                 })
                 .collect();
             for h in handles {
@@ -2689,15 +2921,21 @@ impl ClusterRuntime {
                         && cut_point_sha256 == k0_inspect.cut_point_sha256 => {}
                     Ok((nid, Ok(other))) => {
                         check_err.get_or_insert_with(|| {
+                            diag.failure = CutFailure::node("unexpected_reply", nid);
                             format!("unexpected CheckV2 reply from node-{nid}: {other:?}")
                         });
                     }
-                    Ok((nid, Err(err))) => {
-                        check_err
-                            .get_or_insert_with(|| format!("CheckV2 failed on node-{nid}: {err}"));
+                    Ok((nid, Err((failure, err)))) => {
+                        check_err.get_or_insert_with(|| {
+                            diag.failure = failure;
+                            format!("CheckV2 failed on node-{nid}: {err}")
+                        });
                     }
                     Err(_) => {
-                        check_err.get_or_insert_with(|| "CheckV2 worker panicked".to_owned());
+                        check_err.get_or_insert_with(|| {
+                            diag.failure.kind = "worker_panic";
+                            "CheckV2 worker panicked".to_owned()
+                        });
                     }
                 }
             }
@@ -2707,7 +2945,8 @@ impl ClusterRuntime {
         }
 
         // Leader final ReadIndex + term + proposal barrier + L verification.
-        check_dispatch()?;
+        check_dispatch(&mut diag.failure)?;
+        diag.enter("verify_barrier");
         if let Err(err) = (ctrl.verify_barrier)(&attempt, leader_term, barrier_l) {
             return Err(ClusterHttpError::unavailable(format!(
                 "leader final barrier verification failed: {err}"
@@ -2715,24 +2954,29 @@ impl ClusterRuntime {
         }
 
         // Phase 7: immediately release writes, metadata, maintenance, and catalog barrier BEFORE hashing.
-        release_guard
-            .finish()
-            .map_err(ClusterHttpError::unavailable)?;
+        diag.enter("ReleaseV2");
+        release_guard.finish().map_err(|(failure, err)| {
+            diag.failure = failure;
+            ClusterHttpError::unavailable(err)
+        })?;
         let unfrozen_at_ms = now_unix_ms();
         let freeze_ms = freeze_started.elapsed().as_millis() as u64;
         observation.released(freeze_ms);
 
         // Cross-check captured tablet alignment against expected_tablets before triggering Finalize.
+        diag.enter("validate_tablets");
         if let Err(err) = validate_captured_tablets_v2(
             &k0_inspect.expected_tablets,
             k0_inspect.rf,
             &captured_by_node,
+            &mut diag.failure,
         ) {
             abort_reserved();
             return Err(ClusterHttpError::unavailable(err));
         }
 
         // Phase 8: register coordinator job and kick off async FinalizeV2 on all N nodes.
+        diag.enter("register");
         let mut pending_nodes = BTreeMap::new();
         for &nid in &nodes {
             let cap = &captured_by_node[&nid];
@@ -2754,7 +2998,7 @@ impl ClusterRuntime {
             let mut v2 = product.backup_v2.lock();
             // Release or this lock may have outlived the caller. Abort needs
             // the same lock locally. Once registered, Finalize owns the job.
-            if let Err(err) = check_dispatch() {
+            if let Err(err) = check_dispatch(&mut diag.failure) {
                 drop(v2);
                 abort_reserved();
                 return Err(err);
@@ -2786,6 +3030,8 @@ impl ClusterRuntime {
         }
 
         // Trigger async FinalizeV2 across all N nodes.
+        diag.registration = "after";
+        diag.enter("FinalizeV2");
         std::thread::scope(|scope| {
             let handles: Vec<_> = nodes
                 .iter()
@@ -2812,9 +3058,16 @@ impl ClusterRuntime {
             }
         });
 
-        poll_finalization_v2(wait_ms, call, || {
+        let mut poll_failed = false;
+        let result = poll_finalization_v2(wait_ms, call, || {
+            diag.enter("FinalizeStatusV2");
             self.poll_online_backup_cut_v2(attempt.clone())
-        })
+                .inspect_err(|_| poll_failed = true)
+        });
+        if result.is_err() && !poll_failed {
+            diag.failure = CutFailure::expired(call);
+        }
+        result
     }
 
     /// Idempotently polls async Finalize status for `attempt` (`GET/POST /api/v1/cluster/backup/v2/status`).
@@ -3149,7 +3402,11 @@ impl ClusterRuntime {
         attempt: &str,
         reserved: &BTreeMap<u64, (u64, String)>,
         nonces: &BTreeMap<u64, String>,
+        cleanup: &CutCleanup,
     ) {
+        if cleanup.started.get().is_none() {
+            cleanup.started.set(Some(Instant::now()));
+        }
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(reserved.len());
             for &nid in reserved.keys() {
@@ -3159,13 +3416,21 @@ impl ClusterRuntime {
                         attempt: attempt.to_owned(),
                         nonce: nonce.clone(),
                     };
-                    handles.push(scope.spawn(move || {
-                        let _ = self.call_node_backup_rpc(nid, &req);
-                    }));
+                    handles.push((
+                        nid,
+                        scope.spawn(move || {
+                            matches!(
+                                self.call_node_backup_rpc(nid, &req),
+                                Ok(BackupRpcReply::AbortedV2 { .. })
+                            )
+                        }),
+                    ));
                 }
             }
-            for h in handles {
-                let _ = h.join();
+            for (nid, h) in handles {
+                if !matches!(h.join(), Ok(true)) && cleanup.abort_failed.get().is_none() {
+                    cleanup.abort_failed.set(Some(nid));
+                }
             }
         });
     }
@@ -3199,6 +3464,7 @@ fn validate_captured_tablets_v2(
     expected_tablets: &[BackupExpectedTablet],
     rf: u8,
     captured_by_node: &BTreeMap<u64, NodeCapturedSummaryV2>,
+    failure: &mut CutFailure,
 ) -> Result<(), String> {
     let mut observed_primaries: BTreeMap<(u32, u64), (u64, &BackupTabletReceiptV2)> =
         BTreeMap::new();
@@ -3212,6 +3478,7 @@ fn validate_captured_tablets_v2(
                         || t.durable_seq != t.committed_seq
                         || t.checkpoint_cut_seq > t.committed_seq
                     {
+                        *failure = CutFailure::node("inconsistent_primary", nid);
                         return Err(format!(
                             "inconsistent captured primary tablet {} on node-{nid}",
                             t.tablet_id
@@ -3232,6 +3499,7 @@ fn validate_captured_tablets_v2(
                         || t.durable_seq != t.committed_seq
                         || t.checkpoint_cut_seq > t.committed_seq
                     {
+                        *failure = CutFailure::node("inconsistent_secondary", nid);
                         return Err(format!(
                             "inconsistent captured secondary tablet {} on node-{nid}",
                             t.tablet_id
@@ -3249,6 +3517,7 @@ fn validate_captured_tablets_v2(
                 }
                 "fenced_isolate" => {}
                 other => {
+                    *failure = CutFailure::node("invalid_role", nid);
                     return Err(format!(
                         "unexpected active tablet role '{other}' for tablet {} on node-{nid}",
                         t.tablet_id
@@ -3280,6 +3549,7 @@ fn validate_captured_tablets_v2(
             ));
         };
         if p_node != exp.primary || p.epoch != exp.epoch || p.committed_seq < exp.committed_seq {
+            *failure = CutFailure::node("primary_mismatch", p_node);
             return Err(format!(
                 "captured primary mismatch for tablet {}: got node={p_node} epoch={} seq={}",
                 exp.tablet_id, p.epoch, p.committed_seq
