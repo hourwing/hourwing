@@ -2633,11 +2633,30 @@ mod tests {
         )
         .unwrap();
         control.initialize_genesis_voter().await.unwrap();
+        // A settled local log does not guarantee that Raft metrics show a current-term
+        // apply. Wait on the admin guard so the first request tests the legacy rejection.
+        let check_ready = || {
+            control
+                .voter
+                .require_leader_with_quorum(control.voter.clock.now())
+        };
+        let mut readiness = check_ready();
         for _ in 0..100 {
-            if control.voter.is_raft_leader() && control.voter.settled_applied_log_id().is_some() {
+            if readiness.is_ok() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
+            readiness = check_ready();
+        }
+        if let Err(err) = readiness {
+            let metrics = control.voter.raft_metrics();
+            panic!(
+                "RPC 36 leader not ready: {err:?}, state={:?}, term={}, last_applied={:?}, settled={:?}",
+                metrics.state,
+                metrics.current_term,
+                metrics.last_applied,
+                control.voter.settled_applied_log_id(),
+            );
         }
         let err = control
             .leader_node_admin(NodeAdminRequest::RelocateVoter {
