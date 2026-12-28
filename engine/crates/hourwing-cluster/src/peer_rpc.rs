@@ -2322,7 +2322,10 @@ impl StreamTask {
                 bytes,
                 _held: [credit, None],
                 cancel: None,
-                admin: None,
+                // Only the cut coordinator consumes this deadline. A queued
+                // ReleaseV2 or AbortV2 must still be able to release its owner.
+                admin: (method == BACKUP_SNAPSHOT)
+                    .then(|| Box::new(AdminCall::new(sender, accepted.into_std(), stream_cancel))),
             };
             Some((server.handle)(sender, method, body).await)
         };

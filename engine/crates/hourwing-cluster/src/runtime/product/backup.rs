@@ -1210,10 +1210,10 @@ impl ClusterRuntime {
     pub(crate) fn handle_backup_snapshot_rpc(
         &self,
         peer: u64,
-        body: &[u8],
+        body: &peer_rpc::PeerBody,
     ) -> Result<Vec<u8>, String> {
         let req: BackupRpcRequest = crate::control_plane::socket::parse(body)?;
-        let reply = self.execute_local_backup_rpc(peer, req);
+        let reply = self.execute_local_backup_rpc(peer, req, body.admin.as_deref());
         peer_rpc::reply(reply).map_err(|e| e.to_string())
     }
 
@@ -1221,6 +1221,7 @@ impl ClusterRuntime {
         &self,
         peer: u64,
         req: BackupRpcRequest,
+        call: Option<&peer_rpc::AdminCall>,
     ) -> Result<BackupRpcReply, String> {
         let Some(product) = &self.product else {
             return Err("online backup requires multi-process product mode".into());
@@ -2045,7 +2046,7 @@ impl ClusterRuntime {
 
             BackupRpcRequest::CoordinateCutV2 { cut_id, wait_ms } => {
                 let data = self
-                    .start_online_backup_cut_v2(cut_id, wait_ms)
+                    .coordinate_cut_v2(cut_id, wait_ms, call)
                     .map_err(|e| e.message)?;
                 Ok(BackupRpcReply::CoordinatedV2(data))
             }
@@ -2180,7 +2181,7 @@ impl ClusterRuntime {
             return Err("online backup requires multi-process product mode".into());
         };
         if target == product.rpc.id && self.nodes.contains_key(&NodeId(target)) {
-            return self.execute_local_backup_rpc(product.rpc.id, req.clone());
+            return self.execute_local_backup_rpc(product.rpc.id, req.clone(), None);
         }
         product
             .rpc
@@ -2216,6 +2217,15 @@ impl ClusterRuntime {
         requested_cut_id: Option<String>,
         wait_ms: Option<u64>,
     ) -> Result<serde_json::Value, ClusterHttpError> {
+        self.coordinate_cut_v2(requested_cut_id, wait_ms, None)
+    }
+
+    fn coordinate_cut_v2(
+        &self,
+        requested_cut_id: Option<String>,
+        wait_ms: Option<u64>,
+        call: Option<&peer_rpc::AdminCall>,
+    ) -> Result<serde_json::Value, ClusterHttpError> {
         let Some(product) = &self.product else {
             return Err(ClusterHttpError::bad_data(
                 "online backup requires multi-process product mode",
@@ -2224,7 +2234,15 @@ impl ClusterRuntime {
         if let Some(id) = &requested_cut_id {
             validate_cut_id(id).map_err(ClusterHttpError::bad_data)?;
         }
+        let check_dispatch = || {
+            if call.is_some_and(peer_rpc::AdminCall::expired) {
+                return Err(ClusterHttpError::unavailable("peer RPC deadline exceeded"));
+            }
+            Ok(())
+        };
+        check_dispatch()?;
         let leader = self.find_backup_leader()?;
+        check_dispatch()?;
         if leader != product.rpc.id || !self.nodes.contains_key(&NodeId(product.rpc.id)) {
             let req = BackupRpcRequest::CoordinateCutV2 {
                 cut_id: requested_cut_id,
@@ -2305,6 +2323,9 @@ impl ClusterRuntime {
         })?;
 
         // Phase 1: per-node exclusive ReserveV2 with unique 128-bit nonce.
+        // A slow read-only probe can outlive RPC 37. Check before the first
+        // side effect, then keep the existing release/abort path intact.
+        check_dispatch()?;
         let mut nonces: BTreeMap<u64, String> = BTreeMap::new();
         for &nid in &nodes {
             nonces.insert(nid, random_hex_128());
@@ -2753,16 +2774,9 @@ impl ClusterRuntime {
             }
         });
 
-        // Optionally poll up to `wait_ms` (default 10s; pass 0 for immediate async pending return).
-        let inline_wait = Duration::from_millis(wait_ms.unwrap_or(10_000).min(25_000));
-        let poll_deadline = Instant::now() + inline_wait;
-        loop {
-            let status = self.poll_online_backup_cut_v2(attempt.clone())?;
-            if status["state"].as_str() != Some("pending") || Instant::now() >= poll_deadline {
-                return Ok(status);
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        poll_finalization_v2(wait_ms, call, || {
+            self.poll_online_backup_cut_v2(attempt.clone())
+        })
     }
 
     /// Idempotently polls async Finalize status for `attempt` (`GET/POST /api/v1/cluster/backup/v2/status`).
@@ -3119,6 +3133,30 @@ impl ClusterRuntime {
     }
 }
 
+fn poll_finalization_v2(
+    wait_ms: Option<u64>,
+    call: Option<&peer_rpc::AdminCall>,
+    mut poll: impl FnMut() -> Result<serde_json::Value, ClusterHttpError>,
+) -> Result<serde_json::Value, ClusterHttpError> {
+    let deadline = Instant::now() + Duration::from_millis(wait_ms.unwrap_or(10_000).min(25_000));
+    loop {
+        // The job is already registered and finalization runs independently.
+        if call.is_some_and(peer_rpc::AdminCall::expired) {
+            return Err(ClusterHttpError::unavailable("peer RPC deadline exceeded"));
+        }
+        let status = poll()?;
+        // If the optional wait cannot fit in RPC 37, return the observed
+        // state and its attempt while the caller can still poll the same job.
+        if status["state"].as_str() != Some("pending")
+            || Instant::now() >= deadline
+            || call.is_some_and(|c| deadline >= c.deadline)
+        {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn validate_captured_tablets_v2(
     expected_tablets: &[BackupExpectedTablet],
     rf: u8,
@@ -3230,6 +3268,79 @@ fn validate_captured_tablets_v2(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rpc37_cut_returns_the_observed_job_when_inline_wait_exceeds_the_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1, addr), (2, addr)])));
+        let scheduler = StorageScheduler::new(1);
+        let server = tokio::spawn(client.with_id(2).serve(listener, move |_, method, body| {
+            let scheduler = Arc::clone(&scheduler);
+            async move {
+                assert_eq!(method, peer_rpc::BACKUP_SNAPSHOT);
+                scheduler
+                    .run_backup(move || {
+                        let BackupRpcRequest::CoordinateCutV2 { cut_id, wait_ms } =
+                            crate::control_plane::socket::parse(&body)?
+                        else {
+                            return Err("expected a V2 cut".to_owned());
+                        };
+                        let mut first = Some(serde_json::json!({
+                            "state": "pending", "cut_id": cut_id, "attempt": "ab".repeat(16),
+                        }));
+                        let status = poll_finalization_v2(wait_ms, body.admin.as_deref(), || {
+                            first.take().ok_or_else(|| {
+                                ClusterHttpError::internal("polled again on the backup worker")
+                            })
+                        })
+                        .map_err(|err| err.message)?;
+                        peer_rpc::reply(Ok(BackupRpcReply::CoordinatedV2(status)))
+                            .map_err(|e| e.to_string())
+                    })
+                    .await?
+            }
+        }));
+        let req = BackupRpcRequest::CoordinateCutV2 {
+            cut_id: Some("forwarded-cut".to_owned()),
+            wait_ms: Some(5_000),
+        };
+        let response: BackupRpcReply =
+            tokio::task::spawn_blocking(move || client.call(2, peer_rpc::BACKUP_SNAPSHOT, &req))
+                .await
+                .unwrap()
+                .unwrap();
+        server.abort();
+        let BackupRpcReply::CoordinatedV2(status) = response else {
+            panic!("expected coordinator status");
+        };
+        assert_eq!(status["state"], "pending");
+        assert_eq!(status["cut_id"], "forwarded-cut");
+        assert_eq!(status["attempt"], "ab".repeat(16));
+        assert!(status.get("receipt").is_none());
+    }
+
+    #[test]
+    fn inline_cut_wait_preserves_immediate_failure_and_poll_errors() {
+        let cancel = peer_rpc::StreamCancel::new();
+        let call = peer_rpc::AdminCall::new(1, Instant::now(), Arc::clone(&cancel));
+        let failed = serde_json::json!({"state": "failed", "attempt": "ab".repeat(16)});
+        assert_eq!(
+            poll_finalization_v2(None, Some(&call), || Ok(failed.clone())).unwrap(),
+            failed
+        );
+        let err = poll_finalization_v2(None, Some(&call), || {
+            Err(ClusterHttpError::unavailable("finalize status unavailable"))
+        })
+        .unwrap_err();
+        assert_eq!(err.status_code, 503);
+        cancel.trigger();
+        let err = poll_finalization_v2(None, Some(&call), || {
+            panic!("an abandoned stream must not dispatch a status round")
+        })
+        .unwrap_err();
+        assert_eq!(err.status_code, 503);
+    }
 
     #[test]
     fn sharded_hints_handle_4096_tablets_with_u64_max_below_rpc37_frame_limit() {

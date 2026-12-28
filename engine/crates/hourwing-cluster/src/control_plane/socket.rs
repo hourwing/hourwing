@@ -1435,7 +1435,20 @@ impl SocketControlPlane {
             NodeAdminRequest::SetDrain { node_id, draining } => {
                 // Lock order (§3.1): backup_admission permit -> member_ops_gate -> state.
                 let permit = self.voter.try_acquire_proposal_permit()?;
-                let _member_ops = self.voter.member_ops_gate.lock();
+                let expired = || {
+                    ControlPlaneError::QuorumUnavailable("peer RPC deadline exceeded".into())
+                };
+                let _member_ops = match call {
+                    Some(call) => self
+                        .voter
+                        .member_ops_gate
+                        .try_lock_until(call.deadline)
+                        .ok_or_else(expired)?,
+                    None => self.voter.member_ops_gate.lock(),
+                };
+                if call.is_some_and(peer_rpc::AdminCall::expired) {
+                    return Err(expired());
+                }
                 let term = self
                     .voter
                     .require_leader_with_quorum(self.voter.clock.now())?;
@@ -1474,6 +1487,11 @@ impl SocketControlPlane {
                     if let Some(reason) = blocked {
                         return Err(ControlPlaneError::InvalidMutation(reason));
                     }
+                }
+                // ReadIndex and preflight can outlive a forwarded request. Once handed
+                // to Raft, the conditional write must still run to its own outcome.
+                if call.is_some_and(peer_rpc::AdminCall::expired) {
+                    return Err(expired());
                 }
                 let reply = self.voter.propose_if_with_permit(
                     &permit,
@@ -2582,6 +2600,81 @@ mod tests {
             Some(Some(log_id(1, 22)))
         );
         assert_eq!(state.catalog, store.catalog_snapshot());
+    }
+
+    #[tokio::test]
+    async fn rpc36_cancelled_undrain_waiting_for_member_gate_never_proposes() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr: std::net::SocketAddr = ([127, 0, 0, 1], 1).into();
+        let control = SocketControlPlane::open(
+            PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1u64, addr)]))),
+            Arc::new(SimClock::new(10 * SECOND)),
+            dir.path().join("raft-state.json"),
+            false,
+            BTreeMap::new(),
+            crate::control_plane::repair::DEFAULT_DEAD_NODE_DELAY_NS,
+            crate::control_plane::disk_watermarks::LocalDiskState::new(
+                dir.path().to_path_buf(),
+                Default::default(),
+            ),
+        )
+        .unwrap();
+        control.initialize_genesis_voter().await.unwrap();
+        assert!(control.wait_leader_quorum_ready(1, Duration::from_secs(2)));
+        let specs = crate::runtime::build_uniform_shared_specs(3, 4).unwrap();
+        control
+            .voter
+            .propose(CpRequest::BootstrapCluster {
+                storage_nodes: vec![1, 2, 3, 4],
+                shared_shuffle_k: DEFAULT_SHARED_SHUFFLE_K,
+                initial_tablets: specs.iter().map(SerTabletSpec::from).collect(),
+            })
+            .unwrap();
+        control
+            .voter
+            .propose(CpRequest::SetNodeDrain {
+                node_id: 4,
+                draining: true,
+            })
+            .unwrap();
+        let term = control
+            .voter
+            .require_leader_with_quorum(control.voter.clock.now())
+            .unwrap();
+        let before = control.voter.ensure_applied_settled(term).unwrap();
+        let undrain = NodeAdminRequest::SetDrain {
+            node_id: 4,
+            draining: false,
+        };
+        let cancel = peer_rpc::StreamCancel::new();
+        let call = peer_rpc::AdminCall::new(2, Instant::now(), Arc::clone(&cancel));
+        let result = std::thread::scope(|scope| {
+            let gate = control.voter.member_ops_gate.lock();
+            let queued =
+                scope.spawn(|| control.leader_node_admin_for(undrain.clone(), Some(&call)));
+            // The admission permit proves the request passed dispatch and cannot
+            // yet have reached ReadIndex or a conditional proposal.
+            while control.voter.backup_admission.inflight() == 0 {
+                assert!(!queued.is_finished() && !call.expired());
+                std::thread::yield_now();
+            }
+            cancel.trigger();
+            drop(gate);
+            queued.join().unwrap()
+        });
+        assert!(matches!(
+            result,
+            Err(ControlPlaneError::QuorumUnavailable(msg)) if msg == "peer RPC deadline exceeded"
+        ));
+        assert_eq!(control.voter.backup_admission.inflight(), 0);
+        assert_eq!(control.voter.settled_applied_log_id(), Some(before));
+        assert_eq!(control.status()["draining_nodes"], serde_json::json!([4]));
+
+        let live = peer_rpc::AdminCall::new(2, Instant::now(), peer_rpc::StreamCancel::new());
+        let receipt = control.leader_node_admin_for(undrain, Some(&live)).unwrap();
+        assert_eq!(receipt["draining_nodes"], serde_json::json!([]));
+        assert_eq!(control.status()["draining_nodes"], serde_json::json!([]));
+        control.voter.raft.shutdown().await.unwrap();
     }
 
     #[tokio::test]
