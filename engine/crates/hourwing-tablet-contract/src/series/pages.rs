@@ -143,7 +143,7 @@ impl SlabRun {
         if range.len() != expected.len() || range.end > self.bytes.len() {
             return false;
         }
-        let mut buf = [0u8; PackedArena::COLD_READ];
+        let mut buf = [0u8; 512];
         let mut off = 0usize;
         while off < expected.len() {
             let take = (expected.len() - off).min(buf.len());
@@ -216,9 +216,20 @@ impl LabelSlabs {
 
     /// Compare a packed label key against a cold paged slab via bounded
     /// positional `copy_at` reads without pinning the backing mapping.
-    /// Coalesce the header and inline bytes, then the referenced bytes, so
-    /// typical shared entries perform at most two reads (one for literals).
-    pub(super) fn matches_packed_cold(&self, slab_idx: usize, offset: u32, packed: &[u8]) -> bool {
+    /// Coalesces header+middle and anchor prefix+suffix reads so typical shared
+    /// entries perform at most 2 `copy_at` calls (1 for non-shared entries).
+    pub(super) fn matches_packed_cold(
+        &self,
+        slab_idx: usize,
+        offset: u32,
+        len: u32,
+        shared_bit: u32,
+        header_len: usize,
+        packed: &[u8],
+    ) -> bool {
+        if len as usize != packed.len() {
+            return false;
+        }
         let frozen = self.frozen_len();
         if slab_idx >= frozen {
             return false;
@@ -230,61 +241,113 @@ impl LabelSlabs {
         let Some(slab_range) = run.slab_bounds(slab_idx) else {
             return false;
         };
-        let start = (offset & !PackedArena::SHARED) as usize;
-        let Some(avail) = slab_range.len().checked_sub(start) else {
-            return false;
-        };
-        let row = slab_range.start + start;
-        if offset & PackedArena::SHARED == 0 {
-            return packed.len() <= avail
-                && run.compare_range_cold(row..row + packed.len(), packed);
-        }
-        let header = PackedArena::HEADER;
-        if avail < header {
-            return false;
-        }
-        let mut buf = [0u8; PackedArena::COLD_READ];
-        let wanted = header + packed.len().min(avail - header);
-        let read_len = if wanted <= buf.len() { wanted } else { header };
-        run.bytes.copy_at(row, &mut buf[..read_len]);
-        let [distance, anchor_len, prefix, suffix] = PackedArena::shared_fields(&buf);
-        if distance > start || prefix + suffix > packed.len() {
-            return false;
-        }
-        // Both forms point strictly backwards into the same slab. Check
-        // the borrowed range against the distance, and inline bytes against
-        // the remaining slab space, before computing absolute ends.
-        let base = row - distance;
-        let inline = &buf[header..read_len];
-        let (prefix_expected, rest) = packed.split_at(prefix);
-        let (middle_expected, suffix_expected) = rest.split_at(rest.len() - suffix);
-        let middle_len = middle_expected.len();
-        if anchor_len == PackedArena::BORROW_MIDDLE {
-            return middle_len <= distance
-                && inline
-                    .strip_prefix(prefix_expected)
-                    .is_some_and(|tail| tail.starts_with(suffix_expected))
-                && run.compare_range_cold(base..base + middle_len, middle_expected);
-        }
-        if anchor_len > distance || prefix + suffix > anchor_len || middle_len > avail - header {
-            return false;
-        }
-        let middle = row + header;
-        if inline.len() >= middle_len {
-            if !inline.starts_with(middle_expected) {
+        let start = (offset & !shared_bit) as usize;
+        if offset & shared_bit == 0 {
+            let Some(lo) = slab_range.start.checked_add(start) else {
+                return false;
+            };
+            let Some(hi) = lo.checked_add(packed.len()) else {
+                return false;
+            };
+            if hi > slab_range.end {
                 return false;
             }
-        } else if !run.compare_range_cold(middle..middle + middle_len, middle_expected) {
+            return run.compare_range_cold(lo..hi, packed);
+        }
+        if header_len != 8 {
             return false;
         }
-        if prefix > 0 && suffix > 0 && anchor_len <= buf.len() {
-            run.bytes.copy_at(base, &mut buf[..anchor_len]);
-            return &buf[..prefix] == prefix_expected
-                && &buf[anchor_len - suffix..anchor_len] == suffix_expected;
+        let Some(hdr_lo) = slab_range.start.checked_add(start) else {
+            return false;
+        };
+        let Some(hdr_hi) = hdr_lo.checked_add(8) else {
+            return false;
+        };
+        if hdr_hi > slab_range.end {
+            return false;
         }
-        let end = base + anchor_len;
-        (prefix == 0 || run.compare_range_cold(base..base + prefix, prefix_expected))
-            && (suffix == 0 || run.compare_range_cold(end - suffix..end, suffix_expected))
+        // Coalesce header + middle into a single copy_at whenever bounded by 512 B.
+        let mut hdr_mid_buf = [0u8; 512];
+        let avail = slab_range.end - hdr_lo;
+        let prefetch_len = 8usize
+            .saturating_add(packed.len())
+            .min(avail)
+            .min(hdr_mid_buf.len());
+        let prefetched_mid = prefetch_len >= 8 + packed.len().min(avail - 8);
+        let read_len = if prefetched_mid { prefetch_len } else { 8 };
+        run.bytes.copy_at(hdr_lo, &mut hdr_mid_buf[..read_len]);
+        let field = |i: usize| u16::from_le_bytes([hdr_mid_buf[i], hdr_mid_buf[i + 1]]) as usize;
+        let Some(base) = start.checked_sub(field(0)) else {
+            return false;
+        };
+        let anchor_len = field(2);
+        let Some(end) = base.checked_add(anchor_len) else {
+            return false;
+        };
+        let prefix = field(4);
+        let suffix = field(6);
+        if prefix.saturating_add(suffix) > anchor_len {
+            return false;
+        }
+        let Some(middle_len) = packed
+            .len()
+            .checked_sub(prefix)
+            .and_then(|v| v.checked_sub(suffix))
+        else {
+            return false;
+        };
+        let Some(middle) = start.checked_add(header_len) else {
+            return false;
+        };
+        let (Some(p_lo), Some(p_hi)) = (
+            slab_range.start.checked_add(base),
+            slab_range
+                .start
+                .checked_add(base)
+                .and_then(|v| v.checked_add(prefix)),
+        ) else {
+            return false;
+        };
+        let (Some(m_lo), Some(m_hi)) = (
+            slab_range.start.checked_add(middle),
+            slab_range
+                .start
+                .checked_add(middle)
+                .and_then(|v| v.checked_add(middle_len)),
+        ) else {
+            return false;
+        };
+        let (Some(s_lo), Some(s_hi)) = (
+            end.checked_sub(suffix)
+                .and_then(|v| slab_range.start.checked_add(v)),
+            slab_range.start.checked_add(end),
+        ) else {
+            return false;
+        };
+        if p_hi > slab_range.end || m_hi > slab_range.end || s_hi > slab_range.end {
+            return false;
+        }
+        let middle_expected = &packed[prefix..prefix + middle_len];
+        if read_len >= 8 + middle_len {
+            if &hdr_mid_buf[8..8 + middle_len] != middle_expected {
+                return false;
+            }
+        } else if !run.compare_range_cold(m_lo..m_hi, middle_expected) {
+            return false;
+        }
+        let prefix_expected = &packed[..prefix];
+        let suffix_expected = &packed[packed.len() - suffix..];
+        if prefix == 0 && suffix == 0 {
+            return true;
+        }
+        if prefix > 0 && suffix > 0 && anchor_len <= 512 {
+            let mut anchor_buf = [0u8; 512];
+            run.bytes.copy_at(p_lo, &mut anchor_buf[..anchor_len]);
+            return &anchor_buf[..prefix] == prefix_expected
+                && &anchor_buf[anchor_len - suffix..anchor_len] == suffix_expected;
+        }
+        (prefix == 0 || run.compare_range_cold(p_lo..p_hi, prefix_expected))
+            && (suffix == 0 || run.compare_range_cold(s_lo..s_hi, suffix_expected))
     }
 
     #[inline]
@@ -2217,7 +2280,7 @@ mod paging_tests {
         assert!(UNPIN_VISITS.get() > before);
     }
 
-    pub(super) fn indexes() -> (Arc<ReplicaSeriesDirectory>, Arc<PrimarySeriesAllocator>) {
+    fn indexes() -> (Arc<ReplicaSeriesDirectory>, Arc<PrimarySeriesAllocator>) {
         let slots = SlotRange::new(1, 1).unwrap();
         (
             Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots)),
@@ -2557,7 +2620,7 @@ mod paging_tests {
         assert!(replacement.is_empty());
     }
 
-    pub(super) fn seal_indexes(
+    fn seal_indexes(
         dir: &mut Arc<ReplicaSeriesDirectory>,
         alloc: &mut Arc<PrimarySeriesAllocator>,
         expected_runs: usize,
