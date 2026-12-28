@@ -145,18 +145,63 @@ fn list(ids: &[u64]) -> String {
     out.join(", ")
 }
 
-// Only the original planned-copy branch records these observations. A blocked
-// copy with a successful path check was missing an installed epoch.
-#[derive(Default)]
-struct CopyChecks {
-    selected: Vec<u64>,
-    blocked: BTreeMap<u64, Result<(), reachability::PathBlock>>,
+#[derive(Clone, Copy)]
+enum HandoffBlock {
+    TargetNotUp,
+    TargetExcluded,
+    Path(reachability::PathBlock),
+    NotCaughtUp,
 }
 
-impl CopyChecks {
+#[derive(Default)]
+struct PlacementChecks {
+    selected: Vec<u64>,
+    // A blocked copy with a successful path check was missing an installed epoch.
+    blocked: BTreeMap<u64, Result<(), reachability::PathBlock>>,
+    renewals: Vec<((u32, u64), HandoffBlock)>,
+}
+
+impl PlacementChecks {
     // Still under the same volatile and catalog guards. Read the installed
     // epochs for context, never re-run the expiring path check.
     fn describe(&self, catalog: &CpReplicatedCatalog, vol: &LeaderVolatileMemory) -> String {
+        let mut details = self.describe_copies(catalog, vol);
+        let Some(plan) = catalog
+            .expansion
+            .as_ref()
+            .filter(|_| !self.renewals.is_empty())
+        else {
+            return details;
+        };
+        let mut renewed = Vec::new();
+        for (key, block) in &self.renewals {
+            let t = &catalog.tablets[key];
+            let gate = match block {
+                HandoffBlock::TargetNotUp => "target_not_up".into(),
+                HandoffBlock::TargetExcluded => "target_excluded".into(),
+                HandoffBlock::Path(reason) => format!("{reason:?}"),
+                HandoffBlock::NotCaughtUp => "secondary_not_caught_up".into(),
+            };
+            let installed = vol
+                .installed
+                .get(&(TabletId(t.tablet_id), NodeId(plan.node)));
+            renewed.push(format!(
+                "tablet={} epoch={} primary={} target_installed={:?} caught_up={} verified={:?} committed={} gate={gate}",
+                t.tablet_id, t.epoch, t.primary, installed.map(|e| e.0), t.secondary_caught_up,
+                t.secondary_verified_seq, t.committed_seq,
+            ));
+        }
+        details.push_str(&format!(
+            ", handoff target={} version={} term={} revoked_renewals=[{}]",
+            plan.node,
+            catalog.catalog_version,
+            vol.observed_leader_term,
+            renewed.join("; ")
+        ));
+        details
+    }
+
+    fn describe_copies(&self, catalog: &CpReplicatedCatalog, vol: &LeaderVolatileMemory) -> String {
         let Some(plan) = catalog
             .expansion
             .as_ref()
@@ -719,7 +764,7 @@ impl CpReplicatedCatalog {
             now,
             timing,
             None,
-            &mut CopyChecks::default(),
+            &mut PlacementChecks::default(),
         )
     }
 
@@ -737,7 +782,7 @@ impl CpReplicatedCatalog {
         now: MonoInstant,
         timing: LeaseTimingConfig,
         evidence: Option<&reachability::Checked>,
-        copy_checks: &mut CopyChecks,
+        checks: &mut PlacementChecks,
     ) -> (Vec<CpFailover>, Vec<(u64, String)>) {
         // Single-node mode: the only storage node holds the only replica of every tablet.
         if self.storage_nodes.len() < 2 {
@@ -755,6 +800,7 @@ impl CpReplicatedCatalog {
                 continue;
             }
             let mut changes = Vec::new();
+            let mut renewal = None;
             let (sg, tid) = (ScopeGroupId(t.scope_group), TabletId(t.tablet_id));
             let wm = |n: u64| {
                 vol.watermarks
@@ -844,16 +890,19 @@ impl CpReplicatedCatalog {
                 // instead of promoting onto an excluded node or stalling on a revoked lease.
                 // Fault recovery when the primary is missing or departing still promotes the
                 // existing caught-up replica.
-                let planned_handoff_target_degraded = !missing.contains(&t.primary)
-                    && !departing.contains(&t.primary)
-                    && revoked
-                    && self
-                        .expansion
-                        .as_ref()
-                        .is_some_and(|plan| plan.needs_handoff(t))
-                    && secondary
-                        .is_some_and(|sec| !eligible_new_targets.contains(&sec) || !reachable(sec));
-                let promote = if planned_handoff_target_degraded {
+                let handoff = self
+                    .expansion
+                    .as_ref()
+                    .is_some_and(|plan| plan.needs_handoff(t));
+                let degraded = match secondary.filter(|_| !absent(t.primary) && revoked && handoff)
+                {
+                    Some(sec) if !eligible_new_targets.contains(&sec) => {
+                        Some(HandoffBlock::TargetExcluded)
+                    }
+                    Some(sec) => check(sec).err().map(HandoffBlock::Path),
+                    None => None,
+                };
+                let promote = if degraded.is_some() {
                     false
                 } else {
                     match secondary {
@@ -916,17 +965,20 @@ impl CpReplicatedCatalog {
                     changes.push(change(sec, new_secondary, leaving, source));
                 } else if revoked
                     && up.contains(&t.primary)
-                    && (planned_handoff_target_degraded
-                        || !(self
-                            .expansion
-                            .as_ref()
-                            .is_some_and(|plan| plan.needs_handoff(t))
-                            && secondary.is_some_and(|id| !installed(id))))
+                    && (degraded.is_some()
+                        || !(handoff && secondary.is_some_and(|id| !installed(id))))
                 {
                     // The node that revoked came back before its tablets moved (or a planned
                     // handoff target deteriorated after revocation): same primary, new epoch,
                     // and a replacement for the secondary if that one is away.
                     let keep = t.secondary.filter(|&n| !absent(n));
+                    if handoff && keep.is_some() {
+                        renewal = Some(degraded.unwrap_or(if secondary.is_none() {
+                            HandoffBlock::TargetNotUp
+                        } else {
+                            HandoffBlock::NotCaughtUp
+                        }));
+                    }
                     let (new_secondary, leaving) = match keep {
                         Some(sec) => (Some(sec), None),
                         None => (spare, t.secondary),
@@ -993,15 +1045,20 @@ impl CpReplicatedCatalog {
                     changes.push(change(t.primary, Some(plan.node), t.secondary, t.primary));
                     copies_left -= 1;
                     if !plan.is_rebalance() {
-                        copy_checks.selected.push(t.tablet_id);
+                        checks.selected.push(t.tablet_id);
                     }
-                } else if !plan.is_rebalance() && copy_checks.blocked.len() < 16 {
-                    copy_checks.blocked.insert(t.tablet_id, path);
+                } else if !plan.is_rebalance() && checks.blocked.len() < 16 {
+                    checks.blocked.insert(t.tablet_id, path);
                 }
             }
             for change in changes {
                 match t.validate_failover(&change) {
-                    Ok(()) => planned.push(change),
+                    Ok(()) => {
+                        planned.push(change);
+                        if let Some(reason) = renewal.filter(|_| checks.renewals.len() < 16) {
+                            checks.renewals.push(((t.scope_group, t.tablet_id), reason));
+                        }
+                    }
                     Err(reason) => stuck.push((t.tablet_id, reason)),
                 }
             }
@@ -1073,7 +1130,7 @@ impl socket::SocketControlPlane {
                 &up,
                 now,
             );
-            let mut copy_checks = CopyChecks::default();
+            let mut checks = PlacementChecks::default();
             let (changes, stuck) = if silence == 0 {
                 catalog.plan_reconfigurations_with_targets(
                     &up,
@@ -1084,14 +1141,14 @@ impl socket::SocketControlPlane {
                     now,
                     timing,
                     Some(&checked),
-                    &mut copy_checks,
+                    &mut checks,
                 )
             } else {
                 (Vec::new(), Vec::new())
             };
             planner_log.report(stuck);
             let mut summary = summarize(catalog, &changes);
-            summary.push_str(&copy_checks.describe(catalog, &vol));
+            summary.push_str(&checks.describe(catalog, &vol));
             let mut backfills = Vec::new();
             let mut retirements = Vec::new();
             let mut interim = BTreeMap::new();
@@ -2022,7 +2079,7 @@ mod tests {
             }
         }
         let up = BTreeSet::from([1, 2, 3]);
-        let mut checks = CopyChecks::default();
+        let mut checks = PlacementChecks::default();
         let changes = c
             .plan_reconfigurations_with_targets(
                 &up,
@@ -2111,6 +2168,83 @@ mod tests {
         let (changes, log) = checked_plan_with_log(&c, &both);
         assert_eq!(changes.len(), 2);
         assert!(log.is_empty());
+    }
+
+    #[test]
+    fn online_handoff_renewal_reports_only_the_unproven_path_in_a_mixed_batch() {
+        let mut c = CpReplicatedCatalog::default();
+        let mut vol = LeaderVolatileMemory::new();
+        let placement = StorageExpansion {
+            node: 4,
+            primaries: BTreeSet::from([1, 2, 3, 4]),
+            secondaries: BTreeSet::from([12, 14, 15, 16]),
+        };
+        // Tablet 2 has already moved. Tablets 1 and 4 share a path, while
+        // tablet 3 needs its own forward and reverse proofs for the same target.
+        for spec in crate::runtime::build_uniform_shared_specs(3, 16).unwrap() {
+            let mut spec = SerTabletSpec::from(&spec);
+            if spec.tablet_id == 2 {
+                spec.primary = 4;
+                spec.secondary = Some(2);
+                spec.epoch = 3;
+            } else if placement.includes(spec.tablet_id) {
+                spec.secondary = Some(4);
+                spec.epoch = 2;
+            }
+            c.insert_tablet_spec(&spec).unwrap();
+        }
+        for t in c.tablets.values().filter(|t| placement.needs_handoff(t)) {
+            let tid = TabletId(t.tablet_id);
+            let lease = (tid, NodeId(t.primary), Epoch(t.epoch));
+            vol.revoke_primary(lease, MonoInstant(1), false);
+            vol.installed.insert((tid, NodeId(4)), Epoch(t.epoch));
+        }
+        c.expansion = Some(placement);
+        let up = BTreeSet::from([1, 2, 3, 4]);
+        // Ordered sources are 1, 2, 3 towards 4 and destinations 1, 3
+        // from 4. Drop only the link involving 3 in the selected round.
+        for (reverse, miss, gate) in [
+            (false, 3, r#"Forward("first_unproven")"#),
+            (true, 2, r#"Reverse("first_unproven")"#),
+            (true, 4, r#"Reverse("recheck_unproven")"#),
+        ] {
+            let mut count = 0;
+            let proof = reachability::Checked::test_join_paths(&c, |back| {
+                if back == reverse {
+                    count += 1;
+                    if count == miss {
+                        return None;
+                    }
+                }
+                Some(1)
+            });
+            let mut checks = PlacementChecks::default();
+            let (changes, stuck) = c.plan_reconfigurations_with_targets(
+                &up,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &up,
+                &vol,
+                MonoInstant(2),
+                LeaseTimingConfig::default(),
+                Some(&proof),
+                &mut checks,
+            );
+            assert!(stuck.is_empty(), "{stuck:?}");
+            let roles: Vec<_> = changes
+                .iter()
+                .map(|x| (x.tablet_id, x.new_primary, x.new_secondary))
+                .collect();
+            assert_eq!(roles, [(1, 4, Some(1)), (3, 3, Some(4)), (4, 4, Some(1))]);
+            let log = checks.describe(&c, &vol);
+            assert_eq!(log.matches("tablet=").count(), 1, "{log}");
+            assert!(
+                log.contains("tablet=3 epoch=2 primary=3 target_installed=Some(2)"),
+                "{log}"
+            );
+            assert!(log.contains(&format!("gate={gate}")), "{log}");
+            assert_eq!(apply(&mut c.clone(), changes), vec![Some(3); 3]);
+        }
     }
 
     #[test]
@@ -2731,7 +2865,7 @@ mod tests {
             now,
             timing,
             None,
-            &mut CopyChecks::default(),
+            &mut PlacementChecks::default(),
         );
         assert!(stuck.is_empty(), "{stuck:?}");
         let t1_failover = changes
@@ -2756,7 +2890,7 @@ mod tests {
             now,
             timing,
             None,
-            &mut CopyChecks::default(),
+            &mut PlacementChecks::default(),
         );
         let t2_failover = changes_t2
             .iter()
@@ -2786,7 +2920,7 @@ mod tests {
             now,
             timing,
             None,
-            &mut CopyChecks::default(),
+            &mut PlacementChecks::default(),
         );
         assert!(
             !ret_changes.iter().any(|c| c.tablet_id == 1),
@@ -2802,7 +2936,7 @@ mod tests {
             now,
             timing,
             None,
-            &mut CopyChecks::default(),
+            &mut PlacementChecks::default(),
         );
         let t1_return = ret_changes_ok
             .iter()
