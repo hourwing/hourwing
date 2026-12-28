@@ -665,7 +665,7 @@ impl RoutingCache {
         }
         let _refreshing = match self.refresh.try_lock() {
             Some(guard) => guard,
-            None => match self.valid(now) {
+            None => match self.valid(clock.now()) {
                 Some(snapshot) => return Ok(snapshot),
                 None => self.refresh.lock(),
             },
@@ -678,8 +678,13 @@ impl RoutingCache {
             Ok(fetched) => self.install(clock.now(), fetched, timing),
             Err(err) => {
                 let mut state = self.state.lock();
+                // Back off from the start of the attempt, but the fetch may have outlasted
+                // the claims that would let the cached snapshot stand in.
                 state.retry_at = MonoInstant(now.0.saturating_add(ROUTING_RETRY_NS));
-                state.valid(now).map(|e| Arc::clone(&e.snapshot)).ok_or(err)
+                state
+                    .valid(clock.now())
+                    .map(|e| Arc::clone(&e.snapshot))
+                    .ok_or(err)
             }
         }
     }
@@ -695,6 +700,25 @@ impl RoutingCache {
         let _refreshing = self.refresh.lock();
         let fetched = fetch()?;
         self.install(clock.now(), fetched, timing)
+    }
+
+    /// Check borrowed claims only after the local leader lookup has finished.
+    fn for_leader(
+        &self,
+        clock: &dyn Clock,
+        own: Result<CachedLeaderRouting, ControlPlaneError>,
+    ) -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
+        let now = clock.now();
+        match own {
+            Ok(own) if own.settled => {
+                self.keep_own(now, &own);
+                Ok(own.snapshot)
+            }
+            // A new leader learns health and leases from heartbeats. Until every node has
+            // reported, claims borrowed from the previous leader that still hold fill in.
+            Ok(own) => Ok(self.merge_own(now, &own).unwrap_or(own.snapshot)),
+            Err(err) => self.valid(now).ok_or(err),
+        }
     }
 
     /// The leader's own snapshot with the still valid claims of the snapshot this node borrowed
@@ -1806,20 +1830,9 @@ impl ControlPlaneService for SocketControlPlane {
             state.catalog.catalog_version
         };
         if self.voter.is_raft_leader() {
-            let now = clock.now();
-            return match self.leader_cached_routing() {
-                Ok(own) if own.settled => {
-                    self.routing_cache.keep_own(now, &own);
-                    Ok(own.snapshot)
-                }
-                // A new leader learns health and leases from heartbeats. Until every node has
-                // reported, claims borrowed from the previous leader that still hold fill in.
-                Ok(own) => Ok(self
-                    .routing_cache
-                    .merge_own(now, &own)
-                    .unwrap_or(own.snapshot)),
-                Err(err) => self.routing_cache.valid(now).ok_or(err),
-            };
+            return self
+                .routing_cache
+                .for_leader(clock, self.leader_cached_routing());
         }
         self.routing_cache
             .get(clock, applied, timing, || self.fetch_from_leader())
@@ -2353,6 +2366,102 @@ mod tests {
         cache.get(&clock, 0, timing, down).unwrap();
         clock.advance_ns(SECOND / 10);
         assert!(cache.get(&clock, 0, timing, down).is_err());
+    }
+
+    #[test]
+    fn routing_cache_checks_expiry_when_a_refresh_fails() {
+        for elapsed_ns in [1, 2, 3] {
+            let (cache, clock, timing) = routing_cache_before_expiry();
+            let started = clock.now();
+            let previous = cache.valid(started).unwrap();
+            let error = ControlPlaneError::QuorumUnavailable("refresh failed".into());
+            let result = cache.get(&clock, 0, timing, || {
+                assert_eq!(clock.now(), started);
+                clock.advance_ns(elapsed_ns);
+                Err(error.clone())
+            });
+            assert_eq!(clock.now().0, started.0 + elapsed_ns);
+            assert_eq!(cache.state.lock().retry_at.0, started.0 + ROUTING_RETRY_NS);
+            // At the pre-fetch time the same cache would still serve all three cases.
+            assert!(cache.valid(started).is_some());
+            if elapsed_ns == 1 {
+                assert!(Arc::ptr_eq(&result.unwrap(), &previous));
+            } else {
+                assert_eq!(result.unwrap_err(), error);
+                assert!(cache.valid(clock.now()).is_none());
+            }
+        }
+    }
+
+    /// A settled snapshot due for refresh, two nanoseconds before its exclusive deadline.
+    fn routing_cache_before_expiry() -> (RoutingCache, SimClock, LeaseTimingConfig) {
+        let clock = SimClock::new(10 * SECOND);
+        let timing = LeaseTimingConfig::default();
+        let cache = RoutingCache::default();
+        cache
+            .get(&clock, 0, timing, || {
+                Ok(FetchedRouting {
+                    sent: clock.now(),
+                    state: routing_reply(true, true, SECOND),
+                })
+            })
+            .unwrap();
+        clock.advance_ns(local_validity_ns(timing, SECOND) - 2);
+        (cache, clock, timing)
+    }
+
+    #[test]
+    fn routing_cache_installs_a_successful_refresh_without_expired_claims() {
+        let (cache, clock, timing) = routing_cache_before_expiry();
+        let version = cache.valid(clock.now()).unwrap().catalog_version() + 1;
+        let refreshed = cache
+            .get(&clock, 0, timing, || {
+                let sent = clock.now();
+                clock.advance_ns(2);
+                let mut state = routing_reply(false, false, SECOND);
+                state.catalog.catalog_version = version;
+                Ok(FetchedRouting { sent, state })
+            })
+            .unwrap();
+        assert_eq!(refreshed.catalog_version(), version);
+        let p = primary(&refreshed);
+        assert!(!p.healthy && !p.read_lease_valid);
+        let hit = cache
+            .get(&clock, version, timing, || panic!("fresh snapshot"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&hit, &refreshed));
+    }
+
+    #[test]
+    fn routing_cache_rechecks_borrowed_claims_after_leader_lookup() {
+        let (cache, clock, _) = routing_cache_before_expiry();
+        let state = routing_reply(false, false, SECOND);
+        let own = CachedLeaderRouting {
+            key: LeaderRoutingKey {
+                term: 2,
+                last_applied_index: 1,
+                catalog_version: state.catalog.catalog_version,
+                volatile_gen: 0,
+            },
+            valid_until_mono: MonoInstant(clock.now().0 + SECOND),
+            snapshot: Arc::new(state.snapshot().unwrap()),
+            state: Arc::new(state),
+            settled: false,
+        };
+        let error = ControlPlaneError::NotLeader {
+            leader_hint: Some(NodeId(2)),
+        };
+        let fallback = cache.for_leader(&clock, Err(error.clone())).unwrap();
+        let merged = cache.for_leader(&clock, Ok(own.clone())).unwrap();
+        assert!(primary(&fallback).read_lease_valid);
+        assert!(primary(&merged).read_lease_valid);
+        clock.advance_ns(2);
+        assert_eq!(
+            cache.for_leader(&clock, Err(error.clone())).unwrap_err(),
+            error
+        );
+        let current = cache.for_leader(&clock, Ok(own.clone())).unwrap();
+        assert!(Arc::ptr_eq(&current, &own.snapshot));
     }
 
     #[test]
