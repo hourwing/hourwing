@@ -1732,14 +1732,17 @@ impl ClusterRuntime {
                     nonce: nonce.clone(),
                 };
 
-                // Verify freeze active BEFORE acquiring exclusive pool lock.
-                product
-                    .writes
-                    .verify_backup_freeze_active(&owner, generation)
-                    .map_err(|e| e.message)?;
-                if !self.metadata_gate.is_frozen_by(&attempt) {
-                    return Err("metadata freeze not active during CaptureV2".into());
-                }
+                let verify_frozen = || -> Result<(), String> {
+                    product
+                        .writes
+                        .verify_backup_freeze_active(&owner, generation)
+                        .map_err(|e| e.message)?;
+                    if !self.metadata_gate.is_frozen_by(&attempt) {
+                        return Err("metadata freeze not active during CaptureV2".into());
+                    }
+                    Ok(())
+                };
+                verify_frozen()?;
 
                 // Extract verified assembled local secondary hints and session paths.
                 let (snap_dir, local_hints_raw) = {
@@ -1786,11 +1789,8 @@ impl ClusterRuntime {
                     published_files,
                 } = {
                     let mut pool = self.exclusive_pool(node)?;
-                    // Re-verify freeze active AFTER acquiring exclusive pool lock.
-                    product
-                        .writes
-                        .verify_backup_freeze_active(&owner, generation)
-                        .map_err(|e| e.message)?;
+                    // The lock wait can outlive either freeze.
+                    verify_frozen()?;
                     pool.capture_online_snapshot_strict(&store_dest, &local_hints)
                         .map_err(|e| format!("capture strict V2 tablet snapshot on node-{my_id}: {e}"))?
                 };
@@ -1805,6 +1805,9 @@ impl ClusterRuntime {
                     expected_files.insert(format!("{store_rel_prefix}/{relative_path}"), fbytes);
                 }
 
+                // The synchronous checkpoint and snapshot can outlive the reservation.
+                // Do not start copying cluster files for a cut that can no longer pass CheckV2.
+                verify_frozen()?;
                 let cluster_dir = &self.config.cluster_dir;
                 for name in ["tablet-enrolled", "tablet-identity.json", "raft-state.json"] {
                     let copied = copy_private_file(&cluster_dir.join(name), &payload_dir.join(name))?;
