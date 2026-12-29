@@ -41,6 +41,7 @@ jobs:
           python3 -B tools/test_release_notes.py
           python3 -B tools/test_previous_release.py
           python3 -B tools/test_disk_inventory.py
+          python3 -B tools/test_g3_gate.py
           python3 -B tools/test_seal_g6_shards.py
           python3 -B tools/ackcheck/verify2/test_verify2.py
           python3 -B -m unittest discover -s engine/bench/promql -p replay_test.py
