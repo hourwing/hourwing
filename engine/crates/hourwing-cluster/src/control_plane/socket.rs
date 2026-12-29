@@ -72,8 +72,9 @@ pub(super) struct ImageTiming<'a> {
     operation: &'static str,
     started: Instant,
     writer_wait_us: u64,
-    file_sync_us: Option<u64>,
-    dir_sync_us: Option<u64>,
+    pub(super) file_sync_us: Option<u64>,
+    pub(super) dir_sync_us: Option<u64>,
+    pub(super) checkpoint: bool,
     image_log: Option<u64>,
     image_commit: Option<u64>,
     image_applied: Option<u64>,
@@ -97,16 +98,20 @@ impl Drop for ImageTiming<'_> {
         tracing::trace!(target: WRITE_TRACE, parent: None,
             node = self.trace.node, operation = self.operation, image_attempts, ok,
             image_log = self.image_log, image_commit = self.image_commit, image_applied = self.image_applied,
-            writer_wait_us = self.writer_wait_us, persist_us,
+            writer_wait_us = self.writer_wait_us, persist_us, checkpoint = self.checkpoint,
             file_sync_us = self.file_sync_us, dir_sync_us = self.dir_sync_us,
             update_us = self.started.elapsed().as_micros() as u64,
             "raft image");
     }
 }
 
+#[cfg(not(test))]
+type DiskFs = RealFs;
+#[cfg(test)]
+type DiskFs = hourwing_faultfs::FaultFs<RealFs>;
+
 pub(super) struct RaftDisk {
-    fs: RealFs,
-    path: PathBuf,
+    wal: Mutex<wal::Wal<DiskFs>>,
     failed: AtomicBool,
     trace: Option<Arc<RaftTrace>>,
 }
@@ -162,6 +167,16 @@ impl RaftDisk {
         Self::open(path, enrolled, versions, None)
     }
 
+    #[cfg(test)]
+    pub(super) fn open_with_faults(
+        fs: DiskFs,
+        path: PathBuf,
+        enrolled: bool,
+        versions: VersionRange,
+    ) -> Result<CpRaftStore, String> {
+        Self::open_on(fs, path, enrolled, versions, None)
+    }
+
     /// Opens the durable voter state at `path` for a build that runs `versions`. A voter that
     /// never enrolled starts empty. State at a cluster version the build cannot run is refused
     /// (TLA+ `Start`).
@@ -171,36 +186,26 @@ impl RaftDisk {
         versions: VersionRange,
         trace: Option<Arc<RaftTrace>>,
     ) -> Result<CpRaftStore, String> {
+        let fs = RealFs::default();
+        #[cfg(test)]
+        let fs = DiskFs::new(fs, 0, vec![]).map_err(|e| e.to_string())?;
+        Self::open_on(fs, path, enrolled, versions, trace)
+    }
+
+    fn open_on(
+        fs: DiskFs,
+        path: PathBuf,
+        enrolled: bool,
+        versions: VersionRange,
+        trace: Option<Arc<RaftTrace>>,
+    ) -> Result<CpRaftStore, String> {
+        let (wal, inner) = wal::Wal::open(fs, path, enrolled, versions)
+            .map_err(|e| format!("open raft-state.json: {e}"))?;
         let disk = Arc::new(RaftDisk {
-            fs: RealFs::default(),
-            path,
+            wal: Mutex::new(wal),
             failed: AtomicBool::new(false),
             trace,
         });
-        let inner = match std::fs::read(&disk.path) {
-            Ok(bytes) => {
-                // Stabilize a visible rename following a process crash.
-                disk.fs
-                    .sync_dir(disk.path.parent().ok_or("missing Raft parent")?)
-                    .map_err(|e| e.to_string())?;
-                let version = super::upgrade::probe_cluster_version(&bytes)
-                    .map_err(|e| format!("load raft-state.json: {e}"))?;
-                if !versions.contains(version) {
-                    return Err(format!(
-                        "raft-state.json is at cluster version {version}, and this build runs cluster versions {versions}; start a build that runs cluster version {version}"
-                    ));
-                }
-                serde_json::from_slice::<CpStoreInner>(&bytes).map_err(|e| {
-                    format!("load raft-state.json, which may hold entries of a newer build: {e}")
-                })?
-            }
-            Err(err) if !enrolled && err.kind() == io::ErrorKind::NotFound => {
-                let state = CpStoreInner::default();
-                disk.persist(&state, None).map_err(|e| e.to_string())?;
-                state
-            }
-            Err(e) => return Err(format!("open raft-state.json: {e}")),
-        };
         let mut store = CpRaftStore::with_versions(versions);
         store
             .committed_mutations_atomic
@@ -247,6 +252,7 @@ impl RaftDisk {
             writer_wait_us: 0,
             file_sync_us: None,
             dir_sync_us: None,
+            checkpoint: false,
             image_log: None,
             image_commit: None,
             image_applied: None,
@@ -256,6 +262,7 @@ impl RaftDisk {
 
     pub(super) fn persist(
         &self,
+        record: &Record,
         state: &CpStoreInner,
         mut timing: Option<&mut ImageTiming<'_>>,
     ) -> io::Result<()> {
@@ -265,11 +272,11 @@ impl RaftDisk {
             ));
         }
         let started = timing.as_ref().map(|_| Instant::now());
-        let result = (|| {
-            let bytes = serde_json::to_vec(state)?;
-            publish_image(&self.path, &self.fs, &bytes, timing.as_deref_mut())
-        })()
-        .inspect_err(|_| self.failed.store(true, Ordering::Release));
+        let result = self
+            .wal
+            .lock()
+            .persist(record, state, timing.as_deref_mut())
+            .inspect_err(|_| self.failed.store(true, Ordering::Release));
         if let (Some(timing), Some(started)) = (timing, started) {
             timing.persisted = Some((started.elapsed().as_micros() as u64, result.is_ok()));
             // Image cursors, not the live apply position (the term blank can differ).
@@ -1120,7 +1127,7 @@ pub(crate) struct SocketControlPlane {
 }
 
 impl CpRaftStore {
-    fn durable_image(&self) -> Result<Vec<u8>, String> {
+    pub(super) fn durable_image(&self) -> Result<Vec<u8>, String> {
         let disk = self.disk.as_ref().ok_or("no durable Raft store")?;
         let check = || {
             if disk.is_failed() {
@@ -2452,6 +2459,18 @@ mod tests {
     use openraft::type_config::TypeConfigExt;
     use openraft::StorageError;
 
+    // Removing the active name must stop acknowledgements even while the
+    // writer retains an open descriptor. Restore it before crash recovery.
+    fn detach_wal(path: &Path) -> impl FnOnce() {
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let generation = manifest["generation"].as_u64().unwrap();
+        let file = path.with_file_name(format!("raft-wal-{generation:020}.log"));
+        let saved = path.with_extension("detached");
+        std::fs::rename(&file, &saved).unwrap();
+        move || std::fs::rename(&saved, &file).unwrap()
+    }
+
     /// A fresh durable store per run of the openraft storage suite.
     struct DiskStores;
 
@@ -2631,12 +2650,13 @@ mod tests {
             .is_err());
         assert_eq!(attempts(), 3);
 
-        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        let restore = detach_wal(&path);
         assert!(replication
             .append_entries(request(23, 23, vec![entry(24)]), option())
             .await
             .is_err());
         assert!(disk.is_failed());
+        restore();
         assert!(control.durable_raft_image_for_backup().is_err());
         assert_eq!(attempts(), 4);
         assert_eq!(trace.received.load(Ordering::Relaxed), 6);
@@ -2677,8 +2697,9 @@ mod tests {
         let vote = CpVote::new_committed(1, 1);
         store.save_vote(&vote).await.unwrap();
         store.save_vote(&vote).await.unwrap();
-        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        let restore = detach_wal(&path);
         assert!(store.save_vote(&CpVote::new(2, 2)).await.is_err());
+        restore();
         assert!(store.save_vote(&CpVote::new(3, 3)).await.is_err());
         assert_eq!(store.read_vote().await.unwrap(), Some(vote));
         let events: Vec<serde_json::Value> = std::fs::read_to_string(log)
@@ -2689,7 +2710,7 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["operation"], "save_vote");
         assert_eq!(events[0]["ok"], true);
-        assert!(events[0]["file_sync_us"].is_u64() && events[0]["dir_sync_us"].is_u64());
+        assert!(events[0]["file_sync_us"].is_u64() && events[0]["dir_sync_us"].is_null());
         assert_eq!(events[1]["ok"], false);
         assert!(events[1]["file_sync_us"].is_null() && events[1]["dir_sync_us"].is_null());
         for event in events {
@@ -3438,11 +3459,14 @@ mod tests {
         assert_eq!(sm.applied_state().await.unwrap().0, old);
         #[cfg(unix)]
         let image = std::fs::File::open(&path).unwrap();
+        let segment = dir.path().join("raft-wal-00000000000000000001.log");
+        let before = std::fs::read(&segment).unwrap();
         sm.apply(futures_util::stream::iter([Ok((blank, None))]))
             .await
             .unwrap();
         assert_eq!(sm.applied_state().await.unwrap().0, new);
         assert_eq!(sm.catalog_snapshot(), catalog);
+        assert_eq!(std::fs::read(segment).unwrap(), before);
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -3535,7 +3559,7 @@ mod tests {
                 store.save_committed(new).await.unwrap();
             }
             // Fail the commit itself or a writer between commit and apply.
-            std::fs::create_dir(path.with_extension("tmp")).unwrap();
+            let restore = detach_wal(&path);
             if committed {
                 assert!(store.save_vote(&CpVote::new(3, 2)).await.is_err());
                 assert!(store
@@ -3546,6 +3570,7 @@ mod tests {
                 assert!(store.save_committed(new).await.is_err());
             }
             assert!(store.disk.as_ref().unwrap().is_failed());
+            restore();
             let old = Some(log_id(1, 22));
             assert_eq!(store.applied_state().await.unwrap().0, old);
             let mut recovered = RaftDisk::open_store(path, true, cluster_versions()).unwrap();

@@ -41,6 +41,8 @@ pub(crate) mod slow_disk;
 pub(crate) mod socket;
 pub use socket::inspect_raft_state_file_for_backup;
 mod upgrade;
+mod wal;
+pub use wal::read_raft_state_image;
 
 use crate::types::{
     ControlPlaneError, ControlPlaneService, HeartbeatLeaseGrant, InitialTabletSpec,
@@ -1896,7 +1898,7 @@ struct VolatileLeaderOverlay {
 }
 
 // ===========================================================================
-// OpenRaft Storage (`RaftLogStorage` + `RaftStateMachine` over one durable image)
+// OpenRaft Storage (`RaftLogStorage` + `RaftStateMachine` over one WAL)
 // ===========================================================================
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1906,10 +1908,10 @@ struct PersistedSnapshotImage {
     catalog: CpReplicatedCatalog,
 }
 
-/// The whole voter state: log, vote, state machine and current snapshot. Every change is
-/// persisted as one image before it becomes visible, so the log store and the state machine
-/// always agree after a crash.
+/// One published voter state. The full representation is used for checkpoints
+/// and V2 backup. Ordinary writes journal only the operation that produced it.
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CpStoreInner {
     vote: Option<CpVote>,
     committed: Option<CpLogId>,
@@ -1922,6 +1924,9 @@ struct CpStoreInner {
     durable_term_blank: Option<CpLogId>,
     last_membership: CpStoredMembership,
     catalog: CpReplicatedCatalog,
+    // OpenRaft 0.9 kept a local snapshot ID allocator here.
+    #[serde(default, rename = "snapshot_idx", skip_serializing)]
+    _legacy_snapshot_idx: Option<u64>,
     current_snapshot: Option<(CpSnapshotMeta, Vec<u8>)>,
     snapshots_built: u64,
     snapshots_installed: u64,
@@ -1996,7 +2001,7 @@ impl CpRaftStore {
                 let out = record.execute(&mut next, self)?;
                 let applied = next.last_applied_log;
                 next.last_applied_log = next.durable_applied();
-                disk.persist(&next, timing.as_mut())?;
+                disk.persist(&record, &next, timing.as_mut())?;
                 next.last_applied_log = applied;
                 let mut guard = parking_lot::RwLockUpgradableReadGuard::upgrade(guard);
                 *guard = next;
@@ -5850,7 +5855,11 @@ mod quorum_contact_tests {
         impl Clock for FailAtGrant {
             fn now(&self) -> MonoInstant {
                 self.disk
-                    .persist(&CpStoreInner::default(), None)
+                    .persist(
+                        &Record::Vote(CpVote::new(1, 1)),
+                        &CpStoreInner::default(),
+                        None,
+                    )
                     .unwrap_err();
                 self.now
             }
