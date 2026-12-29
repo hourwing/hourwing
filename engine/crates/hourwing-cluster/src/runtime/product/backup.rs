@@ -11,7 +11,8 @@
 //! 5. `HintsChunkV2`: per-node local secondary hints sharded strictly below the 64 KiB RPC 37 frame bound
 //!    (supports 4096+ tablets with 64-bit sequence numbers).
 //! 6. `CaptureV2`: strict secondary hint validation/advance, L0 checkpoint, published-file copy/hard-link,
-//!    archived `raft-state.json` re-inspection (`K_file == K0`), transition `Frozen -> Captured`.
+//!    durable Raft image export and archived `raft-state.json` re-inspection (`K_file == K0`),
+//!    transition `Frozen -> Captured`.
 //! 7. `CheckV2`: issued ONLY after ALL nodes finish `CaptureV2`; proves every node's freeze stayed
 //!    continuously active from `T` through the cluster's last `Capture` (`Captured -> Checked`, `K1 == K0`)
 //!    and leader `verify_backup_barrier` (ReadIndex + term + gate + `L` unchanged).
@@ -826,8 +827,16 @@ fn copy_private_file(src: &Path, dst: &Path, diag: &mut CaptureDiagnostic) -> Re
             src.display()
         ));
     }
-    let mut reader = std::fs::File::open(src)
+    let reader = std::fs::File::open(src)
         .map_err(|e| format!("open backup source {}: {e}", src.display()))?;
+    write_private_payload_file(reader, dst, diag)
+}
+
+fn write_private_payload_file(
+    mut reader: impl std::io::Read,
+    dst: &Path,
+    diag: &mut CaptureDiagnostic,
+) -> Result<u64, String> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -1798,6 +1807,10 @@ impl ClusterRuntime {
                 validate_hex_token("nonce", &nonce)?;
                 diag.enter("session");
                 self.verify_v2_session_peer(&cut_id, &attempt, &nonce, generation, peer)?;
+                let ctrl = product
+                    .backup_control
+                    .as_ref()
+                    .ok_or_else(|| "backup control callbacks unavailable".to_owned())?;
                 let owner = BackupFreezeOwner {
                     cut_id: cut_id.clone(),
                     attempt: attempt.clone(),
@@ -1901,13 +1914,29 @@ impl ClusterRuntime {
                 // Do not start copying cluster files for a cut that can no longer pass CheckV2.
                 verify_frozen(diag, "after_snapshot")?;
                 let cluster_dir = &self.config.cluster_dir;
-                for name in ["tablet-enrolled", "tablet-identity.json", "raft-state.json"] {
+                for name in ["tablet-enrolled", "tablet-identity.json"] {
                     let copied =
                         copy_private_file(&cluster_dir.join(name), &payload_dir.join(name), diag)?;
                     files = files.saturating_add(1);
                     bytes = bytes.saturating_add(copied);
                     expected_files.insert(name.to_owned(), copied);
                 }
+
+                // A local checkpoint may predate the barrier. Export the durable state once,
+                // outside both the tablet pool and session locks, without extending the freeze.
+                let raft_path = payload_dir.join("raft-state.json");
+                let raft_bytes = {
+                    verify_frozen(diag, "before_raft_export")?;
+                    diag.enter("export_raft_image");
+                    let image = (ctrl.durable_raft_image)()?;
+                    verify_frozen(diag, "after_raft_export")?;
+                    diag.enter("write_raft_image");
+                    write_private_payload_file(image.as_slice(), &raft_path, diag)?
+                };
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(raft_bytes);
+                expected_files.insert("raft-state.json".to_owned(), raft_bytes);
+
                 for optional_name in ["tablet-joins.json", "cluster_meta.json"] {
                     let src = cluster_dir.join(optional_name);
                     if src.exists() {
@@ -1933,7 +1962,7 @@ impl ClusterRuntime {
                 let genesis_peers = self.canonical_genesis_peers()?;
                 diag.enter("inspect_archive");
                 let archived_raft = inspect_raft_state_file_for_backup(
-                    &payload_dir.join("raft-state.json"),
+                    &raft_path,
                     &product.cluster_name,
                     self.config.tablet_count,
                     &genesis_peers,
@@ -1993,6 +2022,7 @@ impl ClusterRuntime {
                 };
 
                 // Transition write-freeze state machine Frozen -> Captured (verifies still active & non-expired).
+                verify_frozen(diag, "before_mark_captured")?;
                 diag.enter("mark_captured");
                 let captured = product
                     .writes

@@ -63,7 +63,7 @@ pub(crate) type BackupLocalInspectionFn = Box<
 >;
 
 /// Restricted control-plane callbacks exposed to `ProductRuntime` for online backup V2 barrier
-/// coordination and single-lock cut-point `K` inspection (§2.3).
+/// coordination, single-lock cut-point `K` inspection, and durable image export (§2.3).
 pub(crate) struct BackupControlCallbacks {
     pub begin_barrier: BackupBeginBarrierFn,
     pub verify_barrier: BackupVerifyBarrierFn,
@@ -71,6 +71,7 @@ pub(crate) struct BackupControlCallbacks {
     pub wait_applied_log:
         Box<dyn Fn(crate::control_plane::CpLogId, Instant) -> Result<(), String> + Send + Sync>,
     pub local_inspection: BackupLocalInspectionFn,
+    pub durable_raft_image: Box<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>,
     pub current_leader: Box<dyn Fn() -> Option<u64> + Send + Sync>,
 }
 

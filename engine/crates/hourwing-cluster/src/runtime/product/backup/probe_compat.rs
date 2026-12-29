@@ -18,8 +18,8 @@
 //! metrics (`tests/backup_metrics.rs`), and full backup/restore bundle assembly drills.
 
 use super::*;
+use crate::backup_inspect::inspect_backup_node_dir;
 use crate::control_plane::disk_watermarks::LocalDiskState;
-use crate::control_plane::inspect_raft_state_file_for_backup;
 use crate::control_plane::repair::DEFAULT_DEAD_NODE_DELAY_NS;
 use crate::control_plane::socket::SocketControlPlane;
 use crate::peer_rpc::{self, PeerBody, PeerRpc};
@@ -205,11 +205,12 @@ enum BackupPeerMode {
     UnexpectedProbeReply,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum CaptureFault {
     UnfreezeMetadataAtPool,
     ExistingStore,
-    ExistingFile,
+    ExistingFile(&'static str),
+    RaftImage(Result<Vec<u8>, String>),
 }
 
 fn observe_peer_capture(
@@ -256,13 +257,22 @@ fn observe_peer_capture(
             std::fs::create_dir(&store).unwrap();
             capture()
         }
-        Some(CaptureFault::ExistingFile) => {
-            let conflict = payload.join("tablet-identity.json");
+        Some(CaptureFault::ExistingFile(name)) => {
+            let conflict = payload.join(name);
             std::fs::write(&conflict, b"existing").unwrap();
             let result = capture();
             assert!(std::fs::read_dir(&store).unwrap().next().is_some());
             assert!(payload.join("tablet-enrolled").is_file());
             assert_eq!(std::fs::read(conflict).unwrap(), b"existing");
+            result
+        }
+        Some(CaptureFault::RaftImage(ref image)) => {
+            let result = capture();
+            let archived = payload.join("raft-state.json");
+            match image {
+                Ok(bytes) => assert_eq!(&std::fs::read(archived).unwrap(), bytes),
+                Err(_) => assert!(!archived.exists()),
+            }
             result
         }
         None => capture(),
@@ -325,6 +335,7 @@ struct BarrierCounters {
     release_barrier: AtomicUsize,
     wait_applied_log: AtomicUsize,
     local_inspection: AtomicUsize,
+    raft_image_digests: Mutex<Vec<String>>,
 }
 
 impl BarrierCounters {
@@ -334,6 +345,7 @@ impl BarrierCounters {
         self.release_barrier.store(0, Ordering::SeqCst);
         self.wait_applied_log.store(0, Ordering::SeqCst);
         self.local_inspection.store(0, Ordering::SeqCst);
+        self.raft_image_digests.lock().clear();
     }
 
     fn snapshot(&self) -> (usize, usize, usize, usize, usize) {
@@ -421,8 +433,11 @@ impl LoopbackBackupCluster {
                 serde_json::to_vec(&json!({
                     "format": 1,
                     "node": node_id,
-                    "cluster": CLUSTER_NAME,
-                    "tablets": TABLET_COUNT,
+                    "manifest": {
+                        "cluster": CLUSTER_NAME,
+                        "peers": genesis_peers,
+                        "tablets": TABLET_COUNT,
+                    },
                 }))
                 .expect("serialize tablet-identity.json"),
             )
@@ -485,6 +500,26 @@ impl LoopbackBackupCluster {
                     Box::new(move |cluster_name, tablets, genesis_peers| {
                         counters.local_inspection.fetch_add(1, Ordering::SeqCst);
                         control.local_backup_inspection(cluster_name, tablets, genesis_peers)
+                    })
+                },
+                durable_raft_image: {
+                    let control = Arc::clone(&control);
+                    let counters = Arc::clone(&counters);
+                    let backup_modes = Arc::clone(&backup_modes);
+                    Box::new(move || {
+                        if let Some(BackupPeerMode::ObserveCapture {
+                            fault: Some(CaptureFault::RaftImage(image)),
+                            ..
+                        }) = backup_modes.lock().get(&node_id)
+                        {
+                            return image.clone();
+                        }
+                        let image = control.durable_raft_image_for_backup()?;
+                        counters
+                            .raft_image_digests
+                            .lock()
+                            .push(crate::peer_tls::sha256_hex(&image));
+                        Ok(image)
                     })
                 },
                 current_leader: {
@@ -1036,6 +1071,7 @@ impl LoopbackBackupCluster {
         // 3) No coordinator job/receipt, no node session, no backups-v2 directory/files, and no
         // residual maintenance or metadata freeze on any node.
         for (&node_id, node) in &self.nodes {
+            assert!(node.counters.raft_image_digests.lock().is_empty());
             let product = node.runtime.product().expect("product runtime");
             {
                 let v2 = product.backup_v2.lock();
@@ -1307,10 +1343,10 @@ async fn healthy_v2_cluster_completes_cut_and_preserves_writes_after_phase0_abor
     let resp = resp.expect("healthy 3-node V2 cluster must complete online backup cut");
     let (reply, peer_warnings) = receiver.try_recv().unwrap();
     assert!(warnings.is_empty() && peer_warnings.is_empty());
-    assert!(matches!(
-        peer_rpc::decode_reply::<BackupRpcReply>(&reply),
-        Ok(BackupRpcReply::CapturedV2(summary)) if summary.node_id == cluster.compat_peer_id
-    ));
+    let BackupRpcReply::CapturedV2(captured) = peer_rpc::decode_reply(&reply).unwrap() else {
+        panic!("expected the peer's CaptureV2 summary");
+    };
+    assert_eq!(captured.node_id, cluster.compat_peer_id);
     assert_eq!(resp["state"].as_str(), Some("complete"));
     assert_eq!(resp["cut_id"].as_str(), Some(cut_id));
 
@@ -1389,6 +1425,10 @@ async fn healthy_v2_cluster_completes_cut_and_preserves_writes_after_phase0_abor
         assert_eq!(manifest.attempt, receipt.attempt);
         assert_eq!(manifest.node_id, rn.node_id);
         assert_eq!(manifest.cut_point_sha256, receipt.cut_point_sha256);
+        if rn.node_id == captured.node_id {
+            assert_eq!(captured.files, manifest.total_files);
+            assert_eq!(captured.bytes, manifest.total_bytes);
+        }
         assert!(
             manifest.files.iter().all(|f| f.path != COMPLETE_FILE_NAME),
             "complete.json must remain outside payload/"
@@ -1415,14 +1455,43 @@ async fn healthy_v2_cluster_completes_cut_and_preserves_writes_after_phase0_abor
             }
         );
 
-        let archived = inspect_raft_state_file_for_backup(
-            &payload_dir.join("raft-state.json"),
-            CLUSTER_NAME,
-            TABLET_COUNT,
-            &cluster.genesis_peers,
-        )
-        .expect("inspect archived payload/raft-state.json");
+        let raft_path = payload_dir.join("raft-state.json");
+        let raft_bytes = std::fs::read(&raft_path).unwrap();
+        let raft_entry = manifest
+            .files
+            .iter()
+            .find(|f| f.path == "raft-state.json")
+            .unwrap();
+        assert_eq!(raft_entry.bytes, raft_bytes.len() as u64);
+        assert_eq!(raft_entry.sha256, crate::peer_tls::sha256_hex(&raft_bytes));
+        assert_eq!(
+            node.counters.raft_image_digests.lock().as_slice(),
+            std::slice::from_ref(&raft_entry.sha256),
+            "each capture must archive exactly one complete durable Raft image"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                raft_path.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Exercise the same payload allowlist and disk readers used by offline V2 restore.
+        let archived = inspect_backup_node_dir(&payload_dir).expect("inspect V2 payload");
+        assert_eq!(archived.node_id, rn.node_id);
+        assert_eq!(archived.cluster_name, receipt.cluster);
+        assert_eq!(archived.tablets, TABLET_COUNT);
+        assert_eq!(archived.genesis_peers, cluster.genesis_peers);
+        assert_eq!(archived.rf, receipt.rf);
+        assert_eq!(archived.cut_point, receipt.cut_point);
         assert_eq!(archived.cut_point_sha256, receipt.cut_point_sha256);
+        assert_eq!(
+            archived.expected_tablets_sha256,
+            receipt.expected_tablets_sha256
+        );
+        assert_eq!(archived.cluster_meta_sha256, rn.cluster_meta_sha256);
 
         // Post-cut freeze gates must all be released on every node.
         let product = node.runtime.product().expect("product runtime");
@@ -1575,12 +1644,21 @@ async fn capture_rechecks_metadata_after_waiting_for_the_pool() {
             "strict_snapshot_io",
             "after_pool",
         ),
-        (CaptureFault::ExistingFile, "copy_file", "after_snapshot"),
+        (
+            CaptureFault::ExistingFile("tablet-identity.json"),
+            "copy_file",
+            "after_snapshot",
+        ),
+        (
+            CaptureFault::ExistingFile("raft-state.json"),
+            "write_raft_image",
+            "after_raft_export",
+        ),
     ] {
         cluster.reset_observations();
         let (finished, receiver) = std::sync::mpsc::channel();
         cluster.set_compat_mode(BackupPeerMode::ObserveCapture {
-            fault: Some(fault),
+            fault: Some(fault.clone()),
             finished,
         });
         let (result, warnings) = cluster.observe_start_cut(cut_id, 0).await;
@@ -1619,7 +1697,7 @@ async fn capture_rechecks_metadata_after_waiting_for_the_pool() {
             "last_verified_remaining_ms": event["last_verified_remaining_ms"].as_u64().unwrap(),
             "pool_wait_ms": event["pool_wait_ms"].as_u64().unwrap(),
         });
-        if matches!(fault, CaptureFault::ExistingFile) {
+        if matches!(fault, CaptureFault::ExistingFile(_)) {
             for key in ["snapshot_ms", "copy_ms", "file_sync_ms"] {
                 expected[key] = json!(event[key].as_u64().unwrap());
             }
@@ -1660,6 +1738,67 @@ async fn capture_rechecks_metadata_after_waiting_for_the_pool() {
             assert!(!node.dir.join(BACKUPS_V2_DIR_NAME).join(cut_id).exists());
         }
         cluster.assert_write_paths_available(stage).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capture_rejects_stale_unsettled_or_unavailable_raft_images() {
+    let cluster = LoopbackBackupCluster::start().await;
+    let peer = cluster.compat_peer_id;
+    let cut_id = "cut-invalid-raft-image";
+    // A valid image taken before the next write_blank barrier has the wrong K, even
+    // though the live peer will settle at the requested K0 during FreezeV2.
+    let previous = cluster.nodes[&peer]
+        .control
+        .durable_raft_image_for_backup()
+        .unwrap();
+    let mut unsettled: serde_json::Value = serde_json::from_slice(&previous).unwrap();
+    unsettled["committed"] = serde_json::Value::Null;
+    for (image, stage, reason) in [
+        (
+            Ok(previous),
+            "cut_point_mismatch",
+            "archived raft-state.json cut point K_file mismatch",
+        ),
+        (
+            Ok(serde_json::to_vec(&unsettled).unwrap()),
+            "inspect_archive",
+            "Raft log is not settled",
+        ),
+        (
+            Err("Raft storage unavailable".to_owned()),
+            "export_raft_image",
+            "Raft storage unavailable",
+        ),
+    ] {
+        cluster.reset_observations();
+        let (finished, receiver) = std::sync::mpsc::channel();
+        cluster.set_compat_mode(BackupPeerMode::ObserveCapture {
+            fault: Some(CaptureFault::RaftImage(image)),
+            finished,
+        });
+        let error = cluster.start_cut(cut_id, 0).await.unwrap_err();
+        let (reply, events) = receiver.try_recv().unwrap();
+        let original = peer_rpc::decode_reply::<BackupRpcReply>(&reply).unwrap_err();
+        assert!(original.to_string().contains(reason), "{original}");
+        assert_eq!(error.status_code, 503);
+        assert_eq!(
+            error.message,
+            format!("CaptureV2 failed on node-{peer}: node-{peer}: {original}")
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["stage"], stage);
+        assert!(cluster.recorded_phases(peer).ends_with(&[
+            RecordedBackupPhase::CaptureV2,
+            RecordedBackupPhase::ReleaseV2,
+            RecordedBackupPhase::AbortV2,
+        ]));
+        for node in cluster.nodes.values() {
+            let v2 = node.runtime.product().unwrap().backup_v2.lock();
+            assert!(v2.node_sessions.is_empty() && v2.coordinator_jobs.is_empty());
+            drop(v2);
+            assert!(!node.dir.join(BACKUPS_V2_DIR_NAME).join(cut_id).exists());
+        }
     }
 }
 

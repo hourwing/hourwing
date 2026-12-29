@@ -360,6 +360,7 @@ impl ProductNode {
         let control_for_release = control.clone();
         let control_for_wait = control.clone();
         let control_for_inspect = control.clone();
+        let control_for_image = control.clone();
         let control_for_leader = control.clone();
         let backup_control = Arc::new(crate::runtime::product::BackupControlCallbacks {
             begin_barrier: Box::new(move |owner, lease| {
@@ -377,6 +378,7 @@ impl ProductNode {
             local_inspection: Box::new(move |cluster_name, tablets, genesis_peers| {
                 control_for_inspect.local_backup_inspection(cluster_name, tablets, genesis_peers)
             }),
+            durable_raft_image: Box::new(move || control_for_image.durable_raft_image_for_backup()),
             current_leader: Box::new(move || control_for_leader.current_leader()),
         });
         let runtime = ClusterRuntime::open_product(
