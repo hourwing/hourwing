@@ -7,10 +7,9 @@ use crate::l1_part::{encode_l1_rows_with_exemplars, L1PartBuildParams, L1Rows};
 use hourwing_faultfs::{write_all_at, Metadata};
 use hourwing_tablet_contract::engine::{TimedExemplar, TimedSample};
 
-/// Owned by one online maintenance step. Only the complete part encoders below
-/// can add an entry. No writable handle escapes, and publication consumes the set.
-/// MaintenanceGuard excludes other catalog writers and part ID reservations
-/// until installation. Concurrent WAL appends never modify immutable parts.
+/// A publication owns immutable outputs from its maintenance step or slice
+/// reservation. Only the exclusive-create writers can supply a sync receipt.
+/// No writable handle escapes, and publication consumes the set.
 pub(crate) struct SyncedParts<'a, F: Fs> {
     fs: &'a F,
     root: &'a Path,
@@ -31,6 +30,15 @@ impl<'a, F: Fs> SyncedParts<'a, F> {
     pub(crate) fn with_pacing(mut self, before_sync: &'a mut dyn FnMut()) -> Self {
         self.before_sync = Some(before_sync);
         self
+    }
+
+    pub(crate) fn take_staged_l1(
+        &mut self,
+        part: crate::store_pool::StagedSlicePart,
+    ) -> SingleScopePartMeta {
+        let (path, identity, meta) = part.into_synced();
+        self.files.push((path, identity));
+        meta
     }
 
     pub(crate) fn yield_before_sync(&mut self) {
@@ -131,6 +139,12 @@ impl<'a, F: Fs> From<&'a [PathBuf]> for PartOutputs<'a, F> {
     }
 }
 
+impl<'a, F: Fs> From<&'a Vec<PathBuf>> for PartOutputs<'a, F> {
+    fn from(paths: &'a Vec<PathBuf>) -> Self {
+        Self::Paths(paths)
+    }
+}
+
 impl<'a, F: Fs, const N: usize> From<&'a [PathBuf; N]> for PartOutputs<'a, F> {
     fn from(paths: &'a [PathBuf; N]) -> Self {
         Self::Paths(paths)
@@ -165,7 +179,7 @@ impl<F: Fs> PartOutputs<'_, F> {
                 }
                 for (path, expected) in &parts.files {
                     // Keep the read-open failure boundary. Reject a missing, replaced or
-                    // truncated file even though the maintenance writer owns the names.
+                    // truncated file even though the writer owns the names.
                     let current = fs
                         .open(path, Open::READ)
                         .and_then(|file| file.metadata())

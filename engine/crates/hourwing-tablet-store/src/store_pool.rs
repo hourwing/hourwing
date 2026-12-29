@@ -22,7 +22,7 @@ use crate::manifest::publish_manifest_ordered;
 use crate::manifest::{
     is_catalog_file_name, publish_encoded_manifest, read_manifest_with_bounds,
     remove_obsolete_files, restore_retry_ledger, snapshot_retry_ledger, CatalogRoot,
-    NodeManifestSnapshot, TabletManifestEntry,
+    NodeManifestSnapshot, PartOutputs, SyncedParts, TabletManifestEntry,
 };
 use crate::part_pages::{PartPagesCache, PartPagesCacheStats, DEFAULT_PART_PAGES_CACHE_BYTES};
 use crate::wal::{
@@ -5465,15 +5465,18 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .collect()
     }
 
-    fn publish_manifest_with_files(
+    fn publish_manifest_with_files<'p>(
         &mut self,
         mut staged_tablets: BTreeMap<TabletId, DiskTabletState>,
         staged_tracker_override: Option<NodeWalCheckpointTracker>,
         staged_next_part_id: u64,
-        new_outputs: &[PathBuf],
+        new_outputs: impl Into<PartOutputs<'p, F>>,
         obsolete_files: &[PathBuf],
         changed: &[TabletId],
-    ) -> Result<()> {
+    ) -> Result<()>
+    where
+        F: 'p,
+    {
         let tracker = staged_tracker_override
             .as_ref()
             .unwrap_or(&self.wal_tracker);
@@ -9322,10 +9325,23 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         // all validation, then hand ownership to the publication barrier:
         // an error after rename does not prove the files are unreferenced.
         let mut reserved = SeriesTimeBoundsStats::default();
-        if let Some(mut staged) = staged {
-            for StagedSlicePart { path, meta, .. } in staged.parts.drain(..) {
+        let root;
+        let mut synced = None;
+        if let Some(staged) = &mut staged {
+            // Reuse only this pool's final, synced reservation after overlap
+            // filtering. A mixed cut with a WAL suffix keeps the path barrier.
+            if new_part_paths.is_empty() {
+                root = self.root.clone();
+                synced = Some(SyncedParts::new(staged.fs.as_ref(), &root));
+            }
+            for part in staged.parts.drain(..) {
+                let meta = if let Some(outputs) = &mut synced {
+                    outputs.take_staged_l1(part)
+                } else {
+                    new_part_paths.push(part.path);
+                    part.meta
+                };
                 reserved.created(&meta.series_time_bounds);
-                new_part_paths.push(path);
                 Arc::make_mut(&mut state.l1_parts).insert(meta.part_id, meta);
             }
         }
@@ -9333,7 +9349,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             staged_tablets,
             Some(staged_tracker),
             staged_next_part_id,
-            &new_part_paths,
+            synced.map_or(PartOutputs::Paths(&new_part_paths), PartOutputs::Online),
             &obsolete_files,
             changed_tablet.as_slice(),
         )?;
@@ -9458,13 +9474,17 @@ fn verify_slice_exemplar(header: &LogicalSliceHeader, ex: &TimedExemplar) -> Res
     Ok(())
 }
 
-struct StagedSlicePart {
+pub(crate) struct StagedSlicePart {
     path: PathBuf,
     identity: hourwing_faultfs::Metadata,
     meta: SingleScopePartMeta,
 }
 
 impl StagedSlicePart {
+    pub(crate) fn into_synced(self) -> (PathBuf, hourwing_faultfs::Metadata, SingleScopePartMeta) {
+        (self.path, self.identity, self.meta)
+    }
+
     fn check_identity(&self, fs: &impl Fs) -> Result<()> {
         let current = fs
             .metadata(&self.path)
@@ -9950,6 +9970,185 @@ mod tests {
             assert_eq!(result.unwrap().receipt.tablet_seq, TabletSeq(1));
         }
         ids
+    }
+
+    #[test]
+    fn backfill_reuses_the_staged_part_sync_and_recovers_at_publication_barriers() {
+        use crate::manifest::MANIFEST_TEMP_FILENAME;
+        let clock = Arc::new(SimClock::default());
+        let config = TabletPoolConfig::default();
+        let root = Path::new("/joining");
+        let open =
+            |fs| PersistentTabletPool::open_product(fs, root, clock.clone(), config).unwrap();
+        let mut source = open(CrashFs::new());
+        source.enable_catalog_v2();
+        let [series, _] = seed_commit_batch(&mut source);
+        source.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        let (tid, epoch, cut) = COMMIT_BATCH[0];
+        let slots = SlotRange::new(0, 63).unwrap();
+        let (header, chunks) = source
+            .export_logical_slice(&LogicalSliceSelector {
+                scope_group: ScopeGroupId::SHARED,
+                tablet_id: tid,
+                slot_range: slots,
+                scope_filter: None,
+                seq_range: SeqRange::new(TabletSeq::FIRST, cut).unwrap(),
+                time_range: CoverageManifest::ALL_TIME,
+            })
+            .unwrap();
+        let fs = CrashFs::new();
+        let mut pool = open(fs.clone());
+        pool.enable_catalog_v2();
+        pool.initialize_empty_manifest().unwrap();
+        let enrollment = source.export_enrollment(tid, epoch).unwrap();
+        let group = ScopeGroupId::SHARED;
+        let pending = CoverageManifest::new_enrolling_with_backfill(
+            group,
+            tid,
+            slots,
+            epoch,
+            enrollment.cut,
+            Some(CoverageManifest::ALL_TIME),
+            hourwing_tablet_contract::NodeId(1),
+        )
+        .unwrap();
+        let fresh = TabletRegistration::backfilling_secondary(
+            group,
+            tid,
+            slots,
+            epoch,
+            enrollment.cut,
+            enrollment.max_local_by_slot,
+            pending.clone(),
+        )
+        .with_retry_ledger(enrollment.retry_ledger);
+        pool.apply_catalog_changes_with_report(vec![CatalogChange::Enroll {
+            rejoin: None,
+            fresh: Box::new(fresh),
+        }])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+        let before = pool.manifest_seq();
+        let seed = fs.crash_image();
+        fs.start_recording(128).unwrap();
+        let staged = pool
+            .slice_part_writer(tid, epoch, &chunks)
+            .unwrap()
+            .write_backfill_page(&header, &chunks, None, false)
+            .unwrap();
+        let path = staged.parts[0].path.clone();
+        let publish = fs.steps().len();
+        assert!(
+            pool.try_install_backfill_page(&header, &chunks, staged, None, false)
+                .unwrap()
+                .unwrap()
+                .fully_caught_up
+        );
+        let check = |disk: CrashFs, expected: Option<bool>| {
+            let recovered = open(disk);
+            let coverage = recovered.tablet_coverage(tid).unwrap();
+            let published = recovered.manifest_seq() == before + 1;
+            if let Some(expected) = expected {
+                assert_eq!(published, expected);
+            }
+            if published {
+                assert!(coverage.is_fully_caught_up());
+                let view = recovered
+                    .open_read_view(tid, ScopeId(2), ReadWatermark::new(epoch, cut))
+                    .unwrap();
+                assert_eq!(
+                    view.query_series_samples(series, CoverageManifest::ALL_TIME)
+                        .unwrap(),
+                    chunks[0].samples
+                );
+            } else {
+                assert_eq!(recovered.manifest_seq(), before);
+                assert_eq!(*coverage, pending);
+                assert!(recovered.l1_parts(tid).unwrap().is_empty());
+            }
+        };
+        let steps = fs.steps();
+        let part_syncs = |range: &[hourwing_faultfs::Step]| {
+            range
+                .iter()
+                .filter(|s| s.op == Op::SyncAll && s.path == path)
+                .count()
+        };
+        assert_eq!(part_syncs(&steps[..publish]), 1);
+        assert_eq!(part_syncs(&steps[publish..]), 0);
+        let mut barriers = 0;
+        for step in &steps {
+            match step.op {
+                Op::SyncDir => barriers += 1,
+                Op::Rename => {
+                    assert_eq!(barriers, 1);
+                    // Either root can survive between rename and the directory sync.
+                    for image in step.namespace_images(16).unwrap() {
+                        check(image.recover(), None);
+                    }
+                }
+                Op::Unlink => assert_eq!(barriers, 2),
+                Op::SyncAll if step.path == root.join(MANIFEST_TEMP_FILENAME) => {
+                    assert_eq!(barriers, 1)
+                }
+                Op::SyncAll => assert_eq!(barriers, 0),
+                _ => continue,
+            }
+            check(step.durable_image().recover(), Some(barriers >= 2));
+        }
+        assert_eq!(barriers, 3);
+        check(fs.crash_image().recover(), Some(true));
+
+        // Count only the directory barriers preceding this publication on reopen.
+        let disk = seed.recover();
+        disk.start_recording(128).unwrap();
+        drop(open(disk.clone()));
+        let prior = disk
+            .steps()
+            .iter()
+            .filter(|s| s.op == Op::SyncDir && s.path == root)
+            .count() as u64;
+        for (op, file, nth, published) in [
+            (Op::SyncAll, path.clone(), 1, false),
+            (Op::Open, path.clone(), 2, false),
+            (Op::FileMetadata, path.clone(), 2, false),
+            (Op::SyncDir, root.to_owned(), prior + 1, false),
+            (Op::SyncAll, root.join(MANIFEST_TEMP_FILENAME), 1, false),
+            (Op::Rename, root.join(MANIFEST_TEMP_FILENAME), 1, false),
+            (Op::SyncDir, root.to_owned(), prior + 2, false),
+            (Op::SyncDir, root.to_owned(), prior + 3, true),
+        ] {
+            let disk = seed.recover();
+            let staging = op == Op::SyncAll && file == path;
+            let mut rule = Rule::once(op, PathMatch::Exact(file), Action::Eio);
+            rule.nth = Some(nth);
+            let faults = FaultFs::new(disk.clone(), 1, vec![rule]).unwrap();
+            let mut pool =
+                PersistentTabletPool::open_product(faults.clone(), root, clock.clone(), config)
+                    .unwrap();
+            let write = pool
+                .slice_part_writer(tid, epoch, &chunks)
+                .unwrap()
+                .write_backfill_page(&header, &chunks, None, false);
+            if staging {
+                assert!(matches!(write, Err(ContractError::StorageIo(_))));
+                assert!(faults.sync_dir(root).is_err());
+            } else {
+                assert!(matches!(
+                    pool.try_install_backfill_page(&header, &chunks, write.unwrap(), None, false),
+                    Err(ContractError::StorageIo(_))
+                ));
+                assert!(pool.is_poisoned());
+            }
+            assert_eq!(faults.faults().len(), 1);
+            drop(pool);
+            check(disk.crash_image().recover(), Some(published));
+            // A process restart can see a rename whose directory sync failed.
+            let renamed = op == Op::SyncDir && nth == prior + 2;
+            check(disk.process_restart(), Some(published || renamed));
+        }
     }
 
     #[test]
