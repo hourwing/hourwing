@@ -61,6 +61,56 @@ fn validate(state: &CpStoreInner, versions: VersionRange) -> io::Result<()> {
     Ok(())
 }
 
+fn replay_active<F: Fs>(
+    fs: &F,
+    segment: &mut Segment<F::File>,
+    initial: hourwing_faultfs::Metadata,
+    mode: Mode,
+    versions: VersionRange,
+    state: &mut CpStoreInner,
+) -> io::Result<bool> {
+    if segment.inode != initial.inode {
+        return Err(invalid("Raft WAL replaced while opening"));
+    }
+    let store = CpRaftStore::with_versions(versions);
+    let checkpoint_version = state.catalog.cluster_version;
+    let mut replay_to = |end| {
+        segment
+            .cursor
+            .replay(&segment.file, end, &store, state)
+            .map_err(|e| {
+                invalid(format!(
+                    "Raft WAL generation {} at offset {}: {e}",
+                    segment.generation, segment.cursor.offset
+                ))
+            })?;
+        if state.catalog.cluster_version != checkpoint_version {
+            return Err(invalid("Raft WAL crossed a cluster version boundary"));
+        }
+        if segment.cursor.offset != end && mode == Mode::Inspect {
+            return Err(invalid("incomplete Raft WAL tail"));
+        }
+        Ok(segment.cursor.offset != end)
+    };
+    let tail = replay_to(initial.len)?;
+    let cut = fs.metadata(&segment.path)?;
+    if cut == initial {
+        return Ok(tail);
+    }
+    if mode != Mode::Inspect || cut.inode != initial.inode || cut.len < initial.len {
+        return Err(invalid("Raft WAL changed during recovery"));
+    }
+    // A live observer can overlap an append. Validate the additional range
+    // exactly once through the sampled end, preserving the sequence and CRC
+    // chain. Further appends follow that cut. Never follow a replaced file.
+    replay_to(cut.len)?;
+    let current = fs.metadata(&segment.path)?;
+    if current.inode != cut.inode || current.len < cut.len {
+        return Err(invalid("Raft WAL observation lost its prefix"));
+    }
+    Ok(false)
+}
+
 fn load<F: Fs>(
     fs: &F,
     path: &Path,
@@ -109,31 +159,7 @@ fn load<F: Fs>(
             }
             let mut segment = Segment::new(file, segment, &manifest, &header)?;
             let mut state = decode_image(manifest.checkpoint.as_bytes(), versions)?;
-            let checkpoint_version = state.catalog.cluster_version;
-            segment
-                .cursor
-                .replay(
-                    &segment.file,
-                    stat.len,
-                    &CpRaftStore::with_versions(versions),
-                    &mut state,
-                )
-                .map_err(|e| {
-                    invalid(format!(
-                        "Raft WAL generation {} at offset {}: {e}",
-                        segment.generation, segment.cursor.offset
-                    ))
-                })?;
-            if state.catalog.cluster_version != checkpoint_version {
-                return Err(invalid("Raft WAL crossed a cluster version boundary"));
-            }
-            tail = segment.cursor.offset != stat.len;
-            if tail && mode == Mode::Inspect {
-                return Err(invalid("incomplete Raft WAL tail"));
-            }
-            if fs.metadata(&segment.path)? != stat {
-                return Err(invalid("Raft WAL changed during recovery"));
-            }
+            tail = replay_active(fs, &mut segment, stat, mode, versions, &mut state)?;
             active = Some(segment);
             state
         } else {

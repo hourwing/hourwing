@@ -5,6 +5,8 @@
 //! append. No record in a generation depends on a retired file.
 
 mod frame;
+#[cfg(test)]
+mod observation;
 mod recovery;
 
 use super::*;
@@ -250,9 +252,10 @@ fn barrier(
 
 /// Reads a stopped node's `raft-state.json` as one logical V2 voter image.
 /// Validates the entire active generation without migrating, syncing, repairing
-/// or truncating anything. A concurrent writer may cause an error or expose a
-/// complete frame before its sync. This is neither proof of durability nor an
-/// online backup cut. The caller must keep the node directory stable.
+/// or truncating anything. During a live append, the result covers a sampled
+/// complete prefix, possibly before its sync. A torn frame or concurrent
+/// generation switch can cause an error. This is neither proof of durability
+/// nor an online backup cut. Keep the node directory stable for verification.
 pub fn read_raft_state_image(path: &Path) -> Result<Vec<u8>, String> {
     inspect(path).and_then(|state| serde_json::to_vec(&state).map_err(|e| e.to_string()))
 }
