@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Judge M1-G3 shared WAL benchmark receipts against the confirmed gate thresholds.
 
-Usage: python3 -B tools/g3_gate.py RECEIPT.json [RECEIPT.json ...]
+Usage: python3 -B tools/g3_gate.py [--require-concurrency 1,8] RECEIPT.json [RECEIPT.json ...]
+
+With --require-concurrency, each receipt must declare exactly the requested levels and
+include one baseline, both shared WALs and both references at each level. This checks
+matrix coverage only. Run count, build identity and raw rounds are verified separately.
 
 Each receipt comes from engine/crates/hourwing-tablet-store/examples/shared_wal_bench.rs and
 already holds the median of its measured rounds. For every concurrency in the receipt,
@@ -13,9 +17,12 @@ product write path with one tablet that owns every series:
 The throughput and p99 limits are read from the M1-G3 entry in docs/gates.json. With several
 receipts (one per machine or run), the verdict uses the median ratio across receipts. The
 16_separate_wals and 32_separate_wals rows, one WAL per tablet, are printed for reference only.
-Exit status is 0 when every check passes and 1 otherwise.
+Exit status is 0 for a pass, 1 for a failed check and 2 for invalid arguments or coverage.
 """
+import argparse
+import itertools
 import json
+import math
 import statistics
 import sys
 from pathlib import Path
@@ -23,7 +30,48 @@ from pathlib import Path
 BASELINE = '1_tablet_baseline'
 CANDIDATES = ('shared_wal_16_coalesced', 'shared_wal_32_coalesced')
 REFERENCES = ('16_separate_wals', '32_separate_wals')
+LAYOUTS = {
+    BASELINE: (1, 1),
+    CANDIDATES[0]: (16, 1),
+    CANDIDATES[1]: (32, 1),
+    REFERENCES[0]: (16, 16),
+    REFERENCES[1]: (32, 32),
+}
 GATES = Path(__file__).resolve().parent.parent / 'docs' / 'gates.json'
+
+
+def concurrency_list(value):
+    fields = value.split(',')
+    if not all(s.isascii() and s.isdecimal() for s in fields):
+        raise argparse.ArgumentTypeError('expected comma-separated positive integers')
+    levels = [int(s) for s in fields]
+    if 0 in levels or len(set(levels)) != len(levels):
+        raise argparse.ArgumentTypeError('expected distinct positive concurrency levels')
+    return sorted(levels)
+
+
+def check_matrix(receipt, required):
+    declared = receipt['parameters']['concurrency']
+    if (not isinstance(declared, list) or any(type(c) is not int for c in declared)
+            or sorted(declared) != required):
+        raise ValueError(f'parameters.concurrency {declared!r} conflicts with required {required}')
+    missing = set(itertools.product(required, LAYOUTS))
+    for row in receipt['results']:
+        c, scenario = row['concurrency'], row['scenario']
+        if type(c) is not int or c not in required or scenario not in LAYOUTS:
+            raise ValueError(f'unexpected row c={c} {scenario}')
+        if (c, scenario) not in missing:
+            raise ValueError(f'duplicate row c={c} {scenario}')
+        missing.remove((c, scenario))
+        layout = row['tablets'], row['wals']
+        if any(type(n) is not int for n in layout) or layout != LAYOUTS[scenario]:
+            raise ValueError(f'conflicting tablets or WAL count for c={c} {scenario}')
+        median = row['median']
+        for value in (median['samples_per_sec'], median['latency_us']['p99'], median['fsync_per_req']):
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(f'invalid median for c={c} {scenario}')
+    if missing:
+        raise ValueError('missing rows: ' + ', '.join(f'c={c} {s}' for c, s in sorted(missing)))
 
 
 def limits():
@@ -58,9 +106,14 @@ def passed(check, value, min_throughput, max_p99):
     return value <= 1e-12
 
 
-def table(per_receipt, verdicts, limits_):
+def table(per_receipt, verdicts, limits_, required=None):
     ok = True
-    for key in per_receipt[0]:
+    if required:
+        scenarios = CANDIDATES if verdicts else REFERENCES
+        keys = itertools.product(required, scenarios, ('throughput', 'p99', 'fsync'))
+    else:
+        keys = per_receipt[0]
+    for key in keys:
         values = [r[key] for r in per_receipt]
         median = statistics.median(values)
         shown = ' '.join(f'{v:.3f}' for v in values)
@@ -77,18 +130,34 @@ def main(paths):
     if not paths:
         print(__doc__.strip(), file=sys.stderr)
         return 2
-    receipts = []
-    for path in paths:
-        receipt = json.loads(Path(path).read_text())
-        env = receipt['environment']
-        print(f"{path}: {env['os']}/{env['arch']} {env['cpu_brand']} @ {env['git_head'][:12]}")
-        receipts.append(receipt)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--require-concurrency', type=concurrency_list, action='append', metavar='1,8')
+    parser.add_argument('receipts', nargs='+')
+    args = parser.parse_args(paths)
+    if args.require_concurrency and len(args.require_concurrency) != 1:
+        parser.error('--require-concurrency may only be specified once')
+    required = args.require_concurrency[0] if args.require_concurrency else None
+    candidates, references = [], []
+    for path in args.receipts:
+        try:
+            receipt = json.loads(Path(path).read_text())
+            if required:
+                check_matrix(receipt, required)
+            env = receipt['environment']
+            print(f"{path}: {env['os']}/{env['arch']} {env['cpu_brand']} @ {env['git_head'][:12]}")
+            candidates.append(ratios(receipt, CANDIDATES))
+            references.append(ratios(receipt, REFERENCES))
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+            if not required:
+                raise
+            print(f'{path}: invalid receipt: {error}', file=sys.stderr)
+            return 2
     limits_ = limits()
     print(f'baseline: {BASELINE}')
     print(f"{'c':>2} {'scenario':<24} {'check':<10} {'per receipt':<24} {'median':>8}  verdict")
-    ok = table([ratios(r, CANDIDATES) for r in receipts], True, limits_)
+    ok = table(candidates, True, limits_, required)
     print('reference only, one WAL per tablet:')
-    table([ratios(r, REFERENCES) for r in receipts], False, limits_)
+    table(references, False, limits_, required)
     print('throughput and p99 are ratios to the baseline; fsync is the excess over the allowance '
           '(<= 0 passes)')
     print('M1-G3:', 'PASS' if ok else 'FAIL')

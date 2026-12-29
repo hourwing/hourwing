@@ -55,7 +55,7 @@
       ],
       "method": {
         "tool": "engine/crates/hourwing-tablet-store/examples/shared_wal_bench.rs",
-        "judge": "python3 -B tools/g3_gate.py RECEIPT.json ...",
+        "judge": "python3 -B tools/g3_gate.py --require-concurrency 1,8 RECEIPT.json ...",
         "candidates": ["shared_wal_16_coalesced", "shared_wal_32_coalesced"],
         "baseline": "1_tablet_baseline",
         "reference": ["16_separate_wals", "32_separate_wals"],
