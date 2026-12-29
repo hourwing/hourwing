@@ -777,6 +777,18 @@ impl PrimaryWrites {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn queued_on(&self, tablet: TabletId) -> bool {
+        self.queue.get().is_some_and(|queue| {
+            let state = queue.state.lock();
+            !state.closed
+                && state
+                    .pending
+                    .iter()
+                    .any(|job| job.tablets.contains(&tablet))
+        })
+    }
+
     // Use the same reservation and drain barrier as foreground writes. A queued
     // writer for this tablet gets first chance to recover its own prefix.
     fn try_claim_repair(&self, tablet: TabletId) -> Option<ActiveTabletsGuard> {
@@ -2654,6 +2666,8 @@ impl ClusterRuntime {
                 .check_before_read(a.epoch, fence.committed_seq, None, self.clock.as_ref())
                 .map_err(storage_error)?
         };
+        #[cfg(test)]
+        commit_skew_tests::maybe_pause_in_prefix_repair(&self.product()?.cluster_name, a.tablet);
         let mut trace = PrimaryTrace::new(&[]);
         trace.enter(RejectPhase::Prefix);
         let mut failed = self.recover_primary_prefix(

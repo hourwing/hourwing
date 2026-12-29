@@ -43,6 +43,7 @@ const TEST_CLUSTER_NAME: &str = "t2-commit-skew-test";
 const TEST_ROUTE_KEY: &str = "t2-skew";
 
 static PAUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static REPAIR_PAUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 struct PauseState {
     target_tablets: BTreeSet<TabletId>,
@@ -146,6 +147,89 @@ impl CommitPauseGuard {
 }
 
 impl Drop for CommitPauseGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn repair_pause_gate() -> &'static PauseGate {
+    static GATE: OnceLock<PauseGate> = OnceLock::new();
+    GATE.get_or_init(|| PauseGate {
+        state: Mutex::new(BTreeMap::new()),
+        cv: Condvar::new(),
+    })
+}
+
+/// Test-only pause hook called inside `repair_primary_prefix` after claiming the tablet
+/// and verifying the contemporary route, fence, and lease (zero locks held).
+pub(super) fn maybe_pause_in_prefix_repair(cluster_name: &str, tablet: TabletId) {
+    if !REPAIR_PAUSE_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let gate = repair_pause_gate();
+    let mut states = gate.state.lock();
+    let Some(state) = states.get_mut(cluster_name) else {
+        return;
+    };
+    if !state.target_tablets.contains(&tablet) {
+        return;
+    }
+    state.arrived_tablets.insert(tablet);
+    gate.cv.notify_all();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while states.contains_key(cluster_name) {
+        if gate.cv.wait_until(&mut states, deadline).timed_out() {
+            break;
+        }
+    }
+}
+
+struct RepairPauseGuard(&'static str);
+
+impl RepairPauseGuard {
+    fn arm(cluster: &'static str, tablets: impl IntoIterator<Item = TabletId>) -> Self {
+        let mut states = repair_pause_gate().state.lock();
+        assert!(!states.contains_key(cluster));
+        states.insert(
+            cluster,
+            PauseState {
+                target_tablets: tablets.into_iter().collect(),
+                arrived_tablets: BTreeSet::new(),
+            },
+        );
+        REPAIR_PAUSE_ACTIVE.store(true, Ordering::Release);
+        Self(cluster)
+    }
+
+    async fn wait_all_arrived(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            {
+                let states = repair_pause_gate().state.lock();
+                let state = &states[self.0];
+                if state.target_tablets.is_subset(&state.arrived_tablets) {
+                    return;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for repair_primary_prefix pause hook"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn release(&self) {
+        let gate = repair_pause_gate();
+        let mut states = gate.state.lock();
+        states.remove(self.0);
+        REPAIR_PAUSE_ACTIVE.store(!states.is_empty(), Ordering::Release);
+        gate.cv.notify_all();
+    }
+}
+
+impl Drop for RepairPauseGuard {
     fn drop(&mut self) {
         self.release();
     }
@@ -387,6 +471,14 @@ fn start_storage(
 }
 
 async fn start_cluster(name: &str, route_key: &str) -> TestCluster {
+    start_cluster_with_quotas(name, route_key, None).await
+}
+
+async fn start_cluster_with_quotas(
+    name: &str,
+    route_key: &str,
+    cardinality_quotas: Option<Value>,
+) -> TestCluster {
     let temp = tempfile::tempdir().expect("tempdir");
     let manifest_path = temp.path().join("cluster.json");
     let tls = temp.path().join("tls");
@@ -404,7 +496,7 @@ async fn start_cluster(name: &str, route_key: &str) -> TestCluster {
         .collect();
     drop(rpc_listeners);
 
-    let manifest = json!({
+    let mut manifest = json!({
         "cluster": name,
         "peers": peers,
         "tablets": 16,
@@ -414,6 +506,9 @@ async fn start_cluster(name: &str, route_key: &str) -> TestCluster {
             (route_key): 32
         }
     });
+    if let Some(quotas) = cardinality_quotas {
+        manifest["cardinality_quotas"] = quotas;
+    }
     std::fs::write(
         &manifest_path,
         serde_json::to_vec_pretty(&manifest).expect("manifest json"),
@@ -1161,5 +1256,719 @@ async fn secondary_switch_recovers_reported_tail_without_another_write() {
     assert_eq!(single_scalar_result(&doc, &expr), 200.0);
     assert_eq!(requests(), before + 1);
     eprintln!("tablet=12 both_disks=2/2 rows_per_copy=2 origin_epoch=1 baseline=16/16 promql=100,200 later_writes=0");
+    cluster.close().await;
+}
+
+/// R1.5: After background `repair_primary_prefix` has already started and claimed tablet 12,
+/// a concurrent foreground same-tablet same-identity same-payload retry queues behind repair,
+/// deduplicates cleanly to `(origin_epoch=1, seq=2)`, does not double-append WAL or double-charge
+/// active/new-series quota, and reads back identically on both disks and PromQL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn r15_concurrent_foreground_retry_deduplicates_with_active_prefix_repair() {
+    use hourwing_tablet_contract::{
+        CommittedReadView, Epoch, ReadWatermark, ScopeGroupId, TabletSeq, TabletStorageEngine,
+        TimeRange,
+    };
+
+    const NAME: &str = "r15-concurrent-dedup";
+    const KEY: &str = "r15-dedup";
+    const GROUP: ScopeGroupId = ScopeGroupId::SHARED;
+    const T: TabletId = TabletId(12);
+
+    // 16 equal-width tablets => shard_limit=2 active and shard_burst=2 (hourly=0) per tablet.
+    // Tablet 12 holds 1 baseline series + 1 retried new series = 2/2 burst; any double-charge
+    // immediately trips HTTP 429, and a 3rd series on tablet 12 proves the quota ceiling is live.
+    let quotas = json!({
+        "scopes": {
+            (KEY): {
+                "max_active_series": 32,
+                "new_series_burst": 32,
+                "max_new_series_per_hour": 0
+            }
+        }
+    });
+    let mut cluster = start_cluster_with_quotas(NAME, KEY, Some(quotas)).await;
+    let gw = Arc::clone(cluster.gw.runtime());
+    let prefix = format!("/r/{KEY}");
+    let now = aligned_now_ms();
+    write_rw1(&gw, &prefix, &[]).await;
+    let snap = gw.refresh_snapshot().unwrap();
+    let scope = snap
+        .resolve_scope_id(&RouteKey::parse_user_key(KEY).unwrap())
+        .unwrap();
+
+    let mut keys: BTreeMap<TabletId, Vec<String>> = BTreeMap::new();
+    let mut extra_t12 = Vec::new();
+    for i in 0..40_000 {
+        let key = format!("s{i}");
+        let labels = [
+            CanonicalLabel::new("__name__", "switch_probe").unwrap(),
+            CanonicalLabel::new("k", key.as_str()).unwrap(),
+        ];
+        let packed = encode_canonical_label_bytes(&labels);
+        let target = snap.route_write_target(scope, &packed, now).unwrap();
+        let tid = target.tablet.tablet_id;
+        let want = if tid == T { 1 } else { 2 };
+        let slot = keys.entry(tid).or_default();
+        if slot.len() < want {
+            slot.push(key);
+        } else if tid == T && extra_t12.len() < 2 {
+            extra_t12.push(key);
+        }
+        if keys.len() == 16
+            && keys
+                .iter()
+                .all(|(&id, v)| v.len() == if id == T { 1 } else { 2 })
+            && extra_t12.len() == 2
+        {
+            break;
+        }
+    }
+    assert_eq!(keys.len(), 16);
+    assert_eq!(extra_t12.len(), 2);
+    let retry_key = extra_t12[0].clone();
+    let overflow_key = extra_t12[1].clone();
+
+    // 15 non-target tablets get 2 baseline series and tablet 12 gets 1 (31 total), so adding
+    // `retry_key` brings every tablet to weight 2 (32/32 cluster active & 2/2 tablet-12 burst)
+    // and keeps tablet 12 a secondary-only replacement (3/1 -> 3/4, epoch 2).
+    let labels: Vec<_> = keys
+        .values()
+        .flatten()
+        .map(|k| [("__name__", "switch_probe"), ("k", k.as_str())])
+        .collect();
+    assert_eq!(labels.len(), 31);
+    let baseline = [(now - 30_000, 100.0)];
+    let series: Vec<SeriesSpec<'_>> = labels
+        .iter()
+        .map(|l| (l.as_slice(), baseline.as_slice()))
+        .collect();
+    write_rw1(&gw, &prefix, &series).await;
+
+    let primary = Arc::clone(cluster.storage_nodes[2].runtime());
+    let (_, p) = primary.product_node().unwrap();
+    let p_writes = &primary.product().unwrap().writes;
+    let before_reqs = p_writes.requests.load(Ordering::Relaxed);
+    let before_wal_groups = p_writes.status()["primary_wal_groups"].as_u64().unwrap();
+
+    wait_until(
+        Instant::now() + Duration::from_secs(10),
+        "r15 baseline heartbeats",
+        || {
+            let Some(leader) = cluster.leader() else {
+                return false;
+            };
+            let cat = leader.catalog_snapshot_for_test();
+            let wm = leader.watermarks_for_test();
+            cat.tablets.len() == 16
+                && cat.tablets.values().all(|t| {
+                    [t.primary, t.secondary.unwrap()]
+                        .iter()
+                        .all(|n| wm.get(&(GROUP, TabletId(t.tablet_id), NodeId(*n))) == Some(&1))
+                })
+        },
+    )
+    .await;
+
+    // Exact same body bytes will be sent by the original epoch-1 write and the concurrent retry.
+    let retry_body = encode_rw1(&[(
+        &[("__name__", "switch_probe"), ("k", retry_key.as_str())],
+        &[(now, 200.0)],
+    )]);
+    let t0 = Instant::now();
+    let commit_pause = CommitPauseGuard::arm(NAME, [T]);
+    let orig_task = tokio::spawn({
+        let rt = gw.clone();
+        let uri = format!("{prefix}/api/v1/write");
+        let body = retry_body.clone();
+        async move { send_req(rt, Method::POST, &uri, body, true).await }
+    });
+    commit_pause.wait_all_arrived(Duration::from_secs(5)).await;
+    wait_until(
+        t0 + Duration::from_secs(5),
+        "r15 old secondary ahead of primary",
+        || {
+            let Some(leader) = cluster.leader() else {
+                return false;
+            };
+            let wm = leader.watermarks_for_test();
+            wm.get(&(GROUP, T, NodeId(1))) == Some(&2) && wm.get(&(GROUP, T, NodeId(3))) == Some(&1)
+        },
+    )
+    .await;
+
+    cluster.join_fourth_storage();
+    let (_, n) = cluster.storage_nodes[3].runtime().product_node().unwrap();
+    wait_until(
+        t0 + Duration::from_secs(10),
+        "r15 new secondary enrolled and backfilled through 1",
+        || {
+            let pool = n.pool.read();
+            let ready = pool.tablet_coverage(T).is_ok_and(|c| {
+                c.epoch == Epoch(2) && c.is_fully_caught_up() && c.committed_seq == TabletSeq(1)
+            });
+            ready
+                && t0.elapsed() >= Duration::from_millis(4100)
+                && p.leases.read().get(&T).is_some_and(|lease| {
+                    lease
+                        .check_before_read(Epoch(2), TabletSeq(1), None, primary.clock.as_ref())
+                        .is_ok()
+                })
+        },
+    )
+    .await;
+
+    // Arm repair pause before releasing the old epoch-1 write so background repair catches
+    // tablet 12 immediately after the old write fails with 503.
+    let repair_pause = RepairPauseGuard::arm(NAME, [T]);
+    commit_pause.release();
+    let (orig_status, orig_body) = orig_task.await.unwrap();
+    assert_eq!(
+        orig_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{orig_body:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&orig_body).contains("fence changed"),
+        "{orig_body:?}"
+    );
+    assert_eq!(p_writes.requests.load(Ordering::Relaxed), before_reqs + 1);
+    let after_orig_wal_groups = p_writes.status()["primary_wal_groups"].as_u64().unwrap();
+    assert_eq!(after_orig_wal_groups, before_wal_groups + 1);
+
+    // Wait until background `repair_primary_prefix` has actually started, claimed tablet 12,
+    // and verified contemporary route/fence/lease.
+    repair_pause.wait_all_arrived(Duration::from_secs(10)).await;
+    let t_repair_paused_ms = t0.elapsed().as_millis();
+    assert!(
+        p_writes.active_on(T),
+        "repair_primary_prefix must hold ActiveTabletsGuard on tablet 12"
+    );
+    assert_eq!(p.fences.get(T).unwrap().committed_seq, TabletSeq(1));
+    assert_eq!(n.fences.get(T).unwrap().committed_seq, TabletSeq(1));
+
+    // Refresh gateway routing cache so the foreground retry targets the switched epoch-2 pair
+    // directly while background `repair_primary_prefix` holds tablet 12.
+    gw.control_plane.invalidate_routing_cache();
+    let _ = gw.refresh_snapshot();
+
+    // Send concurrent foreground same-tablet same-identity same-payload retry while repair holds T.
+    let t_retry_sent_ms = t0.elapsed().as_millis();
+    let retry_task = tokio::spawn({
+        let rt = gw.clone();
+        let uri = format!("{prefix}/api/v1/write");
+        let body = retry_body.clone();
+        async move { send_req(rt, Method::POST, &uri, body, true).await }
+    });
+    wait_until(
+        Instant::now() + Duration::from_secs(5),
+        "r15 foreground retry queued behind active repair_primary_prefix",
+        || p_writes.queued_on(T),
+    )
+    .await;
+    let t_retry_queued_ms = t0.elapsed().as_millis();
+    assert!(
+        !retry_task.is_finished(),
+        "foreground retry must wait behind active repair_primary_prefix"
+    );
+    assert!(
+        p_writes.active_on(T),
+        "repair_primary_prefix must still own tablet 12 when foreground retry is queued"
+    );
+    assert_eq!(p.fences.get(T).unwrap().committed_seq, TabletSeq(1));
+
+    let t_repair_released_ms = t0.elapsed().as_millis();
+    assert!(t_repair_paused_ms <= t_retry_sent_ms);
+    assert!(t_retry_sent_ms <= t_retry_queued_ms);
+    assert!(t_retry_queued_ms <= t_repair_released_ms);
+    repair_pause.release();
+
+    let (retry_status, retry_resp) = retry_task.await.unwrap();
+    assert_eq!(
+        retry_status,
+        StatusCode::NO_CONTENT,
+        "concurrent same-identity retry must deduplicate to 204: {}",
+        String::from_utf8_lossy(&retry_resp)
+    );
+
+    wait_until(
+        Instant::now() + Duration::from_secs(20),
+        "r15 dual coverage and donor retirement",
+        || {
+            let Some(leader) = cluster.leader() else {
+                return false;
+            };
+            let cat = leader.catalog_snapshot_for_test();
+            let t = &cat.tablets[&(GROUP.0, T.0)];
+            t.is_dual_covered() && t.retained_donors.is_empty() && cat.expansion.is_none()
+        },
+    )
+    .await;
+
+    // Foreground deduplicated retry must not append a new WAL batch on the primary.
+    let final_wal_groups = p_writes.status()["primary_wal_groups"].as_u64().unwrap();
+    assert_eq!(
+        final_wal_groups, after_orig_wal_groups,
+        "deduplicated foreground retry must not append another WAL group"
+    );
+    assert!(
+        p_writes.requests.load(Ordering::Relaxed) >= before_reqs + 2,
+        "expected original write plus concurrent foreground retry on primary"
+    );
+
+    // Dual-disk watermarks, lineage, and exact row count (no duplicate, no seq 3).
+    for member in [p, n] {
+        let pool = member.pool.read();
+        let f = pool.tablet_fence_state(T).unwrap();
+        assert_eq!((f.durable_seq.0, f.committed_seq.0), (2, 2));
+        assert_eq!(f.lineage.epoch_of(TabletSeq(2)), Some(Epoch(1)));
+        let view = pool
+            .open_read_view(T, scope, ReadWatermark::new(Epoch(2), TabletSeq(2)))
+            .unwrap();
+        let defs = view.visible_series();
+        assert_eq!(
+            defs.len(),
+            2,
+            "expected baseline + retry_key series on tablet 12"
+        );
+        let mut by_origin = Vec::new();
+        for def in defs {
+            let rows = view
+                .query_series_samples(
+                    def.series_id,
+                    TimeRange::inclusive(now - 30_000, now).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(rows.len(), 1, "each series must have exactly one sample");
+            by_origin.push((
+                rows[0].origin.epoch,
+                rows[0].origin.tablet_seq,
+                rows[0].value.clone(),
+            ));
+        }
+        by_origin.sort_by_key(|&(e, s, _)| (e, s));
+        assert_eq!(
+            by_origin,
+            vec![
+                (1, 1, super::SampleValue::Float(100.0)),
+                (1, 2, super::SampleValue::Float(200.0)),
+            ]
+        );
+    }
+    assert!(p
+        .pool
+        .read()
+        .pending_primary_replication(T, Epoch(2))
+        .unwrap()
+        .is_empty());
+
+    // Quota verification: exact 32 active & 32 new_series_in_window (no double-charge),
+    // and a 3rd new series on tablet 12 must trip HTTP 429 (proving the 32/32 active & 2/2 burst
+    // ceiling is live).
+    let (card_st, card_body) = send_req(
+        Arc::clone(&gw),
+        Method::GET,
+        &format!("{prefix}/api/v1/status/cardinality?window=5m"),
+        Bytes::new(),
+        false,
+    )
+    .await;
+    assert_eq!(
+        card_st,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&card_body)
+    );
+    let card_doc: Value = serde_json::from_slice(&card_body).unwrap();
+    assert_eq!(
+        card_doc["data"]["totals"]["active_series"], 32,
+        "{card_doc}"
+    );
+    assert_eq!(
+        card_doc["data"]["totals"]["new_series_in_window"], 32,
+        "{card_doc}"
+    );
+
+    let overflow_body = encode_rw1(&[(
+        &[("__name__", "switch_probe"), ("k", overflow_key.as_str())],
+        &[(now, 300.0)],
+    )]);
+    let (ov_st, ov_body) = send_req(
+        Arc::clone(&gw),
+        Method::POST,
+        &format!("{prefix}/api/v1/write"),
+        overflow_body,
+        true,
+    )
+    .await;
+    assert_eq!(
+        ov_st,
+        StatusCode::TOO_MANY_REQUESTS,
+        "3rd new series on tablet 12 must hit quota ceiling 32/32 (burst 2/2): {}",
+        String::from_utf8_lossy(&ov_body)
+    );
+    let ov_text = String::from_utf8_lossy(&ov_body);
+    assert!(
+        ov_text.contains("active_series") || ov_text.contains("new_series_rate"),
+        "{ov_text}"
+    );
+    for member in [p, n] {
+        let pool = member.pool.read();
+        let f = pool.tablet_fence_state(T).unwrap();
+        assert_eq!((f.durable_seq.0, f.committed_seq.0), (2, 2));
+    }
+
+    // Point-by-point PromQL readback: 31 baseline points == 100.0, retry_key == 200.0, overflow absent.
+    let doc = query_instant(&gw, &prefix, "switch_probe", now - 30_000).await;
+    let mut expected: BTreeSet<_> = keys.values().flatten().map(String::as_str).collect();
+    assert_eq!(expected.len(), 31);
+    for item in doc["data"]["result"].as_array().unwrap() {
+        assert!(
+            expected.remove(item["metric"]["k"].as_str().unwrap()),
+            "{item}"
+        );
+        assert_eq!(
+            item["value"][1].as_str().unwrap().parse::<f64>().unwrap(),
+            100.0
+        );
+    }
+    assert!(expected.is_empty(), "missing baseline keys: {expected:?}");
+    let retry_expr = format!("switch_probe{{k=\"{retry_key}\"}}");
+    let retry_doc = query_instant(&gw, &prefix, &retry_expr, now).await;
+    assert_eq!(single_scalar_result(&retry_doc, &retry_expr), 200.0);
+    let ov_expr = format!("switch_probe{{k=\"{overflow_key}\"}}");
+    let ov_doc = query_instant(&gw, &prefix, &ov_expr, now).await;
+    assert!(
+        ov_doc["data"]["result"].as_array().unwrap().is_empty(),
+        "{ov_doc}"
+    );
+
+    eprintln!(
+        "r15_proof repair_paused_ms={t_repair_paused_ms} retry_sent_ms={t_retry_sent_ms} retry_queued_ms={t_retry_queued_ms} repair_released_ms={t_repair_released_ms} orig_http=503 retry_http=204 overflow_http=429 wal_groups={before_wal_groups}->{final_wal_groups} active=32 new_in_window=32 both_disks=2/2"
+    );
+    cluster.close().await;
+}
+
+/// R1.6: On the normal product path, a real V2 backup cut requested while `repair_primary_prefix`
+/// is actively running during secondary replacement is refused before publication (expansion /
+/// retained donor / unverified primary guard), leaves zero `backups-v2/<cut_id>` artifacts and
+/// zero leaked freeze, and once repair converges a real V2 cut succeeds with consistent cut point
+/// `K`, verified read-only `backup-inspect` across all 4 nodes, and intact PromQL readback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn r16_v2_backup_refused_during_active_prefix_repair_and_succeeds_after_convergence() {
+    use crate::backup_inspect::inspect_backup_node_dir;
+    use hourwing_tablet_contract::{Epoch, ScopeGroupId, TabletSeq};
+
+    const NAME: &str = "r16-v2-backup-overlap";
+    const KEY: &str = "r16-backup";
+    const GROUP: ScopeGroupId = ScopeGroupId::SHARED;
+    const T: TabletId = TabletId(12);
+    const DENIED_CUT: &str = "r16-during-repair";
+    const VALID_CUT: &str = "r16-after-repair";
+
+    let mut cluster = start_cluster(NAME, KEY).await;
+    let gw = Arc::clone(cluster.gw.runtime());
+    let prefix = format!("/r/{KEY}");
+    let now = aligned_now_ms();
+    write_rw1(&gw, &prefix, &[]).await;
+    let snap = gw.refresh_snapshot().unwrap();
+    let scope = snap
+        .resolve_scope_id(&RouteKey::parse_user_key(KEY).unwrap())
+        .unwrap();
+
+    let mut keys = BTreeMap::new();
+    for i in 0..10_000 {
+        let key = format!("s{i}");
+        let labels = [
+            CanonicalLabel::new("__name__", "switch_probe").unwrap(),
+            CanonicalLabel::new("k", key.as_str()).unwrap(),
+        ];
+        let packed = encode_canonical_label_bytes(&labels);
+        let target = snap.route_write_target(scope, &packed, now).unwrap();
+        keys.entry(target.tablet.tablet_id).or_insert(key);
+        if keys.len() == 16 {
+            break;
+        }
+    }
+    assert_eq!(keys.len(), 16);
+    let labels: Vec<_> = keys
+        .values()
+        .map(|k| [("__name__", "switch_probe"), ("k", k.as_str())])
+        .collect();
+    let baseline = [(now - 30_000, 100.0)];
+    let series: Vec<SeriesSpec<'_>> = labels
+        .iter()
+        .map(|l| (l.as_slice(), baseline.as_slice()))
+        .collect();
+    write_rw1(&gw, &prefix, &series).await;
+
+    let primary = Arc::clone(cluster.storage_nodes[2].runtime());
+    let (_, p) = primary.product_node().unwrap();
+    let p_writes = &primary.product().unwrap().writes;
+    let before_reqs = p_writes.requests.load(Ordering::Relaxed);
+
+    wait_until(
+        Instant::now() + Duration::from_secs(10),
+        "r16 baseline heartbeats",
+        || {
+            let Some(leader) = cluster.leader() else {
+                return false;
+            };
+            let cat = leader.catalog_snapshot_for_test();
+            let wm = leader.watermarks_for_test();
+            cat.tablets.len() == 16
+                && cat.tablets.values().all(|t| {
+                    [t.primary, t.secondary.unwrap()]
+                        .iter()
+                        .all(|n| wm.get(&(GROUP, TabletId(t.tablet_id), NodeId(*n))) == Some(&1))
+                })
+        },
+    )
+    .await;
+
+    let body = encode_rw1(&[(
+        &[("__name__", "switch_probe"), ("k", keys[&T].as_str())],
+        &[(now, 200.0)],
+    )]);
+    let t0 = Instant::now();
+    let commit_pause = CommitPauseGuard::arm(NAME, [T]);
+    let orig_task = tokio::spawn({
+        let rt = gw.clone();
+        let uri = format!("{prefix}/api/v1/write");
+        async move { send_req(rt, Method::POST, &uri, body, true).await }
+    });
+    commit_pause.wait_all_arrived(Duration::from_secs(5)).await;
+    wait_until(
+        t0 + Duration::from_secs(5),
+        "r16 old secondary ahead of primary",
+        || {
+            let Some(leader) = cluster.leader() else {
+                return false;
+            };
+            let wm = leader.watermarks_for_test();
+            wm.get(&(GROUP, T, NodeId(1))) == Some(&2) && wm.get(&(GROUP, T, NodeId(3))) == Some(&1)
+        },
+    )
+    .await;
+
+    cluster.join_fourth_storage();
+    let (_, n) = cluster.storage_nodes[3].runtime().product_node().unwrap();
+    wait_until(
+        t0 + Duration::from_secs(10),
+        "r16 new secondary enrolled and backfilled through 1",
+        || {
+            let pool = n.pool.read();
+            let ready = pool.tablet_coverage(T).is_ok_and(|c| {
+                c.epoch == Epoch(2) && c.is_fully_caught_up() && c.committed_seq == TabletSeq(1)
+            });
+            ready
+                && t0.elapsed() >= Duration::from_millis(4100)
+                && p.leases.read().get(&T).is_some_and(|lease| {
+                    lease
+                        .check_before_read(Epoch(2), TabletSeq(1), None, primary.clock.as_ref())
+                        .is_ok()
+                })
+        },
+    )
+    .await;
+
+    let repair_pause = RepairPauseGuard::arm(NAME, [T]);
+    commit_pause.release();
+    let (orig_status, orig_body) = orig_task.await.unwrap();
+    assert_eq!(
+        orig_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{orig_body:?}"
+    );
+    assert_eq!(p_writes.requests.load(Ordering::Relaxed), before_reqs + 1);
+
+    // Wait until background `repair_primary_prefix` is actively running on tablet 12.
+    repair_pause.wait_all_arrived(Duration::from_secs(10)).await;
+    let t_repair_paused_ms = t0.elapsed().as_millis();
+    assert!(p_writes.active_on(T));
+    let during_cat = cluster.leader().unwrap().catalog_snapshot_for_test();
+    assert!(during_cat.expansion.is_some());
+    assert!(during_cat.tablets[&(GROUP.0, T.0)]
+        .retained_donors
+        .contains_key(&1));
+
+    // Issue a real V2 backup cut request through the gateway while prefix repair is active.
+    let t_cut_sent_ms = t0.elapsed().as_millis();
+    let denied_payload = Bytes::from(
+        json!({"cut_id": DENIED_CUT, "wait_ms": 5000})
+            .to_string()
+            .into_bytes(),
+    );
+    let (denied_st, denied_body) = send_req(
+        Arc::clone(&gw),
+        Method::POST,
+        "/api/v1/cluster/backup/v2/cut",
+        denied_payload,
+        false,
+    )
+    .await;
+    let t_cut_refused_ms = t0.elapsed().as_millis();
+    let denied_text = String::from_utf8_lossy(&denied_body).into_owned();
+    assert_eq!(
+        denied_st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "V2 backup cut must be refused during active repair/expansion: {denied_text}"
+    );
+    assert!(
+        denied_text.contains("expansion/rebalance")
+            || denied_text.contains("retained_donors")
+            || denied_text.contains("not verified"),
+        "unexpected V2 refusal reason: {denied_text}"
+    );
+
+    // Zero published snapshot artifacts on any storage node, and repair remains intact.
+    for id in 1u64..=4 {
+        let cut_dir = cluster
+            .temp
+            .path()
+            .join(format!("node-{id}"))
+            .join("backups-v2")
+            .join(DENIED_CUT);
+        assert!(
+            !cut_dir.exists(),
+            "refused V2 cut must not publish {}",
+            cut_dir.display()
+        );
+    }
+    assert!(
+        p_writes.active_on(T),
+        "refused V2 cut must not disrupt active repair_primary_prefix"
+    );
+
+    let t_repair_released_ms = t0.elapsed().as_millis();
+    assert!(t_repair_paused_ms <= t_cut_sent_ms);
+    assert!(t_cut_sent_ms <= t_cut_refused_ms);
+    assert!(t_cut_refused_ms <= t_repair_released_ms);
+    repair_pause.release();
+
+    wait_until(
+        Instant::now() + Duration::from_secs(35),
+        "r16 dual coverage, donor retirement, and expansion completion",
+        || {
+            let Some(leader) = cluster.leader() else {
+                return false;
+            };
+            let cat = leader.catalog_snapshot_for_test();
+            let t = &cat.tablets[&(GROUP.0, T.0)];
+            t.is_dual_covered() && t.retained_donors.is_empty() && cat.expansion.is_none()
+        },
+    )
+    .await;
+    assert_eq!(
+        p_writes.requests.load(Ordering::Relaxed),
+        before_reqs + 1,
+        "recovery must complete without any later foreground write"
+    );
+
+    // Once converged, a real V2 backup cut must succeed and match offline read-only inspection.
+    let valid_payload = Bytes::from(
+        json!({"cut_id": VALID_CUT, "wait_ms": 15000})
+            .to_string()
+            .into_bytes(),
+    );
+    let (cut_st, cut_body) = send_req(
+        Arc::clone(&gw),
+        Method::POST,
+        "/api/v1/cluster/backup/v2/cut",
+        valid_payload,
+        false,
+    )
+    .await;
+    assert_eq!(
+        cut_st,
+        StatusCode::OK,
+        "post-recovery V2 cut failed: {}",
+        String::from_utf8_lossy(&cut_body)
+    );
+    let mut cut_doc: Value = serde_json::from_slice(&cut_body).unwrap();
+    if cut_doc["data"]["state"] == "pending" {
+        let attempt = cut_doc["data"]["attempt"].as_str().unwrap().to_owned();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (st, b) = send_req(
+                Arc::clone(&gw),
+                Method::GET,
+                &format!("/api/v1/cluster/backup/v2/status?attempt={attempt}"),
+                Bytes::new(),
+                false,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            cut_doc = serde_json::from_slice(&b).unwrap();
+            if cut_doc["data"]["state"] != "pending" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out polling V2 backup status"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert_eq!(cut_doc["data"]["state"], "complete", "{cut_doc}");
+    let receipt = &cut_doc["data"]["receipt"];
+    assert_eq!(
+        receipt["cut_point"]["active_node_ids"],
+        json!([1, 2, 3, 4]),
+        "{receipt}"
+    );
+    let receipt_cut_sha = receipt["cut_point_sha256"].as_str().unwrap();
+    let receipt_tablets_sha = receipt["expected_tablets_sha256"].as_str().unwrap();
+
+    for id in 1u64..=4 {
+        let snap_dir = cluster
+            .temp
+            .path()
+            .join(format!("node-{id}"))
+            .join("backups-v2")
+            .join(VALID_CUT);
+        assert!(
+            snap_dir.join("complete.json").is_file(),
+            "missing complete.json on node-{id}"
+        );
+        let inspected = inspect_backup_node_dir(&snap_dir.join("payload"))
+            .unwrap_or_else(|e| panic!("backup-inspect failed on node-{id}: {e}"));
+        assert_eq!(inspected.node_id, id);
+        assert_eq!(inspected.cut_point_sha256, receipt_cut_sha);
+        assert_eq!(inspected.expected_tablets_sha256, receipt_tablets_sha);
+        if id == 3 || id == 4 {
+            let t12 = inspected
+                .actual_tablets
+                .iter()
+                .find(|t| t.tablet_id == T.0)
+                .unwrap_or_else(|| panic!("tablet 12 missing in node-{id} archive"));
+            assert_eq!((t12.epoch, t12.durable_seq, t12.committed_seq), (2, 2, 2));
+            assert_eq!(t12.role, if id == 3 { "primary" } else { "secondary" });
+        }
+    }
+
+    // Confirm post-backup PromQL readback across all 16 baseline series and tablet 12 seq 2.
+    let doc = query_instant(&gw, &prefix, "switch_probe", now - 30_000).await;
+    let mut expected: BTreeSet<_> = keys.values().map(String::as_str).collect();
+    for item in doc["data"]["result"].as_array().unwrap() {
+        assert!(
+            expected.remove(item["metric"]["k"].as_str().unwrap()),
+            "{item}"
+        );
+        assert_eq!(
+            item["value"][1].as_str().unwrap().parse::<f64>().unwrap(),
+            100.0
+        );
+    }
+    assert!(expected.is_empty(), "missing baseline keys: {expected:?}");
+    let expr = format!("switch_probe{{k=\"{}\"}}", keys[&T]);
+    let t12_doc = query_instant(&gw, &prefix, &expr, now).await;
+    assert_eq!(single_scalar_result(&t12_doc, &expr), 200.0);
+    assert_eq!(p_writes.requests.load(Ordering::Relaxed), before_reqs + 1);
+
+    eprintln!(
+        "r16_proof repair_paused_ms={t_repair_paused_ms} cut_sent_ms={t_cut_sent_ms} cut_refused_ms={t_cut_refused_ms} repair_released_ms={t_repair_released_ms} refused_http=503 post_cut_state=complete nodes_inspected=4/4 cut_sha_prefix={} t12_archived=2/2 promql=100,200 later_writes=0",
+        &receipt_cut_sha[..16]
+    );
     cluster.close().await;
 }
