@@ -261,7 +261,7 @@ pub fn read_raft_state_image(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 pub(super) fn inspect(path: &Path) -> Result<CpStoreInner, String> {
-    if !path.file_name().is_some_and(|name| name == MANIFEST) {
+    if path.file_name().is_none_or(|name| name != MANIFEST) {
         return Err("expected raft-state.json".into());
     }
     recovery::inspect(&RealFs::default(), path, cluster_versions())

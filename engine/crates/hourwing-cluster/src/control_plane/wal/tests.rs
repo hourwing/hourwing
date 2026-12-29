@@ -162,10 +162,7 @@ async fn rotation_is_bounded_and_can_restart_without_the_previous_generation() {
             Op::SyncDir
         ]
     );
-    println!(
-        "rotation records_before={} checkpoint_renames=1 reclaimed=1 dir_syncs=4",
-        MAX_RECORDS
-    );
+    println!("rotation records_before={MAX_RECORDS} checkpoint_renames=1 reclaimed=1 dir_syncs=4");
     assert!(!first.exists() && second.exists());
     assert_same(&path, &store);
     let mut resumed = open(&path);
@@ -303,6 +300,8 @@ fn migration_is_one_way_and_inspection_does_not_create_or_replace_files() {
     for name in [
         "raft-wal-1.log",
         "raft-wal-invalid",
+        "RAFT-WAL-00000000000000000008.LOG",
+        "Raft-State.pending",
         "raft-state.next",
         "raft-wal-00000000000000000009.log",
     ] {
@@ -385,6 +384,9 @@ fn no_node_manifest_or_segment_symlinks_and_no_caller_chosen_basename() {
         reject(&path);
         fs::remove_file(file).unwrap();
         fs::rename(&target, file).unwrap();
+        fs::hard_link(file, &target).unwrap();
+        assert!(read_raft_state_image(&path).is_err());
+        fs::remove_file(&target).unwrap();
     }
     assert_same(&path, &store);
 }

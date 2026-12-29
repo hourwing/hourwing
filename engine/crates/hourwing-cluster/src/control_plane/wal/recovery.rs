@@ -20,6 +20,24 @@ struct Loaded<T> {
     intent: Option<PathBuf>,
 }
 
+fn file_stat(fs: &impl Fs, path: &Path, mode: Mode) -> io::Result<hourwing_faultfs::Metadata> {
+    let stat = fs.metadata(path)?;
+    if stat.is_dir {
+        return Err(invalid("expected a regular Raft file"));
+    }
+    // Offline inspection is local. RealFs already rejects symlinks. Match
+    // the backup walk's single-link requirement before opening the inode.
+    #[cfg(unix)]
+    if mode == Mode::Inspect {
+        use std::os::unix::fs::MetadataExt;
+        let native = std::fs::symlink_metadata(path)?;
+        if !native.is_file() || native.nlink() != 1 || native.ino() != stat.inode {
+            return Err(invalid("linked or replaced Raft file"));
+        }
+    }
+    Ok(stat)
+}
+
 fn read_file(fs: &impl Fs, path: &Path) -> io::Result<Vec<u8>> {
     let size = fs.metadata(path)?.len;
     let file = fs.open(path, Open::READ)?;
@@ -121,7 +139,7 @@ fn load<F: Fs>(
     if !fs.metadata(dir)?.is_dir {
         return Err(invalid("expected a Raft node directory"));
     }
-    let name = match fs.metadata(path) {
+    let name = match file_stat(fs, path, mode) {
         Ok(meta) => Some(meta),
         Err(e)
             if mode == (Mode::Start { enrolled: false }) && e.kind() == io::ErrorKind::NotFound =>
@@ -141,7 +159,7 @@ fn load<F: Fs>(
             let header = manifest.header(&bytes);
             previous_id = manifest.previous_id;
             let segment = segment_path(path, manifest.generation)?;
-            let stat = fs.metadata(&segment)?;
+            let stat = file_stat(fs, &segment, mode)?;
             let file = fs.open(
                 &segment,
                 if mode == Mode::Inspect {
@@ -209,16 +227,15 @@ fn leftovers<F: Fs>(
             continue;
         }
         if Some(name) == temp.file_name() {
-            if fs.metadata(&entry.path)?.is_dir {
-                return Err(invalid("expected a Raft manifest temp file"));
-            }
+            file_stat(fs, &temp, mode)?;
             intent = Some(temp.clone());
             continue;
         }
         let bytes = name.as_encoded_bytes();
         if !bytes.starts_with(prefix.as_bytes()) {
+            let lower = bytes.to_ascii_lowercase();
             if prefix == "raft-wal-"
-                && (bytes.starts_with(b"raft-wal") || bytes.starts_with(b"raft-state."))
+                && (lower.starts_with(b"raft-wal") || lower.starts_with(b"raft-state."))
             {
                 return Err(invalid("unknown Raft state file"));
             }
@@ -247,7 +264,7 @@ fn leftovers<F: Fs>(
     let Some((n, segment)) = extra else {
         return Ok((None, intent));
     };
-    let size = fs.metadata(&segment)?.len;
+    let size = file_stat(fs, &segment, mode)?.len;
     let file = fs.open(&segment, Open::READ)?;
     if n.checked_add(1) == Some(generation) && intent.is_none() {
         let mut header = [0; HEADER];
