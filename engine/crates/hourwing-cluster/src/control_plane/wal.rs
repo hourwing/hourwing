@@ -267,3 +267,6 @@ pub(super) fn inspect(path: &Path) -> Result<CpStoreInner, String> {
     recovery::inspect(&RealFs::default(), path, cluster_versions())
         .map_err(|e| format!("read raft-state.json: {e}"))
 }
+
+#[cfg(test)]
+mod tests;
