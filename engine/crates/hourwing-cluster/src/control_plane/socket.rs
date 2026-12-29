@@ -3,6 +3,7 @@
 use super::*;
 use crate::peer_rpc::{self, PeerRpc};
 use crate::product::genesis_voters;
+use crate::runtime::WRITE_TRACE;
 use crate::version::cluster_versions;
 use hourwing_faultfs::{write_all_at, File as _, Fs, Open, RealFs};
 use openraft::error::Fatal;
@@ -26,13 +27,111 @@ const ELECTION_TIMEOUT_MAX_MS: u64 = 1500;
 /// contact its voters report.
 const CHECK_QUORUM_WINDOW_MS: u64 = 1000;
 
+// Share the opt-in, bounded write-attempt sink so stderr cannot stall Raft.
+// These are independent per-voter counts, not request IDs. In particular,
+// concurrent handlers may reach the core in a different order.
+#[derive(Debug, Default)]
+struct RaftTrace {
+    node: u64,
+    received: AtomicU64,
+    handled: AtomicU64,
+    image_attempts: AtomicU64,
+}
+
+impl openraft::metrics::MetricsRecorder for RaftTrace {
+    fn increment_append(&self) {
+        // OpenRaft 0.10.2 calls this after handle_append_entries, before
+        // running its commands. No request contents cross this boundary.
+        let handled = self.handled.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::trace!(target: WRITE_TRACE, parent: None,
+            node = self.node, handled, received = self.received.load(Ordering::Relaxed),
+            "raft core append");
+    }
+
+    fn record_apply_batch(&self, entries: u64) {
+        // A completed apply need not have written an image (e.g. a durable term blank).
+        tracing::trace!(target: WRITE_TRACE, parent: None, node = self.node, entries,
+            "raft apply completed");
+    }
+
+    fn increment_vote(&self) {}
+    fn increment_heartbeat(&self) {}
+    fn record_append_batch(&self, _: u64) {}
+    fn record_write_batch(&self, _: u64) {}
+    fn set_current_term(&self, _: u64) {}
+    fn set_last_log_index(&self, _: u64) {}
+    fn set_committed_index(&self, _: u64) {}
+    fn set_applied_index(&self, _: u64) {}
+    fn set_snapshot_index(&self, _: u64) {}
+    fn set_purged_index(&self, _: u64) {}
+    fn set_server_state(&self, _: u8) {}
+}
+
+pub(super) struct ImageTiming<'a> {
+    trace: &'a RaftTrace,
+    operation: &'static str,
+    started: Instant,
+    writer_wait_us: u64,
+    file_sync_us: Option<u64>,
+    dir_sync_us: Option<u64>,
+    image_log: Option<u64>,
+    image_commit: Option<u64>,
+    image_applied: Option<u64>,
+    persisted: Option<(u64, bool)>,
+}
+
+impl ImageTiming<'_> {
+    pub(super) fn writer_acquired(&mut self) {
+        self.writer_wait_us = self.started.elapsed().as_micros() as u64;
+    }
+}
+
+impl Drop for ImageTiming<'_> {
+    fn drop(&mut self) {
+        // The store guard drops first, including on a failed publish. File
+        // and directory barriers are inside persist_us, not extra time.
+        let Some((persist_us, ok)) = self.persisted else {
+            return;
+        };
+        let image_attempts = self.trace.image_attempts.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::trace!(target: WRITE_TRACE, parent: None,
+            node = self.trace.node, operation = self.operation, image_attempts, ok,
+            image_log = self.image_log, image_commit = self.image_commit, image_applied = self.image_applied,
+            writer_wait_us = self.writer_wait_us, persist_us,
+            file_sync_us = self.file_sync_us, dir_sync_us = self.dir_sync_us,
+            update_us = self.started.elapsed().as_micros() as u64,
+            "raft image");
+    }
+}
+
 pub(super) struct RaftDisk {
     fs: RealFs,
     path: PathBuf,
     failed: AtomicBool,
+    trace: Option<Arc<RaftTrace>>,
 }
 
 pub(crate) fn publish(path: &Path, fs: &RealFs, bytes: &[u8]) -> io::Result<()> {
+    publish_image(path, fs, bytes, None)
+}
+
+fn publish_image(
+    path: &Path,
+    fs: &RealFs,
+    bytes: &[u8],
+    mut timing: Option<&mut ImageTiming<'_>>,
+) -> io::Result<()> {
+    fn barrier(
+        slot: Option<&mut Option<u64>>,
+        sync: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Some(slot) = slot else { return sync() };
+        let started = Instant::now();
+        let result = sync();
+        *slot = Some(started.elapsed().as_micros() as u64);
+        result
+    }
+
     let tmp = path.with_extension("tmp");
     let file = fs.open(
         &tmp,
@@ -43,27 +142,40 @@ pub(crate) fn publish(path: &Path, fs: &RealFs, bytes: &[u8]) -> io::Result<()> 
         },
     )?;
     write_all_at(&file, bytes, 0)?;
-    file.sync_all()?;
+    barrier(timing.as_deref_mut().map(|t| &mut t.file_sync_us), || {
+        file.sync_all()
+    })?;
     fs.rename(&tmp, path)?;
-    fs.sync_dir(
-        path.parent()
-            .ok_or_else(|| io::Error::other("state path has no parent"))?,
-    )
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("state path has no parent"))?;
+    barrier(timing.map(|t| &mut t.dir_sync_us), || fs.sync_dir(parent))
 }
 
 impl RaftDisk {
-    /// Opens the durable voter state at `path` for a build that runs `versions`. A voter that
-    /// never enrolled starts empty. State at a cluster version the build cannot run is refused
-    /// (TLA+ `Start`).
+    #[cfg(test)]
     pub(super) fn open_store(
         path: PathBuf,
         enrolled: bool,
         versions: VersionRange,
     ) -> Result<CpRaftStore, String> {
+        Self::open(path, enrolled, versions, None)
+    }
+
+    /// Opens the durable voter state at `path` for a build that runs `versions`. A voter that
+    /// never enrolled starts empty. State at a cluster version the build cannot run is refused
+    /// (TLA+ `Start`).
+    fn open(
+        path: PathBuf,
+        enrolled: bool,
+        versions: VersionRange,
+        trace: Option<Arc<RaftTrace>>,
+    ) -> Result<CpRaftStore, String> {
         let disk = Arc::new(RaftDisk {
             fs: RealFs::default(),
             path,
             failed: AtomicBool::new(false),
+            trace,
         });
         let inner = match std::fs::read(&disk.path) {
             Ok(bytes) => {
@@ -84,7 +196,7 @@ impl RaftDisk {
             }
             Err(err) if !enrolled && err.kind() == io::ErrorKind::NotFound => {
                 let state = CpStoreInner::default();
-                disk.persist(&state).map_err(|e| e.to_string())?;
+                disk.persist(&state, None).map_err(|e| e.to_string())?;
                 state
             }
             Err(e) => return Err(format!("open raft-state.json: {e}")),
@@ -127,17 +239,49 @@ pub fn inspect_raft_state_file_for_backup(
 }
 
 impl RaftDisk {
-    pub(super) fn persist(&self, state: &CpStoreInner) -> io::Result<()> {
+    pub(super) fn trace_image(&self, operation: &'static str) -> Option<ImageTiming<'_>> {
+        Some(ImageTiming {
+            trace: self.trace.as_deref()?,
+            operation,
+            started: Instant::now(),
+            writer_wait_us: 0,
+            file_sync_us: None,
+            dir_sync_us: None,
+            image_log: None,
+            image_commit: None,
+            image_applied: None,
+            persisted: None,
+        })
+    }
+
+    pub(super) fn persist(
+        &self,
+        state: &CpStoreInner,
+        mut timing: Option<&mut ImageTiming<'_>>,
+    ) -> io::Result<()> {
         if self.is_failed() {
             return Err(io::Error::other(
                 "Raft storage has stopped after a write failure",
             ));
         }
-        (|| {
+        let started = timing.as_ref().map(|_| Instant::now());
+        let result = (|| {
             let bytes = serde_json::to_vec(state)?;
-            publish(&self.path, &self.fs, &bytes)
+            publish_image(&self.path, &self.fs, &bytes, timing.as_deref_mut())
         })()
-        .inspect_err(|_| self.failed.store(true, Ordering::Release))
+        .inspect_err(|_| self.failed.store(true, Ordering::Release));
+        if let (Some(timing), Some(started)) = (timing, started) {
+            timing.persisted = Some((started.elapsed().as_micros() as u64, result.is_ok()));
+            // Image cursors, not the live apply position (the term blank can differ).
+            timing.image_log = state
+                .log
+                .last_key_value()
+                .map(|(&index, _)| index)
+                .or_else(|| state.last_purged_log_id.map(|id| id.index));
+            timing.image_commit = state.committed.map(|id| id.index);
+            timing.image_applied = state.last_applied_log.map(|id| id.index);
+        }
+        result
     }
 }
 
@@ -181,6 +325,7 @@ struct VoteReply {
 struct SocketConnection {
     network: SocketNetwork,
     target: u64,
+    heartbeat_client: bool,
 }
 
 impl RaftNetworkFactory<CpTypeConfig> for SocketNetwork {
@@ -190,7 +335,15 @@ impl RaftNetworkFactory<CpTypeConfig> for SocketNetwork {
         SocketConnection {
             network: self.clone(),
             target,
+            heartbeat_client: false,
         }
+    }
+
+    async fn new_heartbeat_client(&mut self, target: u64, node: &BasicNode) -> Self::Network {
+        // Same multiplexed transport. A replication probe can also carry zero entries.
+        let mut client = self.new_client(target, node).await;
+        client.heartbeat_client = true;
+        client
     }
 }
 
@@ -269,14 +422,48 @@ impl RaftNetworkV2<CpTypeConfig> for SocketConnection {
     ) -> Result<AppendResult<CpTypeConfig>, RPCError<CpTypeConfig>> {
         let sent = self.network.clock.now();
         let committed_term = req.vote.committed.then_some(req.vote.leader_id.term);
-        let frame = self.network.rpc.encode_json(peer_rpc::APPEND, &req);
-        let reply: Result<StreamAppendResult<CpTypeConfig>, RaftError<CpTypeConfig>> =
-            self.call(frame, option.soft_ttl()).await?;
-        let result = reply.map_err(|err| Unreachable::new(&err))?;
-        if let (Some(term), Ok(_)) = (committed_term, &result) {
+        let frame = self
+            .network
+            .rpc
+            .encode_json(peer_rpc::APPEND, &req)
+            .map_err(|err| Unreachable::new(&err))?;
+        let started =
+            tracing::event_enabled!(target: WRITE_TRACE, tracing::Level::TRACE).then(Instant::now);
+        let reply = self
+            .network
+            .rpc
+            .call_frame_async::<Result<StreamAppendResult<CpTypeConfig>, RaftError<CpTypeConfig>>>(
+                self.target,
+                frame,
+                option.soft_ttl(),
+            )
+            .await;
+        let timing = started.map(|start| {
+            let rpc_us = start.elapsed().as_micros() as u64;
+            let outcome = match &reply {
+                Err(_) => "rpc_error",
+                Ok(Err(_)) => "raft_error",
+                Ok(Ok(Err(_))) => "rejected",
+                Ok(Ok(Ok(_))) => "accepted",
+            };
+            (rpc_us, outcome, reply.as_ref().err().map(io::Error::kind))
+        });
+        let result = reply
+            .map_err(|err| Unreachable::new(&err))
+            .and_then(|reply| reply.map_err(|err| Unreachable::new(&err)));
+        if let (Some(term), Ok(Ok(_))) = (committed_term, &result) {
             self.network.contacts.record(self.target, term, sent);
         }
-        Ok(result.map_err(Into::into))
+        if let Some((rpc_us, outcome, io_error)) = timing {
+            tracing::trace!(target: WRITE_TRACE, parent: None,
+                from = self.network.rpc.id, node = self.target, heartbeat_client = self.heartbeat_client,
+                term = req.vote.leader_id.term, prev = req.prev_log_id.map(|id| id.index),
+                commit = req.leader_commit.map(|id| id.index), entries = req.entries.len(),
+                budget_us = option.soft_ttl().as_micros() as u64,
+                rpc_us, outcome, io_error = ?io_error,
+                "raft append call");
+        }
+        Ok(result?.map_err(Into::into))
     }
 
     async fn vote(
@@ -943,7 +1130,14 @@ impl SocketControlPlane {
         local_disk: Arc<super::disk_watermarks::LocalDiskState>,
     ) -> Result<Arc<Self>, String> {
         let disk_config = local_disk.snapshot().0;
-        let store = RaftDisk::open_store(path, enrolled, cluster_versions())?;
+        let trace =
+            tracing::event_enabled!(target: WRITE_TRACE, tracing::Level::TRACE).then(|| {
+                Arc::new(RaftTrace {
+                    node: rpc.id,
+                    ..Default::default()
+                })
+            });
+        let store = RaftDisk::open(path, enrolled, cluster_versions(), trace.clone())?;
         let lease_timing = LeaseTimingConfig::default();
         let config = Arc::new(
             Config {
@@ -978,7 +1172,14 @@ impl SocketControlPlane {
         let voters = genesis_voters(rpc.peers.len()).to_vec();
         let founding_peers: BTreeSet<u64> = rpc.peers.keys().copied().collect();
         let raft = executor
-            .run_sync(async move { Raft::new(id, config, net, log, sm).await })
+            .run_sync(async move {
+                let raft = Raft::new(id, config, net, log, sm).await;
+                if let (Ok(raft), Some(trace)) = (&raft, trace) {
+                    // Registration only enqueues the recorder. It must not gate startup.
+                    let _ = raft.set_metrics_recorder(Some(trace)).await;
+                }
+                raft
+            })
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
         Ok(Arc::new(Self {
@@ -1146,6 +1347,13 @@ impl SocketControlPlane {
                 }))
             }
             peer_rpc::APPEND => {
+                let timing = self
+                    .voter
+                    .store
+                    .disk
+                    .as_ref()
+                    .and_then(|d| d.trace.as_deref())
+                    .map(|trace| (trace, Instant::now()));
                 // A build reads every entry of the cluster versions it runs; entries it cannot
                 // read come from a newer format, so it stops instead of falling behind.
                 let req: AppendEntriesRequest<CpTypeConfig> = parse(body).map_err(|e| {
@@ -1162,11 +1370,29 @@ impl SocketControlPlane {
                 // Recorded before Raft can accept the append, whose acknowledgement lets the
                 // sender count this voter in its check-quorum.
                 self.voter.contacts.touch(req.vote.leader_id.term);
+                let arrival = timing.map(|(trace, started)| {
+                    let received = trace.received.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::trace!(target: WRITE_TRACE, parent: None,
+                        from, node = trace.node, received, handled = trace.handled.load(Ordering::Relaxed),
+                        term = req.vote.leader_id.term, prev = req.prev_log_id.map(|id| id.index),
+                        commit = req.leader_commit.map(|id| id.index), entries = req.entries.len(),
+                        prepare_us = started.elapsed().as_micros() as u64,
+                        "raft append received");
+                    (trace, received, Instant::now())
+                });
                 // The conflict hint is dropped; the leader then finds the match by search.
                 let result = raft
                     .append_entries(req)
                     .await
                     .map(|append| append.map_err(StreamAppendError::from));
+                if let Some((trace, received, started)) = arrival {
+                    // Includes the core queue and response wakeup. The image events
+                    // are node-local, not necessarily work done for this request.
+                    tracing::trace!(target: WRITE_TRACE, parent: None,
+                        from, node = trace.node, received, handled = trace.handled.load(Ordering::Relaxed),
+                        raft_us = started.elapsed().as_micros() as u64,
+                        accepted = matches!(&result, Ok(Ok(_))), "raft append returned");
+                }
                 peer_rpc::reply(Ok(result))
             }
             peer_rpc::SNAPSHOT => {
@@ -2222,6 +2448,220 @@ mod tests {
         Suite::test_all(DiskStores).await.unwrap();
     }
 
+    fn trace_subscriber(path: &Path) -> impl tracing::Subscriber + Send + Sync {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::filter::Targets::new()
+                    .with_target(WRITE_TRACE, tracing::Level::TRACE),
+            )
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .json()
+                    .flatten_event(true)
+                    .with_writer(std::fs::File::create(path).unwrap()),
+            )
+    }
+
+    #[tokio::test]
+    async fn raft_append_trace_distinguishes_empty_append_commit_and_failed_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft-state.json");
+        // A three-voter follower with a durable vote and an applied prefix through 22.
+        std::fs::write(
+            &path,
+            include_bytes!("testdata/openraft-0.9-raft-state.json"),
+        )
+        .unwrap();
+        let log = dir.path().join("trace");
+        let _off = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let _guard = tracing::subscriber::set_default(trace_subscriber(&log));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = PeerRpc::for_test(
+            2,
+            Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)])),
+        );
+        let clock = Arc::new(SimClock::new(SECOND));
+        let control = SocketControlPlane::open(
+            server.clone(),
+            clock.clone(),
+            path.clone(),
+            true,
+            BTreeMap::new(),
+            super::super::repair::DEFAULT_DEAD_NODE_DELAY_NS,
+            super::super::disk_watermarks::LocalDiskState::new(
+                dir.path().to_owned(),
+                Default::default(),
+            ),
+        )
+        .unwrap();
+        let disk = control.voter.store.disk.as_ref().unwrap();
+        let trace = disk.trace.as_ref().unwrap();
+        let attempts = || trace.image_attempts.load(Ordering::Relaxed);
+        let mut network = SocketNetwork {
+            rpc: server.with_id(1),
+            clock: clock.clone(),
+            contacts: QuorumContacts::default(),
+            reports: Arc::new(election::ContactLog::new(
+                clock.clone(),
+                LeaseTimingConfig::default(),
+            )),
+        };
+        let node = BasicNode::new(addr);
+        let mut heartbeat = network.new_heartbeat_client(2, &node).await;
+        let mut replication = network.new_client(2, &node).await;
+        let follower = control.clone();
+        let task = tokio::spawn(server.serve(listener, move |from, method, body| {
+            let follower = follower.clone();
+            async move { follower.receive_raft(from, method, &body).await }
+        }));
+        let option = || RPCOption::new(Duration::from_millis(RAFT_HEARTBEAT_MS));
+        let request = |prev, committed, entries| AppendEntriesRequest {
+            vote: CpVote::new_committed(1, 1),
+            prev_log_id: Some(log_id(1, prev)),
+            leader_commit: Some(log_id(1, committed)),
+            entries,
+        };
+        let entry = |index| CpEntry {
+            log_id: log_id(1, index),
+            payload: EntryPayload::Normal(CpRequest::EnsureRouteKey {
+                route_key: "privatekey".into(),
+                shared_k: None,
+            }),
+        };
+        let stale = AppendEntriesRequest {
+            vote: CpVote::new_committed(0, 1),
+            prev_log_id: None,
+            leader_commit: None,
+            entries: vec![],
+        };
+        assert!(matches!(
+            heartbeat.append_entries(stale, option()).await.unwrap(),
+            Err(openraft::raft::AppendError::HigherVote(_))
+        ));
+        assert!(network.contacts.0.lock().is_empty());
+        assert_eq!(
+            heartbeat
+                .append_entries(request(22, 22, vec![]), option())
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(log_id(1, 22))
+        );
+        assert_eq!(attempts(), 0);
+        assert_eq!(
+            replication
+                .append_entries(request(22, 22, vec![entry(23)]), option())
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(log_id(1, 23))
+        );
+        assert_eq!(attempts(), 1);
+        assert_eq!(
+            control.voter.store.inner.read().last_applied_log,
+            Some(log_id(1, 22))
+        );
+
+        // An empty append can advance commit. Wait for the actual SM worker,
+        // independently of when the follower's append reply arrived.
+        let acknowledged = clock.advance_ms(1);
+        assert_eq!(
+            heartbeat
+                .append_entries(request(23, 23, vec![]), option())
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(log_id(1, 23))
+        );
+        control
+            .voter
+            .raft
+            .wait(Some(Duration::from_secs(5)))
+            .applied_index(Some(23), "committed route")
+            .await
+            .unwrap();
+        assert_eq!(attempts(), 3);
+        assert!(control
+            .voter
+            .store
+            .catalog_snapshot()
+            .route_key_to_scope
+            .contains_key("privatekey"));
+        clock.advance_ms(1);
+        assert!(heartbeat
+            .append_entries(request(24, 23, vec![]), option())
+            .await
+            .unwrap()
+            .is_err());
+        assert_eq!(attempts(), 3);
+
+        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        assert!(replication
+            .append_entries(request(23, 23, vec![entry(24)]), option())
+            .await
+            .is_err());
+        assert!(disk.is_failed());
+        assert_eq!(attempts(), 4);
+        assert_eq!(trace.received.load(Ordering::Relaxed), 6);
+        assert_eq!(trace.handled.load(Ordering::Relaxed), 6);
+        let mut contacts = BTreeMap::new();
+        network.contacts.copy_term(1, &mut contacts);
+        assert_eq!(contacts.get(&2), Some(&acknowledged));
+        task.abort();
+        control.voter.raft.shutdown().await.unwrap();
+        let reopened = RaftDisk::open_store(path, true, cluster_versions()).unwrap();
+        let state = reopened.inner.read();
+        assert_eq!(state.committed, Some(log_id(1, 23)));
+        assert_eq!(state.last_applied_log, state.committed);
+        assert!(!state.log.contains_key(&24));
+
+        let events = std::fs::read_to_string(log).unwrap();
+        assert!(!events.contains("privatekey"));
+        assert_eq!(events.matches("raft append received").count(), 6);
+        assert_eq!(events.matches("raft append returned").count(), 6);
+        assert_eq!(events.matches("\"heartbeat_client\":true").count(), 4);
+        assert_eq!(events.matches("\"heartbeat_client\":false").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn raft_image_trace_counts_only_attempted_barriers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft-state.json");
+        let log = dir.path().join("trace");
+        let _off = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let _guard = tracing::subscriber::set_default(trace_subscriber(&log));
+        let mut store = RaftDisk::open(
+            path.clone(),
+            false,
+            cluster_versions(),
+            Some(Arc::default()),
+        )
+        .unwrap();
+        let vote = CpVote::new_committed(1, 1);
+        store.save_vote(&vote).await.unwrap();
+        store.save_vote(&vote).await.unwrap();
+        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        assert!(store.save_vote(&CpVote::new(2, 2)).await.is_err());
+        assert!(store.save_vote(&CpVote::new(3, 3)).await.is_err());
+        assert_eq!(store.read_vote().await.unwrap(), Some(vote));
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["operation"], "save_vote");
+        assert_eq!(events[0]["ok"], true);
+        assert!(events[0]["file_sync_us"].is_u64() && events[0]["dir_sync_us"].is_u64());
+        assert_eq!(events[1]["ok"], false);
+        assert!(events[1]["file_sync_us"].is_null() && events[1]["dir_sync_us"].is_null());
+        for event in events {
+            assert!(event["writer_wait_us"].is_u64() && event["persist_us"].is_u64());
+        }
+    }
+
     #[test]
     fn disk_writers_leave_the_raft_executor_free_to_receive_a_flushed_append() {
         let dir = tempfile::tempdir().unwrap();
@@ -2290,7 +2730,7 @@ mod tests {
         let store = RaftDisk::open_store(path.clone(), false, cluster_versions()).unwrap();
         let initial = store.inner.read().catalog.catalog_version;
         store
-            .update(|next| {
+            .update("test", |next| {
                 next.catalog.catalog_version += 1;
                 assert_eq!(
                     store.inner.try_read().unwrap().catalog.catalog_version,
@@ -2302,7 +2742,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.inner.read().catalog.catalog_version, initial + 1);
         assert!(store
-            .update(|next| {
+            .update("test", |next| {
                 next.catalog.catalog_version += 1;
                 Err::<(), _>(io::Error::other("reject update"))
             })

@@ -1954,7 +1954,11 @@ impl CpRaftStore {
     }
 
     /// Applies `f` to a copy of the state and publishes it only after the disk image is durable.
-    fn update<T>(&self, f: impl FnOnce(&mut CpStoreInner) -> io::Result<T>) -> io::Result<T> {
+    fn update<T>(
+        &self,
+        operation: &'static str,
+        f: impl FnOnce(&mut CpStoreInner) -> io::Result<T>,
+    ) -> io::Result<T> {
         // A disk sync and a second writer waiting for the same image can occupy both
         // Raft workers. Hand off scheduling before taking the lock, keeping the entire
         // transaction on the caller's stack through publication or error.
@@ -1963,17 +1967,25 @@ impl CpRaftStore {
                 handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
             })
         {
-            tokio::task::block_in_place(|| self.update_inner(f))
+            tokio::task::block_in_place(|| self.update_inner(operation, f))
         } else {
-            self.update_inner(f)
+            self.update_inner(operation, f)
         }
     }
 
-    fn update_inner<T>(&self, f: impl FnOnce(&mut CpStoreInner) -> io::Result<T>) -> io::Result<T> {
+    fn update_inner<T>(
+        &self,
+        operation: &'static str,
+        f: impl FnOnce(&mut CpStoreInner) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut timing = self.disk.as_ref().and_then(|d| d.trace_image(operation));
         let (guard, out) = if let Some(disk) = &self.disk {
             // Serialize writers from snapshot through publication. Routing and lease
             // readers can still inspect the last durable image during the disk sync.
             let guard = self.inner.upgradable_read();
+            if let Some(timing) = &mut timing {
+                timing.writer_acquired();
+            }
             let mut next = guard.clone();
             let out = f(&mut next)?;
             // Carry the durable cursor through intervening writes (e.g. a newer vote).
@@ -1983,7 +1995,7 @@ impl CpRaftStore {
                 next.durable_term_blank = None;
             }
             next.last_applied_log = next.durable_term_blank.or(applied);
-            disk.persist(&next)?;
+            disk.persist(&next, timing.as_mut())?;
             next.last_applied_log = applied;
             let mut guard = parking_lot::RwLockUpgradableReadGuard::upgrade(guard);
             *guard = next;
@@ -2068,7 +2080,7 @@ impl RaftLogStorage<CpTypeConfig> for CpRaftStore {
         if self.inner.read().vote == Some(*vote) {
             return Ok(());
         }
-        self.update(|state| {
+        self.update("save_vote", |state| {
             state.vote = Some(*vote);
             Ok(())
         })
@@ -2078,7 +2090,7 @@ impl RaftLogStorage<CpTypeConfig> for CpRaftStore {
         if self.inner.read().committed == committed {
             return Ok(());
         }
-        self.update(|state| {
+        self.update("save_committed", |state| {
             // OpenRaft saves the commit before queuing apply. The election blank's only
             // effect is its log ID, so one durable image suffices when its entire prefix
             // is already applied. Never infer this from the vote or term alone.
@@ -2114,7 +2126,7 @@ impl RaftLogStorage<CpTypeConfig> for CpRaftStore {
     {
         let mut entries = entries.into_iter().peekable();
         if entries.peek().is_some() {
-            self.update(|guard| {
+            self.update("append", |guard| {
                 for entry in entries {
                     guard.log.insert(entry.log_id.index, entry);
                 }
@@ -2127,7 +2139,7 @@ impl RaftLogStorage<CpTypeConfig> for CpRaftStore {
     }
 
     async fn truncate_after(&mut self, last_log_id: Option<CpLogId>) -> io::Result<()> {
-        self.update(|guard| {
+        self.update("truncate_after", |guard| {
             match last_log_id {
                 Some(id) => drop(guard.log.split_off(&(id.index + 1))),
                 None => guard.log.clear(),
@@ -2137,7 +2149,7 @@ impl RaftLogStorage<CpTypeConfig> for CpRaftStore {
     }
 
     async fn purge(&mut self, log_id: CpLogId) -> io::Result<()> {
-        self.update(|guard| {
+        self.update("purge", |guard| {
             guard.last_purged_log_id = Some(log_id);
             guard.log.retain(|&index, _| index > log_id.index);
             Ok(())
@@ -2149,7 +2161,7 @@ impl RaftSnapshotBuilder<CpTypeConfig> for CpRaftStore {
     type SnapshotData = Vec<u8>;
 
     async fn build_snapshot(&mut self) -> io::Result<CpSnapshot> {
-        let (meta, bytes) = self.update(|guard| {
+        let (meta, bytes) = self.update("build_snapshot", |guard| {
             let meta = CpSnapshotMeta {
                 last_log_id: guard.last_applied_log,
                 last_membership: guard.last_membership.clone(),
@@ -2205,7 +2217,7 @@ impl RaftStateMachine<CpTypeConfig> for CpRaftStore {
             }
         }
         // One durable image per batch; responses leave only after it is on disk.
-        let responses = self.update(|guard| {
+        let responses = self.update("apply", |guard| {
             let mut responses = Vec::with_capacity(batch.len());
             for (entry, _) in &batch {
                 // Raft voters and learners at this position in the log.
@@ -2271,7 +2283,7 @@ impl RaftStateMachine<CpTypeConfig> for CpRaftStore {
                 "snapshot metadata mismatch",
             ));
         }
-        self.update(|guard| {
+        self.update("install_snapshot", |guard| {
             guard.last_applied_log = meta.last_log_id;
             guard.last_membership = meta.last_membership.clone();
             guard.catalog = decoded.catalog;
@@ -5912,7 +5924,9 @@ mod quorum_contact_tests {
         }
         impl Clock for FailAtGrant {
             fn now(&self) -> MonoInstant {
-                self.disk.persist(&CpStoreInner::default()).unwrap_err();
+                self.disk
+                    .persist(&CpStoreInner::default(), None)
+                    .unwrap_err();
                 self.now
             }
         }
