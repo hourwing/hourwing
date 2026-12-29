@@ -110,7 +110,7 @@ fn fetch_enrollments<'a>(
     rpc: &PeerRpc,
     primary: NodeId,
     catalog_version: u64,
-    tablets: Vec<&'a TabletAssignment>,
+    tablets: &[&'a TabletAssignment],
 ) -> Vec<(&'a TabletAssignment, Result<Enrollment, String>)> {
     let request = EnrollRequest {
         catalog_version,
@@ -124,10 +124,10 @@ fn fetch_enrollments<'a>(
         .map_err(|e| e.to_string())
         .and_then(|reply| decode_enrollments(&reply, tablets.len()));
     match replies {
-        Ok(replies) => tablets.into_iter().zip(replies).collect(),
+        Ok(replies) => tablets.iter().copied().zip(replies).collect(),
         Err(e) => tablets
-            .into_iter()
-            .map(|a| (a, Err(format!("enrollment from node {}: {e}", primary.0))))
+            .iter()
+            .map(|&a| (a, Err(format!("enrollment from node {}: {e}", primary.0))))
             .collect(),
     }
 }
@@ -1200,25 +1200,10 @@ impl ClusterRuntime {
         let Ok(product) = self.product() else {
             return;
         };
-        let mut fetched: Vec<(&TabletAssignment, Result<Enrollment, String>)> =
-            std::thread::scope(|scope| {
-                let calls: Vec<_> = by_primary
-                    .into_iter()
-                    .map(|(primary, tablets)| {
-                        let rpc = product.rpc.clone();
-                        scope.spawn(move || {
-                            fetch_enrollments(&rpc, primary, catalog_version, tablets)
-                        })
-                    })
-                    .collect();
-                calls
-                    .into_iter()
-                    .flat_map(|call| call.join().unwrap_or_default())
-                    .collect()
-            });
-        if control.applied_catalog_version() != selected_at {
-            // Remove carries only a tablet id. A copy reassigned during the
-            // RPC must survive, even if the old pair was fully covered.
+        // An intervening placement can retire a copy before dispatch or while
+        // another primary replies. A later primary or donor may still need the
+        // old enrollment, so only a covered pair without us releases the wait.
+        let retirements = || {
             let latest = control.assignments(NodeId(product.rpc.id));
             let handing_off = latest.iter().any(|a| a.handoff);
             let retired: BTreeMap<_, _> = latest
@@ -1226,18 +1211,99 @@ impl ClusterRuntime {
                 .filter(|a| is_retired(a))
                 .map(|a| ((a.group, a.tablet), a.epoch))
                 .collect();
-            reclaim.retain(|a| !handing_off && retired.get(&(a.group, a.tablet)) == Some(&a.epoch));
-            // A later primary or donor can still depend on this reply. Only
-            // discard enrollment for a copy the new pair no longer needs.
-            fetched.retain(|(a, _)| !retired.contains_key(&(a.group, a.tablet)));
+            (handing_off, retired)
+        };
+        if !by_primary.is_empty() && control.applied_catalog_version() != selected_at {
+            let (_, retired) = retirements();
+            by_primary.retain(|_, tablets| {
+                tablets.retain(|a| !retired.contains_key(&(a.group, a.tablet)));
+                !tablets.is_empty()
+            });
         }
-        let mut ready = Vec::new();
-        for (a, enrollment) in fetched {
-            match enrollment {
-                Ok(enrollment) => ready.push((a, enrollment)),
-                Err(e) => pass.fail(a, e),
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let calls: Vec<_> = by_primary
+                .iter()
+                .map(|(&primary, tablets)| {
+                    let tx = tx.clone();
+                    scope.spawn(move || {
+                        let replies =
+                            fetch_enrollments(&product.rpc, primary, catalog_version, tablets);
+                        let _ = tx.send((primary, replies));
+                    })
+                })
+                .collect();
+            drop(tx);
+            // Completion order determines only when the batch is ready. Keep
+            // primary and request order for the single manifest publication.
+            let mut fetched = BTreeMap::new();
+            let mut waiting: BTreeSet<_> = by_primary.keys().copied().collect();
+            let mut checked_at = selected_at;
+            let retired = loop {
+                let reply = rx.recv();
+                let closed = reply.is_err();
+                if let Ok((primary, replies)) = reply {
+                    fetched.insert(primary, replies);
+                    waiting.remove(&primary);
+                }
+                let applied = control.applied_catalog_version();
+                if !closed && !waiting.is_empty() && applied == checked_at {
+                    continue;
+                }
+                if applied == selected_at {
+                    break BTreeMap::new();
+                }
+                let (handing_off, retired) = retirements();
+                if !closed && applied != checked_at {
+                    checked_at = applied;
+                    waiting = by_primary
+                        .iter()
+                        .filter_map(|(&id, tablets)| {
+                            (!fetched.contains_key(&id)
+                                && tablets
+                                    .iter()
+                                    .any(|a| !retired.contains_key(&(a.group, a.tablet))))
+                            .then_some(id)
+                        })
+                        .collect();
+                    if !waiting.is_empty() {
+                        continue;
+                    }
+                }
+                // Recheck handoff suppression at publication too. Remove carries
+                // only a tablet id, so a reassigned copy must survive.
+                reclaim.retain(|a| {
+                    !handing_off && retired.get(&(a.group, a.tablet)) == Some(&a.epoch)
+                });
+                break retired;
+            };
+            drop(rx);
+            let mut ready = Vec::new();
+            for (a, enrollment) in fetched.into_values().flatten() {
+                if retired.contains_key(&(a.group, a.tablet)) {
+                    continue;
+                }
+                match enrollment {
+                    Ok(enrollment) => ready.push((a, enrollment)),
+                    Err(e) => pass.fail(a, e),
+                }
             }
-        }
+            self.install_enrollments(node, product, ready, reclaim, pass);
+            // Drain obsolete calls outside the WAL gate and before the next pass.
+            for call in calls {
+                let _ = call.join();
+            }
+        });
+    }
+
+    fn install_enrollments(
+        &self,
+        node: &StorageNode,
+        product: &ProductRuntime,
+        ready: Vec<(&TabletAssignment, Enrollment)>,
+        reclaim: Vec<&TabletAssignment>,
+        pass: &mut Pass,
+    ) {
         if ready.is_empty() && reclaim.is_empty() {
             return;
         }
@@ -2224,11 +2290,14 @@ mod install_tests {
             let pass =
                 scope.spawn(|| local.install_product_tablets(&control, &mut ErrorLog::default()));
             let deadline = Instant::now() + Duration::from_secs(5);
-            while node.fences.get(TabletId(1)).unwrap().installed_epoch != Epoch(2) {
+            while node.fences.get(TabletId(1)).unwrap().installed_epoch != Epoch(2)
+                || node.exclusive_waiting.load(Ordering::Acquire) != 0
+            {
                 assert!(Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(1));
             }
             reconfigure(&control, &clock, 3, 3, 2, Some(1));
+            reconfigure(&control, &clock, 5, 2, 1, None);
             let (epoch, version) = reconfigure(&control, &clock, 4, 1, 2, None);
             assert_eq!(epoch, Epoch(2));
 
@@ -2256,7 +2325,16 @@ mod install_tests {
                     async move { reply }
                 }
             }));
+            // The second selection groups 2 and 5 on the same primary. While
+            // its WAL install waits, 5 leaves and no longer belongs in ENROLL.
+            let wal = node.wal_gate.read();
             drop(renewal);
+            while node.exclusive_waiting.load(Ordering::Acquire) == 0 {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            reconfigure(&control, &clock, 5, 2, 3, None);
+            drop(wal);
             assert_eq!(pass.join().unwrap(), Outcome::Idle);
             server.abort();
             (version, source)
@@ -2265,6 +2343,7 @@ mod install_tests {
             *observed.lock(),
             [(version, vec![(group, TabletId(2), Epoch(2))], Epoch(2))]
         );
+        assert!(node.fences.get(TabletId(5)).is_none());
         let leases = node.leases.read();
         assert_eq!(leases[&TabletId(4)].epoch(), Epoch(2));
         assert!(leases[&TabletId(4)].expires_at().is_some());
@@ -2306,6 +2385,282 @@ mod install_tests {
         );
         assert!(node.fences.get(TabletId(3)).is_none());
         assert!(node.fences.get(TabletId(2)).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_publishes_before_a_retired_enrollment_returns() {
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let root = tempfile::tempdir().unwrap();
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let third = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = first.local_addr().unwrap();
+        let rpc = PeerRpc::for_test(
+            1,
+            Arc::new(BTreeMap::from([
+                (1, addr),
+                (2, second.local_addr().unwrap()),
+                (3, third.local_addr().unwrap()),
+            ])),
+        );
+        let clock = Arc::new(SystemMonoClock::new());
+        let control = open_control(root.path(), 1, addr, &clock);
+        let specs = bootstrap(&control, &clock).await;
+        let local = open(root.path(), rpc.clone(), &control, &clock, &specs);
+        let new = open(root.path(), rpc.with_id(2), &control, &clock, &specs);
+        let other = open(root.path(), rpc.with_id(3), &control, &clock, &specs);
+        let (me, node) = local.product_node().unwrap();
+        local.renew_node_leases(me, node).unwrap();
+        let revoked = local.revoke_primary_leases();
+        assert_eq!(revoked.len(), 3);
+        ClusterRuntime::announce(
+            &control,
+            me,
+            &Departure {
+                revoked,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for tid in [1, 4, 7] {
+            reconfigure(&control, &clock, tid, 2, 1, None);
+        }
+        reconfigure(&control, &clock, 2, 3, 1, Some(2));
+        reconfigure(&control, &clock, 6, 3, 2, None);
+        for runtime in [&new, &other] {
+            let (id, storage) = runtime.product_node().unwrap();
+            let mut pass = Pass::default();
+            runtime.install_local_roles(storage, &control.assignments(id), &mut pass);
+            assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+        }
+
+        let replica = tokio::spawn(rpc.clone().serve(first, {
+            let local = Arc::downgrade(&local);
+            move |from, method, body| {
+                let reply = local
+                    .upgrade()
+                    .unwrap()
+                    .receive_product_rpc(from, method, &body);
+                async move { reply }
+            }
+        }));
+        let (seen, requests) = std::sync::mpsc::channel();
+        let release = Arc::new(Notify::new());
+        let late = Arc::new(Notify::new());
+        let primary = tokio::spawn(rpc.with_id(2).serve(second, {
+            let seen = seen.clone();
+            let release = release.clone();
+            let new = new.clone();
+            let control = control.clone();
+            move |from, method, body| {
+                assert_eq!((from, method), (1, peer_rpc::ENROLL));
+                let req: EnrollRequest = parse(&body).unwrap();
+                let wait = req.tablets[0].2 == Epoch(2);
+                seen.send((2, req.tablets)).unwrap();
+                let (release, new, control) = (release.clone(), new.clone(), control.clone());
+                async move {
+                    if wait {
+                        release.notified().await;
+                    }
+                    new.receive_enroll(&control, &body)
+                }
+            }
+        }));
+        let former = tokio::spawn(rpc.with_id(3).serve(third, {
+            let late = late.clone();
+            let other = other.clone();
+            let control = control.clone();
+            move |from, method, body| {
+                assert_eq!(method, peer_rpc::ENROLL);
+                let reply = other.receive_enroll(&control, &body).unwrap();
+                let req: EnrollRequest = parse(&body).unwrap();
+                let wait = from == 1 && req.tablets[0].1 == TabletId(2);
+                if from == 1 {
+                    assert!(decode_enrollments(&reply, 1).unwrap()[0].is_ok());
+                    seen.send((3, req.tablets)).unwrap();
+                }
+                let late = late.clone();
+                async move {
+                    if wait {
+                        late.notified().await;
+                    }
+                    Ok(reply)
+                }
+            }
+        }));
+        let group = ScopeGroupId::SHARED;
+        let series = |tid: u64| {
+            SeriesId::encode(SlotId(specs[tid as usize - 1].slot_range.start), 1).unwrap()
+        };
+        let frame = |tid, epoch| {
+            let series_id = series(tid);
+            let origin = OriginSeq::new(Epoch(epoch), TabletSeq::FIRST, 0);
+            ReplicateWrite {
+                group,
+                tablet: TabletId(tid),
+                epoch: Epoch(epoch),
+                scope: ScopeId::DEFAULT,
+                seq: TabletSeq::FIRST,
+                id: SubBatchId(tid.into()),
+                digest: [tid as u8; 32],
+                definitions: vec![SeriesDef::new(
+                    ScopeId::DEFAULT,
+                    series_id,
+                    vec![CanonicalLabel::new("__name__", "handoff").unwrap()],
+                    origin,
+                )
+                .unwrap()],
+                rows: ReplicateSamples::Full(vec![TimedSample {
+                    series_id,
+                    timestamp_ms: 1,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(1.0),
+                    origin,
+                }]),
+                exemplars: Vec::new(),
+            }
+        };
+        let sender = rpc.with_id(2);
+        let replicate = || {
+            let body =
+                wire::encode_replicate_writes(&[&frame(1, 1), &frame(1, 2), &frame(7, 3)], 1 << 20)
+                    .unwrap();
+            let replies: Vec<DurableReplica> =
+                sender.call_raw(1, peer_rpc::REPLICATE, &body).unwrap();
+            replies
+                .into_iter()
+                .map(|r| (r.epoch.0, r.durable.0, r.committed.0))
+                .collect::<Vec<_>>()
+        };
+        let before = node.pool.read().manifest_seq();
+        let request = |tid| (group, TabletId(tid), Epoch(2));
+        std::thread::scope(|scope| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let install =
+                scope.spawn(|| local.install_product_tablets(&control, &mut ErrorLog::default()));
+            let observed: BTreeMap<_, _> = (0..2)
+                .map(|_| requests.recv_timeout(Duration::from_secs(3)).unwrap())
+                .collect();
+            assert_eq!(observed[&2], [1, 4, 7].map(request));
+            assert_eq!(observed[&3], [request(2)]);
+            assert_eq!(replicate(), [(1, 0, 0), (2, 0, 0), (3, 0, 0)]);
+
+            // 7 advances past the request. 2 returns to its donor, which must
+            // enroll and report coverage before 1 can retire from that pair.
+            reconfigure(&control, &clock, 7, 2, 1, None);
+            reconfigure(&control, &clock, 2, 3, 2, Some(1));
+            reconfigure(&control, &clock, 3, 3, 1, None);
+            for runtime in [&other, &new] {
+                assert_eq!(
+                    runtime.install_product_tablets(&control, &mut ErrorLog::default()),
+                    Outcome::Idle
+                );
+            }
+            control
+                .voter
+                .retire_retained_donor(group, TabletId(2), me)
+                .unwrap();
+            let wal = node.wal_gate.read();
+            release.notify_one();
+            while node.exclusive_waiting.load(Ordering::Acquire) == 0 {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(node.pool.read().manifest_seq(), before);
+            drop(wal);
+            while node.fences.get(TabletId(1)).unwrap().installed_epoch != Epoch(2) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!install.is_finished());
+            assert_eq!(replicate(), [(1, 0, 0), (2, 1, 1), (3, 0, 0)]);
+            assert_eq!(node.pool.read().manifest_seq(), before + 1);
+            assert!(node.fences.get(TabletId(6)).is_none());
+            assert_eq!(
+                node.fences.get(TabletId(7)).unwrap().installed_epoch,
+                Epoch(1)
+            );
+            late.notify_one();
+            assert_eq!(install.join().unwrap(), Outcome::Retry);
+        });
+        assert!(node.fences.get(TabletId(2)).is_none());
+        let prefix = &local.product().unwrap().repair.prefix;
+        let changes = || {
+            prefix
+                .lock()
+                .recent
+                .iter()
+                .map(|event| match event {
+                    RepairEvent::Change(p) => (p.tablet, p.epoch),
+                    RepairEvent::Page(_) => panic!("unexpected backfill"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(changes(), [(1, 2), (4, 2), (6, 2)]);
+        for tid in [1, 4, 7] {
+            assert!(matches!(
+                node.leases.read()[&TabletId(tid)].check_before_read(
+                    Epoch(1),
+                    TabletSeq::ZERO,
+                    None,
+                    clock.as_ref()
+                ),
+                Err(ContractError::LeaseRevoked { .. })
+            ));
+        }
+        // Two live primaries share the retry publication in primary order.
+        // The following pass must issue no requests or manifest writes.
+        for _ in 0..2 {
+            assert_eq!(
+                local.install_product_tablets(&control, &mut ErrorLog::default()),
+                Outcome::Idle
+            );
+        }
+        let mut retried: Vec<_> = requests.try_iter().collect();
+        retried.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            retried,
+            [
+                (2, vec![(group, TabletId(7), Epoch(3))]),
+                (3, vec![request(3)])
+            ]
+        );
+        assert_eq!(changes(), [(1, 2), (4, 2), (6, 2), (7, 3), (3, 2)]);
+        assert_eq!(replicate(), [(1, 0, 0), (2, 1, 1), (3, 1, 1)]);
+        replica.abort();
+        primary.abort();
+        former.abort();
+        drop(local);
+        let recovered = PersistentTabletPool::open_product(
+            RealFs::default(),
+            root.path().join("node-1"),
+            clock,
+            ClusterRuntimeConfig::new(root.path()).pool_config,
+        )
+        .unwrap();
+        assert_eq!(recovered.manifest_seq(), before + 2);
+        for (tid, epoch) in [(1, 2), (3, 2), (4, 2), (7, 3)] {
+            let fence = recovered.tablet_fence_state(TabletId(tid)).unwrap();
+            assert_eq!(fence.role, TabletRole::Secondary);
+            assert_eq!(fence.installed_epoch, Epoch(epoch));
+            assert_eq!(fence.fenced_epoch, Epoch(epoch));
+        }
+        for (tid, epoch) in [(1, Epoch(2)), (7, Epoch(3))] {
+            let view = recovered
+                .open_read_view(
+                    TabletId(tid),
+                    ScopeId::DEFAULT,
+                    ReadWatermark::new(epoch, TabletSeq::FIRST),
+                )
+                .unwrap();
+            let rows = view
+                .query_series_samples(series(tid), TimeRange::inclusive(1, 1).unwrap())
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].origin, OriginSeq::new(epoch, TabletSeq::FIRST, 0));
+        }
     }
 
     // Renewal holds its mutex from watermark selection until after the local
