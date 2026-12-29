@@ -29,9 +29,11 @@ pub(crate) mod election;
 mod expansion;
 pub(crate) mod member_ops;
 pub(crate) mod quota_ledger;
+mod raft_record;
 mod rebalance;
 pub use disk_watermarks::{DiskWatermarkConfig, DiskWatermarkLevel};
 pub use expansion::StorageExpansion;
+use raft_record::Record;
 pub(crate) use rebalance::RebalanceCandidate;
 pub(crate) mod reachability;
 pub(crate) mod repair;
@@ -1959,61 +1961,65 @@ impl CpRaftStore {
         Self::default()
     }
 
-    /// Applies `f` to a copy of the state and publishes it only after the disk image is durable.
+    fn ensure_writable(&self) -> io::Result<()> {
+        if self.disk.as_ref().is_some_and(|disk| disk.is_failed()) {
+            return Err(io::Error::other(
+                "Raft storage has stopped after a write failure",
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_record(&self, record: Record) -> io::Result<Vec<CpResponse>> {
+        self.update(record.operation(), |_| Ok(record), |_, responses| responses)
+    }
+
+    /// Construct a transaction from the published prefix under the single writer
+    /// guard. Return responses or a snapshot from that exact durable transaction.
     fn update<T>(
         &self,
         operation: &'static str,
-        f: impl FnOnce(&mut CpStoreInner) -> io::Result<T>,
+        prepare: impl FnOnce(&CpStoreInner) -> io::Result<Record>,
+        finish: impl FnOnce(&CpStoreInner, Vec<CpResponse>) -> T,
     ) -> io::Result<T> {
-        // A disk sync and a second writer waiting for the same image can occupy both
-        // Raft workers. Hand off scheduling before taking the lock, keeping the entire
-        // transaction on the caller's stack through publication or error.
+        let run = || {
+            let mut timing = self.disk.as_ref().and_then(|d| d.trace_image(operation));
+            let (guard, out) = if let Some(disk) = &self.disk {
+                // Routing and lease readers can inspect the last durable image during sync.
+                let guard = self.inner.upgradable_read();
+                if let Some(timing) = &mut timing {
+                    timing.writer_acquired();
+                }
+                self.ensure_writable()?;
+                let record = prepare(&guard)?;
+                let mut next = guard.clone();
+                let out = record.execute(&mut next, self)?;
+                let applied = next.last_applied_log;
+                next.last_applied_log = next.durable_applied();
+                disk.persist(&next, timing.as_mut())?;
+                next.last_applied_log = applied;
+                let mut guard = parking_lot::RwLockUpgradableReadGuard::upgrade(guard);
+                *guard = next;
+                (guard, out)
+            } else {
+                let mut guard = self.inner.write();
+                let out = prepare(&guard)?.execute(&mut guard, self)?;
+                (guard, out)
+            };
+            self.committed_mutations_atomic
+                .store(guard.catalog.committed_client_mutations, Ordering::SeqCst);
+            Ok(finish(&guard, out))
+        };
+        // Neither a sync nor a writer waiting behind it may occupy both Raft workers.
         if self.disk.is_some()
             && tokio::runtime::Handle::try_current().is_ok_and(|handle| {
                 handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
             })
         {
-            tokio::task::block_in_place(|| self.update_inner(operation, f))
+            tokio::task::block_in_place(run)
         } else {
-            self.update_inner(operation, f)
+            run()
         }
-    }
-
-    fn update_inner<T>(
-        &self,
-        operation: &'static str,
-        f: impl FnOnce(&mut CpStoreInner) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let mut timing = self.disk.as_ref().and_then(|d| d.trace_image(operation));
-        let (guard, out) = if let Some(disk) = &self.disk {
-            // Serialize writers from snapshot through publication. Routing and lease
-            // readers can still inspect the last durable image during the disk sync.
-            let guard = self.inner.upgradable_read();
-            if let Some(timing) = &mut timing {
-                timing.writer_acquired();
-            }
-            let mut next = guard.clone();
-            let out = f(&mut next)?;
-            // Carry the durable cursor through intervening writes (e.g. a newer vote).
-            // A normal apply batch or snapshot installation supplies its own cursor.
-            let applied = next.last_applied_log;
-            if applied != guard.last_applied_log {
-                next.durable_term_blank = None;
-            }
-            next.last_applied_log = next.durable_applied();
-            disk.persist(&next, timing.as_mut())?;
-            next.last_applied_log = applied;
-            let mut guard = parking_lot::RwLockUpgradableReadGuard::upgrade(guard);
-            *guard = next;
-            (guard, out)
-        } else {
-            let mut guard = self.inner.write();
-            let out = f(&mut guard)?;
-            (guard, out)
-        };
-        self.committed_mutations_atomic
-            .store(guard.catalog.committed_client_mutations, Ordering::SeqCst);
-        Ok(out)
     }
 
     #[inline]
@@ -2084,41 +2090,25 @@ impl RaftLogStorage<CpTypeConfig> for CpRaftStore {
 
     async fn save_vote(&mut self, vote: &CpVote) -> io::Result<()> {
         if self.inner.read().vote == Some(*vote) {
-            return Ok(());
+            return self.ensure_writable();
         }
-        self.update("save_vote", |state| {
-            state.vote = Some(*vote);
-            Ok(())
-        })
+        self.write_record(Record::Vote(*vote)).map(drop)
     }
 
     async fn save_committed(&mut self, committed: Option<CpLogId>) -> io::Result<()> {
         if self.inner.read().committed == committed {
-            return Ok(());
+            return self.ensure_writable();
         }
-        self.update("save_committed", |state| {
-            // OpenRaft saves the commit before queuing apply. The election blank's only
-            // effect is its log ID, so one durable image suffices when its entire prefix
-            // is already applied. Never infer this from the vote or term alone.
-            if let (Some(prev), Some(id)) = (state.last_applied_log, committed) {
-                if self.disk.is_some()
-                    && state.committed == Some(prev)
-                    && prev.index.checked_add(1) == Some(id.index)
-                    && prev.leader_id.term < id.leader_id.term
-                    && state
-                        .vote
-                        .is_some_and(|v| v.committed && v.leader_id == id.leader_id)
-                    && state
-                        .log
-                        .get(&id.index)
-                        .is_some_and(|e| e.log_id == id && matches!(e.payload, EntryPayload::Blank))
-                {
-                    state.durable_term_blank = Some(id);
-                }
-            }
-            state.committed = committed;
-            Ok(())
-        })
+        self.update(
+            "save_committed",
+            |state| {
+                Ok(Record::Commit {
+                    id: committed,
+                    apply_blank: self.disk.is_some() && state.can_apply_blank(committed),
+                })
+            },
+            |_, _| (),
+        )
     }
 
     async fn read_committed(&mut self) -> io::Result<Option<CpLogId>> {
@@ -2130,36 +2120,23 @@ impl RaftLogStorage<CpTypeConfig> for CpRaftStore {
         I: IntoIterator<Item = CpEntry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        let mut entries = entries.into_iter().peekable();
-        if entries.peek().is_some() {
-            self.update("append", |guard| {
-                for entry in entries {
-                    guard.log.insert(entry.log_id.index, entry);
-                }
-                Ok(())
-            })?;
+        let entries: Vec<_> = entries.into_iter().collect();
+        if entries.is_empty() {
+            self.ensure_writable()?;
+        } else {
+            self.write_record(Record::Append(entries))?;
         }
-        // `update` returns after the image is durable.
         callback.io_completed(Ok(()));
         Ok(())
     }
 
     async fn truncate_after(&mut self, last_log_id: Option<CpLogId>) -> io::Result<()> {
-        self.update("truncate_after", |guard| {
-            match last_log_id {
-                Some(id) => drop(guard.log.split_off(&(id.index + 1))),
-                None => guard.log.clear(),
-            }
-            Ok(())
-        })
+        self.write_record(Record::TruncateAfter(last_log_id))
+            .map(drop)
     }
 
     async fn purge(&mut self, log_id: CpLogId) -> io::Result<()> {
-        self.update("purge", |guard| {
-            guard.last_purged_log_id = Some(log_id);
-            guard.log.retain(|&index, _| index > log_id.index);
-            Ok(())
-        })
+        self.write_record(Record::Purge(log_id)).map(drop)
     }
 }
 
@@ -2167,23 +2144,13 @@ impl RaftSnapshotBuilder<CpTypeConfig> for CpRaftStore {
     type SnapshotData = Vec<u8>;
 
     async fn build_snapshot(&mut self) -> io::Result<CpSnapshot> {
-        let (meta, bytes) = self.update("build_snapshot", |guard| {
-            let meta = CpSnapshotMeta {
-                last_log_id: guard.last_applied_log,
-                last_membership: guard.last_membership.clone(),
-            };
-            let bytes = serde_json::to_vec(&PersistedSnapshotImage {
-                meta: meta.clone(),
-                catalog: guard.catalog.clone(),
-            })?;
-            guard.current_snapshot = Some((meta.clone(), bytes.clone()));
-            guard.snapshots_built = guard.snapshots_built.saturating_add(1);
-            Ok((meta, bytes))
-        })?;
-        Ok(CpSnapshot {
-            meta,
-            snapshot: bytes,
-        })
+        self.update(
+            "build_snapshot",
+            |state| Ok(Record::BuildSnapshot(state.last_applied_log)),
+            |state, _| state.current_snapshot.clone(),
+        )?
+        .map(|(meta, snapshot)| CpSnapshot { meta, snapshot })
+        .ok_or_else(|| io::Error::other("Raft snapshot was not built"))
     }
 }
 
@@ -2207,7 +2174,7 @@ impl RaftStateMachine<CpTypeConfig> for CpRaftStore {
             batch.push(item?);
         }
         if batch.is_empty() {
-            return Ok(());
+            return self.ensure_writable();
         }
         // Only the exact, responder-free election blank can skip another disk sync.
         // Serialize with writers so a concurrent disk failure still stops publication.
@@ -2222,45 +2189,10 @@ impl RaftStateMachine<CpTypeConfig> for CpRaftStore {
                 }
             }
         }
-        // One durable image per batch; responses leave only after it is on disk.
-        let responses = self.update("apply", |guard| {
-            let mut responses = Vec::with_capacity(batch.len());
-            for (entry, _) in &batch {
-                // Raft voters and learners at this position in the log.
-                let members: BTreeSet<u64> = guard
-                    .last_membership
-                    .membership()
-                    .nodes()
-                    .map(|(&id, _)| id)
-                    .collect();
-                let voters: BTreeSet<u64> =
-                    guard.last_membership.membership().voter_ids().collect();
-                if let EntryPayload::Normal(req) = &entry.payload {
-                    // TLA+ `Apply`: a build stops at a raise beyond it, before applying it.
-                    self.check_runs(
-                        guard.catalog.cluster_version_after(req, &members),
-                        &format!("Raft entry {}", entry.log_id.index),
-                    )?;
-                }
-                guard.last_applied_log = Some(entry.log_id);
-                let response = match &entry.payload {
-                    EntryPayload::Blank => {
-                        CpResponse::CatalogVersion(guard.catalog.catalog_version)
-                    }
-                    EntryPayload::Normal(req) => {
-                        guard.catalog.apply_entry(req.clone(), &members, &voters)
-                    }
-                    EntryPayload::Membership(mem) => {
-                        guard.last_membership =
-                            StoredMembership::new(Some(entry.log_id), mem.clone());
-                        CpResponse::CatalogVersion(guard.catalog.catalog_version)
-                    }
-                };
-                responses.push(response);
-            }
-            Ok(responses)
-        })?;
-        for ((_, responder), response) in batch.into_iter().zip(responses) {
+        // A batch has one durability barrier. Never release responders before it.
+        let (entries, responders): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+        let responses = self.write_record(Record::Apply(entries))?;
+        for (responder, response) in responders.into_iter().zip(responses) {
             if let Some(responder) = responder {
                 responder.send(response);
             }
@@ -2277,26 +2209,13 @@ impl RaftStateMachine<CpTypeConfig> for CpRaftStore {
         meta: &CpSnapshotMeta,
         snapshot: Vec<u8>,
     ) -> io::Result<()> {
-        // TLA+ `InstallSnapshot`: never install state this build cannot read.
-        self.check_runs(
-            upgrade::probe_cluster_version(&snapshot)?,
-            "the leader's snapshot",
-        )?;
-        let decoded: PersistedSnapshotImage = serde_json::from_slice(&snapshot)?;
-        if &decoded.meta != meta {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "snapshot metadata mismatch",
-            ));
-        }
-        self.update("install_snapshot", |guard| {
-            guard.last_applied_log = meta.last_log_id;
-            guard.last_membership = meta.last_membership.clone();
-            guard.catalog = decoded.catalog;
-            guard.current_snapshot = Some((meta.clone(), snapshot));
-            guard.snapshots_installed = guard.snapshots_installed.saturating_add(1);
-            Ok(())
+        let image = String::from_utf8(snapshot)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.write_record(Record::InstallSnapshot {
+            meta: Box::new(meta.clone()),
+            image,
         })
+        .map(drop)
     }
 
     async fn get_current_snapshot(&mut self) -> io::Result<Option<CpSnapshot>> {

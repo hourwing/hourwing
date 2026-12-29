@@ -2764,23 +2764,36 @@ mod tests {
         let path = dir.path().join("raft-state.json");
         let store = RaftDisk::open_store(path.clone(), false, cluster_versions()).unwrap();
         let initial = store.inner.read().catalog.catalog_version;
+        let change = || {
+            Record::Apply(vec![CpEntry {
+                log_id: log_id(1, 1),
+                payload: EntryPayload::Normal(CpRequest::EnsureRouteKey {
+                    route_key: "publish".into(),
+                    shared_k: None,
+                }),
+            }])
+        };
         store
-            .update("test", |next| {
-                next.catalog.catalog_version += 1;
-                assert_eq!(
-                    store.inner.try_read().unwrap().catalog.catalog_version,
-                    initial
-                );
-                assert!(store.inner.try_upgradable_read().is_none());
-                Ok(())
-            })
+            .update(
+                "apply",
+                |_| {
+                    assert_eq!(
+                        store.inner.try_read().unwrap().catalog.catalog_version,
+                        initial
+                    );
+                    assert!(store.inner.try_upgradable_read().is_none());
+                    Ok(change())
+                },
+                |_, _| (),
+            )
             .unwrap();
         assert_eq!(store.inner.read().catalog.catalog_version, initial + 1);
         assert!(store
-            .update("test", |next| {
-                next.catalog.catalog_version += 1;
-                Err::<(), _>(io::Error::other("reject update"))
-            })
+            .update(
+                "apply",
+                |_| Err(io::Error::other("reject update")),
+                |_, _| ()
+            )
             .is_err());
         assert_eq!(store.inner.read().catalog.catalog_version, initial + 1);
         let reopened = RaftDisk::open_store(path, true, cluster_versions()).unwrap();
