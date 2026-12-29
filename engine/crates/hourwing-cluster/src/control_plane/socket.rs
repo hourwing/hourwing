@@ -1119,7 +1119,36 @@ pub(crate) struct SocketControlPlane {
     pub(super) routing_cache: RoutingCache,
 }
 
+impl CpRaftStore {
+    fn durable_image(&self) -> Result<Vec<u8>, String> {
+        let disk = self.disk.as_ref().ok_or("no durable Raft store")?;
+        let check = || {
+            if disk.is_failed() {
+                return Err("Raft storage has stopped after a write failure".to_owned());
+            }
+            if let Some(reason) = self.incompatibility() {
+                return Err(reason);
+            }
+            Ok(())
+        };
+        check()?;
+        // Publication follows the durability barrier. Take one view even if a writer
+        // is flushing the next batch, then release the lock before encoding it.
+        let mut image = self.inner.read().clone();
+        image.last_applied_log = image.durable_applied();
+        let bytes = serde_json::to_vec(&image).map_err(|e| e.to_string())?;
+        check()?;
+        Ok(bytes)
+    }
+}
+
 impl SocketControlPlane {
+    /// Exports a single durable voter image in the V2 archive format. The caller
+    /// still has to check the archived cut against the frozen cluster barrier.
+    pub(crate) fn durable_raft_image_for_backup(&self) -> Result<Vec<u8>, String> {
+        self.voter.store.durable_image()
+    }
+
     pub(crate) fn open(
         rpc: PeerRpc,
         clock: Arc<dyn Clock>,
@@ -2583,6 +2612,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(attempts(), 3);
+        let image: CpStoreInner =
+            serde_json::from_slice(&control.durable_raft_image_for_backup().unwrap()).unwrap();
+        assert_eq!(image.last_applied_log, Some(log_id(1, 23)));
+        assert_eq!(image.committed, image.last_applied_log);
+        assert!(image.catalog.route_key_to_scope.contains_key("privatekey"));
         assert!(control
             .voter
             .store
@@ -2603,6 +2637,7 @@ mod tests {
             .await
             .is_err());
         assert!(disk.is_failed());
+        assert!(control.durable_raft_image_for_backup().is_err());
         assert_eq!(attempts(), 4);
         assert_eq!(trace.received.load(Ordering::Relaxed), 6);
         assert_eq!(trace.handled.load(Ordering::Relaxed), 6);
@@ -3380,7 +3415,14 @@ mod tests {
         // Even an intervening snapshot must see the published prefix and preserve
         // the durable one. Publishing apply must not replace the file again.
         assert_eq!(sm.build_snapshot().await.unwrap().meta.last_log_id, old);
-        assert_eq!(reopen().applied_state().await.unwrap().0, new);
+        let exported = sm.durable_image().unwrap();
+        let recovered = reopen();
+        assert_eq!(
+            exported,
+            serde_json::to_vec(&*recovered.inner.read()).unwrap()
+        );
+        assert_eq!(recovered.inner.read().last_applied_log, new);
+        assert_eq!(sm.applied_state().await.unwrap().0, old);
         #[cfg(unix)]
         let image = std::fs::File::open(&path).unwrap();
         sm.apply(futures_util::stream::iter([Ok((blank, None))]))

@@ -1925,6 +1925,12 @@ struct CpStoreInner {
     snapshots_installed: u64,
 }
 
+impl CpStoreInner {
+    fn durable_applied(&self) -> Option<CpLogId> {
+        self.durable_term_blank.or(self.last_applied_log)
+    }
+}
+
 /// Thread-safe embedded `openraft` log + state-machine store for one Control-Plane voter.
 #[derive(Clone)]
 pub struct CpRaftStore {
@@ -1994,7 +2000,7 @@ impl CpRaftStore {
             if applied != guard.last_applied_log {
                 next.durable_term_blank = None;
             }
-            next.last_applied_log = next.durable_term_blank.or(applied);
+            next.last_applied_log = next.durable_applied();
             disk.persist(&next, timing.as_mut())?;
             next.last_applied_log = applied;
             let mut guard = parking_lot::RwLockUpgradableReadGuard::upgrade(guard);
