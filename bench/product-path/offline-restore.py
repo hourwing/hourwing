@@ -7,7 +7,9 @@ import importlib.util
 import json
 from pathlib import Path
 import secrets
+import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -77,11 +79,35 @@ def reconcile(port, folder, count, series, start, waves):
     print("reconciled", points, "points across", pairs, "pairs", flush=True)
 
 
+@contextmanager
+def staged_archive(binary, script=BACKUP):
+    """Stage only offline.py and the exact target binary in a private 0700 release layout."""
+    source_binary = Path(binary).resolve(strict=True)
+    source_script = Path(script).resolve(strict=True)
+    if not source_binary.is_file():
+        raise FileNotFoundError(source_binary)
+    if not source_script.is_file():
+        raise FileNotFoundError(source_script)
+    with tempfile.TemporaryDirectory(prefix="hw-offline-archive-") as tmp:
+        archive = Path(tmp).resolve(strict=True)
+        archive.chmod(0o700)
+        tools_dir = archive / "tools"
+        backup_dir = tools_dir / "backup"
+        for folder in (tools_dir, backup_dir):
+            folder.mkdir(mode=0o700)
+            folder.chmod(0o700)
+        staged_script = backup_dir / "offline.py"
+        shutil.copyfile(source_script, staged_script)
+        staged_script.chmod(stat.S_IMODE(source_script.stat().st_mode) & 0o600)
+        staged_binary = archive / "hourwing"
+        shutil.copyfile(source_binary, staged_binary)
+        staged_binary.chmod(stat.S_IMODE(source_binary.stat().st_mode) & 0o700)
+        yield staged_script
+
+
 def run(binary, root, count, series):
     port, peer = listeners()
     live, bundle, restored = root / "source", root / "backup", root / "restored"
-    command = [sys.executable, "-B", str(BACKUP)]
-    create = command + ["create", "--dir", live, "--backup", bundle, "--stopped"]
     start = int(time.time()) - 900
     mixed = online.mixed
     mixed.STEP = 5
@@ -94,20 +120,23 @@ def run(binary, root, count, series):
         for prefix in prefixes:
             mixed.write(port, prefix, mixed.sample(wave, start), time.monotonic())
 
-    with serving(binary, live, port, peer, count, True):
-        refused = subprocess.run(create, capture_output=True)
-        if refused.returncode == 0 or b"lock busy" not in refused.stderr or bundle.exists():
-            raise RuntimeError("offline backup failed to exclude a running supervisor")
-        append(0)
-        for node in range(4, count + 1):
-            subprocess.run([binary, "join", "--cluster", live, "--node", str(node)], check=True, timeout=100)
-        append(1)
-        reconcile(port, live, count, series, start, 2)
-    receipt = subprocess.check_output(create, text=True)
-    print(receipt.strip(), flush=True)
-    pinned = ["--backup", bundle, "--sha256", receipt.split("sha256=")[1].strip()]
-    subprocess.run(command + ["verify", *pinned], check=True)
-    subprocess.run(command + ["restore", "--stopped", "--dir", restored, *pinned], check=True)
+    with staged_archive(binary) as backup_script:
+        command = [sys.executable, "-B", str(backup_script)]
+        create = command + ["create", "--dir", live, "--backup", bundle, "--stopped"]
+        with serving(binary, live, port, peer, count, True):
+            refused = subprocess.run(create, capture_output=True)
+            if refused.returncode == 0 or b"lock busy" not in refused.stderr or bundle.exists():
+                raise RuntimeError("offline backup failed to exclude a running supervisor")
+            append(0)
+            for node in range(4, count + 1):
+                subprocess.run([binary, "join", "--cluster", live, "--node", str(node)], check=True, timeout=100)
+            append(1)
+            reconcile(port, live, count, series, start, 2)
+        receipt = subprocess.check_output(create, text=True)
+        print(receipt.strip(), flush=True)
+        pinned = ["--backup", bundle, "--sha256", receipt.split("sha256=")[1].strip()]
+        subprocess.run(command + ["verify", *pinned], check=True)
+        subprocess.run(command + ["restore", "--stopped", "--dir", restored, *pinned], check=True)
     tls.unlink()
     tls.symlink_to(restored / "state" / "tls", target_is_directory=True)
     with serving(binary, restored, port, peer, count, False):
