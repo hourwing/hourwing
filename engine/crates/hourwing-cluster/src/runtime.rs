@@ -81,6 +81,8 @@ use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -377,6 +379,8 @@ struct LocalControlPlaneState {
 pub struct LocalControlPlane {
     state: RwLock<LocalControlPlaneState>,
     committed_mutations: AtomicU64,
+    #[cfg(test)]
+    pause_next_routing_reply: Mutex<Option<mpsc::Sender<mpsc::Sender<()>>>>,
 }
 
 impl LocalControlPlane {
@@ -468,6 +472,8 @@ impl LocalControlPlane {
                 nodes,
             }),
             committed_mutations: AtomicU64::new(0),
+            #[cfg(test)]
+            pause_next_routing_reply: Mutex::default(),
         })
     }
 
@@ -597,6 +603,17 @@ impl ControlPlaneService for LocalControlPlane {
         let snapshot = builder
             .build()
             .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+        #[cfg(test)]
+        {
+            drop(st);
+            let pause = self.pause_next_routing_reply.lock().take();
+            if let Some(entered) = pause {
+                let (resume, wait) = mpsc::channel();
+                entered.send(resume).unwrap();
+                wait.recv_timeout(Duration::from_secs(10))
+                    .map_err(|e| ControlPlaneError::QuorumUnavailable(e.to_string()))?;
+            }
+        }
         Ok(Arc::new(snapshot))
     }
 
@@ -1215,10 +1232,10 @@ impl StorageNode {
         report: impl FnOnce() -> Vec<ReplicaWatermark>,
         extra_tablets: impl Iterator<Item = (ScopeGroupId, TabletId)>,
     ) -> Result<Arc<RoutingTableSnapshot>, ClusterHttpError> {
-        // Serialize the snapshot too. A parked sender must never report an older
-        // installation after a concurrent renewal has reported a new epoch.
+        // Serialize watermark selection through grant installation. A parked sender
+        // must never report an older installation after a newer epoch.
         // Never acquires `self.pool`: reads fence metadata from the leaf `self.fences` snapshot.
-        let _renewal = self.renewal.lock();
+        let renewal = self.renewal.lock();
         let watermarks = report();
         let sent = clock.now();
         let grant = control_plane
@@ -1282,6 +1299,9 @@ impl StorageNode {
                 return Err(error);
             }
         }
+        // Background heartbeats also refresh the routing cache and handoff hints.
+        // Waiting for that lookup must not serialize the next grant.
+        drop(renewal);
         control_plane
             .routing_snapshot(clock.now())
             .map_err(|_| ClusterHttpError::unavailable("primary lease routing unavailable"))

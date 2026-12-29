@@ -3646,6 +3646,152 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn stalled_heartbeat_routing_allows_ordered_renewal_and_fenced_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rpc = PeerRpc::for_test(
+            1,
+            Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)])),
+        );
+        let specs = build_uniform_shared_specs(3, 2).unwrap();
+        let clock = Arc::new(SystemMonoClock::new());
+        let control = Arc::new(
+            LocalControlPlane::new(
+                &[NodeId(1), NodeId(2), NodeId(3)],
+                &specs,
+                &[],
+                LeaseTimingConfig::default(),
+            )
+            .unwrap(),
+        );
+        let open = |id: u64| {
+            open_node(
+                &root.path().join(id.to_string()),
+                rpc.with_id(id),
+                control.clone(),
+                clock.clone(),
+                &specs,
+                false,
+            )
+        };
+        let primary = open(1);
+        let secondary = open(2);
+        let server = tokio::spawn(rpc.with_id(2).serve(listener, {
+            let secondary = secondary.clone();
+            move |peer, method, body| {
+                let secondary = secondary.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        secondary.receive_product_rpc(peer, method, &body)
+                    })
+                    .await
+                    .unwrap()
+                }
+            }
+        }));
+        tokio::task::spawn_blocking(move || {
+            let (id, node) = primary.product_node().unwrap();
+            let tablet = TabletId(1);
+            let pause_reply = || {
+                let (entered, wait) = mpsc::channel();
+                *control.pause_next_routing_reply.lock() = Some(entered);
+                wait
+            };
+            let reported = || {
+                control.state.read().groups[&ScopeGroupId::SHARED][&tablet]
+                    .primary
+                    .committed_seq
+            };
+            let expiry = || node.leases.read()[&tablet].expires_at().unwrap();
+            std::thread::scope(|scope| {
+                // The leader has heard the report, but the grant cannot be
+                // installed until we release the local leases.
+                let leases = node.leases.read();
+                let paused = pause_reply();
+                let heartbeat = scope.spawn(|| primary.product_heartbeat());
+                let until = Instant::now() + Duration::from_secs(5);
+                while control.state.read().nodes[&id].lease_expires_at.is_none() {
+                    assert!(Instant::now() < until);
+                    std::thread::yield_now();
+                }
+                assert!(node.renewal.is_locked());
+                drop(leases);
+                let resume = paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(node.renewal.try_lock().is_some());
+
+                // Expire the first grant. A write must renew inline and commit on
+                // both disks while the heartbeat's routing reply is still in flight.
+                let first = expiry();
+                clock.floor_ns.fetch_max(first.0, Ordering::SeqCst);
+                let (tickets, quota) = primary.product_write(id, vec![sub(1, 1)]).unwrap();
+                assert!(quota.is_none());
+                assert_eq!(tickets.len(), 1);
+                assert!(expiry() > first);
+                let committed = (TabletSeq(1), TabletSeq(1));
+                assert_eq!(watermarks(&primary), committed);
+                assert_eq!(watermarks(&secondary), committed);
+                assert_eq!(reported(), TabletSeq::ZERO);
+
+                // The next inline renewal reports the new commit. Lose its
+                // routing reply and require the fallback to see the failed peer.
+                clock.floor_ns.fetch_max(expiry().0, Ordering::SeqCst);
+                let paused = pause_reply();
+                let write = scope.spawn(|| primary.product_write(id, vec![sub(2, 2)]));
+                let lost = paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(node.renewal.try_lock().is_some());
+                assert_eq!(reported(), TabletSeq(1));
+                control.set_node_membership(NodeId(2), false).unwrap();
+                drop(lost);
+                let down = write.join().unwrap().err().unwrap();
+                assert_eq!(down.status_code, 503);
+                assert_eq!(down.placement, Some(PlacementStage::Admission));
+                control.set_node_membership(NodeId(2), true).unwrap();
+
+                // Even a covered lease requires a snapshot. Revoke locally
+                // after the control plane has prepared a positive reply.
+                let paused = pause_reply();
+                let write = scope.spawn(|| primary.product_write(id, vec![sub(2, 2)]));
+                let admit = paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(watermarks(&primary), committed);
+                node.leases
+                    .write()
+                    .get_mut(&tablet)
+                    .unwrap()
+                    .revoke(Epoch(1));
+                resume.send(()).unwrap();
+                heartbeat.join().unwrap();
+                assert_eq!(reported(), TabletSeq(1));
+                assert_eq!(node.leases.read()[&tablet].expires_at(), None);
+                admit.send(()).unwrap();
+
+                // Both the held reply and the fallback lookup after a failed
+                // renewal must pass the same local ticket check before append.
+                for result in [
+                    write.join().unwrap(),
+                    primary.product_write(id, vec![sub(2, 2)]),
+                ] {
+                    let error = result.err().unwrap();
+                    assert_eq!(error.status_code, 503);
+                    assert_eq!(
+                        error.message,
+                        ContractError::LeaseRevoked {
+                            tablet_id: tablet,
+                            revoked_epoch: Epoch(1)
+                        }
+                        .to_string()
+                    );
+                }
+                assert_eq!(watermarks(&primary), committed);
+                assert_eq!(watermarks(&secondary), committed);
+            });
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
+
     #[test]
     fn handoff_revocation_does_not_skip_other_primary_grants_or_withdrawals() {
         // Node 1 owns tablets 1, 4 and 7. The fence snapshot reports them in ID order.
