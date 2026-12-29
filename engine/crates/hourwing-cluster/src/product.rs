@@ -462,6 +462,11 @@ impl ProductNode {
         &self.runtime
     }
 
+    #[cfg(test)]
+    pub(crate) fn voter_for_test(&self) -> &crate::control_plane::OpenRaftVoterHandle {
+        &self.control.voter
+    }
+
     pub async fn serve(&self, listen: &str) -> Result<(), String> {
         self.serve_with_maintenance(listen, ClusterRuntime::product_maintenance_step)
             .await

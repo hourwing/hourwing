@@ -367,6 +367,9 @@ pub(crate) struct TabletAssignment {
     pub epoch: Epoch,
     pub assignment: Assignment,
     pub primary: NodeId,
+    pub secondary: Option<NodeId>,
+    /// Required coverage at the last configuration change, not a local commit receipt.
+    pub required: TabletSeq,
     /// The catalog counts this member's copy as complete through the last reconfiguration.
     pub verified: bool,
     /// The member may copy missing history now. A primary always may; a secondary waits for
@@ -735,6 +738,8 @@ impl CpReplicatedCatalog {
                     epoch: Epoch(t.epoch),
                     assignment,
                     primary: NodeId(t.primary),
+                    secondary: t.secondary.map(NodeId),
+                    required: TabletSeq(t.committed_seq),
                     verified: t.member_is_verified_through_committed(node) == Some(true),
                     backfill: assignment == Assignment::Primary || t.backfill_started,
                     sources: t.sources_for(node),

@@ -46,11 +46,13 @@ type WriteReply = Result<PrimaryReply, ClusterHttpError>;
 type ReplicaBatches = BTreeMap<Option<NodeId>, BTreeMap<(TabletId, TabletSeq), ReplicateWrite>>;
 type TabletFailures = BTreeMap<TabletId, ClusterHttpError>;
 
+type PrimaryTargets = BTreeMap<TabletId, (ScopeGroupId, Epoch, Option<NodeId>)>;
+
 struct PrimaryWritePlan {
     snapshot: Arc<RoutingTableSnapshot>,
     admissions: Vec<Result<(), ClusterHttpError>>,
     tickets: WriteTickets,
-    targets: BTreeMap<TabletId, (ScopeGroupId, Epoch, Option<NodeId>)>,
+    targets: PrimaryTargets,
     caught_up_tablets: BTreeSet<TabletId>,
 }
 
@@ -772,6 +774,27 @@ impl PrimaryWrites {
         self.queue.get().is_some_and(|queue| {
             let state = queue.state.lock();
             !state.closed && state.active_tablets.contains(&tablet)
+        })
+    }
+
+    // Use the same reservation and drain barrier as foreground writes. A queued
+    // writer for this tablet gets first chance to recover its own prefix.
+    fn try_claim_repair(&self, tablet: TabletId) -> Option<ActiveTabletsGuard> {
+        let queue = self.queue.get()?;
+        let mut state = queue.state.lock();
+        if state.closed
+            || state.backup_freeze_blocks_writes(Instant::now()).is_some()
+            || state
+                .pending
+                .iter()
+                .any(|job| job.tablets.contains(&tablet))
+            || !state.active_tablets.insert(tablet)
+        {
+            return None;
+        }
+        Some(ActiveTabletsGuard {
+            queue: Arc::clone(queue),
+            tablets: BTreeSet::from([tablet]),
         })
     }
 
@@ -2514,6 +2537,151 @@ impl ClusterRuntime {
         Ok(checked)
     }
 
+    fn recover_primary_prefix(
+        &self,
+        id: NodeId,
+        node: &StorageNode,
+        tickets: &WriteTickets,
+        targets: &PrimaryTargets,
+        through: Option<TabletSeq>,
+        trace: &PrimaryTrace,
+    ) -> Result<TabletFailures, ClusterHttpError> {
+        // A lost group reply can leave several durable frames on one tablet.
+        // Fetch the prefix independently of which client happens to retry first.
+        let mut failed = TabletFailures::new();
+        let mut recovery = ReplicaBatches::new();
+        {
+            let pool = node.pool.read();
+            for (&tablet, &(group, epoch, secondary)) in targets {
+                let ticket = &tickets[&(id, tablet)];
+                let result = node
+                    .check_primary_ticket_at(
+                        &pool,
+                        ticket,
+                        self.clock.as_ref(),
+                        Some(RejectPhase::Prefix),
+                    )
+                    .and_then(|fence| {
+                        pool.pending_primary_replication(tablet, epoch)
+                            .map_err(|e| {
+                                storage_error(e).rejected_at(
+                                    RejectPhase::Prefix,
+                                    RejectBranch::PendingFrames,
+                                    tablet,
+                                    epoch,
+                                    Some(fence.installed_epoch),
+                                )
+                            })
+                    });
+                match result {
+                    Ok(frames) => {
+                        for frame in frames {
+                            if through.is_some_and(|cut| frame.tablet_seq > cut) {
+                                break;
+                            }
+                            remember_frame(
+                                &mut recovery,
+                                secondary,
+                                ReplicateWrite {
+                                    group,
+                                    tablet,
+                                    epoch,
+                                    scope: frame.scope_id,
+                                    seq: frame.tablet_seq,
+                                    id: frame.sub_batch_id,
+                                    digest: frame.payload_sha256,
+                                    definitions: frame.inline_series_defs,
+                                    rows: ReplicateSamples::Full(frame.samples),
+                                    exemplars: frame.exemplars,
+                                },
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        failed.insert(tablet, error);
+                    }
+                }
+            }
+        }
+        let (recovery_failed, _) = self.replicate_primary_prefix(
+            id,
+            node,
+            tickets,
+            recovery,
+            colocated::Collect::Off,
+            trace,
+        )?;
+        failed.extend(recovery_failed);
+        Ok(failed)
+    }
+
+    /// A departing secondary can report a higher cut before the incumbent
+    /// syncs its commit. Enrollment exports only the committed prefix, so
+    /// history copying cannot supply this tail. Replay only up to the cut.
+    pub(super) fn repair_primary_prefix(
+        &self,
+        a: &crate::control_plane::repair::TabletAssignment,
+    ) -> Result<bool, ClusterHttpError> {
+        let (id, node) = self.product_node()?;
+        let Some(_claim) = self.product()?.writes.try_claim_repair(a.tablet) else {
+            return Ok(false);
+        };
+        let snapshot = self
+            .control_plane
+            .current_routing_snapshot(self.clock.now())
+            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+        let ticket = {
+            let pool = node.pool.read();
+            check_product_storage_health(&pool)?;
+            let fence = pool.tablet_fence_state(a.tablet).map_err(storage_error)?;
+            if id != a.primary
+                || a.secondary.is_none()
+                || fence.durable_seq < a.required
+                || pool.identity_paused()
+            {
+                return Err(ClusterHttpError::unavailable(
+                    "primary repair prefix unavailable",
+                ));
+            }
+            check_route(id, &snapshot, fence, a.group, a.epoch, a.secondary, false)?;
+            if fence.committed_seq >= a.required {
+                return Ok(false);
+            }
+            node.leases
+                .read()
+                .get(&a.tablet)
+                .ok_or_else(|| ClusterHttpError::unavailable("primary lease missing"))?
+                .check_before_read(a.epoch, fence.committed_seq, None, self.clock.as_ref())
+                .map_err(storage_error)?
+        };
+        let mut trace = PrimaryTrace::new(&[]);
+        trace.enter(RejectPhase::Prefix);
+        let mut failed = self.recover_primary_prefix(
+            id,
+            node,
+            &WriteTickets::from([((id, a.tablet), ticket)]),
+            &PrimaryTargets::from([(a.tablet, (a.group, a.epoch, a.secondary))]),
+            Some(a.required),
+            &trace,
+        )?;
+        if let Some(error) = failed.remove(&a.tablet) {
+            return Err(error);
+        }
+        let snapshot = self
+            .control_plane
+            .current_routing_snapshot(self.clock.now())
+            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+        let fence =
+            node.check_primary_ticket_snapshot(&ticket, self.clock.as_ref(), RejectPhase::Verify)?;
+        check_route_snapshot(id, &snapshot, &fence, a.group, a.epoch, a.secondary, false)?;
+        if fence.committed_seq < a.required {
+            return Err(ClusterHttpError::unavailable(
+                "primary repair prefix uncommitted",
+            ));
+        }
+        Ok(true)
+    }
+
     fn run_primary_group_split(
         &self,
         requests: Vec<Vec<PrimaryWriteInput>>,
@@ -2552,71 +2720,9 @@ impl ClusterRuntime {
             .inspect_err(|e| trace.group_error::<()>(id, e, RejectBranch::Plan, &[]))?;
 
         trace.enter(RejectPhase::Prefix);
-        // A lost group reply can leave several durable frames on one tablet.
-        // Fetch the prefix independently of which client happens to retry first.
-        let mut failed = TabletFailures::new();
-        let mut recovery = ReplicaBatches::new();
-        {
-            let pool = node.pool.read();
-            for (&tablet, &(group, epoch, secondary)) in &targets {
-                let ticket = &tickets[&(id, tablet)];
-                let result = node
-                    .check_primary_ticket_at(
-                        &pool,
-                        ticket,
-                        self.clock.as_ref(),
-                        Some(RejectPhase::Prefix),
-                    )
-                    .and_then(|fence| {
-                        pool.pending_primary_replication(tablet, epoch)
-                            .map_err(|e| {
-                                storage_error(e).rejected_at(
-                                    RejectPhase::Prefix,
-                                    RejectBranch::PendingFrames,
-                                    tablet,
-                                    epoch,
-                                    Some(fence.installed_epoch),
-                                )
-                            })
-                    });
-                match result {
-                    Ok(frames) => {
-                        for frame in frames {
-                            remember_frame(
-                                &mut recovery,
-                                secondary,
-                                ReplicateWrite {
-                                    group,
-                                    tablet,
-                                    epoch,
-                                    scope: frame.scope_id,
-                                    seq: frame.tablet_seq,
-                                    id: frame.sub_batch_id,
-                                    digest: frame.payload_sha256,
-                                    definitions: frame.inline_series_defs,
-                                    rows: ReplicateSamples::Full(frame.samples),
-                                    exemplars: frame.exemplars,
-                                },
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        failed.insert(tablet, error);
-                    }
-                }
-            }
-        }
-        let (recovery_failed, _) = self
-            .replicate_primary_prefix(
-                id,
-                node,
-                &tickets,
-                recovery,
-                colocated::Collect::Off,
-                &trace,
-            )
+        let failed = self
+            .recover_primary_prefix(id, node, &tickets, &targets, None, &trace)
             .inspect_err(|e| trace.group_error(id, e, RejectBranch::Group, &admissions))?;
-        failed.extend(recovery_failed);
 
         let mut sizes = Vec::with_capacity(requests.len());
         let mut flattened = Vec::new();
@@ -5350,6 +5456,158 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prefix_repair_needs_a_current_grant_and_receipt_even_after_reopen() {
+        use crate::control_plane::repair::{Assignment, TabletAssignment};
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rpc = PeerRpc::for_test(
+            1,
+            Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)])),
+        );
+        let specs = build_uniform_shared_specs(3, 1).unwrap();
+        let control = Arc::new(
+            LocalControlPlane::new(
+                &[NodeId(1), NodeId(2), NodeId(3)],
+                &specs,
+                &[],
+                LeaseTimingConfig::default(),
+            )
+            .unwrap(),
+        );
+        let clock = Arc::new(SystemMonoClock::new());
+        let open = |id, enrolled| {
+            open_node(
+                &root.path().join(format!("{id}")),
+                rpc.with_id(id),
+                control.clone(),
+                clock.clone(),
+                &specs,
+                enrolled,
+            )
+        };
+        let primary = open(1, false);
+        let secondary = open(2, false);
+        let a = TabletAssignment {
+            group: ScopeGroupId::SHARED,
+            tablet: TabletId(1),
+            slot_start: 0,
+            slot_end_inclusive: specs[0].slot_range.end_inclusive,
+            epoch: Epoch(1),
+            assignment: Assignment::Primary,
+            primary: NodeId(1),
+            secondary: Some(NodeId(2)),
+            required: TabletSeq(1),
+            verified: false,
+            backfill: true,
+            sources: vec![],
+            pair_covered: false,
+            handoff: false,
+            expansion_copy: false,
+        };
+        let server = tokio::spawn(rpc.with_id(2).serve(listener, {
+            let secondary = secondary.clone();
+            let primary = Arc::downgrade(&primary);
+            let calls = Arc::new(AtomicUsize::new(0));
+            move |peer, method, body| {
+                let secondary = secondary.clone();
+                let primary = primary.clone();
+                let calls = calls.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let data = secondary.receive_product_rpc(peer, method, &body)?;
+                        assert_eq!(method, peer_rpc::REPLICATE);
+                        assert_eq!(watermarks(&secondary), (TabletSeq(1), TabletSeq(1)));
+                        match calls.fetch_add(1, Ordering::Relaxed) {
+                            0 => return Err("reply lost after secondary sync".into()),
+                            1 => {
+                                let primary = primary.upgrade().unwrap();
+                                let (_, node) = primary.product_node().unwrap();
+                                node.leases
+                                    .write()
+                                    .get_mut(&TabletId(1))
+                                    .unwrap()
+                                    .revoke(Epoch(1));
+                            }
+                            _ => {}
+                        }
+                        Ok(data)
+                    })
+                    .await
+                    .unwrap()
+                }
+            }
+        }));
+        let retry = a.clone();
+        tokio::task::spawn_blocking(move || {
+            // Only sequence 1 is required. Sequence 2 must stay pending even
+            // if it is present in the same durable group.
+            let items = vec![sub(1, 1), sub(2, 2)];
+            let tickets = primary.pin_write_tickets(NodeId(1), &items).unwrap();
+            let items = items.into_iter().map(PrimaryWriteInput::measure).collect();
+            let results = primary
+                .append_primary_by_sub(NodeId(1), items, &tickets, &BTreeSet::new(), None, || None)
+                .unwrap();
+            assert!(results.iter().all(Result::is_ok));
+            let mut stale = a.clone();
+            stale.epoch = Epoch(2);
+            assert!(primary.repair_primary_prefix(&stale).is_err());
+            assert!(primary
+                .repair_primary_prefix(&TabletAssignment {
+                    secondary: Some(NodeId(3)),
+                    ..a.clone()
+                })
+                .is_err());
+            assert!(primary
+                .repair_primary_prefix(&TabletAssignment {
+                    required: TabletSeq(3),
+                    ..a.clone()
+                })
+                .is_err());
+            assert_eq!(
+                primary
+                    .product()
+                    .unwrap()
+                    .writes
+                    .replica_calls
+                    .load(Ordering::Relaxed),
+                0
+            );
+            let lost = primary.repair_primary_prefix(&a).unwrap_err();
+            assert!(lost.message.contains("reply lost"), "{lost:?}");
+            let revoked = primary.repair_primary_prefix(&a).unwrap_err();
+            assert!(revoked.message.contains("lease"), "{revoked:?}");
+            assert_eq!(watermarks(&primary), (TabletSeq(2), TabletSeq::ZERO));
+        })
+        .await
+        .unwrap();
+        let primary = open(1, true);
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(watermarks(&primary), (TabletSeq(2), TabletSeq::ZERO));
+            assert!(primary.repair_primary_prefix(&retry).is_err());
+            primary.product_heartbeat();
+            assert!(primary.repair_primary_prefix(&retry).unwrap());
+            assert!(!primary.repair_primary_prefix(&retry).unwrap());
+            let status = primary.product().unwrap().writes.status();
+            assert_eq!(status["primary_wal_groups"], 0);
+            assert_eq!(status["primary_commit_groups"], 1);
+            assert_eq!(status["replica_calls"], 1);
+        })
+        .await
+        .unwrap();
+        let reopened = open(1, true);
+        assert_eq!(watermarks(&reopened), (TabletSeq(2), TabletSeq(1)));
+        assert_eq!(watermarks(&secondary), (TabletSeq(1), TabletSeq(1)));
+        let pool = reopened.product_node().unwrap().1.pool.read();
+        let tail = pool
+            .pending_primary_replication(TabletId(1), Epoch(1))
+            .unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].sub_batch_id, sub(2, 2).sub_batch_id);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn product_group_recovers_earlier_frames_when_later_request_retries_first() {
         let temp = tempfile::tempdir().unwrap();
         let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6658,6 +6916,52 @@ mod tests {
             idle.window_samples = 0;
             assert!(!state.is_dominant_scope(quiet_scope, now));
         }
+    }
+
+    #[test]
+    fn prefix_repair_shares_foreground_ownership_and_backup_drain() {
+        let writes = Arc::new(PrimaryWrites::default());
+        let queue = Arc::new(WriteQueue::new(QUEUE_BYTES));
+        assert!(writes.queue.set(queue.clone()).is_ok());
+        let tablet = TabletId(1);
+        let claim = writes.try_claim_repair(tablet).unwrap();
+        assert!(writes.active_on(tablet));
+        assert!(writes.try_claim_repair(tablet).is_none());
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        writes
+            .enqueue(
+                vec![sub(1, 1)],
+                WriteResponder::Peer(tx),
+                Instant::now() + QUEUE_WAIT,
+            )
+            .unwrap();
+        let freeze = std::thread::spawn({
+            let writes = writes.clone();
+            move || writes.freeze_for_backup("repair", Duration::from_secs(5))
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while queue
+            .state
+            .lock()
+            .backup_freeze_blocks_writes(Instant::now())
+            .is_none()
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!freeze.is_finished());
+        drop(claim);
+        freeze.join().unwrap().unwrap();
+        assert!(writes.try_claim_repair(TabletId(2)).is_none());
+        writes.unfreeze_for_backup("repair");
+        assert!(writes.try_claim_repair(tablet).is_none());
+        let (group, foreground) = PrimaryWrites::claim_group(&queue, || false).unwrap();
+        assert_eq!(group.len(), 1);
+        assert!(writes.try_claim_repair(tablet).is_none());
+        drop(foreground);
+        assert!(writes.try_claim_repair(tablet).is_some());
+        queue.close();
+        assert!(writes.try_claim_repair(tablet).is_none());
     }
 
     #[test]

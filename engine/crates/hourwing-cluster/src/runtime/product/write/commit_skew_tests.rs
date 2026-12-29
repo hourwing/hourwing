@@ -18,7 +18,9 @@
 //!      `+Inf` commits.
 
 use crate::http_server::handle_http_request;
-use crate::product::{create_peer_certificates, GatewayNode, ProductNode, ProductOpenOptions};
+use crate::product::{
+    create_peer_certificates_for_nodes, GatewayNode, ProductNode, ProductOpenOptions,
+};
 use crate::runtime::ClusterRuntime;
 use crate::NodeRole;
 use bytes::Bytes;
@@ -43,26 +45,19 @@ const TEST_ROUTE_KEY: &str = "t2-skew";
 static PAUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 struct PauseState {
-    cluster: String,
     target_tablets: BTreeSet<TabletId>,
     arrived_tablets: BTreeSet<TabletId>,
-    released: bool,
 }
 
 struct PauseGate {
-    state: Mutex<PauseState>,
+    state: Mutex<BTreeMap<&'static str, PauseState>>,
     cv: Condvar,
 }
 
 fn pause_gate() -> &'static PauseGate {
     static GATE: OnceLock<PauseGate> = OnceLock::new();
     GATE.get_or_init(|| PauseGate {
-        state: Mutex::new(PauseState {
-            cluster: String::new(),
-            target_tablets: BTreeSet::new(),
-            arrived_tablets: BTreeSet::new(),
-            released: true,
-        }),
+        state: Mutex::new(BTreeMap::new()),
         cv: Condvar::new(),
     })
 }
@@ -81,10 +76,10 @@ pub(super) fn maybe_pause_before_commit(
     }
     let incoming: Vec<TabletId> = tablets.into_iter().collect();
     let gate = pause_gate();
-    let mut state = gate.state.lock();
-    if state.released || state.cluster != cluster_name {
+    let mut states = gate.state.lock();
+    let Some(state) = states.get_mut(cluster_name) else {
         return;
-    }
+    };
     let matched: Vec<TabletId> = incoming
         .into_iter()
         .filter(|tid| state.target_tablets.contains(tid))
@@ -99,32 +94,36 @@ pub(super) fn maybe_pause_before_commit(
 
     // Bounded safety wait so an unexpected test panic can never hang a worker thread.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !state.released {
-        if gate.cv.wait_until(&mut state, deadline).timed_out() {
+    while states.contains_key(cluster_name) {
+        if gate.cv.wait_until(&mut states, deadline).timed_out() {
             break;
         }
     }
 }
 
-struct CommitPauseGuard;
+struct CommitPauseGuard(&'static str);
 
 impl CommitPauseGuard {
-    fn arm(cluster: &str, tablets: impl IntoIterator<Item = TabletId>) -> Self {
-        let gate = pause_gate();
-        let mut state = gate.state.lock();
-        state.cluster = cluster.to_owned();
-        state.target_tablets = tablets.into_iter().collect();
-        state.arrived_tablets.clear();
-        state.released = false;
+    fn arm(cluster: &'static str, tablets: impl IntoIterator<Item = TabletId>) -> Self {
+        let mut states = pause_gate().state.lock();
+        assert!(!states.contains_key(cluster));
+        states.insert(
+            cluster,
+            PauseState {
+                target_tablets: tablets.into_iter().collect(),
+                arrived_tablets: BTreeSet::new(),
+            },
+        );
         PAUSE_ACTIVE.store(true, Ordering::Release);
-        Self
+        Self(cluster)
     }
 
     async fn wait_all_arrived(&self, timeout: Duration) {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             {
-                let state = pause_gate().state.lock();
+                let states = pause_gate().state.lock();
+                let state = &states[self.0];
                 if state.target_tablets.is_subset(&state.arrived_tablets) {
                     return;
                 }
@@ -139,10 +138,9 @@ impl CommitPauseGuard {
 
     fn release(&self) {
         let gate = pause_gate();
-        let mut state = gate.state.lock();
-        state.released = true;
-        state.target_tablets.clear();
-        PAUSE_ACTIVE.store(false, Ordering::Release);
+        let mut states = gate.state.lock();
+        states.remove(self.0);
+        PAUSE_ACTIVE.store(!states.is_empty(), Ordering::Release);
         gate.cv.notify_all();
     }
 }
@@ -352,12 +350,47 @@ fn find_disjoint_histogram_metric(
     panic!("could not find a disjoint 4-bucket histogram routing for prefix `{prefix}`");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn t2_cross_tablet_histogram_commit_skew_and_convergence() {
+struct TestCluster {
+    temp: tempfile::TempDir,
+    storage_nodes: Vec<Arc<ProductNode>>,
+    storage_tasks: Vec<tokio::task::JoinHandle<()>>,
+    gw: Arc<GatewayNode>,
+    gw_task: tokio::task::JoinHandle<()>,
+}
+
+fn start_storage(
+    root: &std::path::Path,
+    id: u64,
+) -> (Arc<ProductNode>, tokio::task::JoinHandle<()>) {
+    let dir = root.join(format!("node-{id}"));
+    let opts = ProductOpenOptions {
+        role: NodeRole::Storage,
+        ..ProductOpenOptions::default()
+    };
+    let node = Arc::new(
+        ProductNode::open_with_options(
+            dir,
+            &root.join("cluster.json"),
+            &root.join("tls").join(format!("node-{id}")),
+            id,
+            true,
+            opts,
+        )
+        .expect("open storage node"),
+    );
+    let http_addr = free_addr().to_string();
+    let serve_node = Arc::clone(&node);
+    let task = tokio::spawn(async move {
+        let _ = serve_node.serve(&http_addr).await;
+    });
+    (node, task)
+}
+
+async fn start_cluster(name: &str, route_key: &str) -> TestCluster {
     let temp = tempfile::tempdir().expect("tempdir");
     let manifest_path = temp.path().join("cluster.json");
     let tls = temp.path().join("tls");
-    create_peer_certificates(&tls).expect("issue peer TLS identities");
+    create_peer_certificates_for_nodes(&tls, 4).expect("issue peer TLS identities");
 
     let rpc_listeners: Vec<TcpListener> = (0..3)
         .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind rpc"))
@@ -371,15 +404,14 @@ async fn t2_cross_tablet_histogram_commit_skew_and_convergence() {
         .collect();
     drop(rpc_listeners);
 
-    let route_prefix = format!("/r/{TEST_ROUTE_KEY}");
     let manifest = json!({
-        "cluster": TEST_CLUSTER_NAME,
+        "cluster": name,
         "peers": peers,
         "tablets": 16,
         "retention_period": "7d",
         "self_monitoring": false,
         "route_key_shared_k": {
-            "t2-skew": 32
+            (route_key): 32
         }
     });
     std::fs::write(
@@ -391,27 +423,7 @@ async fn t2_cross_tablet_histogram_commit_skew_and_convergence() {
     let mut storage_nodes = Vec::new();
     let mut storage_tasks = Vec::new();
     for id in 1u64..=3 {
-        let dir = temp.path().join(format!("node-{id}"));
-        let opts = ProductOpenOptions {
-            role: NodeRole::Storage,
-            ..ProductOpenOptions::default()
-        };
-        let node = Arc::new(
-            ProductNode::open_with_options(
-                dir,
-                &manifest_path,
-                &tls.join(format!("node-{id}")),
-                id,
-                true,
-                opts,
-            )
-            .expect("open storage node"),
-        );
-        let http_addr = free_addr().to_string();
-        let serve_node = Arc::clone(&node);
-        let task = tokio::spawn(async move {
-            let _ = serve_node.serve(&http_addr).await;
-        });
+        let (node, task) = start_storage(temp.path(), id);
         storage_nodes.push(node);
         storage_tasks.push(task);
     }
@@ -465,12 +477,40 @@ async fn t2_cross_tablet_histogram_commit_skew_and_convergence() {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for T2 cluster readiness"
+            "timed out waiting for cluster readiness"
         );
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
-    let gw_rt = Arc::clone(gw.runtime());
+    TestCluster {
+        temp,
+        storage_nodes,
+        storage_tasks,
+        gw,
+        gw_task,
+    }
+}
+
+impl TestCluster {
+    async fn close(self) {
+        self.gw_task.abort();
+        let _ = self.gw_task.await;
+        self.gw.close().expect("gateway close");
+        for task in self.storage_tasks {
+            task.abort();
+            let _ = task.await;
+        }
+        for node in self.storage_nodes {
+            node.close().expect("storage node close");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t2_cross_tablet_histogram_commit_skew_and_convergence() {
+    let cluster = start_cluster(TEST_CLUSTER_NAME, TEST_ROUTE_KEY).await;
+    let route_prefix = format!("/r/{TEST_ROUTE_KEY}");
+    let gw_rt = Arc::clone(cluster.gw.runtime());
     let t = aligned_now_ms();
 
     // Register route key `t2-skew` via a warmup write so `resolve_scope_id` succeeds.
@@ -855,15 +895,271 @@ async fn t2_cross_tablet_histogram_commit_skew_and_convergence() {
     assert!(annotations(&fn_conv_doc, "warnings").is_empty());
     assert!(annotations(&fn_conv_doc, "infos").is_empty());
 
-    // Clean shutdown.
-    gw_task.abort();
-    let _ = gw_task.await;
-    gw.close().expect("gateway close");
-    for task in storage_tasks {
-        task.abort();
-        let _ = task.await;
+    cluster.close().await;
+}
+
+async fn wait_until(deadline: Instant, phase: &str, condition: impl Fn() -> bool) {
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {phase}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    for node in storage_nodes {
-        node.close().expect("storage node close");
+}
+
+impl TestCluster {
+    fn leader(&self) -> Option<&crate::control_plane::OpenRaftVoterHandle> {
+        self.storage_nodes
+            .iter()
+            .map(|n| n.voter_for_test())
+            .find(|v| v.is_raft_leader())
     }
+
+    fn join_fourth_storage(&mut self) {
+        let root = self.temp.path();
+        let path = root.join("cluster.json");
+        let staged = root.join("cluster.next.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["join_peers"] = json!({"4": free_addr().to_string()});
+        std::fs::write(&staged, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        std::fs::rename(staged, path).unwrap();
+        let (node, task) = start_storage(root, 4);
+        self.storage_nodes.push(node);
+        self.storage_tasks.push(task);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn secondary_switch_recovers_reported_tail_without_another_write() {
+    use hourwing_tablet_contract::{
+        CommittedReadView, Epoch, ReadWatermark, ScopeGroupId, TabletSeq, TabletStorageEngine,
+        TimeRange,
+    };
+
+    const NAME: &str = "secondary-switch";
+    const KEY: &str = "rf2-switch";
+    const GROUP: ScopeGroupId = ScopeGroupId::SHARED;
+    const T: TabletId = TabletId(12);
+    let mut cluster = start_cluster(NAME, KEY).await;
+    let gw = Arc::clone(cluster.gw.runtime());
+    let prefix = format!("/r/{KEY}");
+    let now = aligned_now_ms();
+    write_rw1(&gw, &prefix, &[]).await;
+    let snap = gw.refresh_snapshot().unwrap();
+    let scope = snap
+        .resolve_scope_id(&RouteKey::parse_user_key(KEY).unwrap())
+        .unwrap();
+
+    // Equal load on all 16 tablets makes 12 a secondary-only replacement (3/1 -> 3/4).
+    let mut keys = BTreeMap::new();
+    for i in 0..10_000 {
+        let key = format!("s{i}");
+        let labels = [
+            CanonicalLabel::new("__name__", "switch_probe").unwrap(),
+            CanonicalLabel::new("k", key.as_str()).unwrap(),
+        ];
+        let packed = encode_canonical_label_bytes(&labels);
+        let target = snap.route_write_target(scope, &packed, now).unwrap();
+        keys.entry(target.tablet.tablet_id).or_insert(key);
+        if keys.len() == 16 {
+            break;
+        }
+    }
+    assert_eq!(keys.len(), 16);
+    let labels: Vec<_> = keys
+        .values()
+        .map(|k| [("__name__", "switch_probe"), ("k", k.as_str())])
+        .collect();
+    let baseline = [(now - 30_000, 100.0)];
+    let series: Vec<SeriesSpec<'_>> = labels
+        .iter()
+        .map(|l| (l.as_slice(), baseline.as_slice()))
+        .collect();
+    write_rw1(&gw, &prefix, &series).await;
+    let primary = Arc::clone(cluster.storage_nodes[2].runtime());
+    let (_, p) = primary.product_node().unwrap();
+    let requests = || {
+        primary
+            .product()
+            .unwrap()
+            .writes
+            .requests
+            .load(Ordering::Relaxed)
+    };
+    let before = requests();
+    wait_until(
+        Instant::now() + Duration::from_secs(10),
+        "baseline heartbeats",
+        || {
+            let Some(leader) = cluster.leader() else {
+                return false;
+            };
+            let cat = leader.catalog_snapshot_for_test();
+            let wm = leader.watermarks_for_test();
+            cat.tablets.len() == 16
+                && cat.tablets.values().all(|t| {
+                    [t.primary, t.secondary.unwrap()]
+                        .iter()
+                        .all(|n| wm.get(&(GROUP, TabletId(t.tablet_id), NodeId(*n))) == Some(&1))
+                })
+        },
+    )
+    .await;
+
+    let body = encode_rw1(&[(
+        &[("__name__", "switch_probe"), ("k", keys[&T].as_str())],
+        &[(now, 200.0)],
+    )]);
+    let pause = CommitPauseGuard::arm(NAME, [T]);
+    let started = Instant::now();
+    let task = tokio::spawn({
+        let rt = gw.clone();
+        let uri = format!("{prefix}/api/v1/write");
+        async move { send_req(rt, Method::POST, &uri, body, true).await }
+    });
+    pause.wait_all_arrived(Duration::from_secs(5)).await;
+    let paused = Instant::now();
+    wait_until(
+        started + Duration::from_secs(5),
+        "old secondary ahead of primary",
+        || {
+            let Some(leader) = cluster.leader() else {
+                return false;
+            };
+            let wm = leader.watermarks_for_test();
+            wm.get(&(GROUP, T, NodeId(1))) == Some(&2) && wm.get(&(GROUP, T, NodeId(3))) == Some(&1)
+        },
+    )
+    .await;
+    let initial = cluster.leader().unwrap().catalog_snapshot_for_test();
+    let t = &initial.tablets[&(GROUP.0, T.0)];
+    assert_eq!((t.primary, t.secondary, t.epoch), (3, Some(1), 1));
+    eprintln!("tablet=12 epoch=1 primary=3 primary_report=1 secondary=1 secondary_report=2");
+
+    cluster.join_fourth_storage();
+    let (_, n) = cluster.storage_nodes[3].runtime().product_node().unwrap();
+    // Let the normal 4s retry window elapse while the old worker holds the tablet.
+    // Installation, heartbeats and actual history copying must still make progress.
+    wait_until(
+        started + Duration::from_secs(10),
+        "new secondary enrolled and backfilled through 1",
+        || {
+            let pool = n.pool.read();
+            let ready = pool.tablet_coverage(T).is_ok_and(|c| {
+                c.epoch == Epoch(2) && c.is_fully_caught_up() && c.committed_seq == TabletSeq(1)
+            });
+            ready
+                && started.elapsed() >= Duration::from_millis(4100)
+                && p.leases.read().get(&T).is_some_and(|lease| {
+                    lease
+                        .check_before_read(Epoch(2), TabletSeq(1), None, primary.clock.as_ref())
+                        .is_ok()
+                })
+        },
+    )
+    .await;
+    let switched = cluster.leader().unwrap().catalog_snapshot_for_test();
+    let t = &switched.tablets[&(GROUP.0, T.0)];
+    assert_eq!((t.primary, t.secondary, t.epoch), (3, Some(4), 2));
+    assert_eq!((t.committed_seq, t.secondary_backfill_cut_seq), (2, 2));
+    assert_eq!(t.retained_donors[&1].max_donatable_seq, 2);
+    assert!(!t.is_dual_covered());
+    {
+        let pool = p.pool.read();
+        let f = pool.tablet_fence_state(T).unwrap();
+        assert_eq!((f.durable_seq.0, f.committed_seq.0), (2, 1));
+        assert_eq!(pool.export_enrollment(T, Epoch(2)).unwrap().cut.0, 1);
+    }
+    assert!(!task.is_finished());
+    eprintln!("tablet=12 epoch=2 cut=2 donor=1 primary=3 durable=2 committed=1 export=1 live_lease=true secondary=4 backfilled=1");
+    {
+        let pool = n.pool.read();
+        let f = pool.tablet_fence_state(T).unwrap();
+        assert_eq!((f.durable_seq.0, f.committed_seq.0), (1, 1));
+    }
+    let released = Instant::now();
+    pause.release();
+    eprintln!(
+        "tablet=12 observed_pause_ms={} request_at_release_ms={}",
+        released.duration_since(paused).as_millis(),
+        released.duration_since(started).as_millis()
+    );
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body:?}");
+    assert!(
+        String::from_utf8_lossy(&body).contains("fence changed"),
+        "{body:?}"
+    );
+    assert_eq!(requests(), before + 1);
+    wait_until(
+        released + Duration::from_secs(35),
+        "dual coverage and donor retirement",
+        || {
+            let Some(leader) = cluster.leader() else {
+                return false;
+            };
+            let cat = leader.catalog_snapshot_for_test();
+            let t = &cat.tablets[&(GROUP.0, T.0)];
+            assert_eq!(
+                (t.primary, t.secondary, t.epoch, t.committed_seq),
+                (3, Some(4), 2, 2)
+            );
+            if !t.is_dual_covered() {
+                assert!(t.retained_donors.contains_key(&1));
+            }
+            t.is_dual_covered() && t.retained_donors.is_empty() && cat.expansion.is_none()
+        },
+    )
+    .await;
+    assert!(released.elapsed() <= Duration::from_secs(35));
+    eprintln!("tablet=12 original_http=503 dual_coverage=2 donors=0 expansion_complete=true elapsed_ms={} primary_requests={before}->{}", released.elapsed().as_millis(),requests());
+    for member in [p, n] {
+        let pool = member.pool.read();
+        let f = pool.tablet_fence_state(T).unwrap();
+        assert_eq!((f.durable_seq.0, f.committed_seq.0), (2, 2));
+        assert_eq!(f.lineage.epoch_of(TabletSeq(2)), Some(Epoch(1)));
+        let view = pool
+            .open_read_view(T, scope, ReadWatermark::new(Epoch(2), TabletSeq(2)))
+            .unwrap();
+        let defs = view.visible_series();
+        assert_eq!(defs.len(), 1);
+        let rows = view
+            .query_series_samples(
+                defs[0].series_id,
+                TimeRange::inclusive(now - 30_000, now).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.timestamp_ms, r.origin.epoch, r.origin.tablet_seq))
+                .collect::<Vec<_>>(),
+            [(now - 30_000, 1, 1), (now, 1, 2)]
+        );
+        assert_eq!(rows[0].value, super::SampleValue::Float(100.0));
+        assert_eq!(rows[1].value, super::SampleValue::Float(200.0));
+    }
+    assert!(p
+        .pool
+        .read()
+        .pending_primary_replication(T, Epoch(2))
+        .unwrap()
+        .is_empty());
+    // The acknowledged batch must be visible exactly once for every key.
+    let doc = query_instant(&gw, &prefix, "switch_probe", now - 30_000).await;
+    let mut expected: BTreeSet<_> = keys.values().map(String::as_str).collect();
+    for item in doc["data"]["result"].as_array().unwrap() {
+        assert!(
+            expected.remove(item["metric"]["k"].as_str().unwrap()),
+            "{item}"
+        );
+        assert_eq!(
+            item["value"][1].as_str().unwrap().parse::<f64>().unwrap(),
+            100.0
+        );
+    }
+    assert!(expected.is_empty(), "missing baseline keys: {expected:?}");
+    let expr = format!("switch_probe{{k=\"{}\"}}", keys[&T]);
+    let doc = query_instant(&gw, &prefix, &expr, now).await;
+    assert_eq!(single_scalar_result(&doc, &expr), 200.0);
+    assert_eq!(requests(), before + 1);
+    eprintln!("tablet=12 both_disks=2/2 rows_per_copy=2 origin_epoch=1 baseline=16/16 promql=100,200 later_writes=0");
+    cluster.close().await;
 }

@@ -455,6 +455,8 @@ struct CopyBudget {
     slow_syncs: u64,
     reduce_until: Option<Instant>,
     retry_source_at: BTreeMap<NodeId, Instant>,
+    last_prefix: Option<TabletId>,
+    retry_prefix_at: Option<Instant>,
 }
 
 impl CopyBudget {
@@ -466,6 +468,8 @@ impl CopyBudget {
             slow_syncs: crate::latency::slow_syncs(),
             reduce_until: None,
             retry_source_at: BTreeMap::new(),
+            last_prefix: None,
+            retry_prefix_at: None,
         }
     }
 
@@ -1507,6 +1511,53 @@ impl ClusterRuntime {
         }
     }
 
+    // At most one prefix per blocking backfill pass. Rotate after every
+    // attempt, even on failure, and respect backoff across catalog changes.
+    fn repair_one_prefix(
+        &self,
+        node: &StorageNode,
+        assignments: &[TabletAssignment],
+        budget: &mut CopyBudget,
+        errors: &mut ErrorLog,
+    ) -> Outcome {
+        if budget.retry_prefix_at.is_some_and(|at| Instant::now() < at) {
+            return Outcome::Idle;
+        }
+        let candidate = assignments
+            .iter()
+            .filter(|a| {
+                a.assignment == Assignment::Primary
+                    && a.secondary.is_some()
+                    && !a.verified
+                    && node.fences.get(a.tablet).is_some_and(|f| {
+                        f.role == TabletRole::Primary
+                            && f.installed_epoch == a.epoch
+                            && f.fenced_epoch == a.epoch
+                            && f.committed_seq < a.required
+                    })
+            })
+            .min_by_key(|a| (Some(a.tablet) <= budget.last_prefix, a.tablet));
+        let Some(a) = candidate else {
+            return Outcome::Idle;
+        };
+        budget.last_prefix = Some(a.tablet);
+        match self.repair_primary_prefix(a) {
+            Ok(true) => Outcome::More,
+            Ok(false) => Outcome::Idle,
+            Err(e) => {
+                budget.retry_prefix_at = Some(Instant::now() + RECONCILE_INTERVAL);
+                errors.log(
+                    None,
+                    format!(
+                        "tablet {} epoch {} prefix: {}",
+                        a.tablet.0, a.epoch.0, e.message
+                    ),
+                );
+                Outcome::Retry
+            }
+        }
+    }
+
     /// Copies one slice for each member that lacks history and may copy now. Returns `More`
     /// while copies remain.
     fn backfill_product_tablets(
@@ -1518,8 +1569,9 @@ impl ClusterRuntime {
         let Ok((me, node)) = self.product_node() else {
             return Outcome::Idle;
         };
-        let mut outcome = Outcome::Idle;
-        for mut a in control.assignments(me) {
+        let assignments = control.assignments(me);
+        let mut outcome = self.repair_one_prefix(node, &assignments, budget, errors);
+        for mut a in assignments {
             let member = matches!(a.assignment, Assignment::Primary | Assignment::Secondary);
             if !member || !a.backfill || a.verified {
                 continue;
@@ -2845,6 +2897,8 @@ mod prefix_tests {
             epoch: Epoch(4),
             assignment: Assignment::Secondary,
             primary: NodeId(1),
+            secondary: Some(NodeId(2)),
+            required: TabletSeq::ZERO,
             verified: false,
             backfill: false,
             sources: vec![NodeId(1)],

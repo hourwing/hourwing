@@ -3536,6 +3536,16 @@ impl OpenRaftVoterHandle {
         self.raft.is_initialized().await.unwrap_or(false)
     }
 
+    #[cfg(test)]
+    pub(crate) fn catalog_snapshot_for_test(&self) -> CpReplicatedCatalog {
+        self.store.catalog_snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watermarks_for_test(&self) -> BTreeMap<(ScopeGroupId, TabletId, NodeId), u64> {
+        self.volatile.lock().watermarks.clone()
+    }
+
     #[inline]
     pub const fn quorum_lease_budget_ns(&self) -> u64 {
         ((self.quorum_lease_window_ns as u128)
