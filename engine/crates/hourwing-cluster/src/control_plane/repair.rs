@@ -39,7 +39,7 @@ pub(crate) struct DepartureReply {
 }
 
 /// A member reports that its local copy covers everything through `committed`.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct CoverageReport {
     pub group: u32,
     pub tablet: u64,
@@ -48,10 +48,71 @@ pub(crate) struct CoverageReport {
 }
 
 type CoverageResult = Result<(), ControlPlaneError>;
+type CoverageKey = (NodeId, CoverageReport);
+type CoverageReply = Arc<std::sync::OnceLock<CoverageResult>>;
+
+impl CoverageReport {
+    fn required_cut(self, from: NodeId, catalog: &CpReplicatedCatalog) -> Option<Self> {
+        let t = catalog.tablets.get(&(self.group, self.tablet))?;
+        if t.epoch != self.epoch || t.member_is_verified_through_committed(from.0)? {
+            return None;
+        }
+        let committed = if from.0 == t.primary {
+            t.committed_seq
+        } else {
+            t.committed_seq.max(t.secondary_backfill_cut_seq)
+        };
+        (self.committed >= committed).then_some(Self { committed, ..self })
+    }
+
+    fn milestone(self, from: NodeId) -> CpRequest {
+        CpRequest::RecordCoverageMilestone(SerCoverageMilestone {
+            replica_node: Some(from.0),
+            scope_group: self.group,
+            tablet_id: self.tablet,
+            epoch: self.epoch,
+            committed_seq: self.committed,
+            remaining_pending_time_ranges: Vec::new(),
+            fully_caught_up: true,
+        })
+    }
+}
+
+fn coverage_stopped() -> CoverageResult {
+    Err(ControlPlaneError::QuorumUnavailable(
+        "coverage proposer stopped".into(),
+    ))
+}
+
+/// A timed-out RPC can still be queued or proposing when the member retries.
+/// Share only the identical cuts, from selection through the proposal result.
+struct CoverageClaims<'a> {
+    batch: &'a CoverageBatch,
+    keys: Vec<CoverageKey>,
+    reply: CoverageReply,
+}
+
+impl CoverageClaims<'_> {
+    fn complete(&mut self, result: CoverageResult) {
+        let mut active = self.batch.in_flight.lock();
+        for key in self.keys.drain(..) {
+            active.remove(&key);
+        }
+        let _ = self.reply.set(result);
+    }
+}
+
+impl Drop for CoverageClaims<'_> {
+    fn drop(&mut self) {
+        if !self.keys.is_empty() {
+            self.complete(coverage_stopped());
+        }
+    }
+}
 
 #[derive(Default)]
 struct PendingCoverage {
-    milestones: Vec<CpRequest>,
+    milestones: Vec<CoverageKey>,
     reporters: BTreeSet<NodeId>,
     replies: Vec<std::sync::mpsc::Sender<CoverageResult>>,
 }
@@ -62,6 +123,7 @@ struct PendingCoverage {
 pub(super) struct CoverageBatch {
     pending: Mutex<PendingCoverage>,
     arrived: parking_lot::Condvar,
+    in_flight: Mutex<BTreeMap<CoverageKey, CoverageReply>>,
 }
 
 impl CoverageBatch {
@@ -69,25 +131,21 @@ impl CoverageBatch {
         &self,
         from: NodeId,
         expected: usize,
-        milestones: Vec<CpRequest>,
-        publish: impl FnOnce(Vec<CpRequest>) -> CoverageResult,
+        milestones: &[CoverageKey],
+        publish: impl FnOnce(&[CoverageKey]) -> CoverageResult,
     ) -> CoverageResult {
         let mut pending = self.pending.lock();
         if !pending.reporters.insert(from) {
             drop(pending);
             return publish(milestones);
         }
-        pending.milestones.extend(milestones);
+        pending.milestones.extend_from_slice(milestones);
         if pending.reporters.len() > 1 {
             let (sender, receiver) = std::sync::mpsc::channel();
             pending.replies.push(sender);
             self.arrived.notify_one();
             drop(pending);
-            return receiver.recv().unwrap_or_else(|_| {
-                Err(ControlPlaneError::QuorumUnavailable(
-                    "coverage proposer stopped".into(),
-                ))
-            });
+            return receiver.recv().unwrap_or_else(|_| coverage_stopped());
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
         while pending.reporters.len() < expected {
@@ -97,7 +155,7 @@ impl CoverageBatch {
         }
         let batch = std::mem::take(&mut *pending);
         drop(pending);
-        let result = publish(batch.milestones);
+        let result = publish(&batch.milestones);
         for reply in batch.replies {
             let _ = reply.send(result.clone());
         }
@@ -1472,41 +1530,31 @@ impl socket::SocketControlPlane {
         from: NodeId,
         reports: &[CoverageReport],
     ) -> Result<(), ControlPlaneError> {
-        let (milestones, expected) = {
+        let mut claims = CoverageClaims {
+            batch: &self.coverage_batch,
+            keys: Vec::new(),
+            reply: Default::default(),
+        };
+        let mut joined = Vec::new();
+        let expected = {
             let state = self.voter.store.inner.read();
-            let milestones: Vec<_> = reports
-                .iter()
-                .filter_map(|report| {
-                    let t = state.catalog.tablets.get(&(report.group, report.tablet))?;
-                    if t.epoch != report.epoch {
-                        return None;
-                    }
-                    let required = if from.0 == t.primary {
-                        (!t.primary_is_verified_through_committed()).then_some(t.committed_seq)?
-                    } else if t.secondary == Some(from.0) {
-                        (!t.secondary_is_verified_through_committed())
-                            .then_some(t.committed_seq.max(t.secondary_backfill_cut_seq))?
-                    } else {
-                        return None;
-                    };
-                    (report.committed >= required).then(|| {
-                        CpRequest::RecordCoverageMilestone(SerCoverageMilestone {
-                            replica_node: Some(from.0),
-                            scope_group: report.group,
-                            tablet_id: report.tablet,
-                            epoch: report.epoch,
-                            committed_seq: required,
-                            remaining_pending_time_ranges: Vec::new(),
-                            fully_caught_up: true,
-                        })
-                    })
-                })
-                .collect();
-            if milestones.is_empty() {
-                return Ok(());
+            let mut active = self.coverage_batch.in_flight.lock();
+            for report in reports {
+                let Some(cut) = report.required_cut(from, &state.catalog) else {
+                    continue;
+                };
+                let key = (from, cut);
+                let reply = active.entry(key).or_insert_with(|| {
+                    claims.keys.push(key);
+                    Arc::clone(&claims.reply)
+                });
+                if !Arc::ptr_eq(reply, &claims.reply) {
+                    joined.push(Arc::clone(reply));
+                }
             }
+            drop(active);
             let mut expected = BTreeSet::new();
-            if state.catalog.expansion.is_some() {
+            if !claims.keys.is_empty() && state.catalog.expansion.is_some() {
                 for tablet in state.catalog.tablets.values() {
                     if !tablet.primary_is_verified_through_committed() {
                         expected.insert(tablet.primary);
@@ -1516,32 +1564,69 @@ impl socket::SocketControlPlane {
                     }
                 }
             }
-            (milestones, expected.len())
+            expected.len()
         };
-        if expected == 0 {
-            return self.voter.propose_all(milestones);
+        // Publish our own cuts before waiting on any older, overlapping call.
+        let mut result = Ok(());
+        if !claims.keys.is_empty() {
+            result = if expected <= 1 {
+                self.publish_coverage(&claims.keys, expected == 1)
+            } else {
+                self.coverage_batch
+                    .submit(from, expected, &claims.keys, |batch| {
+                        self.publish_coverage(batch, true)
+                    })
+            };
+            claims.complete(result.clone());
         }
-        let publish = |batch| {
-            self.voter.propose_all(batch)?;
-            // Check the applied catalog once per proposal. The last pair may
-            // still have donors, which the planner retires before finishing.
+        for reply in joined {
+            reply.wait().clone()?;
+        }
+        result
+    }
+
+    fn publish_coverage(&self, batch: &[CoverageKey], expansion: bool) -> CoverageResult {
+        let milestones: Vec<_> = {
             let state = self.voter.store.inner.read();
-            let catalog = &state.catalog;
-            if catalog.expansion.as_ref().is_some_and(|plan| {
-                catalog
-                    .tablets
-                    .values()
-                    .all(|t| t.is_dual_covered() && !plan.needs_copy(t) && !plan.needs_handoff(t))
-            }) {
-                self.handoff_ready.notify_one();
-            }
-            Ok(())
+            batch
+                .iter()
+                .filter_map(|&(from, cut)| {
+                    // A timed-out write may have applied while collecting.
+                    // Migration also needs explicit post-cutover evidence.
+                    let tablet = state.catalog.tablets.get(&(cut.group, cut.tablet));
+                    if tablet.is_some_and(|t| {
+                        t.epoch > cut.epoch
+                            || (t.epoch == cut.epoch
+                                && t.active_migration.is_none()
+                                && t.committed_seq >= cut.committed
+                                && t.member_is_verified_through_committed(from.0) == Some(true))
+                    }) {
+                        return None;
+                    }
+                    Some(cut.milestone(from))
+                })
+                .collect()
         };
-        if expected == 1 {
-            return publish(milestones);
+        if milestones.is_empty() {
+            return Ok(());
         }
-        self.coverage_batch
-            .submit(from, expected, milestones, publish)
+        self.voter.propose_all(milestones)?;
+        if !expansion {
+            return Ok(());
+        }
+        // Check the applied catalog once per proposal. The last pair may
+        // still have donors, which the planner retires before finishing.
+        let state = self.voter.store.inner.read();
+        let catalog = &state.catalog;
+        if catalog.expansion.as_ref().is_some_and(|plan| {
+            catalog
+                .tablets
+                .values()
+                .all(|t| t.is_dual_covered() && !plan.needs_copy(t) && !plan.needs_handoff(t))
+        }) {
+            self.handoff_ready.notify_one();
+        }
+        Ok(())
     }
 
     /// Sends `method` to the current leader, or handles it here when this node leads.
@@ -1645,12 +1730,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn drain_final_pair_wakes_planning_only_for_applied_coverage_and_current_installations() {
+    async fn coverage_control(dir: &tempfile::TempDir) -> Arc<socket::SocketControlPlane> {
         use crate::peer_rpc::PeerRpc;
-        use futures_util::FutureExt;
 
-        let dir = tempfile::tempdir().unwrap();
         let addr: std::net::SocketAddr = ([127, 0, 0, 1], 1).into();
         let clock = Arc::new(SimClock::new(1_000_000_000));
         let control = socket::SocketControlPlane::open(
@@ -1709,26 +1791,38 @@ mod tests {
                 .lock()
                 .record_placement_presence(NodeId(id), Some(term), now);
         }
+        let donor = voter.store.catalog_snapshot().tablets[&(0, 1)].departing_donor(2, 7, 7);
+        assert_eq!(reconfigure_pair(voter, Some(donor)), Epoch(2));
+        control
+    }
+
+    fn reconfigure_pair(voter: &OpenRaftVoterHandle, donor: Option<CpRetainedDonor>) -> Epoch {
+        voter
+            .failover_tablet_unplanned(
+                ScopeGroupId::SHARED,
+                TabletId(1),
+                NodeId(1),
+                Some(NodeId(3)),
+                TabletSeq(7),
+                None,
+                Some(NodeId(1)),
+                donor,
+                voter.clock.now(),
+            )
+            .unwrap()
+            .0
+    }
+
+    #[tokio::test]
+    async fn drain_final_pair_wakes_planning_only_for_applied_coverage_and_current_installations() {
+        use futures_util::FutureExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let control = coverage_control(&dir).await;
+        let voter = &control.voter;
+        let now = voter.clock.now();
         let group = ScopeGroupId::SHARED;
         let tablet = TabletId(1);
-        let reconfigure = |donor| {
-            voter
-                .failover_tablet_unplanned(
-                    group,
-                    tablet,
-                    NodeId(1),
-                    Some(NodeId(3)),
-                    TabletSeq(7),
-                    None,
-                    Some(NodeId(1)),
-                    donor,
-                    now,
-                )
-                .unwrap()
-                .0
-        };
-        let donor = voter.store.catalog_snapshot().tablets[&(0, 1)].departing_donor(2, 7, 7);
-        assert_eq!(reconfigure(Some(donor)), Epoch(2));
         let watermark = |epoch| ReplicaWatermark {
             group,
             tablet,
@@ -1787,7 +1881,7 @@ mod tests {
         assert!(!ready());
 
         // A newer epoch can apply between the wake and the serialized pass.
-        assert_eq!(reconfigure(None), Epoch(3));
+        assert_eq!(reconfigure_pair(voter, None), Epoch(3));
         plan();
         assert!(catalog().expansion.is_some());
         primary(3);
@@ -1811,9 +1905,141 @@ mod tests {
         voter.raft.shutdown().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn online_coverage_overlapping_retries_share_failure_then_commit_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = coverage_control(&dir).await;
+        let voter = &control.voter;
+        let member = NodeId(3);
+        let cut = CoverageReport {
+            group: 0,
+            tablet: 1,
+            epoch: 2,
+            committed: 7,
+        };
+        let counts = || {
+            let c = voter.store.catalog_snapshot();
+            (c.committed_client_mutations, c.catalog_version)
+        };
+        let overlap = || {
+            std::thread::scope(|scope| {
+                // Pause at real proposal admission even if the collection window expires.
+                let gate = voter.backup_admission.state.lock();
+                let first = scope.spawn(|| control.leader_coverage(member, &[cut]));
+                let retry = scope.spawn(|| {
+                    let ahead = CoverageReport {
+                        committed: 11,
+                        ..cut
+                    };
+                    control.leader_coverage(member, &[ahead])
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                // The map, proposer and retry must all hold the same result.
+                while control
+                    .coverage_batch
+                    .in_flight
+                    .lock()
+                    .get(&(member, cut))
+                    .is_none_or(|reply| Arc::strong_count(reply) < 3)
+                {
+                    assert!(
+                        !first.is_finished() && !retry.is_finished() && Instant::now() < deadline
+                    );
+                    std::thread::yield_now();
+                }
+                drop(gate);
+                let result = first.join().unwrap();
+                assert_eq!(retry.join().unwrap(), result);
+                result
+            })
+        };
+        let (entries, version) = counts();
+        voter
+            .backup_admission
+            .close_and_drain("coverage-test", Instant::now() + Duration::from_secs(30))
+            .unwrap();
+        assert!(matches!(
+            overlap(),
+            Err(ControlPlaneError::QuorumUnavailable(msg)) if msg.contains("coverage-test")
+        ));
+        assert_eq!(counts(), (entries, version));
+        assert!(voter.backup_admission.reopen("coverage-test"));
+        overlap().unwrap();
+        assert_eq!(counts(), (entries + 1, version + 1));
+        let t = &voter.store.catalog_snapshot().tablets[&(0, 1)];
+        assert_eq!((t.committed_seq, t.secondary_verified_seq), (7, Some(7)));
+        control.leader_coverage(member, &[cut]).unwrap();
+        assert_eq!(counts(), (entries + 1, version + 1));
+        voter.raft.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn online_coverage_rechecks_queued_cuts_without_hiding_rejections_or_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = coverage_control(&dir).await;
+        let voter = &control.voter;
+        let catalog = || voter.store.catalog_snapshot();
+        let secondary = NodeId(3);
+        let cut = CoverageReport {
+            group: 0,
+            tablet: 1,
+            epoch: 2,
+            committed: 7,
+        };
+        let queued = [(secondary, cut), (NodeId(1), cut)];
+        control.leader_coverage(secondary, &[cut]).unwrap();
+        let before = catalog();
+        control.publish_coverage(&queued, true).unwrap();
+        let after = catalog();
+        assert_eq!(
+            after.committed_client_mutations,
+            before.committed_client_mutations + 1
+        );
+        assert_eq!(after.catalog_version, before.catalog_version + 1);
+        assert!(after.tablets[&(0, 1)].is_dual_covered());
+        assert_eq!(reconfigure_pair(voter, None), Epoch(3));
+        let before = catalog();
+        control.publish_coverage(&queued, true).unwrap();
+        assert_eq!(
+            catalog().committed_client_mutations,
+            before.committed_client_mutations
+        );
+        let current = CoverageReport { epoch: 3, ..cut };
+        control
+            .leader_coverage(secondary, &[cut, current, current])
+            .unwrap();
+        assert_eq!(catalog().catalog_version, before.catalog_version + 1);
+
+        let higher = CoverageReport {
+            committed: 9,
+            ..current
+        };
+        voter.propose(higher.milestone(NodeId(1))).unwrap();
+        let version = catalog().catalog_version;
+        assert!(matches!(
+            control.publish_coverage(&[(secondary, current)], true),
+            Err(ControlPlaneError::InvalidMutation(msg)) if msg.contains("needs 9")
+        ));
+        control.leader_coverage(secondary, &[current]).unwrap();
+        assert_eq!(catalog().catalog_version, version);
+        control.leader_coverage(secondary, &[higher]).unwrap();
+        control
+            .publish_coverage(&[(secondary, current)], true)
+            .unwrap();
+        assert_eq!(catalog().catalog_version, version + 1);
+        assert_eq!(catalog().tablets[&(0, 1)].secondary_verified_seq, Some(9));
+        voter.raft.shutdown().await.unwrap();
+    }
+
     #[test]
     fn online_coverage_callers_share_the_proposal_result_including_quorum_errors() {
         let batch = CoverageBatch::default();
+        let cut = CoverageReport {
+            group: 0,
+            tablet: 1,
+            epoch: 2,
+            committed: 7,
+        };
         let arrivals = std::sync::Barrier::new(3);
         let submissions = Mutex::new(Vec::new());
         for result in [
@@ -1822,15 +2048,10 @@ mod tests {
         ] {
             let submit = |node| {
                 arrivals.wait();
-                batch.submit(
-                    NodeId(node),
-                    3,
-                    vec![CpRequest::FinishExpansion { node }],
-                    |requests| {
-                        submissions.lock().push(requests);
-                        result.clone()
-                    },
-                )
+                batch.submit(NodeId(node), 3, &[(NodeId(node), cut)], |requests| {
+                    submissions.lock().push(requests.to_vec());
+                    result.clone()
+                })
             };
             std::thread::scope(|scope| {
                 let first = scope.spawn(|| submit(1));
@@ -1845,12 +2066,7 @@ mod tests {
                 .pop()
                 .unwrap()
                 .into_iter()
-                .map(|request| {
-                    let CpRequest::FinishExpansion { node } = request else {
-                        panic!()
-                    };
-                    node
-                })
+                .map(|(node, _)| node.0)
                 .collect::<BTreeSet<_>>();
             assert_eq!(nodes, BTreeSet::from([1, 2, 3]));
         }
