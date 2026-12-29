@@ -24,10 +24,20 @@ writers, including processes running as the same user.
 Allow room for a full uncompressed copy per operation, including sparse files
 at their logical size. There is no hard linking or deduplication.
 
-Use a dedicated shell in the verified native archive root for this host and build.
-Check `./hourwing --version` and use `./hourwing` for the CLI commands below.
+Verify the native archive against the trusted release checksum for this host
+and build. Use a dedicated shell in its root. Keep the archive separate from
+the managed directory and backups. Check `./hourwing --version` and use
+`./hourwing` for the CLI commands below.
 The package includes `tools/backup/offline.py` alongside `online.py`. For live
 clusters or separate volumes, see [online V2](online-backup.md).
+
+Keep the extracted paths and permissions intact. For a node with a segmented
+Raft WAL, the tool invokes only the native `hourwing` executable in the same
+archive as the script. The archive directories, script and binary must belong
+to you or root and deny group and other writes. The binary must be executable
+and have no links. The tool checks the reported release and reader response.
+Those checks cannot authenticate a substituted build. It never searches
+`PATH`, consults `HOURWING_BIN` or runs a program from the payload.
 
 Set `HOST_DIR` to the original managed
 directory, `BACKUP_DIR` and `RESTORE_DIR` to two **new** sibling paths outside
@@ -98,6 +108,13 @@ preserving owner-only permissions.
 python3 -B tools/backup/offline.py verify --backup "$BACKUP_DIR" --sha256 "$DIGEST"
 ```
 
+For a read-only inventory, check the same files and count bytes with
+`restore-plan`. Check free space and confirm shutdown separately.
+
+```sh
+python3 -B tools/backup/offline.py restore-plan --backup "$BACKUP_DIR" --sha256 "$DIGEST"
+```
+
 For a backup without a drill, restart the original with
 `./hourwing start --dir "$HOST_DIR"`, check its health and resume ingestion.
 For a restore, keep the original stopped and fenced from clients.
@@ -166,13 +183,38 @@ wide tenant names, retention units and integer limits. An explicit memory cap
 must allow at least 112 MiB for seven slots. The available host or container
 memory, percentage budget and port availability still matter at startup.
 
-Raft images smaller than 256 KiB get a full JSON parse. For larger images the
-tool streams UTF-8, checks balanced containers and strings, and parses a bounded
-outer object with nested values omitted. It checks required top-level fields
-in both cases. Syntax errors inside large nested values can escape detection.
+Legacy Raft JSON images and backups remain readable without a native
+subprocess. Images smaller than 256 KiB get a full JSON parse. For larger
+images the tool streams UTF-8, checks balanced containers and strings, and
+parses a bounded outer object with nested values omitted. It checks required
+top-level fields in both cases. Syntax errors inside large nested values can
+escape detection.
+
+For `raft-state.json` with `hourwing_raft_wal` set to integer 1, the native
+reader checks the embedded checkpoint and replays the active generation
+from `raft-wal-<20-digit generation>.log` in the same locked node directory.
+It checks the cluster version, record sequence and checksums without starting
+a server, migrating state or repairing a tail. The tool checks for changes to
+the Raft files through inventory verification. Every file, including any
+accepted rotation remnants, stays in the version 1 inventory and the copy.
+The reader does not need the full history of retired generations.
+
+The native helper's `offline-raft-check --summary` mode reports only
+`log_empty`, `vote` and `committed` for its current node directory. This
+diagnostic can observe a complete record before it is synced. It cannot
+certify shutdown, durability or a backup point. Use the locked procedure
+above for backups.
+
+An unknown or mixed format, a legacy image next to `raft-wal-` files, a
+missing active segment or an incomplete record stops verification. Preserve
+the files together. Never remove segments or substitute a checkpoint to pass
+verification. Resolve the failure on the original host with the same build
+under controlled recovery, check health and stop cleanly before retrying.
+
 For `HWTBMAN1` it checks the header, frame boundaries and CRC32C checksums.
 For `HWTBMAN2` it checks root size, checksum, reference bounds and catalog
-pack names, lengths and magic. It does not decompress frames or replay logs.
+pack names, lengths and magic. It does not decompress tablet frames or replay
+the tablet WAL.
 
 A matching trusted digest confirms that the copy matches the recorded bytes.
 Corruption already present at creation can survive these checks. Validate

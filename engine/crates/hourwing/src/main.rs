@@ -12,6 +12,7 @@
 //! hourwing cert --out DIR [--nodes N]
 //! hourwing cert --out DIR --revoke node-N|gateway|CERT_FILE
 //! hourwing backup-inspect --node-dir DIR
+//! hourwing offline-raft-check [--summary]
 //! hourwing --version
 //! ```
 //!
@@ -75,6 +76,7 @@ fn usage() -> ! {
     eprintln!("       hourwing cert --out DIR [--nodes N]");
     eprintln!("       hourwing cert --out DIR --revoke node-N|gateway|CERT_FILE");
     eprintln!("       hourwing backup-inspect --node-dir DIR");
+    eprintln!("       hourwing offline-raft-check [--summary]  (current node directory)");
     eprintln!("       hourwing --version");
     eprintln!("{}", host::USAGE);
     eprintln!("{}", single::USAGE);
@@ -109,6 +111,10 @@ fn main() -> ExitCode {
         .map(|n| n.get())
         .unwrap_or(4);
     let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "offline-raft-check") {
+        args.next();
+        return offline_raft_check(args);
+    }
     if args
         .peek()
         .is_some_and(|arg| matches!(arg.as_str(), "start" | "join"))
@@ -520,6 +526,41 @@ fn revoke_certificate(out: &std::path::Path, target: &str) -> ExitCode {
         println!(
             "Run `hourwing cert --out {} --nodes N` to issue a replacement identity.",
             out.display()
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+// The caller selects the node by its working directory. Do not open a store,
+// acquire a writer lock, repair the tail, or expose decoder errors or the image.
+fn offline_raft_check(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let summary = match args.next().as_deref() {
+        None => false,
+        Some("--summary") if args.next().is_none() => true,
+        _ => return ExitCode::from(2),
+    };
+    let path = std::path::Path::new("./raft-state.json");
+    let Ok(image) = hourwing_cluster::control_plane::read_raft_state_image(path) else {
+        eprintln!("hourwing: cannot validate Raft storage");
+        return ExitCode::FAILURE;
+    };
+    if summary {
+        let Ok(state) = serde_json::from_slice::<serde_json::Value>(&image) else {
+            return ExitCode::FAILURE;
+        };
+        let Some(log) = state["log"].as_object() else {
+            return ExitCode::FAILURE;
+        };
+        let report = serde_json::json!({
+            "log_empty": log.is_empty(),
+            "vote": state["vote"],
+            "committed": state["committed"],
+        });
+        println!("{report}");
+    } else {
+        println!(
+            "hourwing-offline-raft-v1 {}",
+            hourwing_cluster::version::RELEASE
         );
     }
     ExitCode::SUCCESS

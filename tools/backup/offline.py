@@ -19,6 +19,7 @@ import re
 import secrets
 import stat
 import struct
+import subprocess
 import sys
 
 
@@ -190,7 +191,7 @@ RAFT_CHUNK = 256 * 1024
 SUPPORTED_CLUSTER_VERSIONS = (1,)
 
 
-def is_catalog_field(outer, tail, key_literal):
+def is_raft_field(outer, tail, key_literal, name):
     if key_literal is None:
         return False
     prefix = ("".join(outer) + tail).rstrip(" \t\r\n")
@@ -203,18 +204,19 @@ def is_catalog_field(outer, tail, key_literal):
     if not before_key or before_key[-1] not in "{,":
         return False
     try:
-        return json.loads(key_literal) == "catalog"
+        return json.loads(key_literal) == name
     except ValueError:
         return False
 
 
-def raft_envelope(stream):
-    """Keep the outer CpStoreInner and catalog objects, omitting deeper containers."""
+def raft_envelope(stream, *, wal=False):
+    """Keep the legacy envelope or WAL header. Rust validates the embedded checkpoint."""
     outer, expected = [], []
     size = 0
     quoted = False
     escaped_at = -1
     in_catalog = False
+    in_checkpoint = False
     key_chunks = None
     key_start = 0
     key_len = 0
@@ -229,7 +231,16 @@ def raft_envelope(stream):
             if char == '"':
                 quoted = not quoted
                 if len(expected) == 1 and not in_catalog:
-                    if quoted:
+                    if in_checkpoint:
+                        in_checkpoint = False
+                        start = pos
+                    elif quoted and wal and is_raft_field(
+                            outer, chunk[start:pos], last_top_key, "checkpoint"):
+                        outer.append(chunk[start:pos + 1])
+                        size += pos + 1 - start
+                        last_top_key = None
+                        in_checkpoint = True
+                    elif quoted:
                         key_chunks, key_start, key_len = [], pos, 0
                     elif key_chunks is not None:
                         part = chunk[key_start:pos + 1]
@@ -247,7 +258,7 @@ def raft_envelope(stream):
                 require(len(expected) < 128, "excessive Raft nesting")
                 expected.append("}" if char == "{" else "]")
                 if len(expected) == 2:
-                    if char == "{" and is_catalog_field(outer, chunk[start:pos], last_top_key):
+                    if char == "{" and is_raft_field(outer, chunk[start:pos], last_top_key, "catalog"):
                         in_catalog = True
                     else:
                         outer.append(chunk[start:pos + 1])
@@ -278,7 +289,7 @@ def raft_envelope(stream):
                 key_chunks = None
                 last_top_key = None
         keep = 2 if in_catalog else 1
-        if len(expected) <= keep:
+        if len(expected) <= keep and not in_checkpoint:
             outer.append(chunk[start:])
             size += len(chunk) - start
         require(size <= 65536, "oversized Raft envelope")
@@ -286,18 +297,25 @@ def raft_envelope(stream):
     return "".join(outer)
 
 
-def check_raft(stream):
+def raft_json(stream, *, wal=False):
     # Small images get a full JSON parse. Large logs and snapshot arrays stay on disk.
     data = stream.read(RAFT_CHUNK)
     try:
         if len(data) == RAFT_CHUNK:
             stream.seek(0)
-            text = raft_envelope(stream)
+            text = raft_envelope(stream, wal=wal)
         else:
             text = data.decode("utf-8")
-        state = json.loads(text, object_pairs_hook=unique_object)
+        return json.loads(text, object_pairs_hook=unique_object)
     except (ValueError, RecursionError):
         raise BackupError("invalid or truncated Raft JSON") from None
+
+
+def check_raft(stream):
+    check_raft_fields(raft_json(stream))
+
+
+def check_raft_fields(state):
     require(isinstance(state, dict) and
             all(isinstance(state.get(key), dict) for key in ("log", "last_membership", "catalog")) and
             all(type(state.get(key)) is int and 0 <= state[key] < 1 << 64
@@ -312,6 +330,92 @@ def check_raft(stream):
             isinstance(catalog.get("storage_nodes"), dict) and
             isinstance(catalog.get("tablets"), list),
             "missing or invalid Raft state fields")
+
+
+RELEASE = b"0.1.0"
+ARCHIVE_ERROR = "use the matching hourwing binary and offline.py from a verified native archive"
+RAFT_CHANGED = "Raft files changed during backup or verification"
+
+
+def run_checker(binary, option, expected, *, cwd=None):
+    result = subprocess.run([binary, option], cwd=cwd, env={}, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    error = (ARCHIVE_ERROR if option == "--version" else
+             "invalid Raft storage or incompatible hourwing binary")
+    require(result.returncode == 0 and result.stdout == expected, error)
+
+
+def archive_binary(root):
+    # The operator verifies the archive. Never discover commands on PATH, in the
+    # environment, or under the managed host or backup being examined.
+    script = Path(__file__).resolve(strict=True)
+    archive = script.parent.parent.parent
+    require(script == archive / "tools/backup/offline.py" and
+            not any(os.path.samefile(root, p) for p in (archive, *archive.parents)),
+            ARCHIVE_ERROR)
+    for path in (archive, archive / "tools", script.parent, script):
+        info = path.lstat()
+        require(info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022, ARCHIVE_ERROR)
+    binary = archive / "hourwing"
+    try:
+        with regular(None, binary) as stream:
+            info = os.fstat(stream.fileno())
+            require(info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o6022 and
+                    os.access(binary, os.X_OK) and
+                    stream.read(4) in (b"\x7fELF", b"\xcf\xfa\xed\xfe"), ARCHIVE_ERROR)
+    except (OSError, BackupError):
+        raise BackupError(ARCHIVE_ERROR) from None
+    version = b"hourwing " + RELEASE + b" (peer protocol 1, cluster versions 1)\n"
+    run_checker(binary, "--version", version, cwd=archive)
+    return binary, fingerprint(info)
+
+
+def inspect_raft(root, nodes):
+    binary, identity = archive_binary(root)
+    # Inherit the already locked directory, including on macOS where /dev/fd/N
+    # cannot be used to traverse a directory. No path from the payload is an argument.
+    with directory(None, ".") as saved:
+        try:
+            for node in nodes:
+                require(fingerprint(binary.lstat()) == identity, ARCHIVE_ERROR)
+                os.fchdir(node)
+                run_checker(binary, "offline-raft-check", b"hourwing-offline-raft-v1 " + RELEASE + b"\n")
+            require(fingerprint(binary.lstat()) == identity, ARCHIVE_ERROR)
+        finally:
+            os.fchdir(saved)
+
+
+def raft_files(node, *, private):
+    files = {".": fingerprint(os.fstat(node))}
+    for name in os.listdir(node):
+        lower = name.casefold()
+        if lower not in ("raft-state.json", "raft-state.tmp") and not lower.startswith("raft-wal-"):
+            continue
+        info = os.stat(name, dir_fd=node, follow_symlinks=False)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                "links and special files are unsupported")
+        if private:
+            check_private(info)
+        files[name] = fingerprint(info)
+    return files
+
+
+def needs_raft_checker(node, files):
+    segments = any(name.casefold().startswith("raft-wal-") for name in files)
+    with regular(node, "raft-state.json") as stream:
+        state = raft_json(stream, wal=segments)
+    if isinstance(state, dict) and "hourwing_raft_wal" in state:
+        version = state["hourwing_raft_wal"]
+        generation = state.get("generation")
+        require(type(version) is int and version == 1 and "catalog" not in state and
+                isinstance(state.get("checkpoint"), str) and
+                type(generation) is int and 0 < generation < 1 << 64, "unsupported Raft storage format")
+        require(f"raft-wal-{generation:020d}.log" in files, "missing active Raft WAL segment")
+        return True
+    require(not segments,
+            "legacy Raft state with WAL files, recover with the same build before backing up")
+    check_raft_fields(state)
+    return False
 
 
 def crc_entry(value):
@@ -416,8 +520,6 @@ def check_node(node, number, identity, joins):
     require("tablet-genesis-pending" not in names, BOOTSTRAP_ERROR)
     if joins or "tablet-joins.json" in names:
         require(metadata(node, "tablet-joins.json") == joins, "unfinished or inconsistent join")
-    with regular(node, "raft-state.json") as raft:
-        check_raft(raft)
     with directory(node, f"node-{number}") as store, regular(store, "MANIFEST") as manifest:
         check_manifest(store, manifest)
 
@@ -475,11 +577,31 @@ def managed(root, *, source=False):
             expected.add("membership.lock")
         expected.update(f"node-{i}" for i in nodes)
         require(names == expected, "missing or unexpected state or nonlocal node")
+        locked = {}
         for number in nodes:
             node = stack.enter_context(directory(state, f"node-{number}", private=True))
             lock(stack, node, "tablet-process.lock")
+            locked[number] = node, raft_files(node, private=not source)
+
+        def unchanged():
+            # Bind the decoder's input to the inventory, including replacements
+            # between the two reads. The locks remain held through publication.
+            require(os.path.samestat(os.stat("state", dir_fd=root, follow_symlinks=False),
+                                     os.fstat(state)), RAFT_CHANGED)
+            for number, (node, files) in locked.items():
+                current = os.stat(f"node-{number}", dir_fd=state, follow_symlinks=False)
+                require(os.path.samestat(current, os.fstat(node)) and
+                        raft_files(node, private=not source) == files, RAFT_CHANGED)
+
+        wal_nodes = []
+        for number, (node, files) in locked.items():
             check_node(node, number, identity, joins)
+            if needs_raft_checker(node, files):
+                wal_nodes.append(node)
         check_tls(state)
+        if wal_nodes:
+            inspect_raft(root, wal_nodes)
+        unchanged()
         if source and not has_membership_lock:
             lock(stack, state, "membership.lock", membership=True)
             names = set(os.listdir(state))
@@ -488,7 +610,7 @@ def managed(root, *, source=False):
             require(names == expected | {"membership.lock"} and
                     topology(root, state) == (nodes, identity, joins),
                     "cluster state changed while acquiring membership lock")
-        yield nodes
+        yield nodes, unchanged
 
 
 def fingerprint(info):
@@ -594,10 +716,11 @@ def verify(bundle, expected=None, copy_to=None, *, restore_plan=False):
                 "restore-plan requires an independently recorded SHA-256 and no destination")
     require(set(os.listdir(bundle)) == {"manifest.jsonl", "data"}, "invalid backup layout")
     with regular(bundle, "manifest.jsonl", private=True) as manifest, \
-            directory(bundle, "data", private=True) as data, managed(data) as nodes:
+            directory(bundle, "data", private=True) as data, managed(data) as (nodes, unchanged):
         plan = RestorePlan(nodes) if restore_plan else None
         result = inventory(data, compare=manifest, copy_to=copy_to,
                            on_file=plan.count if plan else None)
+        unchanged()
         require(expected is None or expected == result[0], "backup differs from expected SHA-256")
         return plan.report(*result) if plan else result
 
@@ -682,11 +805,13 @@ def run(args):
     source = source.resolve(strict=True)
     with directory(None, source, private=True) as root:
         if creating:
-            with managed(root, source=True), staging(root, args.backup) as bundle:
+            with managed(root, source=True) as (_, unchanged), staging(root, args.backup) as bundle:
                 with regular(bundle, "manifest.jsonl", create=True) as manifest, \
                         directory(bundle, "data", create=True) as data:
                     result = inventory(root, copy_to=data, write=manifest, private=False)
-                return verify(bundle, result[0])
+                checked = verify(bundle, result[0])
+                unchanged()
+                return checked
         if args.command == "verify":
             return verify(root, args.sha256)
         if args.command == "restore-plan":

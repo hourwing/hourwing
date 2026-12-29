@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import struct
 import subprocess
@@ -149,6 +150,59 @@ def host_fixture(root, count=3):
 def contents(root):
     return {p.relative_to(root): None if p.is_dir() else p.read_bytes()
             for p in root.rglob("*")}
+
+
+def native_raft_round_trip(binary, disk):
+    """Called by tests/offline_raft.rs with a fresh ProductNode and its own build."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        release = root / "release"
+        script = release / "tools/backup/offline.py"
+        for folder in (release, release / "tools", script.parent):
+            folder.mkdir(mode=0o700)
+        shutil.copyfile(offline.__file__, script)
+        script.chmod(0o600)
+        shutil.copyfile(binary, release / "hourwing")
+        (release / "hourwing").chmod(0o700)
+        host, bundle, target = root / "host", root / "backup", root / "target"
+        host_fixture(host)
+        node = host / "state/node-1"
+        for path in Path(disk).iterdir():
+            if path.name == "raft-state.json" or path.name.startswith("raft-wal-"):
+                shutil.copyfile(path, node / path.name)
+        entry = json.loads((node / "raft-state.json").read_bytes())
+        segment = "raft-wal-%020d.log" % entry["generation"]
+
+        def run(*args, ok=True):
+            result = subprocess.run([sys.executable, "-B", script, *args, "--backup", bundle],
+                                    capture_output=True, text=True)
+            if result.returncode != int(not ok) or not ok and result.stdout:
+                raise AssertionError(f"unexpected {args[0]} result: {result.returncode} {result.stderr}")
+            return result.stdout
+
+        digest = run("create", "--stopped", "--dir", host).strip().split("sha256=")[1]
+        run("verify", "--sha256", digest)
+        run("restore-plan", "--sha256", digest)
+        run("restore", "--sha256", digest, "--stopped", "--dir", target)
+        if contents(target) != contents(host):
+            raise AssertionError("restored host differs from source")
+
+        # A valid inventory must not make a partial active frame or a missing segment valid.
+        active = bundle / "data/state/node-1" / segment
+        active.write_bytes(active.read_bytes() + b"H")
+        for missing in (False, True):
+            if missing:
+                active.unlink()
+            with offline.directory(None, bundle / "data", private=True) as data:
+                manifest = io.BytesIO()
+                pin, _, _ = offline.inventory(data, write=manifest)
+            (bundle / "manifest.jsonl").write_bytes(manifest.getvalue())
+            before = contents(bundle)
+            run("verify", "--sha256", pin, ok=False)
+            run("restore-plan", "--sha256", pin, ok=False)
+            run("restore", "--sha256", pin, "--stopped", "--dir", root / "invalid", ok=False)
+            if contents(bundle) != before or (root / "invalid").exists():
+                raise AssertionError("invalid backup changed or published")
 
 
 class OfflineTests(unittest.TestCase):
@@ -455,6 +509,201 @@ class OfflineTests(unittest.TestCase):
             stream.seek(0)
             with patch.object(offline, "RAFT_CHUNK", 37):
                 offline.check_raft(stream)
+
+    def wal_node(self):
+        node = self.state / "node-1"
+        write_json(node / "raft-state.json",
+                   dict(hourwing_raft_wal=1, generation=7, segment_id=7, previous_id=6,
+                        checkpoint=json.dumps(raft_state())))
+        segment = node / "raft-wal-00000000000000000007.log"
+        segment.write_bytes(b"opaque-fixture-bytes")
+        return segment
+
+    def test_large_embedded_checkpoint_is_opaque_and_complete_copy_is_verified(self):
+        segment = self.wal_node()
+        entry = segment.parent / "raft-state.json"
+        state = raft_state()
+        state["log"] = {"1": ('\\"{}雪' * 40000)}
+        image = dict(checkpoint=json.dumps(state, ensure_ascii=False), hourwing_raft_wal=1,
+                     generation=7, segment_id=7, previous_id=6)
+        raw = json.dumps(image, ensure_ascii=False).replace('"checkpoint"', r'"\u0063heckpoint"')
+        entry.write_text(raw, encoding="utf-8")
+        with patch.object(offline, "RAFT_CHUNK", 37):
+            with entry.open("rb") as stream:
+                self.assertEqual(offline.raft_json(stream, wal=True), dict(image, checkpoint=""))
+        with patch.object(offline, "inspect_raft") as inspect:
+            digest = self.invoke(self.create).strip().split("sha256=")[1]
+            self.invoke(self.verify + ["--sha256", digest])
+            self.invoke(self.plan + ["--sha256", digest])
+            self.invoke(self.restore + ["--sha256", digest])
+            self.assertEqual(inspect.call_count, 5)
+            self.assertTrue(all(len(call.args[1]) == 1 for call in inspect.call_args_list))
+            self.assertEqual(contents(self.host), contents(self.target))
+            self.assertIn(segment.name, self.manifest.read_text())
+            entry.write_text(raw[:-1] + ',"hourwing_raft_wal":1}', encoding="utf-8")
+            self.create[4] = self.base / "other"
+            self.assertIn("duplicate", self.invoke(self.create, False))
+            self.assertEqual(inspect.call_count, 5)
+
+    def test_wal_discriminator_and_reserved_names_never_fall_back(self):
+        segment = self.wal_node()
+        path = segment.parent / "raft-state.json"
+        good = path.read_text()
+        entry = json.loads(good)
+        old = raft_state()
+        invalid = [json.dumps(old), good[:-1], good[:-1] + ',"hourwing_raft_wal":1}',
+                   json.dumps(dict(entry, **old)), json.dumps(dict(entry, generation=True))]
+        for version in (True, 1.0, None, 2, "1"):
+            invalid.append(json.dumps(dict(entry, hourwing_raft_wal=version)))
+        with patch.object(offline.subprocess, "run", side_effect=AssertionError("unexpected checker")):
+            for payload in invalid:
+                path.write_text(payload)
+                self.invoke(self.create, False)
+            path.write_text(good)
+            segment.rename(segment.with_name("raft-wal-stray"))
+            self.assertIn("missing active", self.invoke(self.create, False))
+            write_json(path, old)
+            self.assertIn("recover with the same build", self.invoke(self.create, False))
+            self.assertFalse((self.state / "membership.lock").exists())
+            self.assertFalse(self.bundle.exists())
+
+    def test_wal_external_links_and_special_files_rejected_before_inspection(self):
+        segment = self.wal_node()
+        external = self.base / "external"
+        segment.rename(external)
+        with patch.object(offline.subprocess, "run", side_effect=AssertionError("unexpected checker")):
+            for link in (os.symlink, os.link):
+                link(external, segment)
+                self.assertIn("links", self.invoke(self.create, False))
+                segment.unlink()
+            segment.touch()
+            pending = segment.parent / "raft-state.tmp"
+            os.link(external, pending)
+            self.assertIn("links", self.invoke(self.create, False))
+            pending.unlink()
+            segment.unlink()
+            os.mkfifo(segment)
+            self.assertIn("special files", self.invoke(self.create, False))
+        self.assertEqual(external.read_bytes(), b"opaque-fixture-bytes")
+        self.assertFalse((self.state / "membership.lock").exists())
+
+    def test_only_verified_archive_path_and_expected_checker_response(self):
+        segment = self.wal_node()
+        archive = self.base / "archive"
+        script = archive / "tools/backup/offline.py"
+        for folder in (archive, archive / "tools", script.parent):
+            folder.mkdir(mode=0o700)
+        script.touch(mode=0o600)
+        binary = archive / "hourwing"
+        other = segment.parent / "hourwing"
+        other.write_bytes(b"\x7fELF")
+        other.chmod(0o700)
+        previous = Path.cwd()
+        with patch.object(offline, "__file__", str(script)), \
+                patch.dict(os.environ, {"HOURWING_BIN": str(other), "PATH": str(other.parent)}), \
+                patch.object(offline.subprocess, "run") as run:
+            self.invoke(self.create, False)
+            binary.symlink_to(other)
+            self.invoke(self.create, False)
+            binary.unlink()
+            binary.write_bytes(b"#!/bin/sh\nexit 0\n")
+            binary.chmod(0o700)
+            self.invoke(self.create, False)
+            binary.write_bytes(b"\x7fELF")
+            binary.chmod(0o777)
+            self.invoke(self.create, False)
+            binary.chmod(0o700)
+            archive.rename(segment.parent / "archive")
+            with patch.object(offline, "__file__", str(segment.parent / "archive/tools/backup/offline.py")):
+                self.invoke(self.create, False)
+            (segment.parent / "archive").rename(archive)
+            run.assert_not_called()
+
+            def respond(command, **options):
+                self.assertEqual(command[0], binary)
+                self.assertEqual(options["env"], {})
+                self.assertIs(options["stderr"], subprocess.DEVNULL)
+                if command[1:] == ["--version"]:
+                    self.assertEqual(options["cwd"], archive)
+                    return subprocess.CompletedProcess(command, 0, version)
+                self.assertEqual(command[1:], ["offline-raft-check"])
+                self.assertTrue(Path.cwd().samefile(segment.parent))
+                return subprocess.CompletedProcess(command, code, reply)
+
+            run.side_effect = respond
+            version = b"hourwing 0.0.1 (peer protocol 1, cluster versions 1)\n"
+            self.invoke(self.create, False)
+            run.assert_called_once()
+            version = b"hourwing 0.1.0 (peer protocol 1, cluster versions 1)\n"
+            for code, reply in [(1, b"hourwing-offline-raft-v1 0.1.0\n"),
+                                (0, b"hourwing-offline-raft-v1 0.2.0\n"), (0, b"opaque-fixture-bytes")]:
+                self.assertIn("invalid Raft storage", self.invoke(self.create, False))
+                self.assertEqual(Path.cwd(), previous)
+        self.assertFalse((self.state / "membership.lock").exists())
+        self.assertFalse(self.bundle.exists())
+
+    def test_wal_changes_during_inspection_or_inventory_prevent_publication(self):
+        segment = self.wal_node()
+        path = segment.parent / "raft-state.json"
+        for target in (segment, path):
+            def replace(root, nodes):
+                spare = self.base / "replacement"
+                spare.write_bytes(target.read_bytes())
+                spare.replace(target)
+
+            with patch.object(offline, "inspect_raft", replace):
+                self.assertIn("changed", self.invoke(self.create, False))
+            self.assertFalse((self.state / "membership.lock").exists())
+        inventory = offline.inventory
+
+        def edit(root, **options):
+            result = inventory(root, **options)
+            if options.get("write"):
+                segment.write_bytes(b"x" * segment.stat().st_size)
+            return result
+
+        with patch.object(offline, "inspect_raft"), patch.object(offline, "inventory", edit):
+            self.assertIn("changed", self.invoke(self.create, False))
+        self.assertFalse(self.bundle.exists())
+
+    def test_same_inode_append_after_reader_sample_or_after_segment_copy_is_refused(self):
+        segment = self.wal_node()
+        relative = segment.relative_to(self.host)
+
+        def append(path):
+            before = path.stat()
+            with path.open("ab") as stream:
+                stream.write(b"additional bytes")
+            self.assertTrue(os.path.samestat(before, path.stat()))
+
+        # The reader may report success for the complete prefix it sampled.
+        with patch.object(offline, "inspect_raft", side_effect=lambda *_: append(segment)):
+            self.assertIn("changed", self.invoke(self.create, False))
+        self.assertFalse((self.state / "membership.lock").exists())
+        self.assertFalse(self.bundle.exists())
+        entries = offline.entries
+
+        def grow(src, dst=None, **options):
+            for record in entries(src, dst, **options):
+                yield record
+                # This file has already passed its individual before/after checks.
+                if record.get("file") == str(relative) and os.path.samefile(src, root):
+                    append(root / relative)
+
+        with patch.object(offline, "inspect_raft"):
+            root = self.host
+            with patch.object(offline, "entries", grow):
+                self.assertIn("changed", self.invoke(self.create, False))
+            self.assertFalse(self.bundle.exists())
+            digest = self.invoke(self.create).strip().split("sha256=")[1]
+            root = self.bundle / "data"
+            active = root / relative
+            original = active.read_bytes()
+            for command in (self.verify, self.plan, self.restore):
+                with patch.object(offline, "entries", grow):
+                    self.assertIn("changed", self.invoke(command + ["--sha256", digest], False))
+                self.assertFalse(self.target.exists())
+                active.write_bytes(original)
 
     def test_large_raft_structural_check_uses_bounded_reads(self):
         class LimitedReader(io.BytesIO):
