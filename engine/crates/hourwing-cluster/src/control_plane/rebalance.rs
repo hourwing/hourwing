@@ -34,6 +34,45 @@ pub(crate) struct RebalanceCandidate {
     pub(crate) urgent_evacuation: bool,
 }
 
+// Keep the watch's debounce key coarse. A proposal must still match the
+// specific transfer selected before probing, even if only disk reports changed.
+#[derive(Debug, PartialEq, Eq)]
+struct RebalanceSelection {
+    candidate: RebalanceCandidate,
+    transfer: Transfer,
+    reason: EvacuationReason,
+}
+
+impl RebalanceSelection {
+    fn new(
+        term: u64,
+        catalog: &CpReplicatedCatalog,
+        (transfer, reason): (Transfer, EvacuationReason),
+    ) -> Self {
+        Self {
+            candidate: RebalanceCandidate {
+                term,
+                catalog_version: catalog.catalog_version,
+                storage_nodes: catalog.storage_nodes.len(),
+                urgent_evacuation: reason.is_urgent(),
+            },
+            transfer,
+            reason,
+        }
+    }
+
+    fn confirmed_request(
+        &self,
+        current: Option<Self>,
+        plan: StorageExpansion,
+    ) -> Option<CpRequest> {
+        (current.as_ref() == Some(self)).then_some(CpRequest::BeginRebalance {
+            version: self.candidate.catalog_version,
+            plan,
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Transfer {
     from: u64,
@@ -772,12 +811,12 @@ impl socket::SocketControlPlane {
             return None;
         }
         drop(state);
-        self.ready_for_rebalance()
+        self.ready_for_rebalance().map(|choice| choice.candidate)
     }
 
     /// A probe is only advisory. Recheck the same version, term and installed
     /// epochs after collecting loads and before committing the plan.
-    fn ready_for_rebalance(&self) -> Option<RebalanceCandidate> {
+    fn ready_for_rebalance(&self) -> Option<RebalanceSelection> {
         let voter = &self.voter;
         if !voter.is_raft_leader() {
             return None;
@@ -813,14 +852,11 @@ impl socket::SocketControlPlane {
         {
             return None;
         }
-        let (_, reason) =
-            choose_rebalance_transfer(&voter.slow_disk, &voter.disk_watermarks, catalog, &up, now)?;
-        Some(RebalanceCandidate {
-            term: vol.observed_leader_term,
-            catalog_version: catalog.catalog_version,
-            storage_nodes: catalog.storage_nodes.len(),
-            urgent_evacuation: reason.is_urgent(),
-        })
+        Some(RebalanceSelection::new(
+            vol.observed_leader_term,
+            catalog,
+            choose_rebalance_transfer(&voter.slow_disk, &voter.disk_watermarks, catalog, &up, now)?,
+        ))
     }
 
     pub(crate) fn begin_rebalance(
@@ -830,53 +866,41 @@ impl socket::SocketControlPlane {
     ) -> Result<(), String> {
         let now = self.voter.clock.now();
         let (majority, term, silence) = self.voter.refresh_quorum_contact(now);
-        if !majority
-            || term != expected.term
-            || silence != 0
-            || self.ready_for_rebalance() != Some(expected)
-        {
+        if !majority || term != expected.term || silence != 0 {
             return Ok(());
         }
-        let (plan, reason, paths) = {
-            let vol = self.voter.volatile.lock();
+        let Some(choice) = self
+            .ready_for_rebalance()
+            .filter(|choice| choice.candidate == expected)
+        else {
+            return Ok(());
+        };
+        let (plan, paths) = {
             let state = self.voter.store.inner.read();
             let catalog = &state.catalog;
             if catalog.catalog_version != expected.catalog_version {
                 return Ok(());
             }
-            let up = vol.up_nodes(catalog, now, self.voter.lease_timing.t_detect_ns);
-            let Some((transfer, reason)) = choose_rebalance_transfer(
-                &self.voter.slow_disk,
-                &self.voter.disk_watermarks,
-                catalog,
-                &up,
-                now,
-            ) else {
-                return Ok(());
-            };
-            let plan = transfer.select(catalog, loads);
+            let plan = choice.transfer.select(catalog, loads);
             let paths = reachability::Paths::for_plan(catalog, term, &plan);
-            (plan, reason, paths)
+            (plan, paths)
         };
-        if !reason.is_urgent() && !self.plan_reachable(paths) {
+        if !choice.reason.is_urgent() && !self.plan_reachable(paths) {
             return Ok(());
         }
         let Some(_planning) = self.planning.try_lock() else {
             return Ok(());
         };
-        if self.ready_for_rebalance() != Some(expected) {
-            return Ok(());
-        }
         let description = (plan.node, plan.primaries.len(), plan.secondaries.len());
+        let Some(request) = choice.confirmed_request(self.ready_for_rebalance(), plan) else {
+            return Ok(());
+        };
         let reply = self
             .voter
-            .propose(CpRequest::BeginRebalance {
-                version: expected.catalog_version,
-                plan,
-            })
+            .propose(request)
             .map_err(|error| error.to_string())?;
         if matches!(reply, CpResponse::CatalogVersion(_)) {
-            match reason {
+            match choice.reason {
                 EvacuationReason::SlowDisk => {
                     self.voter.slow_disk.note_migration();
                     tracing::warn!(
@@ -1502,6 +1526,57 @@ mod tests {
             total_bytes: total,
             available_bytes: avail,
         }
+    }
+
+    #[test]
+    fn drain_rechecks_selected_transfer_when_disk_excludes_the_original_target() {
+        let mut state = initial(4, 4);
+        assert!(matches!(
+            state.apply_request(CpRequest::SetNodeDrain {
+                node_id: 1,
+                draining: true,
+            }),
+            CpResponse::CatalogVersion(_)
+        ));
+        let slow = slow_disk::SlowDiskMonitor::default();
+        let disk = disk_watermarks::DiskWatermarkMonitor::default();
+        let up = BTreeSet::from([1, 2, 3, 4]);
+        let t0 = MonoInstant(1_000_000_000);
+        let t1 = MonoInstant(t0.0 + 1);
+        for &id in &up {
+            disk.record(NodeId(id), t0, disk_report_pct(40.0));
+        }
+        let choose = |now| {
+            let selected = choose_rebalance_transfer(&slow, &disk, &state, &up, now).unwrap();
+            RebalanceSelection::new(1, &state, selected)
+        };
+        let original = choose(t0);
+        let plan = original.transfer.select(&state, &BTreeMap::new());
+        assert_eq!(plan, moves(2, [1], []));
+
+        // The same drain is still urgent, but its zero-copy target is now
+        // excluded. Committing the old intent would block the valid copy to 3.
+        disk.record(NodeId(2), t1, disk_report_pct(90.0));
+        let current = choose(t1);
+        assert_eq!(original.candidate, current.candidate);
+        assert!(!eligible_new_targets(&state, &slow, &disk, &up, t1).contains(&plan.node));
+        // Followers still replay the intent, and a live target cannot be cancelled.
+        let mut replay = state.clone();
+        assert!(matches!(
+            replay.start_rebalance(state.catalog_version, plan.clone()),
+            CpResponse::CatalogVersion(_)
+        ));
+        assert!(!replay.can_cancel_rebalance(&plan));
+        assert!(original.confirmed_request(Some(current), plan).is_none());
+
+        let next = choose(t1);
+        let plan = next.transfer.select(&state, &BTreeMap::new());
+        assert_eq!(plan, moves(3, [1], []));
+        let request = next.confirmed_request(Some(choose(t1)), plan).unwrap();
+        assert!(matches!(
+            state.apply_request(request),
+            CpResponse::CatalogVersion(_)
+        ));
     }
 
     #[test]
