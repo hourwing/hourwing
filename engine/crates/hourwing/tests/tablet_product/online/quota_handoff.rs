@@ -216,6 +216,47 @@ fn catalog_placements(state: &Value) -> BTreeMap<u64, TabletPlacement> {
         .collect()
 }
 
+struct QuotaJoinPoll<'a> {
+    dir: &'a std::ffi::OsStr,
+    version: Option<u64>,
+    applied: Option<u64>,
+    storage_count: Option<usize>,
+    expansion_active: bool,
+    target: Option<u64>,
+    node4_primary: Option<bool>,
+}
+
+impl QuotaJoinPoll<'_> {
+    fn unmet(&self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.storage_count != Some(4)).then_some("ready_nodes"),
+            self.expansion_active.then_some("finished"),
+            (self.node4_primary != Some(true)).then_some("took_primary"),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+impl Drop for QuotaJoinPoll<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            eprintln!(
+                "quota_handoff dir={:?} last voter=1 catalog_version={:?} applied={:?} \
+                 storage_count={:?} expansion_active={} target={:?} node4_primary={:?} unmet={:?}",
+                self.dir,
+                self.version,
+                self.applied,
+                self.storage_count,
+                self.expansion_active,
+                self.target,
+                self.node4_primary,
+                self.unmet().collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
 fn wait_for_catalog_synced(nodes: &[Node], min_version: u64, expected_storage_nodes: usize) {
     let label = format!(
         "all {expected_storage_nodes} storage nodes synced to catalog_version >= {min_version}"
@@ -762,16 +803,31 @@ fn online_expansion_3_to_4_preserves_active_series_quota_across_handoff_and_ingr
         .map(|node| node.child.as_ref().unwrap().id())
         .collect();
     nodes.push(join(root.path(), &tls, &config, 4));
+    let dir = root.path().file_name().unwrap_or_default();
+    let mut last = None;
     eventually("3->4 expansion completed with node 4 primaries", || {
+        // A failed read must not report an earlier poll as the timeout observation.
+        drop(last.take());
         let state = raft_disk_state(&nodes[0]);
         let catalog = &state["catalog"];
-        let ready_nodes = catalog["storage_nodes"].as_object()?.len() == 4;
-        let finished = catalog["expansion"].is_null();
-        let took_primary = catalog["tablets"]
-            .as_array()?
-            .iter()
-            .any(|tablet| tablet["primary"] == 4);
-        (ready_nodes && finished && took_primary).then_some(())
+        let poll = QuotaJoinPoll {
+            dir,
+            version: catalog["catalog_version"].as_u64(),
+            applied: state["last_applied_log"]["index"].as_u64(),
+            storage_count: catalog["storage_nodes"]
+                .as_object()
+                .map(|nodes| nodes.len()),
+            expansion_active: !catalog["expansion"].is_null(),
+            target: catalog["expansion"]["node"].as_u64(),
+            node4_primary: catalog["tablets"]
+                .as_array()
+                .map(|tablets| tablets.iter().any(|tablet| tablet["primary"] == 4)),
+        };
+        if poll.unmet().next().is_none() {
+            return Some(());
+        }
+        last = Some(poll);
+        None
     });
     wait_for_ready_ingresses(&nodes);
     let settled = wait_for_dual_coverage(&nodes[0], "both copies verified after 3->4 expansion");
