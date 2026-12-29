@@ -10,8 +10,8 @@
 //!    process, the old process exits cleanly (`SIGTERM` + `wait()` on Unix) and both its client and
 //!    peer loopback ports refuse connections.
 //! 2. **Persisted data copy completeness & original retention**: every persisted artifact under
-//!    `disk/` (`tablet-identity.json`, `tablet-enrolled`, `raft-state.json`, `cluster_meta.json`,
-//!    and `node-{id}/` storage pool files, excluding the ephemeral `tablet-process.lock`) is copied
+//!    `disk/` (identity and enrollment, Raft checkpoint and WAL, `cluster_meta.json`, and
+//!    `node-{id}/` storage pool files, excluding the ephemeral `tablet-process.lock`) is copied
 //!    byte-for-byte into `moved-root/node-{id}/disk`, while the original `process-{id}/disk`
 //!    directory stays untouched through the entire rotation and final cold restart.
 //! 3. **Membership & configuration stability**: the other two founding voters keep Raft majority
@@ -388,8 +388,7 @@ fn assert_peer_addrs_unchanged(
     );
 }
 
-fn node_held_tablets(node: &Node) -> BTreeSet<u64> {
-    let status = node.status().unwrap();
+fn node_held_tablets(status: &Value) -> BTreeSet<u64> {
     status["storage"]["tablets"]
         .as_array()
         .unwrap()
@@ -982,7 +981,9 @@ fn founding_voters_sequential_data_dir_move_preserves_identity_metadata_and_read
 
         let old_disk = nodes[idx].dir.join("disk");
         let old_disk_canon = old_disk.canonicalize().unwrap();
-        let pre_tablets = node_held_tablets(&nodes[idx]);
+        let pre_status = nodes[idx].status().unwrap();
+        let pre_tablets = node_held_tablets(&pre_status);
+        let pre_applied = pre_status["raft"]["applied"]["index"].as_u64().unwrap();
         assert!(
             !pre_tablets.is_empty(),
             "step {step}: founding voter node {target_id} held no tablets before move"
@@ -1091,6 +1092,16 @@ fn founding_voters_sequential_data_dir_move_preserves_identity_metadata_and_read
         let new_dir = moved_root.join(format!("node-{target_id}"));
         let new_disk = new_dir.join("disk");
         let pre_snapshot = copy_persisted_disk_dir(&old_disk, &new_disk, target_id);
+        // Check the stopped copy before its first open can repair or catch up anything.
+        let copied = read_raft_disk_state(&new_disk).expect("read copied voter Raft state");
+        let copied_applied = copied["last_applied_log"]["index"].as_u64().unwrap();
+        assert!(
+            copied_applied >= pre_applied,
+            "step {step}: copied voter {target_id} regressed from {pre_applied} to {copied_applied}"
+        );
+        let copied_routes = &copied["catalog"]["route_key_to_scope"];
+        assert_eq!(copied_routes[ROUTE_KEY], initial_scope.0);
+        assert!(copied_routes.get(&down_route_key).is_none());
         let copied_files = pre_snapshot.len();
         retained_originals.insert(target_id, (old_disk, pre_snapshot));
         eprintln!(
@@ -1152,9 +1163,20 @@ fn founding_voters_sequential_data_dir_move_preserves_identity_metadata_and_read
         );
         current_pids.insert(target_id, new_pid);
 
-        wait_for_dual_coverage(
+        let caught_up = wait_for_dual_coverage(
             &nodes[idx],
             &format!("step {step}: dual coverage after moving node {target_id}"),
+        );
+        let reported = moved_status["raft"]["applied"]["index"].as_u64().unwrap();
+        let observed = caught_up["last_applied_log"]["index"].as_u64().unwrap();
+        assert!(
+            observed >= reported && reported > copied_applied,
+            "step {step}: voter {target_id} applied index on copy={copied_applied}, after rejoin={reported}, live image={observed}"
+        );
+        assert_eq!(
+            caught_up["catalog"]["route_key_to_scope"][&down_route_key],
+            moved_status["raft"]["routes"][&down_route_key],
+            "step {step}: moved voter {target_id} live image lacks the route it missed"
         );
         let caught_up_fences = verify_physical_dual_replicas(&nodes, true);
         for tid in 1..=u64::from(TABLETS) {
@@ -1165,7 +1187,7 @@ fn founding_voters_sequential_data_dir_move_preserves_identity_metadata_and_read
                 caught_up_fences[&tid].3
             );
         }
-        let post_tablets = node_held_tablets(&nodes[idx]);
+        let post_tablets = node_held_tablets(&nodes[idx].status().unwrap());
         assert!(
             pre_tablets.is_subset(&post_tablets),
             "step {step}: moved node {target_id} did not reclaim its tablets (pre={pre_tablets:?}, post={post_tablets:?})"

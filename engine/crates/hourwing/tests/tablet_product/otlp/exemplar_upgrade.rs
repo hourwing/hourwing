@@ -961,7 +961,7 @@ fn tablet_product_exemplars_survive_rolling_upgrade_rollback_and_raise() {
         [2, 2, 2],
         "all NEXT nodes raised to cluster version 2",
     );
-    wait_for_dual_coverage(
+    crate::upgrade::wait_for_next_dual_coverage(
         &nodes[(leader - 1) as usize],
         "post-raise RF=2 dual coverage",
     );
@@ -1023,7 +1023,7 @@ fn tablet_product_exemplars_survive_rolling_upgrade_rollback_and_raise() {
         [2, 2, 2],
         "recovered [NEXT, NEXT, NEXT] at cluster version 2",
     );
-    wait_for_dual_coverage(
+    crate::upgrade::wait_for_next_dual_coverage(
         &nodes[(leader - 1) as usize],
         "post-recovery RF=2 dual coverage",
     );
@@ -1043,7 +1043,7 @@ fn tablet_product_exemplars_survive_rolling_upgrade_rollback_and_raise() {
         [2, 2, 2],
         "full cold restart at cluster version 2",
     );
-    wait_for_dual_coverage(
+    crate::upgrade::wait_for_next_dual_coverage(
         &nodes[(leader - 1) as usize],
         "post-cold-restart RF=2 dual coverage",
     );

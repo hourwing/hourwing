@@ -14,6 +14,58 @@ mod learner_raise;
 pub(super) mod native_histograms;
 
 const NEXT: &str = "peer=1..=2,cluster=1..=2";
+const OBSERVE_DIR: &str = "HOURWING_TEST_RAFT_OBSERVE_DIR";
+
+// The version range is cached per process. Select NEXT before the first read
+// in an isolated copy of this test binary, without retrying a failed v1 read.
+fn read_next_raft_disk_state(dir: &Path) -> Result<Value, String> {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "upgrade::raft_readers_reject_corrupt_state",
+            "--nocapture",
+        ])
+        .env("HOURWING_TEST_VERSIONS", NEXT)
+        .env(OBSERVE_DIR, dir)
+        .output()
+        .expect("start NEXT Raft observer");
+    assert!(
+        output.status.success(),
+        "NEXT Raft observer exited with {}",
+        output.status
+    );
+    // libtest writes its own output to stdout. Keep the image in the private
+    // stderr pipe and distinguish a reader error from a missing/broken child.
+    serde_json::from_slice(&output.stderr).expect("expected one NEXT Raft observation")
+}
+
+#[test]
+fn raft_readers_reject_corrupt_state() {
+    if let Some(dir) = std::env::var_os(OBSERVE_DIR) {
+        assert_eq!(hourwing_cluster::version::cluster_versions().max, 2);
+        let result = read_raft_disk_state(Path::new(&dir));
+        let encoded = serde_json::to_vec(&result).unwrap();
+        std::io::stderr().write_all(&encoded).unwrap();
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("raft-state.json");
+    fs::write(&path, b"{").unwrap();
+    assert!(read_raft_disk_state(dir.path()).is_err());
+    assert!(read_next_raft_disk_state(dir.path()).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"{");
+}
+
+#[cfg(unix)]
+fn next_raft_disk_state(node: &Node) -> Value {
+    read_next_raft_disk_state(&node.dir.join("disk"))
+        .unwrap_or_else(|err| panic!("node {} NEXT Raft state: {err}", node.id))
+}
+
+#[cfg(unix)]
+pub(super) fn wait_for_next_dual_coverage(node: &Node, label: &str) -> Value {
+    wait_for_dual_coverage_with(label, || next_raft_disk_state(node))
+}
 
 /// Starts `node` on its existing disk as this release (`None`) or as the one `versions` names.
 fn start_release(node: &mut Node, config: &Path, versions: Option<&str>) {
@@ -201,9 +253,9 @@ fn learners(node: &Node) -> Option<Value> {
     Some(node.status().ok()?["raft"]["learners"].clone())
 }
 
-/// Each tablet's epoch and members, as the catalog `node` persisted records them.
-fn members(node: &Node) -> Vec<(u64, u64, u64, u64)> {
-    raft_disk_state(node)["catalog"]["tablets"]
+/// Each tablet's epoch and members in the observed catalog.
+fn members(state: &Value) -> Vec<(u64, u64, u64, u64)> {
+    state["catalog"]["tablets"]
         .as_array()
         .unwrap()
         .iter()
@@ -238,8 +290,8 @@ fn tablet_product_join_needs_a_build_that_runs_the_cluster_version() {
         (applied_versions(&nodes)? == [2, 2, 2]).then_some(())
     });
     write_series(&nodes, 0..8);
-    wait_for_dual_coverage(&nodes[0], "both copies verified after the upgrade");
-    let before = members(&nodes[0]);
+    let covered = wait_for_next_dual_coverage(&nodes[0], "both copies verified after the upgrade");
+    let before = members(&covered);
 
     // The joiner runs this release, which cannot run cluster version 2. Running processes read
     // the new join list from the manifest.
@@ -255,13 +307,13 @@ fn tablet_product_join_needs_a_build_that_runs_the_cluster_version() {
     for node in &nodes {
         assert_eq!(learners(node).unwrap(), json!([]), "node {}", node.id);
     }
-    let state = raft_disk_state(&nodes[leader as usize - 1]);
+    let state = next_raft_disk_state(&nodes[leader as usize - 1]);
     assert_eq!(
         state["catalog"]["storage_nodes"].as_object().unwrap().len(),
         3
     );
     assert!(state["catalog"]["expansion"].is_null());
-    assert_eq!(members(&nodes[leader as usize - 1]), before);
+    assert_eq!(members(&state), before);
     let log = fs::read_to_string(nodes[leader as usize - 1].dir.join("restart.log")).unwrap();
     assert!(
         log.contains("node 4 has not announced a build that runs cluster version 2"),
@@ -274,7 +326,7 @@ fn tablet_product_join_needs_a_build_that_runs_the_cluster_version() {
     nodes.push(late);
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
-        let catalog = raft_disk_state(&nodes[0])["catalog"].clone();
+        let catalog = next_raft_disk_state(&nodes[0])["catalog"].clone();
         if learners(&nodes[0]) == Some(json!([4]))
             && catalog["expansion"].is_null()
             && catalog["storage_nodes"].as_object().unwrap().len() == 4
@@ -285,7 +337,7 @@ fn tablet_product_join_needs_a_build_that_runs_the_cluster_version() {
         thread::sleep(Duration::from_millis(250));
     }
     ready(&nodes);
-    wait_for_dual_coverage(&nodes[0], "both copies verified after the join");
+    wait_for_next_dual_coverage(&nodes[0], "both copies verified after the join");
     assert_eq!(applied_versions(&nodes).unwrap(), [2, 2, 2, 2]);
     write_series(&nodes, 8..16);
     wait_for_query_readiness(&nodes[3], "", "count(upgrade_probe)", &["16"]);

@@ -1603,7 +1603,7 @@ fn tablet_product_native_histograms_survive_rolling_upgrade_rollback_and_cold_re
     eventually("cluster version 2 everywhere", || {
         (applied_versions(&nodes)? == [2, 2, 2]).then_some(())
     });
-    wait_for_dual_coverage(&nodes[0], "RF=2 dual coverage after cluster_version raise");
+    wait_for_next_dual_coverage(&nodes[0], "RF=2 dual coverage after cluster_version raise");
     verify_ledger_across_all_ingresses(&nodes, ROUTE, &ledger, "stage4-post-raise-before-write");
 
     write_native_wave(
@@ -1645,7 +1645,7 @@ fn tablet_product_native_histograms_survive_rolling_upgrade_rollback_and_cold_re
     );
     start_release(&mut nodes[1], &config, Some(NEXT));
     ready(&nodes);
-    wait_for_dual_coverage(&nodes[0], "RF=2 dual coverage before full cold restart");
+    wait_for_next_dual_coverage(&nodes[0], "RF=2 dual coverage before full cold restart");
 
     // Stage 5: Full-cluster same-disk cold restart (stop followers first, then leader, verify all
     // processes are down, then cold-start all three on their preserved disks at NEXT).
@@ -1687,7 +1687,7 @@ fn tablet_product_native_histograms_survive_rolling_upgrade_rollback_and_cold_re
         "cluster version 2 everywhere after full cold restart",
         || (applied_versions(&nodes)? == [2, 2, 2]).then_some(()),
     );
-    wait_for_dual_coverage(&nodes[0], "RF=2 dual coverage after full cold restart");
+    wait_for_next_dual_coverage(&nodes[0], "RF=2 dual coverage after full cold restart");
     for node in &nodes {
         let restarted_pid = node.status().unwrap()["storage"]["pid"].as_u64().unwrap();
         assert_ne!(

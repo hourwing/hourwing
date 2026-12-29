@@ -1138,7 +1138,7 @@ fn strict_tenant_metadata_survives_rolling_upgrade_rollback_raise_and_cold_resta
         [2, 2, 2],
         "all NEXT nodes raised to cluster version 2",
     );
-    wait_for_dual_coverage(
+    crate::upgrade::wait_for_next_dual_coverage(
         &nodes[(leader - 1) as usize],
         "post-raise RF=2 dual coverage",
     );
@@ -1202,7 +1202,7 @@ fn strict_tenant_metadata_survives_rolling_upgrade_rollback_raise_and_cold_resta
         [2, 2, 2],
         "recovered [NEXT, NEXT, NEXT] at cluster version 2",
     );
-    wait_for_dual_coverage(
+    crate::upgrade::wait_for_next_dual_coverage(
         &nodes[(leader - 1) as usize],
         "post-recovery RF=2 dual coverage",
     );
@@ -1221,7 +1221,7 @@ fn strict_tenant_metadata_survives_rolling_upgrade_rollback_raise_and_cold_resta
         [2, 2, 2],
         "full cold restart at cluster version 2",
     );
-    wait_for_dual_coverage(
+    crate::upgrade::wait_for_next_dual_coverage(
         &nodes[(leader - 1) as usize],
         "post-cold-restart RF=2 dual coverage",
     );

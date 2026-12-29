@@ -1456,8 +1456,56 @@ fn write_probe_pair(node: &Node, ids: [&str; 2], offset: i64, values: [f64; 2]) 
     eprintln!("{label}: HTTP {status} ids={ids:?} values={values:?}");
 }
 
+// A live image includes complete frames since the checkpoint. Only the writer knows
+// whether sync has returned. Never turn a failed read into an older observation.
+fn read_raft_disk_state(node_dir: &Path) -> Result<Value, String> {
+    let image =
+        hourwing_cluster::control_plane::read_raft_state_image(&node_dir.join("raft-state.json"))?;
+    serde_json::from_slice(&image).map_err(|err| format!("decode Raft state image: {err}"))
+}
+
 fn raft_disk_state(node: &Node) -> Value {
-    serde_json::from_slice(&fs::read(node.dir.join("disk/raft-state.json")).unwrap()).unwrap()
+    read_raft_disk_state(&node.dir.join("disk"))
+        .unwrap_or_else(|err| panic!("node {} Raft state: {err}", node.id))
+}
+
+#[test]
+fn tablet_product_interrupted_boot_has_empty_raft_log_and_rejects_missing_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = reserved.local_addr().unwrap().to_string();
+    let (mut nodes, _, config) = prepare_storage_cluster_named(
+        temp.path(),
+        json!({"cluster": "interrupted-boot"}),
+        3,
+        8,
+        |peer| json!(peer),
+    );
+    let node = &mut nodes[0];
+    // As in the Compose quickstart, fail after enrollment but before genesis.
+    node.start_with_options(&config, true, &["--peer-listen", &addr]);
+    let exit = node.child.take().unwrap().wait().unwrap();
+    let log = fs::read_to_string(node.dir.join("first.log")).unwrap();
+    assert!(
+        !exit.success() && log.contains(&format!("bind tablet RPC {addr}")),
+        "{log}"
+    );
+    let disk = node.dir.join("disk");
+    assert!(disk.join("tablet-enrolled").is_file());
+    assert!(disk.join("tablet-genesis-pending").is_file());
+    assert_eq!(raft_disk_state(node)["log"], json!({}));
+
+    let raft = disk.join("raft-state.json");
+    fs::rename(&raft, temp.path().join("saved-raft")).unwrap();
+    assert!(read_raft_disk_state(&disk).is_err());
+    node.start_with_options(&config, false, &["--peer-listen", &addr]);
+    let exit = node.child.take().unwrap().wait().unwrap();
+    let log = fs::read_to_string(node.dir.join("restart.log")).unwrap();
+    assert!(
+        !exit.success() && log.contains("open raft-state.json"),
+        "{log}"
+    );
+    assert!(!raft.try_exists().unwrap());
 }
 
 fn placement(state: &Value, tablet: u64) -> &Value {
@@ -1470,7 +1518,7 @@ fn placement(state: &Value, tablet: u64) -> &Value {
 }
 
 // Correlate the public write ACK with both members' own durable and committed
-// prefixes and the placement persisted by a live Raft voter.
+// prefixes and the placement observed on a live Raft voter.
 fn check_live_receipts(nodes: &[Node], tablets: [u64; 2], previous: [u64; 2]) -> [u64; 2] {
     let raft = raft_disk_state(nodes.iter().find(|n| n.child.is_some()).unwrap());
     std::array::from_fn(|i| {
@@ -1516,8 +1564,12 @@ fn check_live_receipts(nodes: &[Node], tablets: [u64; 2], previous: [u64; 2]) ->
 // RF=2 tolerates one failure at a time. Waits until every tablet has two members that both hold
 // its whole committed history and no former member's copy is still needed.
 fn wait_for_dual_coverage(node: &Node, label: &str) -> Value {
+    wait_for_dual_coverage_with(label, || raft_disk_state(node))
+}
+
+fn wait_for_dual_coverage_with(label: &str, observe: impl Fn() -> Value) -> Value {
     eventually(label, || {
-        let raft = raft_disk_state(node);
+        let raft = observe();
         let covered = raft["catalog"]["tablets"].as_array()?.iter().all(|t| {
             let committed = t["committed_seq"].as_u64().unwrap_or(0);
             let verified = |role: &str| {
@@ -1537,7 +1589,7 @@ fn wait_for_dual_coverage(node: &Node, label: &str) -> Value {
     })
 }
 
-/// Waits until the catalog persisted by `node` places `tablet` on `(primary, secondary)`.
+/// Waits until the local catalog on `node` places `tablet` on `(primary, secondary)`.
 fn wait_for_placement(node: &Node, tablet: u64, (primary, secondary): (u64, u64)) {
     eventually(
         &format!("tablet {tablet} on nodes {primary} and {secondary}"),

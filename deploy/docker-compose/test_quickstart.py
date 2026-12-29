@@ -167,6 +167,18 @@ class Quickstart(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
 
+            def raft_summary(node_dir):
+                result = subprocess.run(
+                    [root / "hourwing", "offline-raft-check", "--summary"],
+                    cwd=node_dir, env=base_env, capture_output=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr[-800:])
+                state = json.loads(result.stdout)
+                self.assertIsInstance(state, dict)
+                self.assertEqual(state.keys(), {"log_empty", "vote", "committed"})
+                self.assertIsInstance(state["log_empty"], bool)
+                return state
+
             rejected(dict(envs[0], HOURWING_MEMORY_PERCENT="100"), "--memory-percent")
             rejected(dict(envs[0], HOURWING_MEMORY_BUDGET_MIB="0"), "--memory-budget-mib")
             # Node 1 enrolls its disk, then fails to bind the reserved peer port.
@@ -174,7 +186,7 @@ class Quickstart(unittest.TestCase):
             disk = root / names[0]
             self.assertTrue((disk / "tablet-enrolled").is_file())
             raft = disk / "raft-state.json"
-            self.assertFalse(json.loads(raft.read_text())["log"])
+            self.assertIs(raft_summary(disk)["log_empty"], True)
             # A retry must still reject another node's TLS identity or missing enrolled Raft state.
             rejected(dict(envs[0], HOURWING_PEER_TLS_DIR=str(tls / "node-2")), "node-1.hourwing")
             raft.rename(root / "saved-raft")
@@ -218,9 +230,17 @@ class Quickstart(unittest.TestCase):
                 except (AssertionError, OSError, HTTPException) as error:
                     details = []
                     for name, (_, _, log) in zip(names, children):
-                        state_file = root / name / "raft-state.json"
-                        state = json.loads(state_file.read_text()) if state_file.exists() else {}
-                        details.append((name, state.get("vote"), state.get("committed"), log.read_text()[-800:]))
+                        state = None
+                        if name != "hourwing-gateway":
+                            try:
+                                state = raft_summary(root / name)
+                            except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                                state = f"Raft summary failed: {exc}"
+                        try:
+                            tail = log.read_text(errors="replace")[-800:]
+                        except OSError as exc:
+                            tail = f"log read failed: {exc}"
+                        details.append((name, state, tail))
                     self.fail(f"readiness failed: {error}; nodes: {details}")
                 for port in ports[3:]:
                     self.assertEqual(metric("hourwing_memory_percent", port), 50)

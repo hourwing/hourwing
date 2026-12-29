@@ -861,10 +861,9 @@ impl Drop for JoinWait<'_> {
             .nodes
             .iter()
             .map(|node| {
-                let snapshot = fs::read(node.dir.join("disk/raft-state.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .map(|state| join_progress(&state));
+                let snapshot = read_raft_disk_state(&node.dir.join("disk"))
+                    .map(|state| join_progress(&state))
+                    .unwrap_or_else(|_| json!({"error": "cannot read Raft state image"}));
                 (node.id, self.start.elapsed().as_millis(), snapshot)
             })
             .collect();
@@ -883,10 +882,7 @@ impl Drop for JoinWait<'_> {
             eprintln!("voter 1 progress {event}");
         }
         for (node, ms, snapshot) in snapshots {
-            eprintln!(
-                "after wait ms={ms} node={node} {}",
-                snapshot.unwrap_or(Value::Null)
-            );
+            eprintln!("after wait ms={ms} node={node} {snapshot}");
         }
     }
 }

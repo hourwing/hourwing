@@ -200,9 +200,8 @@ fn partial_rw2_429_receipts_survive_v2_cut_and_fresh_ca_restore() {
         node.status().expect("fresh CA peer STATUS");
     }
     // start_restored uses the published node directory directly, without a disk/ subdirectory.
-    let raft = restored[0].dir.join("raft-state.json");
     let restored_watermarks = snapshot_dual_watermarks_with(&restored, "restored", || {
-        serde_json::from_slice(&fs::read(&raft).unwrap()).unwrap()
+        read_raft_disk_state(&restored[0].dir).expect("restored node 1 Raft state")
     });
     assert_eq!(restored_watermarks, partial.watermarks);
     assert_recovered_ledger(&restored, &partial, "restored before writes");

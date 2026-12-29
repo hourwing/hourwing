@@ -255,7 +255,7 @@ fn v2_backup_across_cluster_version_raise() {
     stop_for_restart(&mut nodes[2]);
     nodes[2].start_with_options_and_env(&config, false, &[], &[(VERSIONS, NEXT)]);
     ready_at(&nodes, 2);
-    wait_for_dual_coverage(&nodes[0], "RF=2 after the version raise");
+    crate::upgrade::wait_for_next_dual_coverage(&nodes[0], "RF=2 after the version raise");
     let mut latest = before.clone();
     write_wave(&nodes[1], 3, &mut latest);
     assert_samples(&nodes[0], &latest);

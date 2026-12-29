@@ -250,7 +250,7 @@ fn start_four_node_cluster_with_old_learner(
         primaries > 0 && secondaries > 0,
         "joined learner 4 must actively serve both primary and secondary tablets (got p={primaries}, s={secondaries})"
     );
-    let catalog_tablets = members(&nodes[0]);
+    let catalog_tablets = members(&raft_disk_state(&nodes[0]));
     assert!(
         catalog_tablets.iter().any(|&(_, _, p, _)| p == 4)
             && catalog_tablets.iter().any(|&(_, _, _, s)| s == 4),
@@ -585,11 +585,20 @@ fn assert_cluster_status_at_version(
 
 fn assert_old_build_refused_on_raised_learner_disk_and_recover(nodes: &mut [Node], config: &Path) {
     assert_eq!(
-        raft_disk_state(&nodes[3])["catalog"]["cluster_version"],
+        next_raft_disk_state(&nodes[3])["catalog"]["cluster_version"],
         2,
-        "learner 4 raft-state.json must record cluster version 2 after raise"
+        "learner 4 live Raft image must show cluster version 2 after raise"
     );
     stop(&mut nodes[3]);
+    assert_eq!(
+        next_raft_disk_state(&nodes[3])["catalog"]["cluster_version"],
+        2,
+        "stopped learner 4 disk must retain cluster version 2"
+    );
+    let Err(rejection) = read_raft_disk_state(&nodes[3].dir.join("disk")) else {
+        panic!("the v1 observer accepted learner 4's raised disk");
+    };
+    assert!(rejection.contains(DISK_VERSION_REFUSAL), "{rejection}");
 
     let log_path = nodes[3].dir.join("restart.log");
     let prior_len = fs::metadata(&log_path)
@@ -611,7 +620,7 @@ fn assert_old_build_refused_on_raised_learner_disk_and_recover(nodes: &mut [Node
 
     start_release(&mut nodes[3], config, Some(NEXT));
     ready(nodes);
-    wait_for_dual_coverage(
+    wait_for_next_dual_coverage(
         &nodes[0],
         "4-node coverage after learner 4 restarts on NEXT",
     );
@@ -836,7 +845,7 @@ fn tablet_product_joined_old_learner_blocks_raise_online_and_offline_until_upgra
     stop(&mut nodes[3]);
     start_release(&mut nodes[3], &config, Some(NEXT));
     ready(&nodes);
-    wait_for_dual_coverage(
+    wait_for_next_dual_coverage(
         &nodes[0],
         "dual coverage after upgrading final node learner 4 to NEXT",
     );
@@ -1013,9 +1022,10 @@ fn tablet_product_expired_next_learner_announcement_blocks_raise_until_return() 
     start_release(&mut nodes[3], &config, Some(NEXT));
     ready(&nodes);
     eventually("storage_nodes[4] returns to true on NEXT", || {
-        (raft_disk_state(&nodes[0])["catalog"]["storage_nodes"]["4"] == json!(true)).then_some(())
+        (next_raft_disk_state(&nodes[0])["catalog"]["storage_nodes"]["4"] == json!(true))
+            .then_some(())
     });
-    wait_for_dual_coverage(
+    wait_for_next_dual_coverage(
         &nodes[0],
         "dual coverage after offline NEXT learner 4 returns",
     );
