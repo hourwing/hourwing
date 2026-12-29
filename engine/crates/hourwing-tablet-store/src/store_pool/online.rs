@@ -5362,6 +5362,7 @@ mod tests {
             .unwrap()
             .prepare(dir_writer)
             .unwrap();
+        let dir_bytes = dir_pages.seal_bytes().0;
         assert!(dir_pages.install(&mut state.directory, None));
         drop(dir_pages);
         let alloc_writer = fs.page_writer(dir.path()).unwrap().unwrap();
@@ -5373,66 +5374,87 @@ mod tests {
             .unwrap()
             .prepare(alloc_writer)
             .unwrap();
+        let alloc_bytes = alloc_pages.seal_bytes().0;
         assert!(alloc_pages.install(&mut state.directory, state.allocator.as_mut()));
         drop(alloc_pages);
 
-        let baseline_alloc = PageFile::touched_bytes_by_kind(PageKind::Allocator);
-        let baseline_dir = PageFile::touched_bytes_by_kind(PageKind::Directory);
-
-        // Touch both Allocator (via S1 hot budget) and Directory.
-        let hit = state
-            .allocator
-            .as_ref()
-            .unwrap()
-            .find_existing_packed_shared_with_budget(
-                ScopeId(7),
-                SlotId(1),
-                &sample_packed,
-                Some(TabletSeq(u64::MAX)),
-                &state.directory,
-                64 << 20,
-            )
-            .unwrap();
-        assert!(hit.is_some());
-        assert!(state
-            .directory
-            .get(SeriesId::encode(SlotId(1), 1).unwrap())
-            .is_some());
-
-        let touched_alloc = PageFile::touched_bytes_by_kind(PageKind::Allocator);
-        let touched_dir = PageFile::touched_bytes_by_kind(PageKind::Directory);
-        assert!(touched_alloc > baseline_alloc);
-        assert!(touched_dir > baseline_dir);
-
+        assert!(pool.trim_identity_pages(&mut None, 1).is_empty());
         let pool = RwLock::new(pool);
+        let touch = || {
+            let pool = pool.read();
+            let state = &pool.tablets[&TABLET];
+            let hit = state
+                .allocator
+                .as_ref()
+                .unwrap()
+                .find_existing_packed_shared_with_budget(
+                    ScopeId(7),
+                    SlotId(1),
+                    &sample_packed,
+                    Some(TabletSeq(u64::MAX)),
+                    &state.directory,
+                    64 << 20,
+                )
+                .unwrap();
+            assert!(hit.is_some());
+            assert!(state
+                .directory
+                .get(SeriesId::encode(SlotId(1), 1).unwrap())
+                .is_some());
+        };
+
+        // Each seal owns one mapping. The candidate scan gives us view-free handles
+        // to those mappings and detaches the index views, so restore them before trim.
+        touch();
+        let images = pool.write().trim_identity_pages(&mut None, 1);
+        assert_eq!(images.len(), 2);
+        let image = |kind| images.iter().find(|file| file.kind() == kind).unwrap();
+        let allocator = image(PageKind::Allocator);
+        let directory = image(PageKind::Directory);
+        let assert_charge = |file: &PageFile, expected: u64| {
+            let kind = file.kind();
+            let bytes = if file.is_mapping_touched() {
+                file.len() as u64
+            } else {
+                0
+            };
+            assert_eq!(bytes, expected, "{kind:?} touched_bytes");
+            assert_eq!(file.try_is_touched(), Some(expected > 0), "{kind:?}");
+        };
+        let assert_hot = || {
+            assert_charge(allocator, alloc_bytes);
+            assert_charge(directory, dir_bytes);
+        };
+        touch();
+        assert_hot();
         let mut worker = OnlineMaintenance::default();
 
         // Active-write trim protects hot Allocator (<= 64 MiB) and Directory (<= 32 MiB).
         worker.trim_clean_pages_with_policy(&pool, PageTrimPolicy::active_write(), || true);
-        assert_eq!(
-            PageFile::touched_bytes_by_kind(PageKind::Allocator),
-            touched_alloc
-        );
-        assert_eq!(
-            PageFile::touched_bytes_by_kind(PageKind::Directory),
-            touched_dir
-        );
+        assert_hot();
 
-        // Once write-idle, idle trim proactively reclaims both Allocator and Directory.
-        worker.trim_clean_pages_with_policy(
-            &pool,
-            PageTrimPolicy::idle_after(Duration::ZERO),
-            || true,
-        );
-        assert_eq!(
-            PageFile::touched_bytes_by_kind(PageKind::Allocator),
-            baseline_alloc,
-            "idle trim must reclaim Allocator touched_bytes"
-        );
-        assert_eq!(
-            PageFile::touched_bytes_by_kind(PageKind::Directory),
-            baseline_dir,
-            "idle trim must reclaim Directory touched_bytes"
-        );
+        // A different file can add a full Directory charge during successful idle trim.
+        let mut writer = fs.page_writer(dir.path()).unwrap().unwrap();
+        writer.append(&vec![1; directory.len()]).unwrap();
+        let other = writer.seal_with_kind(PageKind::Directory).unwrap();
+        let idle = PageTrimPolicy::idle_after(Duration::ZERO);
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(other.as_ref()[0], 1));
+            worker.trim_clean_pages_with_policy(&pool, idle, || true);
+        });
+        assert_charge(allocator, 0);
+        assert_charge(directory, 0);
+        assert_charge(&other, dir_bytes);
+
+        // Conversely, dropping the equal-sized file can hide a real outstanding reader
+        // in the process total. Only the allocator can be retired in this pass.
+        touch();
+        assert_hot();
+        let reader = directory.clone();
+        assert_eq!(reader.as_ref().len(), directory.len());
+        drop(other);
+        worker.trim_clean_pages_with_policy(&pool, idle, || true);
+        assert_charge(allocator, 0);
+        assert_charge(directory, dir_bytes);
     }
 }
