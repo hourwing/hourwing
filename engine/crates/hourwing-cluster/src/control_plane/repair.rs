@@ -386,6 +386,10 @@ impl LeaderVolatileMemory {
         installed(t.primary) && t.secondary.is_some_and(installed)
     }
 
+    pub(super) fn all_pairs_installed(&self, catalog: &CpReplicatedCatalog) -> bool {
+        catalog.tablets.values().all(|t| self.pair_installed(t))
+    }
+
     /// A returning process announces only once. Its return can overtake a
     /// delayed DEPART. Only a new, explicit current-term placement offer
     /// after a full detector interval and a newer heartbeat can repair that
@@ -1179,19 +1183,19 @@ impl socket::SocketControlPlane {
                 }
             }
             vol.interim_since = interim;
-            let finished = catalog
-                .expansion
-                .as_ref()
-                .filter(|_| {
-                    changes.is_empty()
-                        && catalog.expansion_complete()
-                        && catalog.storage_nodes.keys().all(|id| up.contains(id))
-                        && catalog
-                            .tablets
-                            .values()
-                            .all(|tablet| vol.pair_installed(tablet))
-                })
+            let placed = catalog.expansion.as_ref().filter(|_| {
+                changes.is_empty()
+                    && catalog.expansion_complete()
+                    && catalog.storage_nodes.keys().all(|id| up.contains(id))
+            });
+            let finished = placed
+                .filter(|_| vol.all_pairs_installed(catalog))
                 .map(|plan| plan.node);
+            // Arm under the same lock that records installations, so the last
+            // heartbeat either satisfies this pass or wakes the next one.
+            let waiting = placed.is_some() && finished.is_none();
+            self.install_wait_term
+                .store(if waiting { term } else { 0 }, Ordering::Release);
             let attempt = vol.reserve_reconfigurations(term, catalog, &changes)?;
             (changes, attempt, backfills, retirements, summary, finished)
         };
@@ -1199,6 +1203,7 @@ impl socket::SocketControlPlane {
             v.propose(CpRequest::FinishExpansion { node })?;
             tracing::info!(node, "placement for storage node complete");
         }
+        let mut check_finish = !retirements.is_empty();
         if !changes.is_empty() {
             self.rpc.note_reconfiguration();
             tracing::info!(changes = %summary, "reconfiguring tablets");
@@ -1212,6 +1217,7 @@ impl socket::SocketControlPlane {
                 let state = v.store.inner.read();
                 for (change, epoch) in changes.iter().zip(epochs) {
                     let Some(epoch) = epoch else { continue };
+                    check_finish = true;
                     // The leader vouches for the new primary at once; storage still checks its
                     // own lease, which its first write or heartbeat requests.
                     vol.seed_primary(
@@ -1249,6 +1255,11 @@ impl socket::SocketControlPlane {
             )
             .collect();
         v.propose_all(rest)?;
+        // Retiring the last donor can settle the placement. A zero-cut
+        // handoff can also settle it without any coverage report.
+        if check_finish && v.store.inner.read().catalog.expansion_complete() {
+            self.handoff_ready.notify_one();
+        }
         self.plan_node_health_updates(term)?;
         // Release `planning` before acquiring `member_ops_gate`/`version_gate` in upgrade checks.
         drop(planner_log);
@@ -1507,13 +1518,30 @@ impl socket::SocketControlPlane {
             }
             (milestones, expected.len())
         };
-        if expected < 2 {
+        if expected == 0 {
             return self.voter.propose_all(milestones);
         }
+        let publish = |batch| {
+            self.voter.propose_all(batch)?;
+            // Check the applied catalog once per proposal. The last pair may
+            // still have donors, which the planner retires before finishing.
+            let state = self.voter.store.inner.read();
+            let catalog = &state.catalog;
+            if catalog.expansion.as_ref().is_some_and(|plan| {
+                catalog
+                    .tablets
+                    .values()
+                    .all(|t| t.is_dual_covered() && !plan.needs_copy(t) && !plan.needs_handoff(t))
+            }) {
+                self.handoff_ready.notify_one();
+            }
+            Ok(())
+        };
+        if expected == 1 {
+            return publish(milestones);
+        }
         self.coverage_batch
-            .submit(from, expected, milestones, |batch| {
-                self.voter.propose_all(batch)
-            })
+            .submit(from, expected, milestones, publish)
     }
 
     /// Sends `method` to the current leader, or handles it here when this node leads.
@@ -1615,6 +1643,172 @@ mod tests {
             CpResponse::Reconfigured { epochs, .. } => epochs,
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn drain_final_pair_wakes_planning_only_for_applied_coverage_and_current_installations() {
+        use crate::peer_rpc::PeerRpc;
+        use futures_util::FutureExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let addr: std::net::SocketAddr = ([127, 0, 0, 1], 1).into();
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let control = socket::SocketControlPlane::open(
+            PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1, addr)]))),
+            clock.clone(),
+            dir.path().join("raft-state.json"),
+            false,
+            BTreeMap::new(),
+            DEFAULT_DEAD_NODE_DELAY_NS,
+            disk_watermarks::LocalDiskState::new(dir.path().to_owned(), Default::default()),
+        )
+        .unwrap();
+        control.initialize_genesis_voter().await.unwrap();
+        let voter = &control.voter;
+        voter
+            .raft
+            .wait(Some(Duration::from_secs(5)))
+            .metrics(
+                |m| {
+                    m.state == ServerState::Leader
+                        && applied_by(m.last_applied, m.current_term, NodeId(1))
+                },
+                "applied leader entry",
+            )
+            .await
+            .unwrap();
+        let specs = crate::runtime::build_uniform_shared_specs(3, 1).unwrap();
+        voter
+            .propose(CpRequest::BootstrapCluster {
+                storage_nodes: vec![1, 2, 3],
+                shared_shuffle_k: 1,
+                initial_tablets: specs.iter().map(SerTabletSpec::from).collect(),
+            })
+            .unwrap();
+        voter
+            .propose(CpRequest::SetNodeDrain {
+                node_id: 2,
+                draining: true,
+            })
+            .unwrap();
+        voter
+            .propose(CpRequest::BeginRebalance {
+                version: control.applied_catalog_version(),
+                plan: StorageExpansion {
+                    node: 3,
+                    primaries: BTreeSet::new(),
+                    secondaries: BTreeSet::from([1]),
+                },
+            })
+            .unwrap();
+        let now = clock.advance_ns(voter.silence_window_remaining_ns(clock.now()) + 1);
+        let term = voter.current_term();
+        for id in 1..=3 {
+            voter
+                .volatile
+                .lock()
+                .record_placement_presence(NodeId(id), Some(term), now);
+        }
+        let group = ScopeGroupId::SHARED;
+        let tablet = TabletId(1);
+        let reconfigure = |donor| {
+            voter
+                .failover_tablet_unplanned(
+                    group,
+                    tablet,
+                    NodeId(1),
+                    Some(NodeId(3)),
+                    TabletSeq(7),
+                    None,
+                    Some(NodeId(1)),
+                    donor,
+                    now,
+                )
+                .unwrap()
+                .0
+        };
+        let donor = voter.store.catalog_snapshot().tablets[&(0, 1)].departing_donor(2, 7, 7);
+        assert_eq!(reconfigure(Some(donor)), Epoch(2));
+        let watermark = |epoch| ReplicaWatermark {
+            group,
+            tablet,
+            epoch: Epoch(epoch),
+            committed: 7,
+        };
+        let primary = |epoch| {
+            control
+                .process_heartbeat_in_memory(NodeId(1), now, now, &[watermark(epoch)])
+                .unwrap();
+        };
+        let cover = |id, epoch, committed| {
+            control
+                .leader_coverage(
+                    NodeId(id),
+                    &[CoverageReport {
+                        group: group.0,
+                        tablet: tablet.0,
+                        epoch,
+                        committed,
+                    }],
+                )
+                .unwrap();
+        };
+        // Consume the same permit as planning_loop, without a timer racing the assertions.
+        let ready = || control.handoff_ready.notified().now_or_never().is_some();
+        let plan = || control.plan_tablet_repairs().unwrap();
+        let catalog = || voter.store.catalog_snapshot();
+        voter
+            .process_heartbeat_in_memory(NodeId(2), now, now, &[])
+            .unwrap();
+        voter
+            .process_heartbeat_in_memory(NodeId(3), now, now, &[watermark(2)])
+            .unwrap();
+        primary(1);
+        cover(1, 2, 7);
+        cover(3, 2, 6);
+        assert!(!ready());
+        plan();
+        assert!(!catalog().tablets[&(0, 1)].is_dual_covered());
+        assert!(catalog().tablets[&(0, 1)].retained_donors.contains_key(&2));
+
+        cover(3, 2, 7);
+        assert!(ready());
+        assert!(!catalog().expansion_complete());
+        plan();
+        assert!(catalog().expansion_complete());
+        assert!(ready());
+        plan();
+        assert!(catalog().expansion.is_some());
+        primary(1);
+        assert!(!ready());
+        primary(2);
+        assert!(ready());
+        primary(2);
+        assert!(!ready());
+
+        // A newer epoch can apply between the wake and the serialized pass.
+        assert_eq!(reconfigure(None), Epoch(3));
+        plan();
+        assert!(catalog().expansion.is_some());
+        primary(3);
+        voter
+            .process_heartbeat_in_memory(NodeId(3), now, now, &[watermark(3)])
+            .unwrap();
+        cover(3, 2, 7);
+        assert!(!ready());
+        plan();
+        assert!(catalog().expansion.is_some());
+        cover(3, 3, 7);
+        assert!(ready());
+        let before = catalog().committed_client_mutations;
+        plan();
+        assert!(catalog().expansion.is_none());
+        cover(3, 3, 7);
+        primary(3);
+        assert!(!ready());
+        plan();
+        assert_eq!(catalog().committed_client_mutations, before + 1);
+        voter.raft.shutdown().await.unwrap();
     }
 
     #[test]

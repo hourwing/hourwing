@@ -924,6 +924,8 @@ pub(crate) struct SocketControlPlane {
     pub(super) planning: Mutex<super::repair::PlannerLog>,
     pub(crate) handoff_ready: tokio::sync::Notify,
     pub(crate) handoff_pending: tokio::sync::Notify,
+    /// Nonzero only while a planner is waiting for the final installed pair.
+    pub(super) install_wait_term: AtomicU64,
     pub(super) coverage_batch: super::repair::CoverageBatch,
     route_key_shared_k: BTreeMap<String, u16>,
     leader_routing_cache: Mutex<Option<CachedLeaderRouting>>,
@@ -1008,6 +1010,7 @@ impl SocketControlPlane {
             planning: Mutex::new(Default::default()),
             handoff_ready: tokio::sync::Notify::new(),
             handoff_pending: tokio::sync::Notify::new(),
+            install_wait_term: AtomicU64::new(0),
             coverage_batch: Default::default(),
             route_key_shared_k,
             leader_routing_cache: Mutex::new(None),
@@ -1427,8 +1430,23 @@ impl SocketControlPlane {
         watermarks: &Watermarks,
     ) -> Result<HeartbeatLeaseGrant, ControlPlaneError> {
         let now = self.voter.clock.now();
-        self.voter
-            .process_heartbeat_in_memory(from, now, now, watermarks)
+        let grant = self
+            .voter
+            .process_heartbeat_in_memory(from, now, now, watermarks)?;
+        if !watermarks.is_empty()
+            && self.install_wait_term.load(Ordering::Acquire) == grant.raft_term
+        {
+            let vol = self.voter.volatile.lock();
+            let state = self.voter.store.inner.read();
+            if vol.observed_leader_term == grant.raft_term
+                && state.catalog.expansion_complete()
+                && vol.all_pairs_installed(&state.catalog)
+                && self.install_wait_term.swap(0, Ordering::AcqRel) == grant.raft_term
+            {
+                self.handoff_ready.notify_one();
+            }
+        }
+        Ok(grant)
     }
 
     pub(crate) fn receive_control(
