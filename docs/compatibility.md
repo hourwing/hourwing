@@ -24,6 +24,14 @@ cluster and make a complete backup before replacing binaries. Rehearse
 recovery on an isolated copy first. After the first release, new commands
 require a cluster version gate.
 
+**The switch to the control-plane WAL before `v0.1.0` is one-way.**
+At startup the new build converts a supported legacy Raft JSON image to the
+checkpoint and segment layout below. Read-only inspection leaves it unchanged.
+This preview change does not raise `cluster_version`. An older loader that
+expects a top-level catalog cannot open the new manifest. To go back, restore
+the complete pre-migration backup with its matching build and reconcile
+subsequent writes. Never replace just `raft-state.json` or delete segments.
+
 The `v0.1.0` baseline reads earlier full-row WAL frames, single-tablet compact float frames and fixed-depth V2 catalogs. For development directories with multi-tablet WAL frames (`WalFrameKind::CoalescedBatch`, kind `6`), check the recovery build before opening the disk.
 
 | Recovery build | Handling of a valid kind `6` frame |
@@ -90,11 +98,15 @@ Gateways do not participate in the raise. Before the last participant can announ
 
 | Data | Format | Promise |
 | --- | --- | --- |
-| Control-plane state (`raft-state.json`) | JSON image of the Raft log, vote, snapshot and catalog | Read by the next minor release; written in the previous release's format until the cluster version is raised |
+| Control-plane state | `raft-state.json` contains a checkpoint and generation. Recovery also requires the matching `raft-wal-<20-digit generation>.log` in the same directory. | The next minor release must read this state. Nodes write the previous release's format until the cluster version is raised. |
 | Tablet storage (WAL segments, L0 and L1 parts, manifests, coverage) | Binary files with a magic number and format version each | Read by the next minor release; a new format is written only after the cluster version that introduces it is raised |
 | Node identity (`tablet-identity.json`) | JSON | Read by every release of the same major version |
 
 A release refuses data it cannot read with an error that names the format and the version it found. It never rewrites data in an older format.
+
+The [managed offline backup](offline-backup.md) copies the entire stopped host
+directory. [Online V2](online-backup.md) exports a self-contained Raft JSON
+image at the frozen cut. Its archive format is unchanged.
 
 ## HTTP API
 

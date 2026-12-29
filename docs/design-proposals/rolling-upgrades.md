@@ -32,14 +32,14 @@ A connection starts with the preface `HWPEER\r\n`, which never changes again, fo
 - A build speaks at least its own release's version and the previous release's, so during a rolling upgrade every pair of processes shares one.
 - A server answers nothing to a connection that does not start with the preface. A build from before negotiation sends `HWPEER05`, which is refused like any foreign protocol; the reverse direction fails with an error that names the likely cause, a build without negotiation.
 - Gateways take part only through this handshake: they have no disk and no Raft state. A gateway that is older than the cluster version in force cannot read the routing catalog and refuses client requests with an error that tells the operator to upgrade it (section 2.5).
-- Version 1 is the first negotiated version. Its frames are those of `HWPEER05`. The `HWPEER05` builds cannot join a cluster of this build, which is the last full-cluster restart.
+- Version 1 is the first negotiated version. Its frames are those of `HWPEER05`. Moving from a build with the fixed `HWPEER05` preface requires a full-cluster restart.
 
 ### 2.2 The cluster version
 
 The replicated catalog holds `cluster_version` (first version 1; catalogs written before it existed are read at version 1). A build runs a range of cluster versions: it reads and applies every command and on-disk format of those versions, and it writes those of the version in force.
 
 1. **Nothing newer than the version in force is written.** A command, a catalog field or a disk format introduced by cluster version `v + 1` is written only after the raise to `v + 1` has applied on the writer. A new field of a persisted type must be omitted while it holds its default (`skip_serializing_if`), so before the raise the previous release reads everything (TLA+ `FormatGate`, mutation `MutV1`).
-2. **Unknown fields are refused.** Every type persisted in the Raft log, its snapshots and the voter image (`raft-state.json`) uses `serde(deny_unknown_fields)`. If an entry ever held something a build does not know, the build fails to parse it and stops instead of applying a different command. Rule 1 ensures that this never happens in a correct rolling upgrade.
+2. **Unknown fields are refused.** The Raft commands, snapshots, voter image, local checkpoint manifest and WAL records use `serde(deny_unknown_fields)`. A build stops before applying a command with an unknown field. Rule 1 keeps such entries out of a supported rolling upgrade.
 3. **The raise.** The leader proposes `RaiseClusterVersion { version, checked }` with the next version once its own build runs it and every storage node and every Raft member, learners included, has announced within failure detection (8 s) a build that runs it (TLA+ `ProposeRaise`). Storage nodes announce their builds every second with `PRESENCE`. The entry names the nodes it checked; the state machine applies it only if they include every storage node and Raft member at that point in the log, so a learner that joined after the leader looked cannot be left behind (`MutV5`, `MutV6`). A raise is always an entry of its own, and it raises by exactly one.
 4. **Barriers.** A build never applies an entry that would take the cluster version beyond its range, never installs a snapshot at such a version, and never opens a voter image at one (TLA+ `Apply`, `InstallSnapshot`, `Start`; `MutV2`–`MutV4`). The store records the reason and returns an error that stops OpenRaft's state machine, and the process stops serving and exits with that reason. It never skips the entry, which would fork the state machine, and it never applies part of it.
 5. **Joins.** A node that joins later, as a Raft learner through `join_peers` (P1), must announce a build that runs the cluster version in force, checked by a leader that has applied the whole log (`MutV7`, `MutV8`). Raft cannot veto a membership change once it is in the log, so this check happens before the proposal, and the leader proposes no raise between the check and the membership change: the join holds a lock that the raise only tries. A refused join leaves membership and placement unchanged and is retried every half second, so the same disk joins once it restarts on a build that runs the version. The barrier of rule 4 is the backstop: a build that cannot run the version stops at startup or at the first snapshot.
@@ -49,7 +49,7 @@ The rule "every storage node and Raft member" covers the voters, the learners th
 ### 2.3 What a rolling upgrade looks like
 
 1. Stop one node with `SIGTERM`, the planned shutdown: its primaries move to their secondaries with a revoked lease and an acknowledgement, and interim replicas take its secondaries.
-2. Replace the binary and start it on the same disk. It opens its voter image at the version in force, negotiates the previous release's protocol with the other nodes, copies the writes it missed and takes its tablets back.
+2. Replace the binary and start it on the same disk. It recovers voter state from the checkpoint in `raft-state.json` and the matching generation of the control-plane WAL, negotiates the previous release's protocol with the other nodes, copies the writes it missed and takes its tablets back.
 3. Repeat for every storage node. Gateways can be upgraded at any point, before or after.
 4. Once the last storage node announces the new build, the leader raises the cluster version (one log line, `raised the cluster version to N`). Until then any node can go back to the previous release by the same steps. After it, the previous release refuses to start on these disks and the new formats may be written.
 
@@ -72,7 +72,7 @@ Within one negotiated peer protocol version, message bodies are either binary fo
 
 - **Storage formats are per node.** WAL segments, part files and manifests are written and read by one node; a new storage format follows rule 1 (written only after the raise) and every build reads the formats of its whole cluster-version range.
 - **Skipping releases**: an upgrade goes through each release in turn; a build is only guaranteed to run the previous release's versions.
-- **The `HWPEER05` builds** cannot join; moving from them to this build is the last full-cluster restart.
+- **Preview builds.** The [release guarantees](../compatibility.md) start with `v0.1.0`. Before that release, keep all nodes and gateways on one revision. Startup can migrate a legacy voter image even at cluster version 1. Builds that require the old JSON image cannot reopen the migrated directory, so the rollback window above does not apply.
 - **Mixed builds for long periods**: supported only for the duration of a rolling upgrade. Features of the new cluster version stay off until the raise.
 
 ## 4. Order of Work

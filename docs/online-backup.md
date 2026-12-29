@@ -2,7 +2,7 @@
 
 Hourwing can take a consistent V2 backup while the cluster stays online. Wait for a single stable voter configuration, matching Raft and active storage membership, and no expansion or rebalance. Every active storage node must support V2. During the cut, writes can queue behind the freeze, time out or return `503`. Follow the [write retry rules](../README.md#what-clients-see-during-cluster-failures).
 
-The separate [offline tool](offline-backup.md) requires a stopped, single-host managed cluster and the same build. Its backup includes private keys.
+The separate [offline tool](offline-backup.md) requires a stopped, single-host managed cluster and the same build. It copies the entire host directory, including private keys. On a node using the control-plane WAL, the checkpoint in `raft-state.json` needs its matching `raft-wal-<20-digit generation>.log` for recovery.
 
 Legacy V1 endpoints (`/api/v1/cluster/backup/cut`, `/api/v1/cluster/backup/cleanup`) and legacy V1 RPC 37 destructive stages are disabled on V2 nodes (no silent downgrade). `tools/backup/online.py verify` refuses legacy `hourwing-online-v1` bundles by default; pass `--legacy-integrity-only` only for forensic file-integrity inspection (which does not prove V2 cut consistency).
 
@@ -23,7 +23,8 @@ Let **Event `T`** be the moment the Raft leader coordinator receives the last va
 3. **Catalog Proposal Barrier (`L`, `K0`)**: The Raft leader closes its `ProposalAdmissionGate`, drains in-flight catalog proposals, commits a `write_blank()` barrier entry `L`, and computes the canonical cut point:
    `K = (cluster_identity_digest, cluster_version, catalog_version, L, membership_log_id, membership_digest, catalog_digest, active_node_ids, topology_digest)`.
 4. **`FreezeV2`**: Every node settles at `L`, confirms `K0`, pauses maintenance/retention publication and drains any in-flight maintenance step, freezes `cluster_meta.json` (`apply_local_metadata`) and fixes its snapshot under `persist_lock`, transitions `PrimaryWrites` (`Reserved -> Frozen`) draining all in-flight primary groups, and returns authoritative primary commit watermarks.
-5. **Sharded `HintsChunkV2` & `CaptureV2`**: Per-node local secondary hints are sharded strictly below the `64 KiB` RPC 37 request frame limit (supporting 4096+ tablets with 64-bit sequences). Each node validates hints before advancing secondaries, checkpoints staging to L0, hard-links immutable `.part`/`.hwc` files, copies `MANIFEST`, active/closed WALs (including empty WALs), `tablet-enrolled`, `tablet-identity.json`, `raft-state.json`, optional `tablet-joins.json`, and optional `cluster_meta.json` into `payload/`, re-inspects the **archived** `payload/raft-state.json` to confirm `K_file == K0`, and transitions `Frozen -> Captured`.
+5. **Sharded `HintsChunkV2` & `CaptureV2`**: Per-node local secondary hints are sharded strictly below the `64 KiB` RPC 37 request frame limit (supporting 4096+ tablets with 64-bit sequences). Each node validates hints before advancing secondaries, checkpoints staging to L0, hard-links immutable `.part`/`.hwc` files and copies `MANIFEST`, active and closed tablet WALs (including empty WALs), `tablet-enrolled`, `tablet-identity.json`, optional `tablet-joins.json` and optional `cluster_meta.json` into `payload/`.
+   The local Raft checkpoint can predate the barrier. While frozen, the node exports its published durable voter state as a complete JSON image in the existing V2 format. It rereads **the archived `payload/raft-state.json`** and requires `K_file == K0` before moving from `Frozen` to `Captured`. The archive contains no control-plane WAL segments.
 6. **`CheckV2` & Leader Barrier Re-check**: Issued only after all `N` nodes finish `CaptureV2`. Every node transitions `Captured -> Checked` proving its local freeze stayed continuously valid and `K1 == K0`; the leader runs ReadIndex and verifies term, proposal gate, and `L` are unchanged.
 7. **`ReleaseV2` (RAII)**: Immediately unfreezes primary writes, metadata, maintenance, and the leader proposal barrier before hashing begins.
 8. **Async `FinalizeV2` / `FinalizeStatusV2`**: Outside the freeze window, each source node streams every `payload/` file computing SHA-256 and atomically publishes `<snap_dir>/complete.json` (outside `payload/`, never self-hashed). The coordinator polls until all `N` nodes complete and publishes the `hourwing-online-v2` receipt.
@@ -120,7 +121,7 @@ For strict auth add `--bearer-token-file "$TOKEN"`. Add `--keep-node-snapshots` 
 ./hourwing backup-inspect --node-dir "$W/bundle/data/node-$i"
 ```
 
-Validates `tablet-enrolled`, `tablet-identity.json`, `raft-state.json` (emitting cut point `K` and expected tablets), V1/V2 `MANIFEST`, live catalog packs, L0/L1 part checksums, and WAL frame CRCs without writing to disk, acquiring locks, or truncating torn tails.
+`backup-inspect` expects a V2 node payload. It reads the self-contained `raft-state.json` to report cut point `K` and expected tablets, and rejects extra files such as local Raft WAL segments. It also checks `tablet-enrolled`, `tablet-identity.json`, V1/V2 `MANIFEST`, live catalog packs, L0/L1 part checksums and tablet WAL frame CRCs without writing, locking or truncating torn tails. `online.py verify` compares every node's cut point with the receipt. A live file inspection cannot establish this coordinated cut.
 
 ---
 
@@ -153,6 +154,8 @@ python3 -B tools/backup/online.py restore --hourwing-bin "$PWD/hourwing" \
 ```
 
 `source-stopped` records your confirmation. First stop the original supervisor and all children, prevent automatic restarts, and check that the peer and client listeners are closed. Issue the replacement CA in a fresh directory. The output is a set of node directories, so do **not** use `hourwing start --dir` on it.
+
+Restore copies the archived Raft image into each selected node directory. On first startup the node migrates that copy to the local checkpoint and segment layout. Keep the original bundle intact. The unchanged V2 format does not guarantee interoperability between [preview builds](compatibility.md).
 
 Start each restored storage node **without** `--tablet-bootstrap`, pointing `--peer-tls-dir` at its restored `tls/node-<i>` directory (which contains only `ca.pem`, `cert.pem`, `key.pem`, and optional `crl.pem`—never `ca.key` or another node's private key). Never boot removed node IDs. If `require_route_key: true`, provision `auth_tokens_file` separately through your secret manager.
 
