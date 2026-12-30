@@ -1651,6 +1651,19 @@ async fn r15_concurrent_foreground_retry_deduplicates_with_active_prefix_repair(
     cluster.close().await;
 }
 
+fn r16_catalog_ready(
+    cat: &CpReplicatedCatalog,
+    target: (u32, u64),
+    expected_nodes: &BTreeMap<u64, bool>,
+) -> bool {
+    let t = &cat.tablets[&target];
+    t.is_dual_covered()
+        && t.retained_donors.is_empty()
+        && cat.expansion.is_none()
+        && cat.tablets.len() == 16
+        && &cat.storage_nodes == expected_nodes
+}
+
 // Raft can retire a donor before its local Remove is published. V2 captures the entire pool.
 fn r16_check_replicas(
     cat: &CpReplicatedCatalog,
@@ -1707,7 +1720,9 @@ fn r16_check_replicas(
 
 #[test]
 fn r16_backup_waits_for_local_reclamation_after_donor_retirement() {
-    use crate::control_plane::CpTabletRecord;
+    use crate::control_plane::{
+        CpMigrationPhase, CpMigrationRecord, CpRetainedDonor, CpTabletRecord, StorageExpansion,
+    };
     use hourwing_tablet_contract::{Epoch, TabletSeq};
 
     // Observed v45 placement: 1-4 handed off to node 4, 12/14/15/16 replaced their secondary.
@@ -1798,10 +1813,97 @@ fn r16_backup_waits_for_local_reclamation_after_donor_retirement() {
         TabletRole::RetainedSource
     );
     r16_check_replicas(&cat, local.clone()).unwrap();
+
+    // Both checkpoints are still 1. Keep the pair equal and only violate the catalog floor.
+    let mut behind = local.clone();
+    for node in [3, 4] {
+        let f = behind.get_mut(&(node, 12)).unwrap();
+        f.committed_seq = TabletSeq(1);
+        f.durable_seq = f.committed_seq;
+    }
+    assert!(r16_check_replicas(&cat, behind)
+        .is_err_and(|e| e.starts_with("expected Primary on node-3 at epoch 2 through 2,")));
+
     for f in local.values_mut() {
         f.checkpoint_cut_seq = f.committed_seq;
     }
-    r16_check_replicas(&cat, local).unwrap();
+    r16_check_replicas(&cat, local.clone()).unwrap();
+
+    let ready = |c: &CpReplicatedCatalog| r16_catalog_ready(c, (0, 12), &cat.storage_nodes);
+    assert!(ready(&cat));
+    let mut changed = cat.clone();
+    changed.expansion = Some(StorageExpansion {
+        node: 4,
+        primaries: BTreeSet::from([1, 2, 3, 4]),
+        secondaries: BTreeSet::from([12, 14, 15, 16]),
+    });
+    assert!(!ready(&changed));
+    let mut changed = cat.clone();
+    changed.storage_nodes.insert(4, false);
+    assert!(!ready(&changed));
+    let mut changed = cat.clone();
+    changed.tablets.remove(&(0, 16)).unwrap();
+    assert!(!ready(&changed));
+
+    // Tablet 12 remains ready while an unrelated tablet fails one catalog check.
+    let unsettled = |edit: fn(&mut CpTabletRecord)| {
+        let mut changed = cat.clone();
+        edit(changed.tablets.get_mut(&(0, 3)).unwrap());
+        r16_check_replicas(&changed, local.clone())
+            .is_err_and(|e| e.starts_with("unsettled tablet 3:"))
+    };
+    assert!(unsettled(|t| t.secondary_verified_seq = Some(0)));
+    assert!(unsettled(|t| t.allocated_epoch += 1));
+    assert!(unsettled(|t| {
+        t.retained_donors.insert(
+            1,
+            CpRetainedDonor {
+                node_id: 1,
+                max_donatable_seq: 1,
+                covered_time_bounds: None,
+                is_migration_source: false,
+                from_seq: 1,
+            },
+        );
+    }));
+    assert!(unsettled(|t| {
+        t.active_migration = Some(CpMigrationRecord {
+            source_node: 3,
+            target_node: 1,
+            companion_node: 4,
+            migrating_primary: false,
+            start_epoch: t.epoch,
+            phase: CpMigrationPhase::LearnerCatchingUp {
+                snapshot_cut_seq: 1,
+            },
+        });
+    }));
+
+    // Change only one field of the captured primary, even for malformed fence states.
+    let bad_primary = |edit: fn(&mut TabletFenceState)| {
+        let mut copies = local.clone();
+        edit(copies.get_mut(&(4, 3)).unwrap());
+        r16_check_replicas(&cat, copies)
+            .is_err_and(|e| e.starts_with("expected Primary on node-4 at epoch 3 through 1,"))
+    };
+    assert!(bad_primary(|f| f.role = TabletRole::Secondary));
+    assert!(bad_primary(|f| f.installed_epoch = Epoch(2)));
+    assert!(bad_primary(|f| f.fenced_epoch = Epoch(4)));
+    assert!(bad_primary(|f| f.durable_seq = TabletSeq(2)));
+    assert!(bad_primary(|f| f.checkpoint_cut_seq = TabletSeq(2)));
+
+    let mut skew = local.clone();
+    let secondary = skew.get_mut(&(3, 3)).unwrap();
+    secondary.committed_seq = TabletSeq(2);
+    secondary.durable_seq = secondary.committed_seq;
+    assert!(r16_check_replicas(&cat, skew).is_err_and(|e| e.starts_with("tablet 3 primary ")));
+
+    // A third active copy must trigger the unexpected-replica assertion.
+    local.insert((1, 3), local[&(3, 3)].clone());
+    let panic = std::panic::catch_unwind(|| r16_check_replicas(&cat, local)).unwrap_err();
+    assert!(panic
+        .downcast_ref::<String>()
+        .is_some_and(|e| e.starts_with("unexpected replicas:")));
 }
 
 /// R1.6: On the normal product path, a real V2 backup cut requested while `repair_primary_prefix`
@@ -2013,10 +2115,7 @@ async fn r16_v2_backup_refused_during_active_prefix_repair_and_succeeds_after_co
             };
             let term = leader.current_term();
             let cat = leader.catalog_snapshot_for_test();
-            let t = &cat.tablets[&(GROUP.0, T.0)];
-            let recovered =
-                t.is_dual_covered() && t.retained_donors.is_empty() && cat.expansion.is_none();
-            if !recovered || cat.tablets.len() != 16 || cat.storage_nodes != expected_nodes {
+            if !r16_catalog_ready(&cat, (GROUP.0, T.0), &expected_nodes) {
                 return false;
             }
             let mut local = BTreeMap::new();
