@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Online consistent cluster backup V2 end-to-end integration tests (§7.2):
 //! - `s5_online_consistent_backup_verify_and_restore_under_writes`: continuous writes, V2 `create`,
-//!   `verify` (`hourwing backup-inspect`), B2 fresh-CA `restore`, and 100% pre-cut sample parity.
+//!   `verify` (`hourwing backup-inspect`), B2 fresh-CA `restore`, and per-tablet commit boundaries.
 //! - `v2_backup_b1_r1_metadata_b3_and_legacy_v1_rejection`: concurrent RouteKey registration and
 //!   metric metadata (`cluster_meta.json`), legacy V1 HTTP 400 rejection, B3 duplicate `cut_id`
 //!   protection (preserving first completed snapshot), and restored metadata/query parity.
@@ -15,6 +15,9 @@
 
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[path = "backup/s5.rs"]
+mod s5;
 
 #[cfg(all(unix, debug_assertions))]
 #[path = "backup/compat.rs"]
@@ -205,8 +208,9 @@ fn s5_online_consistent_backup_verify_and_restore_under_writes() {
         String::from_utf8_lossy(&bad_body)
     );
 
-    // Drive continuous writes across all 8 tablets while taking the online consistent V2 backup.
-    let acked = Arc::new(std::sync::Mutex::new(Vec::<(i64, f64)>::new()));
+    let routes = s5::routes(&nodes[1], &config);
+    s5::metadata_marker(&nodes[1], false);
+    let acked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let write_errors = Arc::new(AtomicU64::new(0));
     let writer_acked = Arc::clone(&acked);
     let writer_errs = Arc::clone(&write_errors);
@@ -216,31 +220,11 @@ fn s5_online_consistent_backup_verify_and_restore_under_writes() {
         while !writer_stop.load(Ordering::Relaxed) {
             let ts = TIME_MS + seq * 1_000;
             let val = (seq + 1) as f64;
-            let mut raw = Vec::new();
-            for s in 0..16 {
-                let sid = format!("s-{s:02}");
-                encode_series(
-                    &mut raw,
-                    &[("__name__", "s5_backup_metric"), ("s", &sid)],
-                    &[Sample {
-                        timestamp: ts,
-                        value: val,
-                    }],
-                );
-            }
-            let body = snappy_compress(&raw);
             let addr = target_addrs[(seq as usize) % target_addrs.len()];
-            match post_raw_backup(addr, "/r/s5:bak/api/v1/write", &body) {
-                Ok((204, _)) => writer_acked.lock().unwrap().push((ts, val)),
-                Ok((code, body)) => {
-                    eprintln!(
-                        "unexpected write error during online backup: HTTP {code} {}",
-                        String::from_utf8_lossy(&body)
-                    );
-                    writer_errs.fetch_add(1, Ordering::Relaxed);
-                }
+            match s5::write_batch(addr, ts, val) {
+                Ok(batch) => writer_acked.lock().unwrap().push(batch),
                 Err(err) => {
-                    eprintln!("unexpected write transport error during online backup: {err}");
+                    eprintln!("unexpected write error during online backup: {err}");
                     writer_errs.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -252,7 +236,12 @@ fn s5_online_consistent_backup_verify_and_restore_under_writes() {
     eventually("pre-cut writes accumulated", || {
         (acked.lock().unwrap().len() >= 15).then_some(())
     });
-    let pre_cut_acked = acked.lock().unwrap().clone();
+    let pre_cut_acked: Vec<_> = acked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| (b.ts, b.value))
+        .collect();
 
     let online_py = repo_online_py();
     let bin = hourwing_bin();
@@ -260,10 +249,9 @@ fn s5_online_consistent_backup_verify_and_restore_under_writes() {
     let restored_dir = root.join("restored-cluster");
     let url = format!("http://{}", nodes[1].external);
 
-    let create_out = Command::new("python3")
-        .args(["-B"])
-        .arg(&online_py)
-        .args([
+    let (create_out, reservation) = s5::create_during_writes(
+        &nodes[0],
+        Command::new("python3").args(["-B"]).arg(&online_py).args([
             "create",
             "--url",
             &url,
@@ -279,9 +267,8 @@ fn s5_online_consistent_backup_verify_and_restore_under_writes() {
             root.to_str().unwrap(),
             "--hourwing-bin",
             bin.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run online.py create");
+        ]),
+    );
     assert!(
         create_out.status.success(),
         "online.py create failed: stdout={} stderr={}",
@@ -328,6 +315,7 @@ fn s5_online_consistent_backup_verify_and_restore_under_writes() {
         0,
         "online consistent backup cut must not cause client write failures"
     );
+    s5::metadata_marker(&nodes[1], true);
 
     // Offline V2 bundle verification (runs hourwing backup-inspect on every node).
     let verify_out = Command::new("python3")
@@ -351,8 +339,18 @@ fn s5_online_consistent_backup_verify_and_restore_under_writes() {
         String::from_utf8_lossy(&verify_out.stderr)
     );
 
-    // Issue a fresh independent CA for B2-isolated restore.
+    // Drain any outstanding secondary commit before taking the stopped source copies.
+    wait_for_backup_replicas(&nodes, "S5 stopped-writer RF=2 convergence");
     stop_source(&mut nodes);
+    let expected = s5::seal(
+        &nodes,
+        &bundle_dir,
+        &sha256,
+        routes,
+        Arc::try_unwrap(acked).unwrap().into_inner().unwrap(),
+        reservation,
+    );
+    // Issue a fresh independent CA for B2-isolated restore.
     let new_ca_dir = root.join("new-ca");
     issue_fresh_ca(&new_ca_dir, 3);
 
@@ -390,6 +388,7 @@ fn s5_online_consistent_backup_verify_and_restore_under_writes() {
     let server = config.with_file_name("hourwing-test-server");
     let restored_nodes = start_restored(&nodes, &server, &restored_dir, &new_ca_dir, &[]);
     wait_for_ready_ingresses(&restored_nodes);
+    expected.verify(&restored_nodes);
 
     // Verify 100% of every sample acknowledged BEFORE the online cut reads back identically.
     let min_ts = pre_cut_acked.first().unwrap().0 / 1000;

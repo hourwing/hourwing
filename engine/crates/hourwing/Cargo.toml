@@ -28,5 +28,6 @@ tracing = { workspace = true }
 form_urlencoded = "1"
 hourwing-remote = { path = "../hourwing-remote" }
 hourwing-tablet-contract = { path = "../hourwing-tablet-contract" }
+hourwing-tablet-store = { path = "../hourwing-tablet-store" }
 rustls = { workspace = true }
 tempfile = { workspace = true }

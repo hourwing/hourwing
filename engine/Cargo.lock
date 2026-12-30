@@ -508,6 +508,7 @@ dependencies = [
  "hourwing-faultfs",
  "hourwing-remote",
  "hourwing-tablet-contract",
+ "hourwing-tablet-store",
  "rustls",
  "serde_json",
  "tempfile",
