@@ -15,10 +15,11 @@ pub(super) mod native_histograms;
 
 const NEXT: &str = "peer=1..=2,cluster=1..=2";
 const OBSERVE_DIR: &str = "HOURWING_TEST_RAFT_OBSERVE_DIR";
+const OBSERVE_LIVE: &str = "HOURWING_TEST_RAFT_OBSERVE_LIVE";
 
 // The version range is cached per process. Select NEXT before the first read
 // in an isolated copy of this test binary, without retrying a failed v1 read.
-fn read_next_raft_disk_state(dir: &Path) -> Result<Value, String> {
+fn read_next_raft_disk_state(dir: &Path, live: bool) -> Result<Value, String> {
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -27,6 +28,7 @@ fn read_next_raft_disk_state(dir: &Path) -> Result<Value, String> {
         ])
         .env("HOURWING_TEST_VERSIONS", NEXT)
         .env(OBSERVE_DIR, dir)
+        .env(OBSERVE_LIVE, if live { "1" } else { "0" })
         .output()
         .expect("start NEXT Raft observer");
     assert!(
@@ -43,7 +45,19 @@ fn read_next_raft_disk_state(dir: &Path) -> Result<Value, String> {
 fn raft_readers_reject_corrupt_state() {
     if let Some(dir) = std::env::var_os(OBSERVE_DIR) {
         assert_eq!(hourwing_cluster::version::cluster_versions().max, 2);
-        let result = read_raft_disk_state(Path::new(&dir));
+        let dir = Path::new(&dir);
+        #[cfg(debug_assertions)]
+        let result = if std::env::var(OBSERVE_LIVE).as_deref() == Ok("1") {
+            hourwing_cluster::control_plane::read_live_raft_state_image_for_test(
+                &dir.join("raft-state.json"),
+                || thread::sleep(Duration::from_millis(125)),
+            )
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string()))
+        } else {
+            read_raft_disk_state(dir)
+        };
+        #[cfg(not(debug_assertions))]
+        let result = read_raft_disk_state(dir);
         let encoded = serde_json::to_vec(&result).unwrap();
         std::io::stderr().write_all(&encoded).unwrap();
         return;
@@ -52,13 +66,14 @@ fn raft_readers_reject_corrupt_state() {
     let path = dir.path().join("raft-state.json");
     fs::write(&path, b"{").unwrap();
     assert!(read_raft_disk_state(dir.path()).is_err());
-    assert!(read_next_raft_disk_state(dir.path()).is_err());
+    assert!(read_next_raft_disk_state(dir.path(), false).is_err());
+    assert!(read_next_raft_disk_state(dir.path(), true).is_err());
     assert_eq!(fs::read(path).unwrap(), b"{");
 }
 
 #[cfg(unix)]
 fn next_raft_disk_state(node: &Node) -> Value {
-    read_next_raft_disk_state(&node.dir.join("disk"))
+    read_next_raft_disk_state(&node.dir.join("disk"), node.child.is_some())
         .unwrap_or_else(|err| panic!("node {} NEXT Raft state: {err}", node.id))
 }
 

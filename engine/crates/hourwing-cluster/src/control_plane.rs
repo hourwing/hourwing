@@ -42,6 +42,9 @@ pub(crate) mod socket;
 pub use socket::inspect_raft_state_file_for_backup;
 mod upgrade;
 mod wal;
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use wal::read_live_raft_state_image_for_test;
 pub use wal::read_raft_state_image;
 
 use crate::types::{

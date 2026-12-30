@@ -339,6 +339,12 @@ fn migration_is_one_way_and_inspection_does_not_create_or_replace_files() {
 fn reject(path: &Path) {
     let before = inventory(path);
     assert!(read_raft_state_image(path).is_err());
+    assert!(
+        recovery::inspect_live(&RealFs::default(), path, cluster_versions(), || {
+            panic!("corruption must not request a new sample")
+        })
+        .is_err()
+    );
     assert_eq!(inventory(path), before);
     assert!(RaftDisk::open_store(path.to_owned(), true, cluster_versions()).is_err());
     assert_eq!(inventory(path), before);

@@ -129,11 +129,15 @@ fn replay_active<F: Fs>(
     Ok(false)
 }
 
+// Only a live observer may pin an unfinished successor for a second sample.
+type PinnedSuccessor<T> = Option<(T, Vec<u8>)>;
+
 fn load<F: Fs>(
     fs: &F,
     path: &Path,
     versions: VersionRange,
     mode: Mode,
+    short_header: Option<&mut PinnedSuccessor<F::File>>,
 ) -> io::Result<Loaded<F::File>> {
     let dir = directory(path)?;
     if !fs.metadata(dir)?.is_dir {
@@ -188,7 +192,15 @@ fn load<F: Fs>(
     };
     validate(&state, versions)?;
 
-    let (obsolete, intent) = leftovers(fs, path, mode, active.as_ref(), previous_id, &state)?;
+    let (obsolete, intent) = leftovers(
+        fs,
+        path,
+        mode,
+        active.as_ref(),
+        previous_id,
+        &state,
+        short_header,
+    )?;
     if let Some(meta) = &name {
         if fs.metadata(path)? != *meta {
             return Err(invalid("Raft manifest changed during recovery"));
@@ -213,6 +225,7 @@ fn leftovers<F: Fs>(
     active: Option<&Segment<F::File>>,
     previous_id: Option<u64>,
     state: &CpStoreInner,
+    short_header: Option<&mut PinnedSuccessor<F::File>>,
 ) -> io::Result<(Option<PathBuf>, Option<PathBuf>)> {
     let prefix = segment_prefix(path)?;
     let generation = active.map_or(0, |segment| segment.generation);
@@ -264,7 +277,8 @@ fn leftovers<F: Fs>(
     let Some((n, segment)) = extra else {
         return Ok((None, intent));
     };
-    let size = file_stat(fs, &segment, mode)?.len;
+    let stat = file_stat(fs, &segment, mode)?;
+    let size = stat.len;
     let file = fs.open(&segment, Open::READ)?;
     if n.checked_add(1) == Some(generation) && intent.is_none() {
         let mut header = [0; HEADER];
@@ -286,8 +300,20 @@ fn leftovers<F: Fs>(
             || pending.generation != n
             || pending.previous_id != active.map(|s| s.id)
             || size > HEADER as u64
-            || (mode == Mode::Inspect && size != HEADER as u64)
-            || read_bytes(&file, 0, size)? != pending.header(&bytes)[..size as usize]
+        {
+            return Err(invalid("invalid pending Raft WAL generation"));
+        }
+        if mode == Mode::Inspect && size < HEADER as u64 {
+            if let Some(pin) = short_header {
+                if file.metadata()?.inode == stat.inode
+                    && read_bytes(&file, 0, size)? == pending.header(&bytes)[..size as usize]
+                {
+                    *pin = Some((file, bytes));
+                }
+            }
+            return Err(invalid("invalid pending Raft WAL generation"));
+        }
+        if read_bytes(&file, 0, size)? != pending.header(&bytes)[..size as usize]
             || (generation == 0 && pending.checkpoint != serde_json::to_string(state)?)
         {
             return Err(invalid("invalid pending Raft WAL generation"));
@@ -301,7 +327,39 @@ pub(super) fn inspect(
     path: &Path,
     versions: VersionRange,
 ) -> io::Result<CpStoreInner> {
-    Ok(load(fs, path, versions, Mode::Inspect)?.state)
+    Ok(load(fs, path, versions, Mode::Inspect, None)?.state)
+}
+
+// The NEXT process tests inspect live nodes. A short header can be the gap
+// between create_new and write_all_at. Require that exact intent to become
+// active on the pinned inode, then validate the whole new generation once.
+#[cfg(any(test, debug_assertions))]
+pub(super) fn inspect_live<F: Fs>(
+    fs: &F,
+    path: &Path,
+    versions: VersionRange,
+    next_sample: impl FnOnce(),
+) -> io::Result<CpStoreInner> {
+    let mut pending = None;
+    let first = load(fs, path, versions, Mode::Inspect, Some(&mut pending));
+    let error = match first {
+        Ok(loaded) => return Ok(loaded.state),
+        Err(error) => error,
+    };
+    let Some((file, intent)) = pending else {
+        return Err(error);
+    };
+    next_sample();
+    let name = file_stat(fs, path, Mode::Inspect)?;
+    if read_file(fs, path)? != intent {
+        return Err(error);
+    }
+    let loaded = load(fs, path, versions, Mode::Inspect, None)?;
+    let inode = file.metadata()?.inode;
+    if fs.metadata(path)? != name || loaded.active.is_none_or(|s| s.inode != inode) {
+        return Err(error);
+    }
+    Ok(loaded.state)
 }
 
 pub(super) fn open<F: Fs>(
@@ -310,7 +368,7 @@ pub(super) fn open<F: Fs>(
     enrolled: bool,
     versions: VersionRange,
 ) -> io::Result<(Option<Segment<F::File>>, CpStoreInner)> {
-    let loaded = load(fs, path, versions, Mode::Start { enrolled })?;
+    let loaded = load(fs, path, versions, Mode::Start { enrolled }, None)?;
     let dir = directory(path)?;
     if let Some(ref segment) = loaded.active {
         if loaded.tail {

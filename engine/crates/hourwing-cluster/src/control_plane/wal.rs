@@ -260,6 +260,20 @@ pub fn read_raft_state_image(path: &Path) -> Result<Vec<u8>, String> {
     inspect(path).and_then(|state| serde_json::to_vec(&state).map_err(|e| e.to_string()))
 }
 
+/// Live test observation only. A complete visible frame need not be synced.
+#[cfg(debug_assertions)]
+pub fn read_live_raft_state_image_for_test(
+    path: &Path,
+    next_sample: impl FnOnce(),
+) -> Result<Vec<u8>, String> {
+    if path.file_name().is_none_or(|name| name != MANIFEST) {
+        return Err("expected raft-state.json".into());
+    }
+    let state = recovery::inspect_live(&RealFs::default(), path, cluster_versions(), next_sample)
+        .map_err(|e| format!("read raft-state.json: {e}"))?;
+    serde_json::to_vec(&state).map_err(|e| e.to_string())
+}
+
 pub(super) fn inspect(path: &Path) -> Result<CpStoreInner, String> {
     if path.file_name().is_none_or(|name| name != MANIFEST) {
         return Err("expected raft-state.json".into());
