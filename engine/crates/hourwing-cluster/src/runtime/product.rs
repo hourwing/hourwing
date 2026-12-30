@@ -544,6 +544,9 @@ struct DurableReplica {
     identity_paused: bool,
 }
 
+const READ_TRACE: &str = "hourwing_cluster::read_coverage";
+const COVERAGE_UNAVAILABLE: &str = "read committed coverage unavailable";
+
 #[derive(Serialize, Deserialize)]
 struct ReadRequest {
     group: ScopeGroupId,
@@ -3822,16 +3825,33 @@ impl ClusterRuntime {
             ReadSelection::Definitions | ReadSelection::TimeBounds
         )
         .then(|| Arc::new(Mutex::new(StreamReadBudget::for_selection(selection))));
-        let call_peer_read = |rpc: &PeerRpc,
-                              memory: &Arc<QueryMemory>,
-                              target: NodeId,
-                              request: &ReadRequest,
-                              inspection: Option<&Mutex<StreamReadBudget>>,
-                              cancel: Option<&AtomicBool>|
-         -> Result<ReadReply, ClusterHttpError> {
+        let catalog = snap.catalog_version();
+        let call_peer_read = move |rpc: &PeerRpc,
+                                   memory: &Arc<QueryMemory>,
+                                   planned: &PlannedTabletRead,
+                                   request: &ReadRequest,
+                                   inspection: Option<&Mutex<StreamReadBudget>>,
+                                   cancel: Option<&AtomicBool>|
+              -> Result<ReadReply, ClusterHttpError> {
+            let target = planned.target_node;
+            let rpc_error = |error: std::io::Error| {
+                let error = query_rpc_error("committed read RPC", error);
+                if error.message.strip_prefix("committed read RPC: ") == Some(COVERAGE_UNAVAILABLE)
+                {
+                    tracing::debug!(target: READ_TRACE, parent: None,
+                        gateway = rpc.id, node = target.0, tablet = request.tablet.0,
+                        requested_epoch = request.minimum.epoch.0, minimum = request.minimum.committed_seq.0,
+                        catalog, fanout = total_reads, planned = planned.watermark.committed_seq.0,
+                        fallback = planned.historical_fallback.is_some(),
+                        export = matches!(request.selection, ReadSelection::Matched { engine: MatcherEngine::Export, .. }),
+                        full_range = request.range.min_ts == i64::MIN && request.range.max_ts == i64::MAX,
+                        "committed read plan rejected");
+                }
+                error
+            };
             let raw = rpc
                 .call_query_with_cancel(target.0, peer_rpc::READ, request, memory, cancel)
-                .map_err(|e| query_rpc_error("committed read RPC", e))?;
+                .map_err(rpc_error)?;
             if wire::is_binary_read_reply(&raw) {
                 wire::decode_read_reply(&raw, memory, inspection).map_err(|e| match e {
                     wire::ReadReplyError::Decode(message) => {
@@ -3840,8 +3860,7 @@ impl ClusterRuntime {
                     wire::ReadReplyError::Admission(error) => error,
                 })
             } else {
-                let mut reply: ReadReply = peer_rpc::decode_reply(&raw)
-                    .map_err(|e| query_rpc_error("committed read RPC", e))?;
+                let mut reply: ReadReply = peer_rpc::decode_reply(&raw).map_err(rpc_error)?;
                 for view in &mut reply.views {
                     let mut held = memory.reservation();
                     held.add(vec_bytes(&view.series))?;
@@ -3893,6 +3912,7 @@ impl ClusterRuntime {
                             }
                         })?;
                     self.receive_read_with_budget_and_cancel(
+                        product.rpc.id,
                         request,
                         inspection_budget.as_deref(),
                         cancel.map(Arc::as_ref),
@@ -3901,7 +3921,7 @@ impl ClusterRuntime {
                     call_peer_read(
                         &product.rpc,
                         &self.query_memory,
-                        target,
+                        &planned,
                         &request,
                         inspection_budget.as_deref(),
                         cancel.map(Arc::as_ref),
@@ -3929,7 +3949,7 @@ impl ClusterRuntime {
                 None
             };
             let remote_tasks: Vec<_> = remote_iter
-                .map(|(target, items)| {
+                .map(|(_, items)| {
                     let rpc = product.rpc.clone();
                     let memory = self.query_memory.clone();
                     let inspection_budget = inspection_budget.clone();
@@ -3944,7 +3964,7 @@ impl ClusterRuntime {
                             let reply = call_peer_read(
                                 &rpc,
                                 &memory,
-                                target,
+                                &planned,
                                 &request,
                                 inspection_budget.as_deref(),
                                 cancel.as_deref(),
@@ -4006,11 +4026,12 @@ impl ClusterRuntime {
 
     #[cfg(test)]
     fn receive_read(&self, request: ReadRequest) -> Result<ReadReply, ClusterHttpError> {
-        self.receive_read_with_budget_and_cancel(request, None, None)
+        self.receive_read_with_budget_and_cancel(self.product()?.rpc.id, request, None, None)
     }
 
     fn receive_read_with_budget_and_cancel(
         &self,
+        gateway: u64,
         request: ReadRequest,
         inspection_budget: Option<&Mutex<StreamReadBudget>>,
         cancel: Option<&AtomicBool>,
@@ -4044,6 +4065,7 @@ impl ClusterRuntime {
         }
 
         let commit_wait_deadline = Instant::now() + IN_FLIGHT_COMMIT_WAIT;
+        let mut waited = false;
         let (ticket, disk_views) = loop {
             check_cancel()?;
             let commit_gen = node.commit_notify.current();
@@ -4067,11 +4089,10 @@ impl ClusterRuntime {
                 let cov = pool
                     .tablet_coverage(request.tablet)
                     .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
-                if fence.installed_epoch != request.minimum.epoch
-                    || fence.committed_seq < required
-                    || cov.evaluate_query(fence.committed_seq, request.range)
-                        != CoverageCheck::Complete
-                {
+                let current = fence.installed_epoch == request.minimum.epoch;
+                let coverage = (current && fence.committed_seq >= required)
+                    .then(|| cov.evaluate_query(fence.committed_seq, request.range));
+                if !matches!(coverage, Some(CoverageCheck::Complete)) {
                     if fence.installed_epoch == request.minimum.epoch
                         && fence.committed_seq < required
                         && fence.durable_seq >= required
@@ -4079,9 +4100,42 @@ impl ClusterRuntime {
                     {
                         ReadPinOutcome::WaitInFlightCommit
                     } else {
-                        return Err(ClusterHttpError::unavailable(
-                            "read committed coverage unavailable",
-                        ));
+                        // Copy the rejecting state under one guard. A later heartbeat or commit
+                        // may already describe a different prefix when the event is written.
+                        let installed_epoch = fence.installed_epoch.0;
+                        let committed = fence.committed_seq.0;
+                        let durable = fence.durable_seq.0;
+                        let manifest = cov.committed_seq.0;
+                        let left = commit_wait_deadline.saturating_duration_since(Instant::now());
+                        drop(pool);
+                        let reason = if !current {
+                            "epoch_mismatch"
+                        } else if committed < required.0 {
+                            if durable < required.0 {
+                                "not_durable"
+                            } else {
+                                "commit_deadline"
+                            }
+                        } else {
+                            "coverage"
+                        };
+                        let check = match coverage {
+                            None => "not_checked",
+                            Some(CoverageCheck::WatermarkLagging { .. }) => "watermark_lagging",
+                            Some(CoverageCheck::Gap(_)) => "history_gap",
+                            Some(CoverageCheck::Complete) => "complete",
+                        };
+                        tracing::debug!(target: READ_TRACE, parent: None,
+                            gateway, node = id.0, tablet = request.tablet.0,
+                            requested_epoch = request.minimum.epoch.0, minimum = request.minimum.committed_seq.0,
+                            catalog = snapshot.catalog_version(), installed_epoch,
+                            secondary = route.secondary.as_ref().map(|s| s.committed_seq.0),
+                            required = required.0, committed, durable, manifest,
+                            coverage = check, reason, waited,
+                            budget_us = IN_FLIGHT_COMMIT_WAIT.as_micros() as u64,
+                            remaining_us = left.as_micros() as u64, expired = left.is_zero(),
+                            "committed read coverage rejected");
+                        return Err(ClusterHttpError::unavailable(COVERAGE_UNAVAILABLE));
                     }
                 } else {
                     let leases = node.leases.read();
@@ -4130,6 +4184,7 @@ impl ClusterRuntime {
             match outcome {
                 ReadPinOutcome::Ready(pinned) => break pinned,
                 ReadPinOutcome::WaitInFlightCommit => {
+                    waited = true;
                     check_cancel()?;
                     let wait_cap = if cancel.is_some() {
                         commit_wait_deadline.min(Instant::now() + Duration::from_millis(25))
@@ -4474,7 +4529,7 @@ impl ClusterRuntime {
                 let req: ReadRequest = parse(body)?;
                 let want_binary = req.binary_reply;
                 let reply = self
-                    .receive_read_with_budget_and_cancel(req, None, cancel_flag)
+                    .receive_read_with_budget_and_cancel(from, req, None, cancel_flag)
                     .map_err(|e| e.message)?;
                 if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                     self.record_storage_read_cancelled_in_scan();

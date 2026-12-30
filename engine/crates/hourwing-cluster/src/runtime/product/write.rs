@@ -6832,6 +6832,30 @@ mod tests {
             started.elapsed() < Duration::from_millis(100),
             "stale primary (durable < required) must fail closed without waiting"
         );
+
+        // Capture outside the latency assertion. The caller still sees only
+        // the public refusal, even with per-tablet diagnostics enabled.
+        let request = serde_json::to_vec(&inspect(ReadSelection::Definitions)).unwrap();
+        let (reply, events) = capture_events(tracing::level_filters::LevelFilter::DEBUG, || {
+            primary.receive_product_rpc(0, peer_rpc::READ, &request)
+        });
+        assert_eq!(reply.unwrap_err(), "read committed coverage unavailable");
+        let event = events
+            .iter()
+            .find(|e| e["message"] == "committed read coverage rejected")
+            .unwrap();
+        assert_eq!(event["gateway"], 0);
+        assert_eq!(event["node"], 1);
+        assert_eq!(event["tablet"], 1);
+        assert_eq!(event["requested_epoch"], 1);
+        assert_eq!(event["installed_epoch"], 1);
+        assert_eq!(event["minimum"], 1);
+        assert_eq!(event["required"], 2);
+        assert_eq!(event["durable"], 1);
+        assert_eq!(event["committed"], 1);
+        assert_eq!(event["reason"], "not_durable");
+        assert_eq!(event["coverage"], "not_checked");
+        assert_eq!(event["waited"], false);
     }
 
     #[test]

@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Run the installed CLI's supervisor, invitation, learner and original gateway.
 use super::*;
+use std::io::{BufRead, BufReader};
+
+fn managed_log_filter() -> String {
+    format!(
+        "{},hourwing_cluster::read_coverage=debug",
+        write_log_filter()
+    )
+}
 
 struct Task {
     process: Child,
@@ -17,7 +25,8 @@ impl Task {
         let process = spawn(
             Command::new(root.join("hourwing-test-server"))
                 .current_dir(root)
-                .env("HOURWING_LOG", write_log_filter())
+                .env("HOURWING_LOG", managed_log_filter())
+                .env("HOURWING_LOG_FORMAT", "text")
                 .envs(env.iter().copied())
                 .args(args)
                 .stdout(output.try_clone().unwrap())
@@ -80,6 +89,19 @@ impl Drop for Task {
         if self.process.try_wait().ok().flatten().is_none() {
             let _ = self.process.kill();
             let _ = self.process.wait();
+        }
+        // The temporary root is removed during unwinding. Only preserve the
+        // typed read diagnostics, never the supervisor's invitation or addresses.
+        if thread::panicking() {
+            if let Ok(log) = File::open(&self.log) {
+                for line in BufReader::new(log).lines().map_while(Result::ok) {
+                    if line.split_ascii_whitespace().nth(2)
+                        == Some("hourwing_cluster::read_coverage:")
+                    {
+                        eprintln!("{} {line}", self.diagnostic());
+                    }
+                }
+            }
         }
     }
 }
@@ -270,8 +292,12 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
     };
     let history = |phase: &str, members: usize, times: &[i64]| {
         eprintln!(
-            "export online_total phase={phase} members={members} waves={}",
-            times.len()
+            "export online_total phase={phase} members={members} waves={} start_ms={}",
+            times.len(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
         );
         assert_metric_history(gateway, times, "online_total");
     };
@@ -325,7 +351,7 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
     assert!(invalid.output().contains("hourwing: log filter"));
     assert!(!root.join("other").exists());
 
-    let filter = format!("{},hourwing_cluster::product=info", write_log_filter());
+    let filter = format!("{},hourwing_cluster::product=info", managed_log_filter());
     let logging = [
         ("HOURWING_LOG", filter.as_str()),
         ("HOURWING_LOG_FORMAT", "text"),
