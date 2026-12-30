@@ -5,6 +5,7 @@ from copy import deepcopy
 
 import churn
 import history_pair
+import w1b_diag_soak as soak
 
 
 def report(reuse, offset=0):
@@ -52,6 +53,163 @@ def timed_report(reuse):
             wave.update(elapsed_s=4.1 if cohort.kind == "hot" else 0.25, start_lag_ms=0,
                         lag_ms=0, missed_deadline=False)
     return run
+
+
+def soak_report(reuse, windows=3):
+    """Ten-minute rounds, with a probe still active after 12 rounds and gone after 13."""
+    run = report(reuse)
+    hot, cold, probe = run["series"], run["cold_per_period"], run["probe_ids"]
+    rounds, period, start = 14 * windows + 1, 600, 1_800_000
+    groups, ids, fresh, points = soak.compute_export_groups(hot, cold, rounds, windows, probe, reuse)
+    oldest = start - 3 * 3600 - (rounds - 1) * 3600
+    run.update(mode="fixed" if reuse else "rotating", rounds=rounds, period=period,
+               start_wall_unix_s=start, oldest_cold_unix_s=oldest, cold_gap_s=3600,
+               num_probes=windows, probe_mode="real_2h_wall_clock", window_probes=[],
+               formal_eligible=True, skip_audits=False, restarts_completed=2, overdue_rounds=0,
+               groups=groups, unique_ids=ids, fresh_total_ids=fresh, planned_points=points,
+               acknowledged_points=points, waves=[], timed_writes=dict(count=10 * rounds))
+    stages = run["stages"]
+    del stages["expiry"]
+    stages.update(soak=dict(completed=True, wall_elapsed_s=rounds * period),
+                  final_probe_expiry=dict(completed=True, probes_expired=windows, active=[30000] * 3),
+                  late_writes=dict(completed=True))
+    for name in history_pair.AUDITS:
+        stages[name].update(verified_points=points if name.startswith("late_") else points - hot - cold,
+                            directory=[ids, ids, 0], bounds_failures_total=[0] * 3,
+                            maintenance_failed=[0] * 3)
+
+    def write(kind, first, count, seconds, finish, elapsed, **timing):
+        run["waves"].append(dict(kind=kind, first=first, count=count, seconds=seconds,
+                                 value_base=len(run["waves"]) * fresh, acknowledged=count,
+                                 wall_unix_s=finish, mono_finish_s=finish - start + 100,
+                                 elapsed_s=elapsed, rss_mib=[100] * 3, **timing))
+
+    for turn in range(rounds):
+        now = start + turn * period
+        timing = dict(round_index=turn + 1, start_lag_ms=0, lag_ms=0, missed_deadline=False)
+        write("hot", 0, hot, now, now + 480, 480, **timing)
+        write("cold", hot if reuse else hot + turn * cold, cold, oldest + turn * 3600,
+              now + 541, 1, **timing)
+        if turn % 14 == 0 and turn + 1 < rounds:
+            window = turn // 14 + 1
+            first = ids - (windows - window + 1) * probe
+            sample = now + 542
+            write(f"probe_w{window}", first, probe, sample, sample + 1, 1)
+            before = [31000, 30000, 30000]
+            pre = sample + 7200
+            after = pre + period
+            run["window_probes"].append(dict(
+                window=window, injected_at_round=turn + 1, first=first, count=probe,
+                sample_unix_s=sample, written_unix_s=sample + 2, wave_elapsed_s=1,
+                expected_expires_unix_s=now + 7800, baseline=[30000] * 3, before=before,
+                pre_expiry_active_check=dict(read_start_unix_s=pre, read_end_unix_s=pre + 1,
+                                             active=before.copy()),
+                expired=True, after=[30000] * 3, expired_at_round=turn + 14,
+                expired_read_start_unix_s=after, expired_read_end_unix_s=after + 1,
+                expired_observed_unix_s=after + 1, lived_s=7798, sample_lived_s=7800))
+    for i, wave in enumerate(churn.late_waves(hot, oldest, cold)):
+        write(*wave, start + rounds * period + 10 + i, 1)
+    run["memory"] = churn.memory_summary(run["waves"], run["plateau_mib"], reuse)
+    run["hot_memory"] = deepcopy(run["memory"])
+    return run
+
+
+class WindowHistory(unittest.TestCase):
+    def compare(self, fixed, fresh):
+        return history_pair.compare(fixed, fresh, 3, require_both_phases=True, check_schedule=True)
+
+    def test_interleaved_probes_count_once_each_and_share_the_period_deadline(self):
+        for count in (3, 4):
+            result = self.compare(soak_report(True, count), soak_report(False, count))
+            self.assertTrue(result["passed"])
+            self.assertEqual(result["schedule"]["fixed"]["cold_budget_ms"], 60000)
+            self.assertEqual(result["schedule"]["rotating"]["cold_p99_ms"], 1000)
+        with self.assertRaises(ValueError):
+            self.compare(soak_report(True, 2), soak_report(False, 2))
+
+    def test_rejects_bad_population_missing_or_misplaced_probe_and_bad_writes(self):
+        fixed, fresh = soak_report(True), soak_report(False)
+        for field in ("unique_ids", "acknowledged_points", "fresh_total_ids"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.compare({**fixed, field: fixed[field] - 2 * fixed["probe_ids"]}, fresh)
+        for old in (fixed, fresh):
+            old["planned_points"] -= 2 * old["probe_ids"]
+            old["acknowledged_points"] = old["planned_points"]
+            old["unique_ids"] -= 2 * old["probe_ids"]
+        with self.assertRaisesRegex(ValueError, "identity count"):
+            self.compare(fixed, fresh)
+        fixed, fresh = soak_report(True), soak_report(False)
+        for index, key in [(0, "seconds"), (1, "seconds"), (2, "first"), (2, "acknowledged"),
+                           (3, "round_index"), (4, "first"), (4, "value_base"), (4, "start_lag_ms"),
+                           (-2, "seconds"), (-1, "acknowledged")]:
+            changed = deepcopy(fixed)
+            changed["waves"][index][key] += 1
+            with self.subTest(index=index, key=key), self.assertRaises(ValueError):
+                self.compare(changed, fresh)
+        for field in ("waves", "window_probes"):
+            changed = deepcopy(fixed)
+            changed[field].pop(2)
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.compare(changed, fresh)
+        fixed["waves"][2:4] = reversed(fixed["waves"][2:4])
+        with self.assertRaises(ValueError):
+            self.compare(fixed, fresh)
+
+    def test_rejects_incomplete_expiry_or_audits_despite_passed_flag(self):
+        fixed, fresh = soak_report(True), soak_report(False)
+        for field, value in (("window", 1), ("first", 0), ("count", 1000.0), ("expired", False),
+                             ("injected_at_round", 1), ("expired_at_round", 16), ("after", [0] * 3),
+                             ("baseline", [0] * 3), ("before", [30000] * 3),
+                             ("expected_expires_unix_s", 0), ("expired_read_start_unix_s", 0),
+                             ("sample_unix_s", 0), ("pre_expiry_active_check", {})):
+            changed = deepcopy(fresh)
+            changed["window_probes"][1][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.compare(fixed, changed)
+        for name, key, value in (("live", "verified_points", fresh["planned_points"]),
+                                 ("restarted", "pairs", 63), ("late_live", "directory", [0] * 3),
+                                 ("late_restarted", "maintenance_failed", [0, 1, 0]),
+                                 ("live", "bounds_failures_total", [1, 0, 0]),
+                                 ("final_probe_expiry", "probes_expired", 2),
+                                 ("late_writes", "completed", False)):
+            changed = deepcopy(fresh)
+            changed["stages"][name][key] = value
+            with self.subTest(name=name, key=key), self.assertRaises(ValueError):
+                self.compare(fixed, changed)
+        for key, value in (("skip_audits", True), ("probe_mode", "quick_expiry_sanity"),
+                           ("formal_eligible", False), ("restarts_completed", 1)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.compare(fixed, {**fresh, key: value})
+        probe = fresh["window_probes"][1]
+        probe["pre_expiry_active_check"]["read_end_unix_s"] = probe["expected_expires_unix_s"]
+        with self.assertRaisesRegex(ValueError, "pre-expiry"):
+            self.compare(fixed, fresh)
+        del probe["pre_expiry_active_check"]
+        with self.assertRaisesRegex(ValueError, "pre-expiry"):
+            history_pair.compare(fixed, fresh, 3)
+
+    def test_real_deadline_miss_or_rss_breach_still_fails(self):
+        fixed, fresh = soak_report(True), soak_report(False)
+        cold = fresh["waves"][-3]
+        cold.update(elapsed_s=60.25, lag_ms=250, missed_deadline=True,
+                    wall_unix_s=cold["wall_unix_s"] + 59.25, mono_finish_s=cold["mono_finish_s"] + 59.25)
+        fresh["stages"]["soak"]["wall_elapsed_s"] += 0.25
+        with self.assertRaises(ValueError):
+            self.compare(fixed, fresh)
+        fresh.update(within_deadlines=False, overdue_rounds=1)
+        result = self.compare(fixed, fresh)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["schedule"]["rotating"]["late_periods"], 1)
+        fresh = soak_report(False)
+        fresh["waves"][-4]["rss_mib"][0] += 65
+        rows = [w["rss_mib"] for w in fresh["waves"] if w["kind"] == "hot"]
+        fresh["hot_memory"] = churn.capacity.rss_trend(rows)
+        fresh["hot_memory"]["plateau"] = False
+        self.assertFalse(self.compare(fixed, fresh)["passed"])
+        fresh = soak_report(False)
+        fresh["waves"][-3]["rss_mib"][0] += 65
+        fresh["memory"] = churn.memory_summary(fresh["waves"], fresh["plateau_mib"])
+        self.assertFalse(self.compare(fixed, fresh)["passed"])
 
 
 class PairedHistory(unittest.TestCase):
