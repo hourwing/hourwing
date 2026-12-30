@@ -3765,10 +3765,10 @@ impl ClusterRuntime {
         &self,
         auth: &AuthorizedReadContext,
         snap: &RoutingTableSnapshot,
-        min_ts: i64,
-        max_ts: i64,
+        TimeRange { min_ts, max_ts }: TimeRange,
         selection: &ReadSelection,
         cancel: Option<&Arc<AtomicBool>>,
+        attempt: Option<&mut QueryAttempt>,
     ) -> Result<PinnedClusterRead, ClusterHttpError> {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(ClusterHttpError::cancelled());
@@ -3818,6 +3818,7 @@ impl ClusterRuntime {
                 .push((idx, planned, request));
         }
 
+        let trace = attempt.and_then(|a| a.routed(product.rpc.id, by_node.keys().copied()));
         // One coordinator limit across tablets, scopes and fanout workers.
         // Charge only the counters under the lock, never disk I/O or decoding.
         let inspection_budget = matches!(
@@ -3889,6 +3890,8 @@ impl ClusterRuntime {
             Vec<(usize, PlannedTabletRead, Instant, ReadReply)>,
             ClusterHttpError,
         > {
+            let timer = trace.as_deref().and_then(|t| t.node(target));
+            let mut permit_time = Duration::ZERO;
             let mut out = Vec::with_capacity(items.len());
             for (idx, planned, request) in items {
                 if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -3911,6 +3914,10 @@ impl ClusterRuntime {
                                 ClusterHttpError::timeout()
                             }
                         })?;
+                    if timer.is_some() {
+                        // Includes uncontended acquisition overhead, not just queue wait.
+                        permit_time += sent.elapsed();
+                    }
                     self.receive_read_with_budget_and_cancel(
                         product.rpc.id,
                         request,
@@ -3928,6 +3935,13 @@ impl ClusterRuntime {
                     )?
                 };
                 out.push((idx, planned, sent, reply));
+            }
+            if let (Some(timer), Some(first)) = (timer, out.first()) {
+                timer.read(
+                    first.2,
+                    out.len(),
+                    (target.0 == product.rpc.id).then_some(permit_time),
+                );
             }
             Ok(out)
         };
@@ -3949,7 +3963,8 @@ impl ClusterRuntime {
                 None
             };
             let remote_tasks: Vec<_> = remote_iter
-                .map(|(_, items)| {
+                .map(|(target, items)| {
+                    let timer = trace.as_deref().and_then(|t| t.node(target)).cloned();
                     let rpc = product.rpc.clone();
                     let memory = self.query_memory.clone();
                     let inspection_budget = inspection_budget.clone();
@@ -3970,6 +3985,9 @@ impl ClusterRuntime {
                                 cancel.as_deref(),
                             )?;
                             out.push((idx, planned, sent, reply));
+                        }
+                        if let (Some(timer), Some(first)) = (timer, out.first()) {
+                            timer.read(first.2, out.len(), None);
                         }
                         Ok(out)
                     }
@@ -4000,6 +4018,9 @@ impl ClusterRuntime {
             }
         }
 
+        if let Some(trace) = trace {
+            trace.joined();
+        }
         let mut views = Vec::new();
         let mut tickets = Vec::new();
         let mut budget = StreamReadBudget::for_selection(selection);
@@ -4380,13 +4401,14 @@ impl ClusterRuntime {
         &self,
         tickets: &[PinnedReadTicket],
     ) -> Result<(), ClusterHttpError> {
-        self.verify_product_tickets_with_cancel(tickets, None)
+        self.verify_product_tickets_with_cancel(tickets, None, None)
     }
 
     pub(super) fn verify_product_tickets_with_cancel(
         &self,
         tickets: &[PinnedReadTicket],
         cancel: Option<&Arc<AtomicBool>>,
+        trace: Option<&query_attempt::Ordinary>,
     ) -> Result<(), ClusterHttpError> {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(ClusterHttpError::cancelled());
@@ -4405,16 +4427,21 @@ impl ClusterRuntime {
             }
         }
 
+        let local_timer = trace.and_then(|t| t.node(NodeId(product.rpc.id)));
         if remote.is_empty() {
             if !local.is_empty() {
                 if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                     return Err(ClusterHttpError::cancelled());
                 }
+                let _verify = local_timer.map(|n| n.verify(local.len()));
                 let owned: Vec<ProductReadTicket> = local.into_iter().cloned().collect();
                 self.receive_verify_batch(&owned)?;
             }
         } else if remote.len() == 1 && local.is_empty() {
             for (node, batch) in remote {
+                let _verify = trace
+                    .and_then(|t| t.node(node))
+                    .map(|n| n.verify(batch.len()));
                 product
                     .rpc
                     .call_with_cancel::<_, ()>(
@@ -4431,7 +4458,9 @@ impl ClusterRuntime {
                 let rpc = product.rpc.clone();
                 let owned_batch: Vec<ProductReadTicket> = batch.into_iter().cloned().collect();
                 let task_cancel = cancel.cloned();
+                let timer = trace.and_then(|t| t.node(node)).cloned();
                 tasks.push(move || {
+                    let _verify = timer.as_ref().map(|n| n.verify(owned_batch.len()));
                     rpc.call_with_cancel::<_, ()>(
                         node.0,
                         peer_rpc::VERIFY_BATCH,
@@ -4450,6 +4479,7 @@ impl ClusterRuntime {
                         } else if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                             Err(ClusterHttpError::cancelled())
                         } else {
+                            let _verify = local_timer.map(|n| n.verify(local.len()));
                             let owned: Vec<ProductReadTicket> =
                                 local.into_iter().cloned().collect();
                             self.receive_verify_batch(&owned)

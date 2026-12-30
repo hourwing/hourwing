@@ -6,13 +6,22 @@
 //! query_id in this process. attempt_id remains independent of that counter.
 //! local_ns covers work after handoff up to encoding (including any pinned read,
 //! fallback or histogram suffix). It is not an evaluator-only measurement.
+//! Ordinary product reads add one coordinator-side record per owner. Join by
+//! attempt_id in this process. route_ns spans handoff through request grouping.
+//! READ offsets start after grouping, VERIFY offsets
+//! at the start of final verification. The last finish (offset + duration)
+//! identifies the last branch of each parallel phase. Both route_ns and
+//! read_wall_ns are shared parts of local_ns, repeated on each owner.
 
-use super::{product::ProductPartialOutcome, ClusterHttpError};
+use super::{product::ProductPartialOutcome, ClusterHttpError, NodeId};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 const TARGET: &str = "hourwing_cluster::query_attempt";
+const ORDINARY: &str = "hourwing_cluster::query_attempt::ordinary";
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 
 type PartialResult = Result<ProductPartialOutcome, ClusterHttpError>;
@@ -90,6 +99,7 @@ impl QueryAttempt {
             partial,
             partial_ns: nanos(start, now),
             handoff: result.is_ok().then_some(now),
+            ordinary: None,
             evaluation: "unknown",
             encoding: None,
             verifying: None,
@@ -106,6 +116,23 @@ impl QueryAttempt {
         }
     }
 
+    pub(super) fn routed(
+        &mut self,
+        local: u64,
+        owners: impl Iterator<Item = NodeId>,
+    ) -> Option<&mut Ordinary> {
+        let record = self.0.as_mut()?;
+        if !tracing::event_enabled!(target: ORDINARY, tracing::Level::TRACE) {
+            return None;
+        }
+        Some(record.ordinary.insert(Box::new(Ordinary {
+            local,
+            routed: Instant::now(),
+            joined: None,
+            nodes: owners.map(|id| (id, Arc::default())).collect(),
+        })))
+    }
+
     pub(super) fn encoding(&mut self, evaluation: Evaluation) {
         if let Some(record) = &mut self.0 {
             record.encoding = Some(Instant::now());
@@ -120,16 +147,16 @@ impl QueryAttempt {
     pub(super) fn verify(
         &mut self,
         has_tickets: bool,
-        run: impl FnOnce() -> Result<(), ClusterHttpError>,
+        run: impl FnOnce(Option<&Ordinary>) -> Result<(), ClusterHttpError>,
     ) -> Result<(), ClusterHttpError> {
         let Some(record) = &mut self.0 else {
-            return run();
+            return run(None);
         };
         let start = Instant::now();
         record.verifying = Some(start);
         record.verification = "unknown";
         // Even an empty batch must run the original cancellation check.
-        let result = run();
+        let result = run(record.ordinary.as_deref());
         if has_tickets {
             record.verify_ns = Some(nanos(start, Instant::now()));
         }
@@ -163,6 +190,77 @@ fn nanos(start: Instant, end: Instant) -> u64 {
     u64::try_from(end.saturating_duration_since(start).as_nanos()).unwrap_or(u64::MAX)
 }
 
+pub(super) struct Ordinary {
+    local: u64,
+    routed: Instant,
+    joined: Option<Instant>,
+    nodes: BTreeMap<NodeId, Arc<NodeTiming>>,
+}
+
+impl Ordinary {
+    pub(super) fn node(&self, id: NodeId) -> Option<&Arc<NodeTiming>> {
+        self.nodes.get(&id)
+    }
+
+    pub(super) fn joined(&mut self) {
+        self.joined = Some(Instant::now());
+    }
+}
+
+// Each branch has a single writer. Workers publish only timestamps and batch
+// sizes. The coordinator formats events after the final lease check.
+#[derive(Default)]
+pub(super) struct NodeTiming {
+    read: OnceLock<Batch>,
+    local_permit_ns: OnceLock<u64>,
+    verify: OnceLock<Batch>,
+}
+
+struct Batch {
+    start: Instant,
+    end: Instant,
+    count: usize,
+}
+
+impl NodeTiming {
+    pub(super) fn read(&self, start: Instant, completed: usize, local_permit: Option<Duration>) {
+        let _ = self.read.set(Batch {
+            start,
+            end: Instant::now(),
+            count: completed,
+        });
+        if let Some(d) = local_permit {
+            let _ = self
+                .local_permit_ns
+                .set(u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        }
+    }
+
+    pub(super) fn verify(&self, tickets: usize) -> VerifyTimer<'_> {
+        VerifyTimer {
+            node: self,
+            start: Instant::now(),
+            tickets,
+        }
+    }
+}
+
+pub(super) struct VerifyTimer<'a> {
+    node: &'a NodeTiming,
+    start: Instant,
+    tickets: usize,
+}
+
+impl Drop for VerifyTimer<'_> {
+    fn drop(&mut self) {
+        let _ = self.node.verify.set(Batch {
+            start: self.start,
+            end: Instant::now(),
+            count: self.tickets,
+        });
+    }
+}
+
 struct Record {
     id: u64,
     partial_query_id: Option<u64>,
@@ -170,6 +268,7 @@ struct Record {
     partial: &'static str,
     partial_ns: u64,
     handoff: Option<Instant>,
+    ordinary: Option<Box<Ordinary>>,
     evaluation: &'static str,
     encoding: Option<Instant>,
     verifying: Option<Instant>,
@@ -186,6 +285,29 @@ impl Drop for Record {
         let encode_ns = self
             .encoding
             .map(|t| nanos(t, self.verifying.unwrap_or(end)));
+        if let (Some(read), Some(handoff)) = (&self.ordinary, self.handoff) {
+            for (node, timing) in &read.nodes {
+                // An interrupted read has no completed serial batch. Absence
+                // must not be interpreted as zero work or a successful reply.
+                let batch = timing.read.get();
+                let verify = timing.verify.get();
+                tracing::trace!(
+                    name: "ordinary_node", target: ORDINARY, parent: None,
+                    attempt_id = self.id,
+                    node = node.0,
+                    local = node.0 == read.local,
+                    route_ns = nanos(handoff, read.routed),
+                    read_wall_ns = read.joined.map(|t| nanos(read.routed, t)),
+                    read_offset_ns = batch.map(|b| nanos(read.routed, b.start)),
+                    read_ns = batch.map(|b| nanos(b.start, b.end)),
+                    read_count = batch.map(|b| b.count),
+                    local_permit_ns = timing.local_permit_ns.get().copied(),
+                    verify_offset_ns = self.verifying.zip(verify).map(|(t, b)| nanos(t, b.start)),
+                    verify_batch_ns = verify.map(|b| nanos(b.start, b.end)),
+                    verify_tickets = verify.map(|b| b.count),
+                );
+            }
+        }
         tracing::trace!(
             name: "coordinator_query", target: TARGET, parent: None,
             attempt_id = self.id,

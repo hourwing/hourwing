@@ -5091,17 +5091,24 @@ impl ClusterRuntime {
         max_ts: i64,
         selection: &ReadSelection,
     ) -> Result<PinnedClusterRead, ClusterHttpError> {
-        self.pin_scope_read_views_with_cancel(auth, snapshot, min_ts, max_ts, selection, None)
+        self.pin_scope_read_views_with_cancel(
+            auth,
+            snapshot,
+            TimeRange { min_ts, max_ts },
+            selection,
+            None,
+            None,
+        )
     }
 
     fn pin_scope_read_views_with_cancel(
         &self,
         auth: &AuthorizedReadContext,
         snapshot: &RoutingTableSnapshot,
-        min_ts: i64,
-        max_ts: i64,
+        range: TimeRange,
         selection: &ReadSelection,
         cancel: Option<&Arc<AtomicBool>>,
+        attempt: Option<&mut QueryAttempt>,
     ) -> Result<PinnedClusterRead, ClusterHttpError> {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(ClusterHttpError::cancelled());
@@ -5115,9 +5122,10 @@ impl ClusterRuntime {
         }
         if self.product.is_some() {
             return self
-                .pin_product_read_views(auth, snapshot, min_ts, max_ts, selection, cancel)
+                .pin_product_read_views(auth, snapshot, range, selection, cancel, attempt)
                 .map_err(|err| self.after_storage_failure(err));
         }
+        let TimeRange { min_ts, max_ts } = range;
         let viewer = auth.viewer_privilege();
         let fanout = hourwing_router::plan_query_fanout(
             auth,
@@ -5294,13 +5302,14 @@ impl ClusterRuntime {
         &self,
         tickets: &[PinnedReadTicket],
     ) -> Result<(), ClusterHttpError> {
-        self.verify_tickets_before_return_with_cancel(tickets, None)
+        self.verify_tickets_before_return_with_cancel(tickets, None, None)
     }
 
     fn verify_tickets_before_return_with_cancel(
         &self,
         tickets: &[PinnedReadTicket],
         cancel: Option<&Arc<AtomicBool>>,
+        trace: Option<&query_attempt::Ordinary>,
     ) -> Result<(), ClusterHttpError> {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(ClusterHttpError::cancelled());
@@ -5310,7 +5319,7 @@ impl ClusterRuntime {
         }
         if self.product.is_some() {
             return self
-                .verify_product_tickets_with_cancel(tickets, cancel)
+                .verify_product_tickets_with_cancel(tickets, cancel, trace)
                 .map_err(|err| self.after_storage_failure(err));
         }
         // A control-plane revoke can occur while the engine evaluates a pinned read.
@@ -5557,8 +5566,8 @@ impl ClusterRuntime {
                     annotations,
                     deadline,
                 )?;
-                attempt.verify(!tickets.is_empty(), || {
-                    self.verify_tickets_before_return_with_cancel(&tickets, Some(cancel))
+                attempt.verify(!tickets.is_empty(), |trace| {
+                    self.verify_tickets_before_return_with_cancel(&tickets, Some(cancel), trace)
                 })?;
                 if let Some(plan) = sample_next {
                     plan.sample_next(&self.window_planner);
@@ -5607,10 +5616,10 @@ impl ClusterRuntime {
             self.pin_scope_read_views_with_cancel(
                 &auth,
                 &snapshot,
-                min_ts,
-                max_ts,
+                TimeRange { min_ts, max_ts },
                 &ReadSelection::promql(&storage_plan),
                 Some(cancel),
+                Some(&mut attempt),
             )?
         };
 
@@ -5681,8 +5690,12 @@ impl ClusterRuntime {
                         annotations,
                         deadline,
                     )?;
-                    attempt.verify(!pinned.tickets.is_empty(), || {
-                        self.verify_tickets_before_return_with_cancel(&pinned.tickets, Some(cancel))
+                    attempt.verify(!pinned.tickets.is_empty(), |trace| {
+                        self.verify_tickets_before_return_with_cancel(
+                            &pinned.tickets,
+                            Some(cancel),
+                            trace,
+                        )
                     })?;
                     if let Some(plan) = ordinary_window {
                         plan.verified(&self.window_planner);
@@ -5737,8 +5750,8 @@ impl ClusterRuntime {
             evaluator.annotations(expression),
             deadline,
         )?;
-        attempt.verify(!pinned.tickets.is_empty(), || {
-            self.verify_tickets_before_return_with_cancel(&pinned.tickets, Some(cancel))
+        attempt.verify(!pinned.tickets.is_empty(), |trace| {
+            self.verify_tickets_before_return_with_cancel(&pinned.tickets, Some(cancel), trace)
         })?;
         attempt.returned();
         Ok((bytes, auth.passthrough_scope_org_id))

@@ -6,7 +6,7 @@
 //! one coordinator process and sampling stage, paired against a default-disabled control.
 //! Neither ID propagates to peers (not cross-process tracing). Concurrent requests in the quiet
 //! window carry no client request ID into logs, so they are verified as an unordered 1-to-1 set
-//! joined strictly by `partial_query_id == query_id` rather than by client identity or log order.
+//! joined by `partial_query_id == query_id` and ordinary owner batches by `attempt_id`.
 //!
 //! Run serially from `engine/`:
 //! `cargo test --offline --locked -p hourwing --test tablet_product scale::query_timing:: -- --test-threads=1 --nocapture`
@@ -16,6 +16,7 @@ use std::sync::Barrier;
 
 const TABLETS: u16 = 32;
 const QUERY_TARGET: &str = "hourwing_cluster::query_attempt";
+const ORDINARY_TARGET: &str = "hourwing_cluster::query_attempt::ordinary";
 const PARTIAL_TARGET: &str = "hourwing_cluster::query_timing";
 const ENABLED_LOG_FILTER: &str =
     "info,openraft=warn,hourwing_cluster::query_timing=trace,hourwing_cluster::query_attempt=trace";
@@ -119,6 +120,7 @@ struct LogSlice {
     total_lines: usize,
     listening: bool,
     coordinators: Vec<Value>,
+    owners: Vec<Value>,
     partials: Vec<Value>,
 }
 
@@ -419,6 +421,7 @@ fn read_log_since(node: &Node, start_line: usize) -> Option<LogSlice> {
         }
         match event["target"].as_str() {
             Some(QUERY_TARGET) => slice.coordinators.push(event),
+            Some(ORDINARY_TARGET) => slice.owners.push(event),
             Some(PARTIAL_TARGET) => slice.partials.push(event),
             _ => {}
         }
@@ -584,6 +587,47 @@ fn parse_and_validate_partial(
     query_id
 }
 
+fn check_owners(parent: &Value, owners: Vec<&Value>) {
+    if parent["evaluation"] == "product" || parent["verification"] == "no_tickets" {
+        assert!(owners.is_empty());
+        return;
+    }
+    let mut expected = BTreeMap::from([(1, 11), (2, 11), (3, 10)]);
+    let mut phases = None;
+    for event in owners {
+        assert_no_sensitive_leaks_in_record(event);
+        let mut fields = event.as_object().unwrap().clone();
+        assert!(fields.remove("timestamp").is_some_and(|v| v.is_string()));
+        assert_eq!(take_str(&mut fields, "level"), "TRACE");
+        assert_eq!(take_str(&mut fields, "target"), ORDINARY_TARGET);
+        assert_eq!(fields.remove("attempt_id").unwrap(), parent["attempt_id"]);
+        let node = take_u64(&mut fields, "node");
+        let tablets = expected.remove(&node).expect("duplicate or unknown owner");
+        assert_eq!(fields.remove("local").unwrap(), node == 1);
+        assert_eq!(take_u64(&mut fields, "read_count"), tablets);
+        assert_eq!(take_u64(&mut fields, "verify_tickets"), tablets);
+        let route = take_u64(&mut fields, "route_ns");
+        let wall = take_u64(&mut fields, "read_wall_ns");
+        assert_eq!(*phases.get_or_insert((route, wall)), (route, wall));
+        assert!(route + wall <= parent["local_ns"].as_u64().unwrap());
+        let read = take_u64(&mut fields, "read_ns");
+        assert!(take_u64(&mut fields, "read_offset_ns") + read <= wall);
+        if node == 1 {
+            assert!(take_u64(&mut fields, "local_permit_ns") <= read);
+        }
+        let verify = take_u64(&mut fields, "verify_batch_ns");
+        assert!(
+            take_u64(&mut fields, "verify_offset_ns") + verify
+                <= parent["verify_ns"].as_u64().unwrap()
+        );
+        assert!(
+            fields.is_empty(),
+            "unexpected ordinary_node fields: {fields:?}"
+        );
+    }
+    assert!(expected.is_empty(), "missing owners: {expected:?}");
+}
+
 fn correlate_stage(
     slice: &LogSlice,
     expected_profiles: Option<&[Profile]>,
@@ -624,6 +668,13 @@ fn correlate_stage(
 
     let mut observed_profiles = Vec::with_capacity(slice.coordinators.len());
     let mut linked_ids = Vec::with_capacity(slice.coordinators.len());
+    let mut owners = BTreeMap::<u64, Vec<&Value>>::new();
+    for event in &slice.owners {
+        owners
+            .entry(event["attempt_id"].as_u64().unwrap())
+            .or_default()
+            .push(event);
+    }
 
     for event in &slice.coordinators {
         assert_no_sensitive_leaks_in_record(event);
@@ -633,6 +684,10 @@ fn correlate_stage(
         assert_eq!(take_str(&mut fields, "target"), QUERY_TARGET);
 
         let attempt_id = take_u64(&mut fields, "attempt_id");
+        let branches = owners.remove(&attempt_id).unwrap_or_default();
+        if expected_profiles.is_some() {
+            check_owners(event, branches);
+        }
         assert!(attempt_id > 0, "attempt_id must be positive");
         assert!(
             seen_attempts.insert(attempt_id),
@@ -720,6 +775,7 @@ fn correlate_stage(
         linked_ids.push((attempt_id, partial_query_id));
     }
 
+    assert!(owners.is_empty(), "ordinary read without a coordinator");
     assert!(
         partials_by_id.is_empty(),
         "unmatched partial_query records left in stage: {:?}",
@@ -1017,6 +1073,29 @@ fn exercise(tracing_enabled: bool) -> BTreeMap<&'static str, QueryResult> {
         Vec::new()
     };
 
+    // A bare instant selector returns one point but still reads all shared tablets.
+    let expr = format!(r#"{METRIC}{{{LABEL_KEY}="{LABEL_VAL_A}",id="{ID_PREFIX}0"}}"#);
+    let point = run_instant(coordinator, &expr, seconds);
+    assert_eq!(point.points.len(), 1);
+    assert_eq!(point.points.values().next(), Some(&20.0));
+    results.insert("ordinary_point", point);
+    if tracing_enabled {
+        let slice = wait_for_log_slice(
+            coordinator,
+            stage_b_slice.total_lines,
+            1,
+            1,
+            "ordinary point",
+        );
+        let links = correlate_stage(
+            &slice,
+            Some(&[INELIGIBLE_RAW]),
+            &mut seen_attempts,
+            &mut seen_partials,
+        );
+        eprintln!("ordinary_point links={links:?}");
+    }
+
     // Single-process boundary and zero-leak verification across all three nodes.
     for node in &nodes {
         let full = wait_for_log_slice(node, 0, 0, 0, "complete node first.log");
@@ -1027,7 +1106,7 @@ fn exercise(tracing_enabled: bool) -> BTreeMap<&'static str, QueryResult> {
         );
         if !tracing_enabled || node.id != coordinator.id {
             assert!(
-                full.coordinators.is_empty() && full.partials.is_empty(),
+                full.coordinators.is_empty() && full.partials.is_empty() && full.owners.is_empty(),
                 "unexpected query trace records on node {} (tracing_enabled={tracing_enabled}): coordinators={} partials={}",
                 node.id,
                 full.coordinators.len(),
