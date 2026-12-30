@@ -17,6 +17,7 @@
 //!      with monotonicity repair `infos`, then converges to `1.0` (`> 0.5`, empty `infos`) once
 //!      `+Inf` commits.
 
+use crate::control_plane::CpReplicatedCatalog;
 use crate::http_server::handle_http_request;
 use crate::product::{
     create_peer_certificates_for_nodes, GatewayNode, ProductNode, ProductOpenOptions,
@@ -27,7 +28,8 @@ use bytes::Bytes;
 use hourwing_remote::{encode_series, snappy_compress, Sample};
 use hourwing_router::RouteKey;
 use hourwing_tablet_contract::{
-    encode_canonical_label_bytes, CanonicalLabel, NodeId, ScopeId, TabletId,
+    encode_canonical_label_bytes, CanonicalLabel, NodeId, ScopeId, TabletFenceState, TabletId,
+    TabletRole,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
@@ -1649,6 +1651,159 @@ async fn r15_concurrent_foreground_retry_deduplicates_with_active_prefix_repair(
     cluster.close().await;
 }
 
+// Raft can retire a donor before its local Remove is published. V2 captures the entire pool.
+fn r16_check_replicas(
+    cat: &CpReplicatedCatalog,
+    mut local: BTreeMap<(u64, u64), TabletFenceState>,
+) -> Result<(), String> {
+    use hourwing_tablet_contract::ScopeGroupId;
+
+    for id in 1..=16 {
+        let t = &cat.tablets[&(ScopeGroupId::SHARED.0, id)];
+        if !t.is_dual_covered()
+            || !t.retained_donors.is_empty()
+            || t.active_migration.is_some()
+            || t.allocated_epoch != t.epoch
+        {
+            return Err(format!("unsettled tablet {id}: {t:?}"));
+        }
+        let mut check = |node, role| {
+            let f = local
+                .remove(&(node, id))
+                .ok_or_else(|| format!("missing {role:?} for tablet {id} on node-{node}"))?;
+            if f.role != role
+                || f.installed_epoch.0 != t.epoch
+                || f.fenced_epoch.0 != t.epoch
+                || f.durable_seq != f.committed_seq
+                || f.committed_seq.0 < t.committed_seq
+                || f.checkpoint_cut_seq > f.committed_seq
+            {
+                return Err(format!(
+                    "expected {role:?} on node-{node} at epoch {} through {}, got {f:?}",
+                    t.epoch, t.committed_seq
+                ));
+            }
+            Ok(f.committed_seq)
+        };
+        let primary = check(t.primary, TabletRole::Primary)?;
+        let secondary = check(t.secondary.unwrap(), TabletRole::Secondary)?;
+        if primary != secondary {
+            return Err(format!(
+                "tablet {id} primary {primary:?}, secondary {secondary:?}"
+            ));
+        }
+    }
+    if !local.is_empty() {
+        for (&(_, id), f) in &local {
+            assert!(
+                (1..=16).contains(&id) && f.role == TabletRole::RetainedSource,
+                "unexpected replicas: {local:?}"
+            );
+        }
+        return Err(format!("waiting for local reclamation: {local:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn r16_backup_waits_for_local_reclamation_after_donor_retirement() {
+    use crate::control_plane::CpTabletRecord;
+    use hourwing_tablet_contract::{Epoch, TabletSeq};
+
+    // Observed v45 placement: 1-4 handed off to node 4, 12/14/15/16 replaced their secondary.
+    let mut cat = CpReplicatedCatalog {
+        catalog_version: 45,
+        storage_nodes: (1..=4).map(|n| (n, true)).collect(),
+        ..Default::default()
+    };
+    let mut local = BTreeMap::new();
+    for spec in crate::runtime::build_uniform_shared_specs(3, 16).unwrap() {
+        let id = spec.tablet_id.0;
+        let old_secondary = spec.secondary.unwrap().0;
+        let (primary, secondary, epoch) = match id {
+            1..=4 => (4, spec.primary.0, 3),
+            12 | 14..=16 => (spec.primary.0, 4, 2),
+            _ => (spec.primary.0, old_secondary, 1),
+        };
+        let seq = if id == 12 { 2 } else { 1 };
+        let committed_seq = if epoch == 1 { 0 } else { seq };
+        let t = CpTabletRecord {
+            scope_group: spec.scope_group.0,
+            tablet_id: id,
+            slot_start: spec.slot_range.start,
+            slot_end_inclusive: spec.slot_range.end_inclusive,
+            epoch,
+            allocated_epoch: epoch,
+            backfill_started: false,
+            primary,
+            secondary: Some(secondary),
+            primary_caught_up: true,
+            secondary_caught_up: true,
+            primary_verified_seq: Some(committed_seq),
+            secondary_verified_seq: Some(committed_seq),
+            committed_seq,
+            primary_pending_time_ranges: vec![],
+            secondary_backfill_cut_seq: 0,
+            secondary_pending_time_ranges: vec![],
+            backfill_donor_node: (epoch > 1).then_some(primary),
+            covered_time_bounds: None,
+            retained_donors: BTreeMap::new(),
+            active_migration: None,
+        };
+        cat.tablets.insert((spec.scope_group.0, id), t);
+        let copy = |node, role, installed| {
+            let mut f =
+                TabletFenceState::new(spec.tablet_id, spec.slot_range, Epoch(installed), role)
+                    .unwrap();
+            f.fenced_epoch = Epoch(epoch);
+            f.committed_seq = TabletSeq(seq);
+            f.durable_seq = f.committed_seq;
+            f.checkpoint_cut_seq = TabletSeq(if node == 3 && matches!(id, 8 | 9) {
+                0
+            } else {
+                1
+            });
+            f
+        };
+        local.insert((primary, id), copy(primary, TabletRole::Primary, epoch));
+        local.insert(
+            (secondary, id),
+            copy(secondary, TabletRole::Secondary, epoch),
+        );
+        if epoch == 3 {
+            local.insert(
+                (old_secondary, id),
+                copy(old_secondary, TabletRole::RetainedSource, 1),
+            );
+        }
+    }
+
+    let t = &cat.tablets[&(0, 12)];
+    assert!(t.is_dual_covered() && t.retained_donors.is_empty() && cat.expansion.is_none());
+    assert_eq!(local.len(), 36);
+    assert!(r16_check_replicas(&cat, local.clone())
+        .unwrap_err()
+        .contains("RetainedSource"));
+    for key in [(2, 1), (3, 2), (2, 4)] {
+        assert_eq!(local.remove(&key).unwrap().role, TabletRole::RetainedSource);
+    }
+    assert!(r16_check_replicas(&cat, local.clone()).is_err());
+    // Removing an active copy instead leaves 32 entries with the wrong roles.
+    let mut missing_primary = local.clone();
+    missing_primary.remove(&(4, 3)).unwrap();
+    assert_eq!(missing_primary.len(), 32);
+    assert!(r16_check_replicas(&cat, missing_primary).is_err());
+    assert_eq!(
+        local.remove(&(1, 3)).unwrap().role,
+        TabletRole::RetainedSource
+    );
+    r16_check_replicas(&cat, local.clone()).unwrap();
+    for f in local.values_mut() {
+        f.checkpoint_cut_seq = f.committed_seq;
+    }
+    r16_check_replicas(&cat, local).unwrap();
+}
+
 /// R1.6: On the normal product path, a real V2 backup cut requested while `repair_primary_prefix`
 /// is actively running during secondary replacement is refused before publication (expansion /
 /// retained donor / unverified primary guard), leaves zero `backups-v2/<cut_id>` artifacts and
@@ -1846,19 +2001,63 @@ async fn r16_v2_backup_refused_during_active_prefix_repair_and_succeeds_after_co
     assert!(t_cut_refused_ms <= t_repair_released_ms);
     repair_pause.release();
 
+    let recovery_deadline = Instant::now() + Duration::from_secs(35);
+    let expected_nodes: BTreeMap<u64, bool> = (1..=4).map(|n| (n, true)).collect();
+    let last_mismatch = std::cell::RefCell::new(String::new());
     wait_until(
-        Instant::now() + Duration::from_secs(35),
-        "r16 dual coverage, donor retirement, and expansion completion",
+        recovery_deadline,
+        "r16 dual coverage, donor retirement, expansion completion and local reclamation",
         || {
             let Some(leader) = cluster.leader() else {
                 return false;
             };
+            let term = leader.current_term();
             let cat = leader.catalog_snapshot_for_test();
             let t = &cat.tablets[&(GROUP.0, T.0)];
-            t.is_dual_covered() && t.retained_donors.is_empty() && cat.expansion.is_none()
+            let recovered =
+                t.is_dual_covered() && t.retained_donors.is_empty() && cat.expansion.is_none();
+            if !recovered || cat.tablets.len() != 16 || cat.storage_nodes != expected_nodes {
+                return false;
+            }
+            let mut local = BTreeMap::new();
+            assert_eq!(cluster.storage_nodes.len(), 4);
+            for (expected, node) in (1..=4).zip(&cluster.storage_nodes) {
+                if node.voter_for_test().catalog_snapshot_for_test() != cat {
+                    return false;
+                }
+                let (id, storage) = node.runtime().product_node().unwrap();
+                assert_eq!(id.0, expected);
+                let Some(pool) = storage.pool.try_read() else {
+                    return false;
+                };
+                for (group, f) in pool.tablet_fences() {
+                    assert_eq!(group, GROUP);
+                    let key = (id.0, f.tablet_id.0);
+                    assert!(
+                        local.insert(key, f.clone_without_slot_maxima()).is_none(),
+                        "duplicate replica {key:?}"
+                    );
+                }
+            }
+            if leader.catalog_snapshot_for_test() != cat
+                || !leader.is_raft_leader()
+                || leader.current_term() != term
+            {
+                return false;
+            }
+            if let Err(error) = r16_check_replicas(&cat, local) {
+                let mut previous = last_mismatch.borrow_mut();
+                if *previous != error {
+                    eprintln!("R16 catalog {}: {error}", cat.catalog_version);
+                    *previous = error;
+                }
+                return false;
+            }
+            Instant::now() < recovery_deadline
         },
     )
     .await;
+    let replicas_ready_ms = t0.elapsed().as_millis();
     assert_eq!(
         p_writes.requests.load(Ordering::Relaxed),
         before_reqs + 1,
@@ -1879,6 +2078,10 @@ async fn r16_v2_backup_refused_during_active_prefix_repair_and_succeeds_after_co
         false,
     )
     .await;
+    eprintln!(
+        "r16_replicas_ready_ms={replicas_ready_ms} post_cut_response_ms={}",
+        t0.elapsed().as_millis()
+    );
     assert_eq!(
         cut_st,
         StatusCode::OK,
