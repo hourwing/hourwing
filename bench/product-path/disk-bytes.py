@@ -94,34 +94,6 @@ def metadata_pack_name(manifest_path):
     return f'catalog-{generation:016x}-{ordinal:016x}.hwc'
 
 
-def hourwing_catalog_breakdown(roots):
-    """Split Hourwing's catalog category into MANIFEST, dedicated metadata pack, and data packs."""
-    parts = {key: {'allocated': 0, 'apparent': 0, 'files': 0}
-             for key in ('manifest', 'metadata_pack', 'data_packs')}
-    for root in roots:
-        for directory, _, files in os.walk(root):
-            meta_name = metadata_pack_name(Path(directory) / 'MANIFEST')
-            for name in files:
-                if hourwing_category(name) != 'catalog':
-                    continue
-                path = Path(directory) / name
-                try:
-                    stat = path.lstat()
-                except FileNotFoundError:
-                    continue
-                if name.startswith('MANIFEST'):
-                    bucket = 'manifest'
-                elif meta_name is not None and name == meta_name:
-                    bucket = 'metadata_pack'
-                else:
-                    bucket = 'data_packs'
-                entry = parts[bucket]
-                entry['allocated'] += stat.st_blocks * 512
-                entry['apparent'] += stat.st_size
-                entry['files'] += 1
-    return parts
-
-
 def fixed_series_labels(count):
     """Deterministic realistic Prometheus scrape series (4-7 labels, ~125 B raw/series)."""
     families = [
@@ -248,24 +220,49 @@ def vm_category(relative):
     return 'other'
 
 
-def usage(roots, categorize):
-    """Allocated and apparent bytes and files per category under `roots`."""
-    found = defaultdict(lambda: {'allocated': 0, 'apparent': 0, 'files': 0})
+def empty_usage():
+    return {'allocated': 0, 'apparent': 0, 'files': 0}
+
+
+def count_file(entry, stat):
+    entry['allocated'] += stat.st_blocks * 512
+    entry['apparent'] += stat.st_size
+    entry['files'] += 1
+
+
+def usage(roots, categorize, *, catalog_parts=None):
+    """Count files by category and optionally split Hourwing's catalog in the same walk."""
+    found = defaultdict(empty_usage)
     for root in roots:
         for directory, _, files in os.walk(root):
+            if catalog_parts is not None:
+                meta_name = metadata_pack_name(Path(directory) / 'MANIFEST')
             for name in files:
                 path = Path(directory) / name
                 try:
                     stat = path.lstat()
                 except FileNotFoundError:
                     continue
-                entry = found[categorize(path.relative_to(root), name)]
-                entry['allocated'] += stat.st_blocks * 512
-                entry['apparent'] += stat.st_size
-                entry['files'] += 1
+                category = categorize(path.relative_to(root), name)
+                count_file(found[category], stat)
+                if catalog_parts is not None and category == 'catalog':
+                    if name.startswith('MANIFEST'):
+                        bucket = 'manifest'
+                    elif name == meta_name:
+                        bucket = 'metadata_pack'
+                    else:
+                        bucket = 'data_packs'
+                    count_file(catalog_parts[bucket], stat)
     total = {key: sum(entry[key] for entry in found.values())
              for key in ('allocated', 'apparent', 'files')}
     return {'total': total, 'categories': dict(sorted(found.items()))}
+
+
+def hourwing_usage(roots):
+    """Share each file's lstat across totals and parts. The walk is not an atomic snapshot."""
+    parts = {key: empty_usage() for key in ('manifest', 'metadata_pack', 'data_packs')}
+    measured = usage(roots, lambda rel, name: hourwing_category(name), catalog_parts=parts)
+    return {'hourwing': measured, 'hourwing_catalog_breakdown': parts}
 
 
 def per_sample(measured, samples):
@@ -545,9 +542,7 @@ def main():
                             't_s': round(time.time() - started, 1),
                             'wall_elapsed_s': round(time.monotonic() - wall_start, 3),
                             'rows_sent': rows_sent,
-                            'hourwing': usage(hourwing_dirs,
-                                              lambda rel, name: hourwing_category(name)),
-                            'hourwing_catalog_breakdown': hourwing_catalog_breakdown(hourwing_dirs),
+                            **hourwing_usage(hourwing_dirs),
                             'hourwing_retry_ledger': retry_ledger_metrics(sorted(cluster.http.values())),
                             'victoriametrics': usage(vm_dirs, lambda rel, name: vm_category(rel)),
                         }
@@ -578,8 +573,7 @@ def main():
                     't_s': round(time.time() - started, 1),
                     'wall_elapsed_s': round(time.monotonic() - wall_start, 3),
                     'rows_sent': rows_sent,
-                    'hourwing': usage(hourwing_dirs, lambda rel, name: hourwing_category(name)),
-                    'hourwing_catalog_breakdown': hourwing_catalog_breakdown(hourwing_dirs),
+                    **hourwing_usage(hourwing_dirs),
                     'hourwing_retry_ledger': retry_ledger_metrics(sorted(cluster.http.values())),
                     'victoriametrics': usage(vm_dirs, lambda rel, name: vm_category(rel)),
                 }
@@ -628,8 +622,7 @@ def main():
                 time.sleep(min(60.0, max(0.0, deadline - time.monotonic())))
                 result['timeline'].append({
                     't_s': round(time.time() - started, 1),
-                    'hourwing': usage(hourwing_dirs, lambda rel, name: hourwing_category(name)),
-                    'hourwing_catalog_breakdown': hourwing_catalog_breakdown(hourwing_dirs),
+                    **hourwing_usage(hourwing_dirs),
                     'victoriametrics': usage(vm_dirs, lambda rel, name: vm_category(rel)),
                     'rows_sent': metric_sum(vmagent, 'vmagent_remotewrite_block_size_rows_sum')})
                 print(json.dumps({k: (v['total']['allocated'] if isinstance(v, dict) else v)
@@ -696,8 +689,7 @@ def main():
             post_internal(node['http'], '/internal/force_flush', timeout=120)
         result['vm_settle'] = wait_vm_quiet(storage, QUIET_S, args.settle_timeout)
         settled = {
-            'hourwing': usage(hourwing_dirs, lambda rel, name: hourwing_category(name)),
-            'hourwing_catalog_breakdown': hourwing_catalog_breakdown(hourwing_dirs),
+            **hourwing_usage(hourwing_dirs),
             'victoriametrics': usage(vm_dirs, lambda rel, name: vm_category(rel))}
         for node in storage:
             post_internal(node['http'], '/internal/force_merge', timeout=3600)

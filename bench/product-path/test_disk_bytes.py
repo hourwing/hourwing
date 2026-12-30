@@ -2,14 +2,22 @@
 
 import importlib.util
 import os
+import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(
     'disk_bytes', Path(__file__).resolve().with_name('disk-bytes.py'))
 probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
+
+
+def file_usage(*paths):
+    stats = [path.lstat() for path in paths]
+    return {'allocated': sum(s.st_blocks for s in stats) * 512,
+            'apparent': sum(s.st_size for s in stats), 'files': len(stats)}
 
 
 class CategoryTest(unittest.TestCase):
@@ -42,6 +50,65 @@ class CategoryTest(unittest.TestCase):
         self.assertEqual(found['categories']['wal']['apparent'], 10_000)
         self.assertGreaterEqual(found['categories']['wal']['allocated'], 8_192)
 
+    def test_catalog_uses_the_same_stat_when_a_pack_rotates(self):
+        with tempfile.TemporaryDirectory() as root:
+            node = Path(root) / 'node'
+            node.mkdir()
+            pack = node / 'catalog-0000000000000001-0000000000000001.hwc'
+            previous = node / 'catalog-previous.hwc'
+            pack.write_bytes(b'd' * 700)
+            before = file_usage(pack)
+            replacement = Path(root) / 'replacement'
+            replacement.write_bytes(b'n' * 10_000)
+            lstat = Path.lstat
+
+            def rotate_after_stat(path):
+                stat = lstat(path)
+                if path == pack and replacement.exists():
+                    pack.rename(previous)
+                    replacement.rename(pack)
+                return stat
+
+            with patch.object(Path, 'lstat', rotate_after_stat):
+                sample = probe.hourwing_usage([node])
+            self.assertEqual(pack.stat().st_size, 10_000)
+            self.assertEqual(file_usage(previous), before)
+            self.assertEqual(sample['hourwing']['total'], before)
+            self.assertEqual(sample['hourwing']['categories'], {'catalog': before})
+            self.assertEqual(sample['hourwing_catalog_breakdown'], {
+                'manifest': file_usage(), 'metadata_pack': file_usage(), 'data_packs': before})
+
+    def test_catalog_breakdown_separates_manifest_metadata_and_data_packs(self):
+        with tempfile.TemporaryDirectory() as root:
+            node = Path(root) / 'node-1'
+            other = Path(root) / 'node-2'
+            node.mkdir()
+            other.mkdir()
+            manifest = node / 'MANIFEST'
+            header = b'HWTBMAN2' + struct.pack('<QQIIQQ', 5, 100, 1, 2, 5, 1)
+            manifest.write_bytes(header + b'\x00' * 16)
+            pending = node / 'MANIFEST.tmp'
+            pending.write_bytes(b'p' * 972)
+            meta = node / 'catalog-0000000000000005-0000000000000001.hwc'
+            meta.write_bytes(b'm' * 300)
+            data = node / 'catalog-0000000000000001-0000000000000001.hwc'
+            data.write_bytes(b'd' * 700)
+            unreferenced = other / meta.name
+            unreferenced.write_bytes(b'u' * 200)
+            wal = other / 'wal-0000000000000001.log'
+            wal.write_bytes(b'w' * 100)
+            self.assertEqual(probe.metadata_pack_name(manifest), meta.name)
+            sample = probe.hourwing_usage([node, other])
+            self.assertEqual(sample['hourwing_catalog_breakdown'], {
+                'manifest': file_usage(manifest, pending),
+                'metadata_pack': file_usage(meta),
+                'data_packs': file_usage(data, unreferenced)})
+            self.assertEqual(sample['hourwing']['categories'], {
+                'catalog': file_usage(manifest, pending, meta, data, unreferenced),
+                'wal': file_usage(wal)})
+            self.assertEqual(sample['hourwing']['total'],
+                             file_usage(manifest, pending, meta, data, unreferenced, wal))
+
 
 class ArithmeticTest(unittest.TestCase):
     def test_windows_cover_the_run_and_end_at_its_end(self):
@@ -72,25 +139,6 @@ class ArithmeticTest(unittest.TestCase):
         prefixes = probe.encode_series_prefixes(first[:10])
         batches = probe.build_scrape_batches(prefixes, 1_700_000_000, 3, 4)
         self.assertEqual(len(batches), 3)
-
-    def test_catalog_breakdown_separates_manifest_metadata_and_data_packs(self):
-        import struct
-        with tempfile.TemporaryDirectory() as root:
-            data_dir = Path(root) / 'data-1'
-            node = data_dir / 'node-1'
-            node.mkdir(parents=True)
-            header = b'HWTBMAN2' + struct.pack('<QQIIQQ', 5, 100, 1, 2, 5, 1)
-            (node / 'MANIFEST').write_bytes(header + b'\x00' * 16)
-            (node / 'catalog-0000000000000005-0000000000000001.hwc').write_bytes(b'm' * 300)
-            (node / 'catalog-0000000000000001-0000000000000001.hwc').write_bytes(b'd' * 700)
-            self.assertEqual(
-                probe.metadata_pack_name(node / 'MANIFEST'),
-                'catalog-0000000000000005-0000000000000001.hwc',
-            )
-            parts = probe.hourwing_catalog_breakdown([data_dir])
-        self.assertEqual(parts['manifest']['files'], 1)
-        self.assertEqual(parts['metadata_pack']['apparent'], 300)
-        self.assertEqual(parts['data_packs']['apparent'], 700)
 
     def test_per_series_computes_rf2_and_per_copy(self):
         measured = {'categories': {'catalog': {'allocated': 644300, 'apparent': 600000, 'files': 9}}}
