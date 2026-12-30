@@ -370,7 +370,7 @@ class AlertWorkload:
                 cycle = tick
                 counts = [10.0, 45.0, 90.0, 100.0]
             else:
-                # Shift tail weight slightly by tick on anchor pods so p95/p99 changes every tick.
+                # Vary the tail on anchor pods. Both quantiles can still hit the last finite bound.
                 tail_shift = float((tick % 7) * 3) if pod < len(SERVICES) else 0.0
                 deltas = [15.0, 60.0, 120.0 + tail_shift, 150.0 + tail_shift * 2.0]
                 counts = [c + d for c, d in zip(counts, deltas)]
@@ -449,19 +449,44 @@ def send_write_batches(
     return sent
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    fields = {}
+    for name, value in pairs:
+        if name in fields:
+            raise RuntimeError(f"duplicate JSON field {name!r}")
+        fields[name] = value
+    return fields
+
+
+def _query_series(body: bytes, expr: str):
+    data = json.loads(body, object_pairs_hook=_unique_fields)
+    if data.get("status") != "success":
+        raise RuntimeError(f"query {expr!r} non-success: {data}")
+    seen = set()
+    for row in data["data"]["result"]:
+        key = tuple(sorted(row["metric"].items()))
+        if key in seen:
+            raise RuntimeError(f"query {expr!r}: duplicate series {key}")
+        seen.add(key)
+        yield key, row
+
+
+def _instant_values(body: bytes, expr: str, ts_s: int) -> dict[tuple[tuple[str, str], ...], float]:
+    out = {}
+    for key, row in _query_series(body, expr):
+        ts, value = row["value"]
+        if ts != ts_s:
+            raise RuntimeError(f"query {expr!r} {key}: got time {ts}, expected {ts_s}")
+        out[key] = float(value)
+    return out
+
+
 def promql_instant(port: int, api_prefix: str, expr: str, ts_s: int, timeout: int = 30) -> dict[tuple[tuple[str, str], ...], float]:
     qs = urlencode({"query": expr, "time": str(ts_s)})
     code, body = ql.get(port, f"{api_prefix}/query?{qs}", timeout=timeout)
     if code != 200:
         raise RuntimeError(f"query {expr!r} failed {code}: {body[:240]!r}")
-    data = json.loads(body)
-    if data.get("status") != "success":
-        raise RuntimeError(f"query {expr!r} non-success: {data}")
-    out: dict[tuple[tuple[str, str], ...], float] = {}
-    for row in data["data"]["result"]:
-        key = tuple(sorted(row["metric"].items()))
-        out[key] = float(row["value"][1])
-    return out
+    return _instant_values(body, expr, ts_s)
 
 
 def promql_range(
@@ -471,27 +496,33 @@ def promql_range(
     code, body = ql.get(port, f"{api_prefix}/query_range?{qs}", timeout=timeout)
     if code != 200:
         raise RuntimeError(f"query_range {expr!r} failed {code}: {body[:240]!r}")
-    data = json.loads(body)
-    if data.get("status") != "success":
-        raise RuntimeError(f"query_range {expr!r} non-success: {data}")
     out: dict[tuple[tuple[tuple[str, str], ...], int], float] = {}
-    for row in data["data"]["result"]:
-        key = tuple(sorted(row["metric"].items()))
-        for ts_val, num_str in row["values"]:
-            out[(key, int(round(float(ts_val))))] = float(num_str)
+    for key, row in _query_series(body, expr):
+        for ts, value in row["values"]:
+            if not start_s <= ts <= end_s or (ts - start_s) % step_s != 0:
+                raise RuntimeError(f"query_range {expr!r} {key}: off-grid time {ts}")
+            point = (key, int(ts))
+            if point in out:
+                raise RuntimeError(f"query_range {expr!r}: duplicate point {point}")
+            out[point] = float(value)
     return out
 
 
 def check_map_close(
     actual: dict, expected: dict, label: str, *, rtol: float = 1e-5, atol: float = 1e-6
 ) -> tuple[bool, str]:
-    if set(actual.keys()) != set(expected.keys()):
-        return False, f"{label}: keys mismatch actual={len(actual)} expected={len(expected)}"
+    if actual.keys() != expected.keys():
+        missing = next((k for k in expected if k not in actual), None)
+        extra = next((k for k in actual if k not in expected), None)
+        return False, (
+            f"{label}: keys mismatch actual={len(actual)} expected={len(expected)} "
+            f"missing={missing} extra={extra}"
+        )
     for k, exp in expected.items():
         act = actual[k]
         if math.isnan(exp) and math.isnan(act):
             continue
-        if abs(act - exp) > atol + rtol * abs(exp):
+        if not (math.isfinite(act) and math.isfinite(exp)) or abs(act - exp) > atol + rtol * abs(exp):
             return False, f"{label} {k}: got {act} != expected {exp}"
     return True, ""
 
@@ -620,6 +651,38 @@ def alert_query_suite(eval_s: int, ledger: AlertLedger) -> list[dict]:
     ]
 
 
+def check_bucket_sums(
+    port: int, ledger: AlertLedger, eval_s: int, *, use_raw_expr: bool,
+    is_rate: bool = True, start_s: int | None = None,
+) -> int:
+    """Check each (le, service) after measurement. A quantile cannot detect uniform scaling."""
+    selector = (
+        '{__name__=~"alert_latency_bucket",env="prod"}'
+        if use_raw_expr
+        else 'alert_latency_bucket{env="prod"}'
+    )
+    op = "rate" if is_rate else "increase"
+    expr = f"sum by (le, service) ({op}({selector}[5m]))"
+
+    def expected_at(ts: int) -> dict:
+        return ledger.expected_sum_rate(
+            "alert_latency_bucket", {"env": "prod"}, ("le", "service"), ts, is_rate=is_rate
+        )
+
+    if start_s is None:
+        expected = expected_at(eval_s)
+        actual = promql_instant(port, HW_API, expr, eval_s)
+    else:
+        expected = {
+            (k, ts): v for ts in range(start_s, eval_s + 1, SCRAPE_S) for k, v in expected_at(ts).items()
+        }
+        actual = promql_range(port, HW_API, expr, start_s, eval_s, SCRAPE_S)
+    ok, msg = check_map_close(actual, expected, f"bucket sums {expr} at {eval_s}")
+    if not ok:
+        raise RuntimeError(msg)
+    return len(expected)
+
+
 # ---------------------------------------------------------------------------
 # Subcommand 1: W3(a) Cross-Node Peer Body Byte Reduction
 # ---------------------------------------------------------------------------
@@ -641,6 +704,14 @@ def cmd_bytes(args) -> dict:
         ticks_rows.append(rows)
     eval_s = start_s + (args.scrapes - 1) * SCRAPE_S
     suite = alert_query_suite(eval_s, ledger)
+    range_start = eval_s - 3 * SCRAPE_S
+    range_queries = (("Q1_rate_range", "Q1_rate_multi"), ("Q3_hist_range", "Q3_hist_p99"))
+    range_expected = {source: {} for _, source in range_queries}
+    for ts in range(range_start, eval_s + 1, SCRAPE_S):
+        step_suite = suite if ts == eval_s else alert_query_suite(ts, ledger)
+        for q in step_suite:
+            if q["name"] in range_expected:
+                range_expected[q["name"]].update({(k, ts): v for k, v in q["expected"].items()})
 
     def run_one(binary: Path, label: str, *, use_raw_expr: bool = False) -> dict:
         with tempfile.TemporaryDirectory(prefix=f"hw-w3-bytes-{label}-") as td:
@@ -688,9 +759,8 @@ def cmd_bytes(args) -> dict:
                         "storage_window": d["hourwing_storage_window_queries_total"],
                     }
                 # Also test range query on Q1_rate_multi and Q3_hist_p99 (4 steps).
-                range_start = eval_s - 3 * SCRAPE_S
                 range_results = {}
-                for qname, expr_k in (("Q1_rate_range", "Q1_rate_multi"), ("Q3_hist_range", "Q3_hist_p99")):
+                for qname, expr_k in range_queries:
                     q = next(x for x in suite if x["name"] == expr_k)
                     expr = q["raw_expr"] if use_raw_expr else q["expr"]
                     before = hw_query_counters(reader_port)
@@ -701,6 +771,9 @@ def cmd_bytes(args) -> dict:
                         lats.append((time.monotonic() - t0) * 1000.0)
                         if not rmap:
                             raise RuntimeError(f"empty range result for {label}:{qname}")
+                        ok, msg = check_map_close(rmap, range_expected[expr_k], f"{label}:{qname}")
+                        if not ok:
+                            raise RuntimeError(msg)
                     after = hw_query_counters(reader_port)
                     d = delta_counters(before, after)
                     q_bytes = total_peer_body_bytes(d)
@@ -713,9 +786,20 @@ def cmd_bytes(args) -> dict:
                         "raw_bytes": d['hourwing_peer_read_body_bytes_total{kind="raw"}'],
                         "node_batches": d["hourwing_window_node_batches_total"],
                     }
+                # Finish all timed requests and peer counter snapshots before the extra reads.
+                bucket_points = {
+                    "rate": check_bucket_sums(reader_port, ledger, eval_s, use_raw_expr=use_raw_expr),
+                    "increase": check_bucket_sums(
+                        reader_port, ledger, eval_s, use_raw_expr=use_raw_expr, is_rate=False
+                    ),
+                    "rate_range": check_bucket_sums(
+                        reader_port, ledger, eval_s, use_raw_expr=use_raw_expr, start_s=range_start
+                    ),
+                }
                 return {
                     "binary_sha256": sha256_file(binary),
                     "use_raw_expr": use_raw_expr,
+                    "bucket_points_checked": bucket_points,
                     "per_query": per_query,
                     "range_queries": range_results,
                     "total_instant_peer_body_bytes": total_bytes,
@@ -889,14 +973,15 @@ def cmd_mixed(args) -> dict:
                             try:
                                 ans = promql_instant(reader_port, HW_API, expr, eval_s)
                                 ok, msg = check_map_close(ans, q["expected"], f"{mode}:{q['name']}")
-                                if not ok:
+                                if ok:
+                                    local_done += 1
+                                else:
                                     with q_lock:
                                         query_errors.append(msg)
                             except Exception as exc:  # noqa: BLE001
                                 with q_lock:
                                     query_errors.append(f"{q['name']}: {exc}")
                             local_lats.append((time.monotonic() - qt0) * 1000.0)
-                            local_done += 1
                             idx += 1
                     with q_lock:
                         query_lats.extend(local_lats)
@@ -956,34 +1041,67 @@ def cmd_mixed(args) -> dict:
                 results[phase_name] = run_phase(
                     cluster, phase_name, use_raw_expr=(phase_name == "mixed_ordinary")
                 )
+                if phase_name != "write_only":
+                    results[phase_name]["bucket_points_checked"] = check_bucket_sums(
+                        cluster.http[2], ledger, eval_s, use_raw_expr=(phase_name == "mixed_ordinary")
+                    )
             finally:
                 cluster.stop()
-
-    ctrl_sps = results["write_only"]["write_samples_per_sec"]
-    push_sps = results["mixed_pushdown"]["write_samples_per_sec"]
-    ord_sps = results["mixed_ordinary"]["write_samples_per_sec"]
-    push_drop_pct = ((ctrl_sps - push_sps) / ctrl_sps * 100.0) if ctrl_sps > 0 else 0.0
-    ord_drop_pct = ((ctrl_sps - ord_sps) / ctrl_sps * 100.0) if ctrl_sps > 0 else 0.0
 
     return {
         "subcommand": "mixed",
         "durability_mode": "rf2_sync_wal_fsync",
         "binary_sha256": sha256_file(args.binary),
         "mixed_first": args.mixed_first,
-        "equal_completed_queries": (
-            results["mixed_pushdown"]["completed_queries"]
-            == results["mixed_ordinary"]["completed_queries"]
-        ),
         "phases": results,
-        "pushdown_write_drop_pct": round(push_drop_pct, 2),
-        "ordinary_write_drop_pct": round(ord_drop_pct, 2),
-        "pass_w3b_5pct": push_drop_pct <= 5.0,
+        **mixed_comparison(results, args.query_workers * args.query_rounds * len(mixed_queries)),
+    }
+
+
+def mixed_comparison(results: dict, expected_queries: int) -> dict:
+    ctrl_sps = results["write_only"]["write_samples_per_sec"]
+    push_sps = results["mixed_pushdown"]["write_samples_per_sec"]
+    ord_sps = results["mixed_ordinary"]["write_samples_per_sec"]
+    push_done = results["mixed_pushdown"]["completed_queries"]
+    ord_done = results["mixed_ordinary"]["completed_queries"]
+    full_work = expected_queries > 0 and push_done == ord_done == expected_queries
+
+    def drop_pct(baseline: float, actual: float) -> float | None:
+        if baseline <= 0 or not (math.isfinite(baseline) and math.isfinite(actual)):
+            return None
+        return round((baseline - actual) / baseline * 100.0, 2)
+
+    return {
+        "expected_queries_per_phase": expected_queries,
+        "equal_completed_queries": push_done == ord_done,
+        "full_query_work": full_work,
+        # Keep both historical write-only comparisons separate from the W3(b) denominator.
+        "pushdown_write_drop_pct": drop_pct(ctrl_sps, push_sps),
+        "ordinary_write_drop_pct": drop_pct(ctrl_sps, ord_sps),
+        "pushdown_vs_ordinary_drop_pct": drop_pct(ord_sps, push_sps),
+        "pass_w3b_5pct": (
+            full_work
+            and all(math.isfinite(sps) and sps > 0 for sps in (ctrl_sps, push_sps, ord_sps))
+            and push_sps >= 0.95 * ord_sps
+        ),
     }
 
 
 # ---------------------------------------------------------------------------
 # Subcommand 3: W3(d) Live Churn Alerting Freshness & Deadline Hit Rate
 # ---------------------------------------------------------------------------
+
+def _vm_relative_diff(actual: dict, expected: dict) -> float | None:
+    # MetricsQL rate is not extrapolated. Check keys and finite values, report numeric drift.
+    if actual.keys() != expected.keys():
+        return None
+    largest = 0.0
+    for key, value in expected.items():
+        if not (math.isfinite(actual[key]) and math.isfinite(value)):
+            return None
+        largest = max(largest, abs(actual[key] - value) / max(1.0, abs(value)))
+    return largest
+
 
 def cmd_freshness(args) -> dict:
     start_s = args.start
@@ -1053,7 +1171,6 @@ def cmd_freshness(args) -> dict:
             first_read_stale = 0
             missing_updates = 0
             wrong_answers = 0
-            deadline_hits = 0
             vm_rate_max_rel_diff = 0.0
             vm_hist_max_rel_diff = 0.0
             cycle_details = []
@@ -1090,14 +1207,13 @@ def cmd_freshness(args) -> dict:
                 # 2. Immediately evaluate alerts at moving window timestamp ts_s & measure ACK->visible freshness.
                 et0 = time.monotonic()
                 polls = 0
-                visible_ts = None
                 stale_this_cycle = False
                 while True:
                     polls += 1
                     act_max = promql_instant(query_port, api_prefix, q_max, ts_s)
                     ok_max, msg_max = check_map_close(act_max, exp_max, f"c{c}:max")
                     if ok_max:
-                        visible_ts = time.monotonic()
+                        max_done = time.monotonic()
                         break
                     stale_this_cycle = True
                     if args.engine == "hourwing":
@@ -1107,7 +1223,7 @@ def cmd_freshness(args) -> dict:
                         raise RuntimeError(f"Hourwing stale/wrong immediately after ACK: {msg_max}")
                     if time.monotonic() - ack_ts > 10.0:
                         missing_updates += 1
-                        visible_ts = time.monotonic()
+                        max_done = time.monotonic()
                         break
                     time.sleep(0.05)
 
@@ -1128,37 +1244,53 @@ def cmd_freshness(args) -> dict:
                         wrong_answers += 1
                         raise RuntimeError(msg_h)
                 else:
-                    # VM MetricsQL uses non-extrapolated rate(); verify key parity & record relative diff.
-                    if set(act_rate.keys()) != set(exp_rate.keys()):
-                        wrong_answers += 1
-                    else:
-                        for k, ev in exp_rate.items():
-                            diff = abs(act_rate[k] - ev) / max(1.0, abs(ev))
-                            vm_rate_max_rel_diff = max(vm_rate_max_rel_diff, diff)
-                    if set(act_hist.keys()) != set(exp_hist.keys()):
-                        wrong_answers += 1
-                    else:
-                        for k, ev in exp_hist.items():
-                            diff = abs(act_hist[k] - ev) / max(1.0, abs(ev))
-                            vm_hist_max_rel_diff = max(vm_hist_max_rel_diff, diff)
+                    rate_diff = _vm_relative_diff(act_rate, exp_rate)
+                    hist_diff = _vm_relative_diff(act_hist, exp_hist)
+                    ok_r, ok_h = rate_diff is not None, hist_diff is not None
+                    wrong_answers += int(not ok_r) + int(not ok_h)
+                    if rate_diff is not None:
+                        vm_rate_max_rel_diff = max(vm_rate_max_rel_diff, rate_diff)
+                    if hist_diff is not None:
+                        vm_hist_max_rel_diff = max(vm_hist_max_rel_diff, hist_diff)
 
-                fresh_ms = (visible_ts - ack_ts) * 1000.0
+                fresh_ms = (max_done - ack_ts) * 1000.0 if ok_max else None
                 eval_ms = (eval_done - et0) * 1000.0
-                freshness_lats.append(fresh_ms)
+                if fresh_ms is not None:
+                    freshness_lats.append(fresh_ms)
                 eval_lats.append(eval_ms)
-                if eval_ms <= args.period_ms:
-                    deadline_hits += 1
+                # Offsets share the monotonic origin. Credit the last response only if all three pass.
+                correct = ok_max and ok_r and ok_h
                 cycle_details.append({
                     "cycle": c,
                     "ts_s": ts_s,
                     "polls": polls,
+                    "max_ok": ok_max,
+                    "rate_ok": ok_r,
+                    "hist_ok": ok_h,
+                    "due_ms": round((due - origin) * 1000.0, 3),
+                    "write_start_ms": round((wt0 - origin) * 1000.0, 3),
+                    "ack_ms": round((ack_ts - origin) * 1000.0, 3),
+                    "eval_start_ms": round((et0 - origin) * 1000.0, 3),
+                    "eval_done_ms": round((eval_done - origin) * 1000.0, 3),
                     "write_ms": round((ack_ts - wt0) * 1000.0, 2),
-                    "freshness_ms": round(fresh_ms, 2),
+                    "freshness_ms": round(fresh_ms, 2) if fresh_ms is not None else None,
                     "eval_ms": round(eval_ms, 2),
+                    "ack_to_correct_ms": round((eval_done - ack_ts) * 1000.0, 3) if correct else None,
+                    "start_to_correct_ms": round((eval_done - wt0) * 1000.0, 3) if correct else None,
+                    "due_to_correct_ms": round((eval_done - due) * 1000.0, 3) if correct else None,
+                    "eval_deadline_hit": correct and eval_done <= et0 + args.period_ms / 1000.0,
+                    "deadline_hit": correct and eval_done <= due + args.period_ms / 1000.0,
                 })
 
             after = hw_query_counters(query_port) if hw is not None else {}
             d = delta_counters(before, after) if hw is not None else {}
+            if hw is not None:
+                for cycle in cycle_details:
+                    cycle["bucket_points_checked"] = check_bucket_sums(
+                        query_port, ledger, cycle["ts_s"], use_raw_expr=use_raw
+                    )
+            deadline_hits = sum(c["deadline_hit"] for c in cycle_details)
+            eval_deadline_hits = sum(c["eval_deadline_hit"] for c in cycle_details)
             total_series_seen = sum(len(v) for v in ledger.series.values())
             report = {
                 "subcommand": "freshness",
@@ -1176,6 +1308,9 @@ def cmd_freshness(args) -> dict:
                 "first_read_stale_cycles": first_read_stale,
                 "missing_updates": missing_updates,
                 "wrong_answers": wrong_answers,
+                "eval_deadline_hits": eval_deadline_hits,
+                "eval_deadline_hit_pct": round(eval_deadline_hits / max(1, args.cycles) * 100.0, 2),
+                "deadline_basis": "scheduled_start_to_correct_response",
                 "deadline_hits": deadline_hits,
                 "deadline_hit_pct": round(deadline_hits / max(1, args.cycles) * 100.0, 2),
                 "peer_body_bytes": total_peer_body_bytes(d) if hw is not None else None,
@@ -1192,7 +1327,8 @@ def cmd_freshness(args) -> dict:
                     if vm is not None
                     else None
                 ),
-                "sample_cycles": cycle_details[:3] + cycle_details[-2:],
+                "cycle_details": cycle_details,
+                "sample_cycles": cycle_details if len(cycle_details) <= 5 else cycle_details[:3] + cycle_details[-2:],
             }
             return report
         finally:
@@ -1339,11 +1475,7 @@ def cmd_isolation(args) -> dict:
                 code, body = ql.get(port, f"/r/quiet/api/v1/query?{alert_qs}", timeout=20)
                 dt = (time.monotonic() - t0) * 1000.0
                 if code == 200:
-                    parsed = json.loads(body)
-                    ans = {
-                        tuple(sorted(r["metric"].items())): float(r["value"][1])
-                        for r in parsed["data"]["result"]
-                    }
+                    ans = _instant_values(body, "isolation:quiet", eval_s)
                     ok, msg = check_map_close(ans, exp_rate, "isolation:quiet")
                     if not ok:
                         raise RuntimeError(msg)
