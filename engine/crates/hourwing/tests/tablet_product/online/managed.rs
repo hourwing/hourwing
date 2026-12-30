@@ -268,6 +268,13 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
             }
         }
     };
+    let history = |phase: &str, members: usize, times: &[i64]| {
+        eprintln!(
+            "export online_total phase={phase} members={members} waves={}",
+            times.len()
+        );
+        assert_metric_history(gateway, times, "online_total");
+    };
     wave(&mut times, 3, "managed-initial");
     let invite = [
         "join",
@@ -360,7 +367,7 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
             );
         }
         check_disks(members);
-        assert_metric_history(gateway, &times, "online_total");
+        history("joined", count, &times);
     }
     let original: Value =
         serde_json::from_slice(&fs::read(root.join("invite/cluster.json")).unwrap()).unwrap();
@@ -387,9 +394,9 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
     let mut fourth = Task::run_with_env(root, "restart-other", &incoming, &logging);
     second.ready();
     fourth.assert_storage_serving(4);
-    assert_metric_history(gateway, &times, "online_total");
+    history("restarted-before-write", nodes.len(), &times);
     wave(&mut times, 6, "managed-restarted");
-    assert_metric_history(gateway, &times, "online_total");
+    history("restarted-after-write", nodes.len(), &times);
     check_disks(&nodes);
     eprintln!(
         "verified {} points across 3→4→5→6 and restart",

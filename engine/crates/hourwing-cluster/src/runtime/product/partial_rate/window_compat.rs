@@ -39,6 +39,8 @@ use hourwing_tablet_contract::{
 use tokio::net::TcpListener;
 use tokio::task::AbortHandle;
 
+mod export_coverage;
+
 const HWNW_MAGIC: &[u8] = b"HWNW\x01";
 
 #[derive(Clone, Debug)]
@@ -53,6 +55,8 @@ type RpcLog = Arc<Mutex<BTreeMap<u64, Vec<RecordedRpc>>>>;
 enum PeerBehavior {
     /// New-version storage peer forwarding every RPC verbatim to the real engine.
     NewNode,
+    /// Return the real durable receipt only after the test has inspected the uncommitted prefix.
+    HoldReplicaAck(tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>),
     /// Pre-RPC-33 peer returning `error` on RPC 33 and serving real RPC 12 / READ / VERIFY.
     LegacyReject33Accept12 { error: &'static str },
     /// Pre-window-pushdown peer returning `rpc33_error` on RPC 33 and `UseRawEvaluator` on RPC 12,
@@ -594,9 +598,9 @@ impl MixedWindowCluster {
                             ) if tablets.contains(&fail_tablet) => {
                                 Err("primary lease expired on shard".to_owned())
                             }
-                            _ => {
+                            (_, mode) => {
                                 let cancel = body.cancel();
-                                tokio::task::spawn_blocking(move || {
+                                let reply = tokio::task::spawn_blocking(move || {
                                     runtime
                                         .product_rpc_response_with_cancel(
                                             peer,
@@ -607,7 +611,15 @@ impl MixedWindowCluster {
                                         .map(|b| b.to_vec())
                                 })
                                 .await
-                                .map_err(|e| format!("rpc join: {e}"))?
+                                .map_err(|e| format!("rpc join: {e}"))??;
+                                if let (peer_rpc::REPLICATE, PeerBehavior::HoldReplicaAck(held)) =
+                                    (method, mode)
+                                {
+                                    let (release, resume) = tokio::sync::oneshot::channel();
+                                    held.send(release).await.map_err(|e| e.to_string())?;
+                                    resume.await.map_err(|e| e.to_string())?;
+                                }
+                                Ok(reply)
                             }
                         }
                     }
