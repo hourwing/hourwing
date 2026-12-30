@@ -10,13 +10,13 @@ English | [简体中文](README.zh-CN.md)
 [![PromQL 3.16.0](https://img.shields.io/badge/PromQL%203.16.0%20Eval-2%2C434%2F2%2C434%20(100%25)-0b6856.svg)](engine/bench/promql/README.md)
 [![Deployment](https://img.shields.io/badge/Deployment-Single%20node%20%7C%20Cluster-0b6856.svg)](docs/configuration.md)
 
-[**Try PromQL**](https://hourwing.com/console/#query) · [Run locally](#quickstart) · [10M-series test](docs/evidence/2026-12-18-w1-churn-baseline.md) · [Scale-out measurements](docs/evidence/2026-12-12-online-scale-latency.md) · [Documentation](docs/README.md) · [Product progress](https://hourwing.com/roadmap/)
+[**Local console & PromQL**](#docker-compose-with-the-console) · [Run locally](#quickstart) · [Shared-cluster comparison (2026-12-30)](https://hourwing.com/?lang=en#cluster-comparison) · [10M-series test (single-host)](docs/evidence/2026-12-18-w1-churn-baseline.md) · [Scale-out (single-host)](docs/evidence/2026-12-12-online-scale-latency.md) · [Documentation](docs/README.md) · [Product progress](https://hourwing.com/roadmap/?lang=en)
 
 ---
 
 ## Quickstart
 
-Try the [hosted console](https://hourwing.com/console/), start the cluster with the native binary, or use Docker Compose for a local console and Grafana. Choose [single-node mode](#single-node-one-process-with-one-copy) for one local copy. Start a cluster if you need replication or plan to add nodes.
+Start a local cluster with the [native binary](#cluster-start-on-one-host-and-add-nodes), or use [Docker Compose](#docker-compose-with-the-console) for the local native console (`http://localhost:18381/console/`) and Grafana. Choose [single-node mode](#single-node-one-process-with-one-copy) for one local copy. Start a cluster if you need replication or plan to add nodes.
 
 ### Cluster: start on one host and add nodes
 
@@ -77,9 +77,13 @@ Every rollout brings new pods and label sets. Keeping a year of history should h
 
 Our [design goals for churn](docs/design-proposals/high-cardinality.md#four-design-goals) are to grow history on disk, size memory to the active working set, reuse local index numbers and keep query work tied to the requested range. The label index [reuses local numbers](docs/evidence/2026-12-15-index-generations.md), [merges sealed generations into paged anonymous runs](docs/evidence/2026-12-15-label-pages.md) and prunes parts outside the requested range with complete slot-local time bounds. Sustained 144-round fixed and rotating ID runs stayed within the 64 MiB tail RSS band (`51.7 / 51.8 MiB`) across four restarts ([long-history report](docs/evidence/2026-12-13-long-history.md)).
 
+### Shared-cluster comparison (2026-12-30)
+
+The latest independently verified comparison ran on a shared Linux Kubernetes cluster (Burstable QoS, five worker nodes: three storage, one frontend and one load generator; RF=2; 200,000 active series, client-paced at 20,000 samples/s; three alternating pairs) between Hourwing dev build `6ac49a7c` and VictoriaMetrics `v1.159.0-cluster`, with no overall ranking. Under that workload, Hourwing used less steady memory and had lower median latency on a grouped range sum while keeping synchronous dual-replica `fdatasync` over mTLS, whereas VictoriaMetrics had smaller net disk growth (without an equivalent active WAL) and lower latency on label, regex and series metadata lookups with in-memory acknowledgement, asynchronous persistence and plaintext TCP. Paced writes are unranked and do not measure peak ingest capacity; write latency, native `rate()` queries (whose results differed) and CPU are unranked; readback checked a deterministic 200-series sample per run. See the [shared-cluster comparison](https://hourwing.com/?lang=en#cluster-comparison) ([中文](https://hourwing.com/?lang=zh#cluster-comparison)) for full caveats and expandable details; these shared-cluster results do not satisfy the independent-host `M1-G7` or `M1-G8` gates in [ROADMAP.md](ROADMAP.md#independent-host-validation).
+
 ### Single-host measurements
 
-[Three separate tests](docs/evidence/2026-12-18-w1-churn-baseline.md) ran on one 48 GiB host. Hourwing used three processes and two replicas. Each row describes a different workload.
+[Three separate historical tests (2026-12-18–20)](docs/evidence/2026-12-18-w1-churn-baseline.md) ran on one 48 GiB host with earlier builds. Hourwing used three processes and two replicas. Each row describes a different single-host workload and is archived by date separately from the 2026-12-30 shared-cluster run.
 
 | Test | Workload | Result |
 | --- | --- | --- |
@@ -104,7 +108,7 @@ An earlier [backfill test](docs/evidence/2026-12-16-replica-memory.md) compared 
 | [Single node](docs/configuration.md#single-node-mode) | Fresh writes sync the data and commit records to the local WAL. There is no second copy. | Losing that disk loses acknowledged writes. |
 | [Cluster](docs/configuration.md#5-durability--fail-closed-contract) | For each affected tablet, both replicas sync the WAL and the primary commits. Remote Write returns `204` after verifying the write receipts. | Two replicas on one host cannot protect against host loss. |
 
-- Fresh cluster writes fail closed (`503`) if a second durable copy is unavailable. An exact retry can reuse a retained commit receipt while routing still marks the replica healthy, without rechecking the secondary. Try the [interactive illustration](https://hourwing.com/).
+- Fresh cluster writes fail closed (`503`) if a second durable copy is unavailable. An exact retry can reuse a retained commit receipt while routing still marks the replica healthy, without rechecking the secondary. Try the [interactive illustration](https://hourwing.com/?lang=en).
 - [Bounded model checking](specs/tla/README.md) covers specific failure scenarios. The [failure trials](bench/product-path/failover-probe.py) cited here used three processes on one host. They cannot establish resilience to host loss, disk loss or failures of the network between hosts.
 
 The first developer preview is in preparation. Each report covers a specific build and workload.
@@ -139,7 +143,7 @@ The default crash detection interval is `8 s`. Recovery can take longer and requ
 
 ### Online expansion under load
 
-Revision 0aa1d76 ran in release mode on one Apple M4 Pro with 48 GiB of memory. The probe wrote the same 200,000 active series every five seconds and ran two dashboard queries per second while adding one storage process at a time.
+On 2026-12-12, historical revision `0aa1d76` ran in release mode on one Apple M4 Pro with 48 GiB of memory. The probe wrote the same 200,000 active series every five seconds and ran two dashboard queries per second while adding one storage process at a time.
 
 | Stage | Write p99 | Query p99 | Replica pairs verified |
 | --- | ---: | ---: | ---: |
@@ -153,7 +157,7 @@ Revision 0aa1d76 ran in release mode on one Apple M4 Pro with 48 GiB of memory. 
 
 Across the three joins, write p99 was **909.23 ms** and read p99 was **542.06 ms**. Of 26 scheduled cycles, 0 missed the deadline. No read or write requests failed. All 5,600,000 acknowledged samples matched on readback, including two warm-up cycles.
 
-Offered load was fixed at 40,000 samples/s. Each stage had fewer than 100 requests of each type, so each stage’s p99 is its maximum. Peak throughput and the 10M-series test on independent hosts remain open. [Reproduce the run](docs/evidence/2026-12-12-release-expansion.md) · [Raw measurements](docs/evidence/2026-12-12-release-expansion.json)
+Offered load was fixed at 40,000 samples/s on a single host. Each stage had fewer than 100 requests of each type, so each stage’s p99 is its maximum. Neither this single-host 3→6 run nor the 2026-12-30 shared-cluster comparison (five worker nodes, three storage, RF=2) satisfies the independent-host `M1-G7` (10M series, power-loss recovery) or `M1-G8` (3→6 hosts) gates. [Reproduce the run](docs/evidence/2026-12-12-release-expansion.md) · [Raw measurements](docs/evidence/2026-12-12-release-expansion.json)
 
 ---
 

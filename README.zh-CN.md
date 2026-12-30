@@ -10,13 +10,13 @@
 [![PromQL 3.16.0](https://img.shields.io/badge/PromQL%203.16.0%20Eval-2%2C434%2F2%2C434%20(100%25)-0b6856.svg)](engine/bench/promql/README.md)
 [![Deployment](https://img.shields.io/badge/Deployment-Single%20node%20%7C%20Cluster-0b6856.svg)](docs/configuration.md)
 
-[**试用 PromQL**](https://hourwing.com/console/?lang=zh#query) · [本地启动](#快速开始) · [千万序列实测](docs/evidence/2026-12-18-w1-churn-baseline.md) · [扩容实测](docs/evidence/2026-12-12-online-scale-latency.md) · [文档](docs/README.md) · [进展与路线](https://hourwing.com/roadmap/?lang=zh)
+[**本地控制台与 PromQL**](#用-docker-compose-启动本地控制台) · [本地启动](#快速开始) · [共享集群对照（2026-12-30）](https://hourwing.com/?lang=zh#cluster-comparison) · [千万序列实测（单机历史）](docs/evidence/2026-12-18-w1-churn-baseline.md) · [扩容实测（单机历史）](docs/evidence/2026-12-12-online-scale-latency.md) · [文档](docs/README.md) · [进展与路线](https://hourwing.com/roadmap/?lang=zh)
 
 ---
 
 ## 快速开始
 
-想先看看界面，可以打开[线上控制台](https://hourwing.com/console/?lang=zh)。本机可以直接运行二进制，也可以用 Docker Compose 一起启动控制台和 Grafana。只需一份数据可选[单机版](#单机版单进程一份数据)。需要双副本或将来要加节点，请从集群版开始。
+想先体验界面，可按[本地 Docker Compose 说明](#用-docker-compose-启动本地控制台)启动原生控制台（`http://localhost:18381/console/?lang=zh`）和 Grafana，也可以直接运行[本地二进制集群](#集群版在一台机器上启动在线扩容)。只需一份数据可选[单机版](#单机版单进程一份数据)。需要双副本或将来要加节点，请从集群版开始。
 
 ### 集群版：在一台机器上启动，在线扩容
 
@@ -77,9 +77,13 @@ hourwing start --single-node --dir ./hourwing-single
 
 我们的[高基数与 Churn 设计目标](docs/product-design.md#高基数和-churn-的核心目标)是让历史序列持续增长，内存主要取决于活跃工作集，局部编号空间可以循环使用，查询成本主要取决于查询范围。标签索引已支持[分代复用编号](docs/evidence/2026-12-15-index-generations.md)、[匿名分页 LSM 合并释放堆内存](docs/evidence/2026-12-15-label-pages.md)与完备时间区段裁剪。144 轮固定/轮换 ID 持续更替单机测试尾段 RSS 均收敛于 64 MiB 阈值内（`51.7 / 51.8 MiB`），4 次重启审计零错（[长历史报告](docs/evidence/2026-12-13-long-history.md)）。
 
+### 共享集群对照（2026-12-30）
+
+最新一份经独立核验的集群对照完成于共享 Linux Kubernetes 集群（Burstable，三台存储、前端及压测各一台共五台工作节点，双副本 RF=2，20 万活跃序列，客户端限速每秒 2 万点，三对六轮交替），对象为 Hourwing 开发版 `6ac49a7c` 与 VictoriaMetrics `v1.159.0-cluster`，不做总榜。在该场景下，Hourwing 在保持双副本同步 `fdatasync` 与 mTLS 的前提下稳态内存更低、分组范围求和（`range_sum`）中位延迟更低；VictoriaMetrics 在内存接收异步持久化与明文 TCP 语义下磁盘净增更小（无同类活动 WAL），标签、正则与序列元数据查询延迟更低。客户端限速写入不代表吞吐极限，写入延迟、结果不一致的原生 `rate()` 查询及 CPU 均不排名，每轮仅对 200 条序列做确定性抽样读回。完整边界与可展开细节见[共享集群对照](https://hourwing.com/?lang=zh#cluster-comparison)（[English](https://hourwing.com/?lang=en#cluster-comparison)）；共享环境结果仅适用于该条件，不替代 [ROADMAP.md](ROADMAP.md#independent-host-validation) 中的独立主机 `M1-G7`、`M1-G8` 门槛。
+
 ### 单机实测
 
-[三组独立测试](docs/evidence/2026-12-18-w1-churn-baseline.md)均在一台 48 GiB 主机上运行，Hourwing 使用三个进程、双副本。各组负载不同。
+[三组早期历史单机测试（2026-12-18–20）](docs/evidence/2026-12-18-w1-churn-baseline.md)均在一台 48 GiB 主机上以历史构建运行，Hourwing 使用三个进程、双副本。各组负载不同，按日期与版本保留归档，不与 2026-12-30 共享集群对照混排。
 
 | 测试 | 负载 | 结果 |
 | --- | --- | --- |
@@ -139,7 +143,7 @@ Hourwing 正在准备首个开发预览版。下列实测各有对应版本和�
 
 ### 在线扩容实测
 
-在一台 48 GiB 的 Apple M4 Pro 上，以 release 模式运行 0aa1d76。同一批 20 万条活跃序列每 5 秒写入一次，每秒发起 2 次看板查询。存储节点从 3 个逐台增加到 6 个。
+2026-12-12 在一台 48 GiB 的 Apple M4 Pro 上，以 release 模式运行历史提交 `0aa1d76`。同一批 20 万条活跃序列每 5 秒写入一次，每秒发起 2 次看板查询。存储节点从 3 个逐台增加到 6 个。
 
 | 阶段 | 写入 P99 | 查询 P99 | 核对的主备分片 |
 | --- | ---: | ---: | ---: |
@@ -153,7 +157,7 @@ Hourwing 正在准备首个开发预览版。下列实测各有对应版本和�
 
 三次扩容合计写入 P99 为 **909.23 ms**，读取 P99 为 **542.06 ms**。共 26 轮定时采集，0 轮逾期。没有读写请求失败。全部 5,600,000 个已确认样本逐点对账一致，含两轮预写。
 
-本次负载固定为每秒 4 万个样本。各阶段样本较少，P99 等于该阶段最大值。跨主机吞吐上限和独立主机上的千万序列测试仍待验证。[复现实验](docs/evidence/2026-12-12-release-expansion.md) · [原始数据](docs/evidence/2026-12-12-release-expansion.json)
+本次负载固定为单机每秒 4 万个样本。各阶段样本较少，P99 等于该阶段最大值。本次单机 3→6 扩容测试与 2026-12-30 共享集群对照（五台工作节点、三台存储、双副本）均不替代独立主机 `M1-G7`（千万序列与断电恢复）和 `M1-G8`（三到六台独立主机扩容）门槛。[复现实验](docs/evidence/2026-12-12-release-expansion.md) · [原始数据](docs/evidence/2026-12-12-release-expansion.json)
 
 ---
 

@@ -1,6 +1,6 @@
 # Hourwing product roadmap
 
-**[Product progress and timeline](https://hourwing.com/roadmap/) · [产品进展与路线](https://hourwing.com/roadmap/?lang=zh)**
+**[Product progress and timeline](https://hourwing.com/roadmap/?lang=en) · [产品进展与路线](https://hourwing.com/roadmap/?lang=zh) · [Shared-cluster comparison (2026-12-30)](https://hourwing.com/?lang=en#cluster-comparison) · [共享集群对照（2026-12-30）](https://hourwing.com/?lang=zh#cluster-comparison)**
 
 Follow the website for milestones, dated measurements and planned work. For a specific build, check the [gate ledger](docs/gates.json), [test reports](docs/README.md#evidence) and [changelog](CHANGELOG.md).
 
@@ -19,7 +19,7 @@ A [single node](docs/configuration.md#single-node-mode) syncs one local WAL befo
 
 ## How to read the results
 
-Compare builds using the same workload, resources and acknowledgement guarantees. Check the [churn benchmarks](docs/design-proposals/high-cardinality.md#frozen-single-host-churn-benchmarks-2026-12-17), [distributed query criteria](docs/design-proposals/distributed-query-execution.md#acceptance-sequence) and [PromQL replay](docs/evidence/2026-12-15-promql-p0.md) for the scope of each result. A [planned restart](docs/evidence/2026-12-13-rolling-upgrade.md) must keep each write-refusal burst below one second. Rolling upgrades between released builds must meet the same bound.
+Compare builds using the same workload, resources and acknowledgement guarantees. Check the [churn benchmarks](docs/design-proposals/high-cardinality.md#frozen-single-host-churn-benchmarks-2026-12-17), [distributed query criteria](docs/design-proposals/distributed-query-execution.md#acceptance-sequence) and [PromQL replay](docs/evidence/2026-12-15-promql-p0.md) for the scope of each result. A [planned restart](docs/evidence/2026-12-13-rolling-upgrade.md) must keep each write-refusal burst below one second. Rolling upgrades between released builds must meet the same bound. For the latest verified shared-cluster comparison (2026-12-30, Hourwing dev build `6ac49a7c` vs VictoriaMetrics `v1.159.0-cluster`, five Burstable worker nodes with three storage, one frontend and one load generator, RF=2, 200,000 active series client-paced at 20,000 samples/s, unranked overall with paced writes, write latency, native `rate()` and CPU unranked), see [hourwing.com/?lang=en#cluster-comparison](https://hourwing.com/?lang=en#cluster-comparison) ([中文](https://hourwing.com/?lang=zh#cluster-comparison)). Earlier single-host measurements remain archived by date and revision and are not mixed with shared-cluster runs.
 
 <a id="comparison-after-the-engine-p0-work"></a>
 <a id="p1--scale-out-add-storage-nodes-under-load-v10-gate"></a>
@@ -28,6 +28,8 @@ Compare builds using the same workload, resources and acknowledgement guarantees
 
 - **M1-G7** covers ten million active series on three hosts, cold recovery after power loss against an external write ledger, and failover. Paired comparisons with VictoriaMetrics require matching runs and disclosure of durability differences.
 - **M1-G8** grows a loaded cluster from three to six hosts, one at a time, with zero refused writes. After each step, each node must be within 10% of the mean for primaries and for old and new active series separately. Six hosts must sustain at least 1.7 times the three-host ingest rate. The [local expansion test](docs/evidence/2026-12-12-online-scale.md) covers a single host.
+
+Neither the 2026-12-30 shared-cluster comparison (five Burstable worker nodes: three storage, one frontend and one load generator; RF=2; 200,000 active series client-paced at 20,000 samples/s; 200-series spot-check readback) nor earlier single-host tests satisfy **M1-G7** or **M1-G8**.
 
 <a id="post-m1-phases-design-only-until-m1-closes"></a>
 
