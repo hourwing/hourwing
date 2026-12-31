@@ -3,16 +3,30 @@ Hourwing {{ .Chart.AppVersion }}: {{ .Values.storage.replicas }} storage nodes{{
 Endpoint inside the cluster:
   http://{{ include "hourwing.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
 
-Prometheus remote write (one route per tenant, see docs/configuration.md):
+Prometheus remote write (one route per tenant):
   remote_write:
     - url: http://{{ include "hourwing.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/r/<route>/api/v1/write
+{{- if .Values.auth.existingSecret }}
+      authorization:
+        type: Bearer
+        credentials_file: /path/to/route-writer.token
+{{- end }}
 
 Grafana Prometheus data source:
   http://{{ include "hourwing.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/r/<route>
+{{- if .Values.auth.existingSecret }}
+  (send Authorization: Bearer <token> with a scoped read grant on <route>)
+{{- end }}
 
 Wait until every node is ready, then check placement and replicas:
   kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ include "hourwing.fullname" . }}-storage
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "hourwing.fullname" . }} {{ .Values.service.port }}
+{{- if .Values.auth.existingSecret }}
+  # Strict mode (auth.existingSecret={{ .Values.auth.existingSecret }}): pass a single-line raw Bearer token file
+  # with platform read access ("route": "*"), not tokens.json.
+  hourwing status --url http://127.0.0.1:{{ .Values.service.port }} --bearer-token-file /path/to/admin.token
+{{- else }}
   hourwing status --url http://127.0.0.1:{{ .Values.service.port }}
+{{- end }}
 
 Add storage nodes with --set storage.replicas=N (up to 6). Storage nodes cannot be removed.

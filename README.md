@@ -35,7 +35,7 @@ hourwing join --cluster ./hourwing-data --node 4
 
 This starts three storage processes, one gateway and 64 tablets. Use `http://127.0.0.1:9201/r/large/api/v1/write` and `/r/large/api/v1/query` throughout expansion. Repeat with node 5, then 6. Stop with Ctrl-C and restart with `hourwing start --dir ./hourwing-data`. Both replicas and all three voters initially share one host. Losing that machine takes the cluster offline. See [joining another machine](docs/configuration.md#add-a-storage-process-on-another-host) for credentials and network setup.
 
-To move a local cluster, follow the [offline backup and restore guide](docs/offline-backup.md). Stop all processes before copying. Store the backup securely because it includes private keys. See [memory targets](docs/configuration.md#process-memory-targets) for query limits and how to measure temporary index pages.
+To move a local cluster, follow the [offline backup and restore guide](docs/offline-backup.md) (or run `python3 -B tools/backup/offline.py --help` from an unpacked release archive). Stop all processes before copying. Store the backup securely because it includes private keys. See [memory targets](docs/configuration.md#process-memory-targets) for query limits and how to measure temporary index pages.
 
 ### Single node: one process with one copy
 
@@ -182,12 +182,12 @@ Tagged releases (`v*.*.*`) publish archives for `x86_64-unknown-linux-gnu`, `aar
 
 Verify the archive against `SHA256SUMS` and run `./hourwing --version` from its extracted root. Image and Helm users also need the native archive for the **same Hourwing version and the OS and architecture of the host running the tools**. The image and chart omit these scripts.
 
-- Keep `tools/backup/online.py` and `offline.py` together. Both use Python 3.9+ and the standard library. [Online V2](docs/online-backup.md) restore also needs the OpenSSL CLI. For example, verify a bundle with `python3 -B tools/backup/online.py verify --hourwing-bin "$PWD/hourwing" --backup "$BUNDLE" --sha256 "$D"` using the independently saved digest. Use [offline backup](docs/offline-backup.md) only on a stopped managed host.
-- The [peer TLS helper](deploy/helm/hourwing/README.md) needs a POSIX shell and configured `kubectl`. Run `HOURWING=./hourwing ./deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring` from the extracted root for the target namespace. Keep the CA key offline.
+- Keep `tools/backup/online.py` and `offline.py` together. Both use Python 3.9+ and the standard library. [Online V2](docs/online-backup.md) restore also needs the OpenSSL CLI. Release archives omit `docs/`; run `python3 -B tools/backup/online.py --help` (and `<subcommand> --help` for `cut`, `verify`, `restore-plan`, or `restore`) or `python3 -B tools/backup/offline.py --help` for full CLI usage. For example, verify a bundle with `python3 -B tools/backup/online.py verify --hourwing-bin "$PWD/hourwing" --backup "$BUNDLE" --sha256 "$D"` using the independently saved digest. Use [offline backup](docs/offline-backup.md) only on a stopped managed host.
+- The peer TLS helper ([`deploy/helm/create-peer-tls-secret.sh`](deploy/helm/create-peer-tls-secret.sh)) needs a POSIX shell and configured `kubectl`. Run `HOURWING=./hourwing ./deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring` from the extracted root for the target namespace (see the script header for revocation and `HOURWING_CA_DIR` options). Keep the CA key offline.
 
 ### Kubernetes
 
-The [Helm chart](deploy/helm/hourwing/README.md) runs three to six storage nodes in a StatefulSet and optional gateways in a Deployment. Peers find each other by the DNS names of their pods, so pods can be rescheduled. Raising `storage.replicas` adds storage nodes online. Each release also publishes the chart, at `oci://ghcr.io/hourwing/charts/hourwing`. To try it on one machine, follow the [kind test](deploy/helm/test/README.md).
+The [Helm chart](deploy/helm/hourwing/README.md) runs three to six storage nodes in a StatefulSet and optional gateways in a Deployment. Peers find each other by the DNS names of their pods, so pods can be rescheduled. Raising `storage.replicas` adds storage nodes online. Each release also publishes the chart at `oci://ghcr.io/hourwing/charts/hourwing` (inspect its README without a source checkout via `helm show readme oci://ghcr.io/hourwing/charts/hourwing --version <release>`). To try it on one machine, follow the [kind test](deploy/helm/test/README.md).
 
 ### Building from Source
 
@@ -244,7 +244,22 @@ Copy only `node-N/` to storage node N and `gateway/` to each gateway (each holds
 
 - **Immutable disk identity fields** include `cluster`, `tablets`, `peers` and `route_key_shared_k`. [New clusters](docs/configuration.md#fixed-size-storage-clusters) can start with three to six storage nodes and three voters. Four to six nodes are experimental. Existing clusters can [add one storage node at a time](docs/configuration.md#online-storage-expansion) through six using `join_peers`. Certificates can be rotated separately.
 - **Restart-mutable policy fields**: `retention_period`, `self_monitoring`, `self_monitoring_interval`, `cardinality_quotas`, `require_route_key`, and `auth_tokens_file` (see [docs/configuration.md](docs/configuration.md#3-multi-tenant-routing-routekey--strict-authentication) for strict Bearer auth).
-- **Client authentication**: `require_route_key` with `auth_tokens_file` requires a Bearer token on every client request ([`tokens.json` format](docs/configuration.md#3-multi-tenant-routing-routekey--strict-authentication)). Without it, a process serves anonymous clients only on a loopback `--listen` address and refuses to start on any other address unless run with `--allow-anonymous`.
+- **Client authentication**: `require_route_key` with `auth_tokens_file` requires a Bearer token on every client request ([`tokens.json` format](docs/configuration.md#3-multi-tenant-routing-routekey--strict-authentication)). Without it, a process serves anonymous clients only on a loopback `--listen` address and refuses to start on any other address unless run with `--allow-anonymous`. Minimal `tokens.json` example (replace `<admin-token>` and `<route-token>` with generated secrets; `access` is `"read"`, `"write"`, or `"read_write"`; grant `"route": "*"` only to platform operators for `hourwing status`, and scoped routes such as `"app:*"` to tenants):
+
+```json
+[
+  {
+    "bearer": "<admin-token>",
+    "principal": "platform-ops",
+    "grants": [{ "route": "*", "access": "read_write" }]
+  },
+  {
+    "bearer": "<route-token>",
+    "principal": "app-metrics",
+    "grants": [{ "route": "app:*", "access": "read_write" }]
+  }
+]
+```
 
 ### 2. Start Storage Nodes & Optional Stateless Gateways
 
@@ -271,7 +286,8 @@ hourwing \
   --threads 4
 
 # Inspect live cluster health, Raft leader, RF=2 tablet watermarks, and self-monitoring status
-hourwing status --url http://127.0.0.1:9200
+# With require_route_key: true, pass a single-line raw Bearer token file with "route": "*" read access (not tokens.json).
+hourwing status --url http://127.0.0.1:9200 --bearer-token-file /path/to/admin.token
 ```
 
 ### Key CLI Flags

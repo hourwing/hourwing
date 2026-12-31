@@ -1,6 +1,6 @@
 # Hourwing Helm Chart
 
-This chart runs a Hourwing cluster on Kubernetes: three to six storage nodes in a StatefulSet and, optionally, stateless gateways in a Deployment. Every write is acknowledged once two storage nodes have it on disk, as described in the [main README](../../../README.md).
+This chart runs a Hourwing cluster on Kubernetes: three to six storage nodes in a StatefulSet and, optionally, stateless gateways in a Deployment. Every write is acknowledged once two storage nodes have it on disk (see `README.md` in the native archive or source repository).
 
 | Object | Purpose |
 | --- | --- |
@@ -23,7 +23,24 @@ This chart runs a Hourwing cluster on Kubernetes: three to six storage nodes in 
 
    Keep the `ca.key` it prints offline. It is needed only to issue replacement identities.
 
-2. Choose how clients authenticate. Either store a [`tokens.json`](../../../docs/configuration.md#strict-mode-require_route_key-true--tokensjson) with bearer tokens and route grants in a Secret (`kubectl create secret generic hourwing-tokens --from-file=tokens.json`) and set `auth.existingSecret=hourwing-tokens`, or set `auth.allowAnonymous=true` on a network where every client is trusted.
+2. Choose how clients authenticate. Either create a `tokens.json` file with bearer tokens and route grants (replace `<admin-token>` and `<route-token>` with generated secrets; `access` is `"read"`, `"write"`, or `"read_write"`), store it in a Secret in the **same target namespace** (`kubectl create secret generic hourwing-tokens --namespace monitoring --from-file=tokens.json`) and set `auth.existingSecret=hourwing-tokens`, or set `auth.allowAnonymous=true` on a network where every client is trusted:
+
+   ```json
+   [
+     {
+       "bearer": "<admin-token>",
+       "principal": "platform-ops",
+       "grants": [{ "route": "*", "access": "read_write" }]
+     },
+     {
+       "bearer": "<route-token>",
+       "principal": "app-metrics",
+       "grants": [{ "route": "app:*", "access": "read_write" }]
+     }
+   ]
+   ```
+
+   Give tenant writers/readers scoped route grants (such as `"app:*"`), not `"*"`. A grant on `"route": "*"` with `"read"` or `"read_write"` is required for `hourwing status` (`/api/v1/status/cluster`). Put the single-line raw token value (not `tokens.json`) in a local file (for example `/path/to/admin.token`) for `--bearer-token-file`.
 
 3. The command below assumes a source checkout. From the native archive directory, replace `deploy/helm/hourwing` with `oci://ghcr.io/hourwing/charts/hourwing --version <release>` to use a published chart:
 
@@ -36,7 +53,7 @@ This chart runs a Hourwing cluster on Kubernetes: three to six storage nodes in 
    helm test hourwing --namespace monitoring
    ```
 
-Prometheus writes to `http://hourwing.monitoring.svc:9201/r/<route>/api/v1/write` and Grafana queries `http://hourwing.monitoring.svc:9201/r/<route>`. Forward the Service to local port 9201 and run `hourwing status --json` to inspect each storage node's primaries, secondaries and build.
+Prometheus writes to `http://hourwing.monitoring.svc:9201/r/<route>/api/v1/write` and Grafana queries `http://hourwing.monitoring.svc:9201/r/<route>`. With `auth.existingSecret`, clients must send `Authorization: Bearer <token>` matching a scoped grant on `<route>`, and operator status checks must pass a single-line platform-read (`"route": "*"`) token file: forward the Service to local port 9201 and run `hourwing status --json --bearer-token-file /path/to/admin.token` (omit `--bearer-token-file` only with `auth.allowAnonymous=true`) to inspect each storage node's primaries, secondaries and build.
 
 ## Values
 
@@ -45,7 +62,7 @@ Prometheus writes to `http://hourwing.monitoring.svc:9201/r/<route>/api/v1/write
 | `cluster.tablets` | `32` | Power of two, at least `storage.replicas`. Fixed at install. |
 | `cluster.genesisNodes` | `3` | Storage nodes created at install; nodes 1 to 3 vote in the metadata log. Fixed at install. |
 | `cluster.retentionPeriod`, `cluster.selfMonitoring` | unset, `false` | Can change at any time; storage pods restart one at a time. |
-| `cluster.extraConfig` | `{}` | Other [`cluster.json`](../../../docs/configuration.md#field-reference--mutability-rules) fields, such as `cardinality_quotas` or `route_key_shared_k` (fixed at install). |
+| `cluster.extraConfig` | `{}` | Other `cluster.json` fields (`docs/configuration.md` in the source repository), such as `cardinality_quotas` or `route_key_shared_k` (fixed at install). |
 | `storage.replicas` | `3` | `genesisNodes` to 6. Raising it adds nodes online; it cannot be lowered. |
 | `storage.persistence.*` | `20Gi`, default StorageClass | One ReadWriteOnce volume per node. Supports optional `labels` and `annotations` on `volumeClaimTemplates[0].metadata` (for example TKE/multi-AZ binding hints or managed labels). Use local or block storage with low `fdatasync` latency. |
 | `storage.resources`, `gateway.resources` | unset | Hourwing sizes its caches from the container memory limit (`storage.memoryPercent`, default 60). |
@@ -90,17 +107,17 @@ storage:
 helm upgrade hourwing deploy/helm/hourwing --namespace monitoring --reuse-values --set storage.replicas=4
 ```
 
-The chart appends the new pod's DNS name to `join_peers` in the ConfigMap and creates the pod with an empty volume. Running storage nodes reread `join_peers` every half second once the kubelet updates their ConfigMap volume, which takes up to about a minute; they do not restart. Gateways restart one at a time so that they reach the new node as soon as it takes primaries. The leader admits the node once every storage node agrees on the new list, copies replicas to it and then moves primaries with planned handoffs, as in [online storage expansion](../../../docs/configuration.md#online-storage-expansion). Add one node at a time and wait until `/api/v1/status/cluster` shows `data.raft.expansion` is `null` and the new node holds primaries.
+The chart appends the new pod's DNS name to `join_peers` in the ConfigMap and creates the pod with an empty volume. Running storage nodes reread `join_peers` every half second once the kubelet updates their ConfigMap volume, which takes up to about a minute; they do not restart. Gateways restart one at a time so that they reach the new node as soon as it takes primaries. The leader admits the node once every storage node agrees on the new list, copies replicas to it and then moves primaries with planned handoffs, as described under online storage expansion (`docs/configuration.md` in the source repository). Add one node at a time and wait until `/api/v1/status/cluster` shows `data.raft.expansion` is `null` and the new node holds primaries.
 
-The chart does not support storage scale-down. It refuses to lower `storage.replicas` against the running StatefulSet. Do not use [native node retirement](../../../docs/configuration.md#operator-inspection--cluster-membership-cli) to shrink it. The StatefulSet can recreate the retired ID, and deleting a PersistentVolumeClaim loses that node's copies. The chart checks cluster name, tablet count and founding addresses against the running ConfigMap because disks pin them.
+The chart does not support storage scale-down. It refuses to lower `storage.replicas` against the running StatefulSet. Do not use native node retirement (`docs/configuration.md` in the source repository) to shrink it. The StatefulSet can recreate the retired ID, and deleting a PersistentVolumeClaim loses that node's copies. The chart checks cluster name, tablet count and founding addresses against the running ConfigMap because disks pin them.
 
 ## Upgrades and Restarts
 
-Before the `v0.1.0` release, including release candidates, keep every pod on the same revision. Stop the entire cluster, back it up and rehearse recovery on an isolated copy before changing builds. See the [compatibility policy](../../../docs/compatibility.md).
+Before the `v0.1.0` release, including release candidates, keep every pod on the same revision. Stop the entire cluster, back it up and rehearse recovery on an isolated copy before changing builds (run `python3 -B tools/backup/online.py --help` or `offline.py --help` from the companion native archive for backup/restore flags; see `docs/compatibility.md` in the source repository).
 
-For supported releases, move one minor release at a time. The storage StatefulSet rolls from the highest ordinal down and waits `minReadySeconds` after readiness. The gateway Deployment and storage StatefulSet share `image.tag` and roll independently. Before storage can raise the cluster version, upgrade incompatible gateways or take them out of traffic. They cannot delay the raise and may return `503` afterward. Check `data.raft.cluster_version` and `data.nodes[].build` with `hourwing status --json` before deciding whether rollback on the same disks is safe.
+For supported releases, move one minor release at a time. The storage StatefulSet rolls from the highest ordinal down and waits `minReadySeconds` after readiness. The gateway Deployment and storage StatefulSet share `image.tag` and roll independently. Before storage can raise the cluster version, upgrade incompatible gateways or take them out of traffic. They cannot delay the raise and may return `503` afterward. Check `data.raft.cluster_version` and `data.nodes[].build` with `hourwing status --json` (adding `--bearer-token-file /path/to/admin.token` in strict mode) before deciding whether rollback on the same disks is safe.
 
-A returning node can catch up and take replicas back. Check both replica coverage and placement after each restart. The [early kind report](../../../docs/evidence/2026-12-12-helm-elasticity-on-kind.md) predates [replica return](../../../docs/evidence/2026-12-13-planned-return.md).
+A returning node can catch up and take replicas back. Check both replica coverage and placement after each restart. The early kind report (`docs/evidence/2026-12-12-helm-elasticity-on-kind.md` in the source repository) predates replica return (`docs/evidence/2026-12-13-planned-return.md`).
 
 If a pod exceeds `terminationGracePeriodSeconds`, Kubernetes can kill it. Affected writes may return `503`. The default `8 s` crash detection interval does not bound recovery time. Failover also needs a quorum, an eligible replacement and valid leases.
 
@@ -114,8 +131,8 @@ deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring
 kubectl -n monitoring delete pod hourwing-storage-1
 ```
 
-The other pods close their connections with node 2 and refuse it, so its tablets move to their secondaries as after a crash. The recreated pod copies the replacement identity from the Secret and rejoins on its volume. Revoking `gateway` stops every gateway until its pods are recreated (`kubectl -n monitoring rollout restart deployment/hourwing-gateway`). The [configuration guide](../../../docs/configuration.md#revoking-a-certificate) describes the list and a rotation without a gap.
+The other pods close their connections with node 2 and refuse it, so its tablets move to their secondaries as after a crash. The recreated pod copies the replacement identity from the Secret and rejoins on its volume. Revoking `gateway` stops every gateway until its pods are recreated (`kubectl -n monitoring rollout restart deployment/hourwing-gateway`). See certificate revocation in `docs/configuration.md` (source repository) for details on the CRL and gapless rotation.
 
 ## Testing on One Machine
 
-[`test/`](../test/README.md) runs the chart on [kind](https://kind.sigs.k8s.io), where every Kubernetes node is a container on the same host, and measures availability while pods are deleted, killed and frozen, nodes are added and the StatefulSet is restarted. It exercises Kubernetes scheduling, DNS, Services and volumes, but not independent disks, networks or clocks. See its [report](../../../docs/evidence/2026-12-12-helm-elasticity-on-kind.md).
+In a source checkout, `deploy/helm/test/README.md` runs the chart on [kind](https://kind.sigs.k8s.io), where every Kubernetes node is a container on the same host, and measures availability while pods are deleted, killed and frozen, nodes are added and the StatefulSet is restarted. It exercises Kubernetes scheduling, DNS, Services and volumes, but not independent disks, networks or clocks (see `docs/evidence/2026-12-12-helm-elasticity-on-kind.md`).
