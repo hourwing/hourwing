@@ -77,8 +77,9 @@ fn log(x: f64) -> f64 {
     k as f64 * 6.93147180369123816490e-1
         - ((h - (s * (h + (t1 + t2)) + k as f64 * 1.90821492927058770002e-10)) - f)
 }
-// arm64 Go's Exp explicitly uses FMA; its generic implementation does not.
-fn madd(a: f64, b: f64, c: f64) -> f64 {
+// Go contracts multiply-add/sub into FMA on arm64 (FMADDD/FNMSUBD) and uses FMA
+// in arm64 Exp; default amd64 builds keep separate multiply and add/sub rounding.
+pub(crate) fn madd(a: f64, b: f64, c: f64) -> f64 {
     if cfg!(target_arch = "aarch64") {
         a.mul_add(b, c)
     } else {

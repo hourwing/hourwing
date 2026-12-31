@@ -288,3 +288,74 @@ fn p1_instant_parent_counts_both_quantiles() {
         .expect("instant parent accepts duplicates");
     assert_eq!(float(&value.vector().unwrap()[0].value), 2.0);
 }
+
+#[test]
+fn count_values_over_classic_histogram_quantile_preserves_exact_v_label() {
+    let source = MemorySource {
+        series: vec![
+            series(
+                "h",
+                &[("instance", "i0"), ("le", "0.0129746337890625")],
+                &[0.5882352941176471],
+            ),
+            series(
+                "h",
+                &[("instance", "i0"), ("le", "0.01946195068359375")],
+                &[5.976470588235294],
+            ),
+            series(
+                "h",
+                &[("instance", "i0"), ("le", "+Inf")],
+                &[11.16470588235294],
+            ),
+            series(
+                "h",
+                &[("instance", "i1"), ("le", "0.043789389038085935")],
+                &[4.882295502405854],
+            ),
+            series(
+                "h",
+                &[("instance", "i1"), ("le", "0.0656840835571289")],
+                &[7.141092457735791],
+            ),
+            series(
+                "h",
+                &[("instance", "i1"), ("le", "+Inf")],
+                &[11.105751697038858],
+            ),
+        ],
+    };
+    let query = parse_query(
+        r#"count_values by (instance, le, nonexistent) ("v", histogram_quantile(0.5, h))"#,
+    )
+    .unwrap();
+    let vector = Evaluator::new(&source)
+        .instant(query.expr(), 0)
+        .unwrap()
+        .vector()
+        .unwrap();
+    let mut rows: Vec<_> = vector
+        .iter()
+        .map(|s| {
+            (
+                s.labels["instance"].as_str(),
+                s.labels["v"].as_str(),
+                float(&s.value),
+            )
+        })
+        .collect();
+    rows.sort_by_key(|row| row.0);
+
+    let expected = if cfg!(target_arch = "aarch64") {
+        [
+            ("i0", "0.018987441696766683", 1.0),
+            ("i1", "0.050289376473426815", 1.0),
+        ]
+    } else {
+        [
+            ("i0", "0.01898744169676668", 1.0),
+            ("i1", "0.05028937647342682", 1.0),
+        ]
+    };
+    assert_eq!(rows, expected);
+}
