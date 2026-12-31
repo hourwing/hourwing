@@ -535,7 +535,7 @@ impl PrimaryCardinality {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::runtime) fn format_deferred_429(
-        &mut self,
+        &self,
         rejection: &DeferredQuotaRejection,
         local_node_id: Option<u64>,
         exact_local: Option<&governance::LocalScope15mAttribution>,
@@ -740,6 +740,10 @@ impl PrimaryCardinality {
     #[inline]
     pub(crate) fn defaults(&self) -> QuotaLimits {
         self.defaults
+    }
+
+    pub(in crate::runtime) fn record_quota_rejection(&mut self) {
+        self.governance.quota_rejections = self.governance.quota_rejections.saturating_add(1);
     }
 
     pub(crate) fn governance_metrics(&self) -> (bool, usize, usize, u64) {

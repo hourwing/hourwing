@@ -4504,6 +4504,8 @@ impl ClusterRuntime {
                             )
                             .map_err(|err| match err {
                                 Ok(deferred) => {
+                                    // Each sub-batch counts even when explanations are shared.
+                                    state.record_quota_rejection();
                                     let counts = rejected_counts();
                                     *deferred_slot = Some((*deferred, counts));
                                     let mut placeholder = ClusterHttpError::new(

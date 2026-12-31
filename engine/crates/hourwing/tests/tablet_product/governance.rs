@@ -35,6 +35,38 @@ fn push_labeled(
     )
 }
 
+// (quota-rejected primary sub-batches, rejected HTTP writes) for nodes 1, 2 and 3.
+type Rejections = [(u64, u64); 3];
+
+fn rejection_counts(nodes: &[Node]) -> Rejections {
+    std::array::from_fn(|i| {
+        eventually("governance metrics snapshot", || {
+            let (status, body) = nodes[i].http("GET", "/metrics", &[]).unwrap();
+            assert_eq!(status, 200);
+            let text = std::str::from_utf8(&body).unwrap();
+            let counter = |prefix: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(prefix))
+                    .map(|value| value.parse::<u64>().unwrap())
+            };
+            // The exporter skips the governance block if its try_read fails.
+            counter("hourwing_governance_enabled ")?;
+            Some((
+                counter("hourwing_governance_quota_rejections_total ").unwrap(),
+                counter("hourwing_write_rejected ").unwrap(),
+            ))
+        })
+    })
+}
+
+fn rejection_delta(nodes: &[Node], before: &mut Rejections) -> Rejections {
+    let after = rejection_counts(nodes);
+    let delta = std::array::from_fn(|i| (after[i].0 - before[i].0, after[i].1 - before[i].1));
+    eprintln!("rejections (primary, ingress): {before:?} -> {after:?}, delta={delta:?}");
+    *before = after;
+    delta
+}
+
 #[test]
 fn w8_churn_governance_api_attribution_quota_429_and_isolation() {
     let temp = tempfile::tempdir().unwrap();
@@ -79,6 +111,7 @@ fn w8_churn_governance_api_attribution_quota_429_and_isolation() {
     )
     .unwrap();
 
+    let mut counts = rejection_counts(&nodes);
     // 1. acme:payments — 40 series rotating `pod`, static `env="prod"`, `service="checkout"`.
     let pay_rows: Vec<_> = (0..40)
         .map(|i| {
@@ -131,6 +164,7 @@ fn w8_churn_governance_api_attribution_quota_429_and_isolation() {
         .collect();
     let (st, body) = push_labeled(&nodes[2], "/r/beta:search", &search_rows).unwrap();
     assert_eq!(st, 204, "beta:search: {}", String::from_utf8_lossy(&body));
+    assert_eq!(rejection_delta(&nodes, &mut counts), [(0, 0); 3]);
 
     // W8(a) + W8(c): Global cluster-wide cardinality & churn attribution across all 3 nodes.
     let (st, body) = nodes[0]
@@ -235,6 +269,8 @@ fn w8_churn_governance_api_attribution_quota_429_and_isolation() {
         "static label should not be flagged as changing: {msg}"
     );
 
+    let active = rejection_delta(&nodes, &mut counts);
+
     // W8(b): Per-product new_series_rate quota HTTP 429 explains burst/hourly limit + top contributors.
     let over_rate: Vec<_> = (0..12)
         .map(|i| {
@@ -257,6 +293,13 @@ fn w8_churn_governance_api_attribution_quota_429_and_isolation() {
     assert!(msg.contains("acme:limited-rate"), "{msg}");
     assert!(msg.contains("burst_churn_total"), "{msg}");
     assert!(msg.contains("instance("), "{msg}");
+    let rate = rejection_delta(&nodes, &mut counts);
+    // Scope 5 exceeds the active limit on tablets 13, 16 and 32 (2, 6 and 4 rows).
+    // Scope 6 exceeds the burst on tablets 4, 8, 13 and 24 (2, 3, 3 and 4 rows).
+    assert_eq!(
+        [active, rate],
+        [[(2, 1), (1, 0), (0, 0)], [(2, 0), (1, 0), (1, 1)]]
+    );
 
     // Verify /metrics exposes governance gauges/counters cleanly without tenant label leaks.
     let (st, metrics_body) = nodes[0].http("GET", "/metrics", &[]).unwrap();
@@ -272,10 +315,6 @@ fn w8_churn_governance_api_attribution_quota_429_and_isolation() {
     );
     assert!(
         metrics_text.contains("hourwing_governance_sketch_bytes "),
-        "{metrics_text}"
-    );
-    assert!(
-        metrics_text.contains("hourwing_governance_quota_rejections_total "),
         "{metrics_text}"
     );
     assert!(
@@ -1371,8 +1410,20 @@ fn w8_b_429_declares_rejecting_storage_node_scope_even_when_forwarded() {
             1.0,
         ),
     ];
+    let mut counts = rejection_counts(&nodes);
     let (st, body) = push_labeled(&nodes[0], "/r/q:loc", &base).unwrap();
     assert_eq!(st, 204, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(rejection_delta(&nodes, &mut counts), [(0, 0); 3]);
+
+    // An invalid Snappy header is rejected only at the ingress.
+    let (st, _) = nodes[1]
+        .http("POST", "/r/q:loc/api/v1/write", &[0x80])
+        .unwrap();
+    assert_eq!(st, 400);
+    assert_eq!(
+        rejection_delta(&nodes, &mut counts),
+        [(0, 0), (0, 1), (0, 0)]
+    );
 
     // Reject from ALL 3 ingress nodes: every response must report the EXACT SAME rejecting
     // storage primary node ID (never confused with the forwarding ingress node ID!).
@@ -1385,12 +1436,13 @@ fn w8_b_429_declares_rejecting_storage_node_scope_even_when_forwarded() {
         1.0,
     )];
     let mut scopes_seen = Vec::new();
+    let mut deltas = Vec::new();
     for (idx, node) in nodes.iter().enumerate() {
         let (st429, body429) = push_labeled(node, "/r/q:loc", &extra).unwrap();
         let msg = String::from_utf8_lossy(&body429).into_owned();
         assert_eq!(st429, 429, "ingress {}: {msg}", idx + 1);
         assert!(
-            msg.contains("attribution_scope=local_node(node-"),
+            msg.contains("attribution_scope=local_node(node-1,"),
             "ingress {}: must declare rejecting storage node scope: {msg}",
             idx + 1
         );
@@ -1412,7 +1464,17 @@ fn w8_b_429_declares_rejecting_storage_node_scope_even_when_forwarded() {
         let start = msg.find("attribution_scope=local_node(").unwrap();
         let end = msg[start..].find(')').unwrap() + start + 1;
         scopes_seen.push(msg[start..end].to_owned());
+        deltas.push(rejection_delta(&nodes, &mut counts));
     }
     assert_eq!(scopes_seen[0], scopes_seen[1]);
     assert_eq!(scopes_seen[1], scopes_seen[2]);
+    // Scope 2 with k=1 maps to tablet 13 on node 1, independent of ingress.
+    assert_eq!(
+        deltas,
+        [
+            [(1, 1), (0, 0), (0, 0)],
+            [(1, 0), (0, 1), (0, 0)],
+            [(1, 0), (0, 0), (0, 1)],
+        ]
+    );
 }

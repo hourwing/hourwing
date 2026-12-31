@@ -182,6 +182,9 @@ groups:
         annotations:
           summary: "Elevated client-disconnected PromQL cancellations on {{ $labels.instance }}"
 
+      # Each primary counts one rejection per tablet sub-batch that exceeds its
+      # active-series or new-series rate quota. One request can count multiple times.
+      # Forwarding and other 429s (such as identity recovery) add nothing.
       - alert: HourwingCardinalityQuotaRejected
         expr: sum by (instance) (increase(hourwing_governance_quota_rejections_total[5m])) > 0
         for: 1m

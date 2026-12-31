@@ -3707,7 +3707,7 @@ impl GovernanceState {
     #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn explain_quota_exceeded_exact(
-        &mut self,
+        &self,
         scope: ScopeId,
         route_key: &str,
         tenant_namespace: Option<&str>,
@@ -3722,7 +3722,6 @@ impl GovernanceState {
         local_node_id: Option<u64>,
         exact_local: Option<&LocalScope15mAttribution>,
     ) -> String {
-        self.quota_rejections = self.quota_rejections.saturating_add(1);
         let quota_desc = match dimension {
             QuotaDimension::ActiveSeries => {
                 format!(
@@ -8297,6 +8296,10 @@ mod tests {
             None,
             &refs,
             now_ms,
+        );
+        assert_eq!(
+            gov.quota_rejections, 0,
+            "explaining a 429 must not count it"
         );
         assert!(msg.contains("active_series"), "{msg}");
         assert!(msg.contains("max_active_series=100"), "{msg}");
