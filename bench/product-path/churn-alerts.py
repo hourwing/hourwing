@@ -1417,18 +1417,62 @@ def cmd_compat(args) -> dict:
         return report
 
 
+def _compat_anchor_gauge(tick: int, svc_idx: int) -> float:
+    peak_tick = 1 + svc_idx
+    return 1000.0 + (5 - abs(tick - peak_tick)) * 25.0 + svc_idx * 3.0
+
+
+def _compat_q6_last_values(
+    ledger: AlertLedger, eval_s: int
+) -> dict[tuple[tuple[str, str], ...], float]:
+    groups: dict[tuple[tuple[str, str], ...], float] = {}
+    for lbl, pts in ledger._matching("alert_cpu_temp", {"env": "prod"}):
+        at_eval = [v for (t, v) in pts if t == eval_s]
+        if not at_eval:
+            continue
+        gkey = (("service", lbl["service"]),)
+        val = at_eval[-1]
+        groups[gkey] = val if gkey not in groups else max(groups[gkey], val)
+    return groups
+
+
+def _assert_compat_q6_distinguishable(
+    ledger: AlertLedger, suite: list[dict], eval_s: int
+) -> None:
+    q6 = next(q for q in suite if q["name"] == "Q6_max_window")
+    expected = q6["expected"]
+    last_only = _compat_q6_last_values(ledger, eval_s)
+    if not expected or expected.keys() != last_only.keys():
+        raise RuntimeError(
+            f"compat Q6 last-value coverage mismatch: expected={sorted(expected)} last={sorted(last_only)}"
+        )
+    for gkey, peak in expected.items():
+        last_val = last_only[gkey]
+        if not (peak > last_val) or check_map_close({gkey: last_val}, {gkey: peak}, "Q6_last")[0]:
+            raise RuntimeError(
+                f"compat Q6 group {gkey} peak {peak} is not distinguishable from last value {last_val}"
+            )
+
+
 def _run_compat(args, evidence: _CompatEvidence | None) -> dict:
     start_s = args.start
     ledger = AlertLedger()
     wl = AlertWorkload(counter_slots=400, hist_pods=64, gauge_slots=200, churn_pct=0.0)
+    anchor_pods = {f"gpod-{i}-c0": i for i in range(len(SERVICES))}
     ticks_rows = []
     for t in range(6):
         ts_s = start_s + t * SCRAPE_S
         rows = wl.generate_tick(t, ts_s, allow_churn=False, allow_reset=True)
+        for idx, (labels, row_ts, _) in enumerate(rows):
+            if labels["__name__"] == "alert_cpu_temp":
+                svc_idx = anchor_pods.get(labels["pod"])
+                if svc_idx is not None:
+                    rows[idx] = (labels, row_ts, _compat_anchor_gauge(t, svc_idx))
         ledger.record(rows)
         ticks_rows.append(rows)
     eval_s = start_s + 5 * SCRAPE_S
     suite = alert_query_suite(eval_s, ledger)
+    _assert_compat_q6_distinguishable(ledger, suite, eval_s)
 
     def run_mixed(name: str, node1_bin: Path, peers_bin: Path) -> dict:
         if evidence:

@@ -10,6 +10,7 @@ import io
 import json
 import math
 from pathlib import Path
+import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -494,6 +495,202 @@ class CompatEvidenceTests(unittest.TestCase):
             ca.cmd_compat(self.args)
         self.assertEqual(self.args.out.read_bytes(), b"summary")
         self.cluster.launch.assert_not_called()
+
+    @staticmethod
+    def _decode_write_payload(raw_snappy: bytes) -> list[tuple[dict[str, str], int, float]]:
+        def read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+            shift = val = 0
+            while True:
+                b = buf[pos]
+                pos += 1
+                val |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    return val, pos
+                shift += 7
+
+        pos = 0
+        uncomp_len, pos = read_varint(raw_snappy, pos)
+        raw = bytearray()
+        while pos < len(raw_snappy):
+            tag = raw_snappy[pos]
+            pos += 1
+            ttype = tag & 0x03
+            if ttype == 0:
+                lit = tag >> 2
+                if lit < 60:
+                    lit += 1
+                else:
+                    extra = lit - 59
+                    lit = int.from_bytes(raw_snappy[pos : pos + extra], "little") + 1
+                    pos += extra
+                raw.extend(raw_snappy[pos : pos + lit])
+                pos += lit
+            else:
+                if ttype == 1:
+                    length = ((tag >> 2) & 0x07) + 4
+                    offset = ((tag & 0xE0) << 3) | raw_snappy[pos]
+                    pos += 1
+                elif ttype == 2:
+                    length = (tag >> 2) + 1
+                    offset = int.from_bytes(raw_snappy[pos : pos + 2], "little")
+                    pos += 2
+                else:
+                    length = (tag >> 2) + 1
+                    offset = int.from_bytes(raw_snappy[pos : pos + 4], "little")
+                    pos += 4
+                for _ in range(length):
+                    raw.append(raw[-offset])
+        if len(raw) != uncomp_len:
+            raise AssertionError(f"snappy length mismatch {len(raw)} != {uncomp_len}")
+        buf = bytes(raw)
+        pos, rows = 0, []
+        while pos < len(buf):
+            tag, pos = read_varint(buf, pos)
+            if (tag >> 3) != 1 or (tag & 7) != 2:
+                raise AssertionError(f"unexpected WriteRequest tag {tag}")
+            slen, pos = read_varint(buf, pos)
+            sbuf = buf[pos : pos + slen]
+            pos += slen
+            spos, labels, samples = 0, {}, []
+            while spos < len(sbuf):
+                stag, spos = read_varint(sbuf, spos)
+                sf, sw = stag >> 3, stag & 7
+                mlen, spos = read_varint(sbuf, spos)
+                mbuf = sbuf[spos : spos + mlen]
+                spos += mlen
+                if sf == 1 and sw == 2:
+                    mpos, k, v = 0, None, None
+                    while mpos < len(mbuf):
+                        mtag, mpos = read_varint(mbuf, mpos)
+                        blen, mpos = read_varint(mbuf, mpos)
+                        text = mbuf[mpos : mpos + blen].decode("utf-8")
+                        mpos += blen
+                        if (mtag >> 3) == 1:
+                            k = text
+                        else:
+                            v = text
+                    labels[k] = v
+                elif sf == 2 and sw == 2:
+                    mpos, val, ts_ms = 0, None, None
+                    while mpos < len(mbuf):
+                        mtag, mpos = read_varint(mbuf, mpos)
+                        if (mtag >> 3) == 1:
+                            (val,) = struct.unpack("<d", mbuf[mpos : mpos + 8])
+                            mpos += 8
+                        else:
+                            ts_ms, mpos = read_varint(mbuf, mpos)
+                    samples.append((ts_ms // 1000, val))
+            for ts_s, val in samples:
+                rows.append((labels, ts_s, val))
+        return rows
+
+    def test_compat_q6_input_distinguishes_peak_from_last_value_and_rejects_last_only(self):
+        self.get.side_effect = self.replies * 2
+        ca.cmd_compat(self.args)
+        rows = self.events()
+        eval_s = self.args.start + 5 * ca.SCRAPE_S
+
+        # Reference counters and histograms from unmodified AlertWorkload must stay identical.
+        ref_wl = ca.AlertWorkload(counter_slots=400, hist_pods=64, gauge_slots=200, churn_pct=0.0)
+        ref_non_gauge = []
+        for tick in range(6):
+            ts_s = self.args.start + tick * ca.SCRAPE_S
+            for labels, row_ts, val in ref_wl.generate_tick(tick, ts_s, allow_churn=False, allow_reset=True):
+                if labels["__name__"] != "alert_cpu_temp":
+                    ref_non_gauge.append((tuple(sorted(labels.items())), row_ts, val))
+
+        q6_expected_by_dir = {}
+        q6_last_by_dir = {}
+        for direction in ("forward_w3_coord_old_peers", "reverse_old_coord_w3_peers"):
+            writes = [r for r in rows if r["direction"] == direction and r["event"] == "write_request"]
+            self.assertEqual(len(writes), 18)
+            decoded = []
+            for w in writes:
+                decoded.extend(self._decode_write_payload(base64.b64decode(w["body_base64"])))
+            self.assertEqual(len(decoded), 5136)
+            got_non_gauge = [
+                (tuple(sorted(lbl.items())), ts_s, val)
+                for lbl, ts_s, val in decoded
+                if lbl["__name__"] != "alert_cpu_temp"
+            ]
+            self.assertEqual(got_non_gauge, ref_non_gauge)
+
+            # Verify histogram bucket monotonicity per series and across le bounds.
+            hist_pts = {}
+            for lbl, ts_s, val in decoded:
+                if lbl["__name__"] == "alert_latency_bucket":
+                    hist_pts.setdefault(tuple(sorted(lbl.items())), []).append((ts_s, val))
+            for pts in hist_pts.values():
+                vals = [v for _, v in sorted(pts)]
+                self.assertEqual(vals, sorted(vals))
+
+            # Verify Q6 earlier peak vs last value for every prod service group.
+            ledger = ca.AlertLedger()
+            ledger.record(decoded)
+            q6_exp = ledger.expected_max_over_time("alert_cpu_temp", {"env": "prod"}, ("service",), eval_s)
+            q6_last = ca._compat_q6_last_values(ledger, eval_s)
+            self.assertEqual(set(q6_exp), {(("service", svc),) for svc in ca.SERVICES})
+            self.assertEqual(q6_exp.keys(), q6_last.keys())
+            for gkey, peak in q6_exp.items():
+                last_val = q6_last[gkey]
+                self.assertGreater(peak, last_val)
+                self.assertFalse(ca.check_map_close({gkey: last_val}, {gkey: peak}, "q6_last")[0])
+                # Confirm the winning peak occurs strictly before eval_s.
+                svc = dict(gkey)["service"]
+                peak_times = [
+                    ts_s for lbl, ts_s, val in decoded
+                    if lbl["__name__"] == "alert_cpu_temp"
+                    and lbl["env"] == "prod"
+                    and lbl["service"] == svc
+                    and val == peak
+                ]
+                self.assertTrue(peak_times and all(ts_s < eval_s for ts_s in peak_times))
+            q6_expected_by_dir[direction] = q6_exp
+            q6_last_by_dir[direction] = q6_last
+
+        q6_exp = q6_expected_by_dir["forward_w3_coord_old_peers"]
+        q6_last = q6_last_by_dir["forward_w3_coord_old_peers"]
+        self.assertEqual(q6_exp, q6_expected_by_dir["reverse_old_coord_w3_peers"])
+        self.assertEqual(q6_last, q6_last_by_dir["reverse_old_coord_w3_peers"])
+
+        def vector_body(values: dict) -> bytes:
+            result = [{"metric": dict(k), "value": [eval_s, str(v)]} for k, v in values.items()]
+            return json.dumps({"status": "success", "data": {"resultType": "vector", "result": result}}).encode()
+
+        # Real-entrypoint guard: returning last values for Q6 must fail on every gateway in both directions.
+        q6_reply_slots = (31, 34, 67, 70)
+        last_body = vector_body(q6_last)
+        for slot in q6_reply_slots:
+            with self.subTest(gateway_slot=slot):
+                replies = list(self.replies * 2)
+                replies[slot] = (200, last_body)
+                self.get.side_effect = replies
+                self.args.evidence_dir = self.args.out.parent / f"q6-last-slot-{slot}"
+                with self.assertRaisesRegex(RuntimeError, "Q6_max_window"):
+                    ca.cmd_compat(self.args)
+
+        # Even if only a single service group regresses to its last value, cmd_compat must reject it.
+        for gkey in sorted(q6_exp):
+            svc = dict(gkey)["service"]
+            with self.subTest(single_group_last=svc):
+                corrupted = dict(q6_exp)
+                corrupted[gkey] = q6_last[gkey]
+                replies = list(self.replies * 2)
+                replies[31] = (200, vector_body(corrupted))
+                self.get.side_effect = replies
+                self.args.evidence_dir = self.args.out.parent / f"q6-single-last-{svc}"
+                with self.assertRaisesRegex(RuntimeError, f"Q6_max_window.*{svc}"):
+                    ca.cmd_compat(self.args)
+
+        # Pre-fix monotonic gauge input must be rejected by the compat input guard itself.
+        mono_ledger = ca.AlertLedger()
+        mono_wl = ca.AlertWorkload(counter_slots=400, hist_pods=64, gauge_slots=200, churn_pct=0.0)
+        for tick in range(6):
+            ts_s = self.args.start + tick * ca.SCRAPE_S
+            mono_ledger.record(mono_wl.generate_tick(tick, ts_s, allow_churn=False, allow_reset=True))
+        mono_suite = ca.alert_query_suite(eval_s, mono_ledger)
+        with self.assertRaisesRegex(RuntimeError, "not distinguishable from last value"):
+            ca._assert_compat_q6_distinguishable(mono_ledger, mono_suite, eval_s)
 
 
 if __name__ == "__main__":
