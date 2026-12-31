@@ -80,115 +80,278 @@ def caught_up(st):
     return all(t["primary_caught_up"] and t["secondary_caught_up"] for t in st["tablets"])
 
 
-def witnessed_final_batch(history, evac):
-    """Require a plan-free predecessor, admission, actual copy and then coverage."""
-    raft = evac["raft"]
-    plan = raft["expansion"]
-    if len(history) < 3 or plan.get("kind") != "rebalance" or plan.get("primaries") != []:
+def is_pos_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def is_nonneg_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def plan_snapshot_bound(raft):
+    """Require the status endpoint to bind routing tablets and plan metadata to one catalog version."""
+    version = raft.get("catalog_version")
+    plan_version = raft.get("plan_catalog_version")
+    consistent = raft.get("plan_snapshot_consistent")
+    return (
+        is_nonneg_int(version)
+        and is_nonneg_int(plan_version)
+        and consistent is True
+        and plan_version == version
+    )
+
+
+def valid_active_plan(plan, raft):
+    """Validate an in-flight placement plan carrying an authoritative state-machine plan_id."""
+    if not isinstance(plan, dict):
         return False
-    before, opened = history[:2]
-    source = before["raft"]
-    target = plan.get("node")
-    old = placement(before)
-    moving = {tid for tid, (_, _, s, _) in old.items() if s == 1}
-    migrations = raft["slow_disk"]["migrations_triggered"]
-    admitted = opened["raft"]["catalog_version"]
+    plan_id = plan.get("plan_id")
+    admitted = plan.get("admitted_catalog_version")
+    last_plan_id = raft.get("last_plan_id")
+    version = raft.get("catalog_version")
+    return (
+        is_pos_int(plan_id)
+        and is_pos_int(admitted)
+        and is_pos_int(last_plan_id)
+        and is_nonneg_int(version)
+        and plan_id == last_plan_id
+        and admitted <= version
+        and plan.get("status") == "active"
+        and plan.get("kind") in ("rebalance", "expansion")
+        and isinstance(plan.get("node"), int)
+        and isinstance(plan.get("primaries"), list)
+        and isinstance(plan.get("secondaries"), list)
+    )
+
+
+def valid_completed_plan(record, expected_plan_id, *, expected_plan=None, min_ver=0, max_ver=None):
+    """Validate `raft.last_completed_plan` for an authoritative completed placement plan."""
+    if not isinstance(record, dict):
+        return False
+    plan_id = record.get("plan_id")
+    completed_ver = record.get("completed_catalog_version")
     if (
-        source["expansion"] is not None
-        or target not in (2, 3)
-        or not moving
-        or sorted(moving) != plan.get("secondaries")
-        or source["slow_disk"]["migrations_triggered"] + 1 != migrations
-        or admitted != source["catalog_version"] + 1
+        not is_pos_int(plan_id)
+        or plan_id != expected_plan_id
+        or record.get("outcome") != "completed"
+        or not is_pos_int(completed_ver)
+        or completed_ver < min_ver
+        or (max_ver is not None and completed_ver > max_ver)
+    ):
+        return False
+    if expected_plan is not None:
+        return (
+            record.get("kind") == expected_plan.get("kind")
+            and record.get("node") == expected_plan.get("node")
+            and record.get("primaries") == expected_plan.get("primaries")
+            and record.get("secondaries") == expected_plan.get("secondaries")
+            and record.get("admitted_catalog_version") == expected_plan.get("admitted_catalog_version")
+        )
+    return True
+
+
+def same_plan_identity(lhs, rhs):
+    if not isinstance(lhs, dict) or not isinstance(rhs, dict):
+        return False
+    return (
+        lhs.get("plan_id") == rhs.get("plan_id")
+        and lhs.get("admitted_catalog_version") == rhs.get("admitted_catalog_version")
+        and lhs.get("kind") == rhs.get("kind")
+        and lhs.get("node") == rhs.get("node")
+        and lhs.get("primaries") == rhs.get("primaries")
+        and lhs.get("secondaries") == rhs.get("secondaries")
+    )
+
+
+def witnessed_final_batch(history, evac):
+    """Verify via authoritative plan_id that an in-flight tail at `evac` was admitted before evacuation."""
+    raft = evac["raft"]
+    plan = raft.get("expansion")
+    if (
+        not plan_snapshot_bound(raft)
+        or not valid_active_plan(plan, raft)
+        or plan.get("kind") != "rebalance"
+        or plan.get("primaries") != []
+        or not plan.get("secondaries")
+        or plan.get("node") not in (2, 3)
+        or not history
     ):
         return False
 
-    expected = dict(old)
-    for tid in moving:
-        scope, primary, _, epoch = old[tid]
-        if primary == target:
-            return False
-        expected[tid] = (scope, primary, target, epoch + 1)
-    if placement(evac) != expected:
+    plan_id = plan["plan_id"]
+    admitted = plan["admitted_catalog_version"]
+    migrations = raft["slow_disk"]["migrations_triggered"]
+    leader_key = (raft.get("term"), raft.get("leader"))
+    if not all(leader_key):
         return False
 
-    # A routing snapshot and the leader's plan are collected separately. Never
-    # infer continuity from an equal plan, counter or catalog version alone.
-    version = source["catalog_version"]
-    for index, st in enumerate(history):
+    # Confirm the exact same plan_id was already admitted prior to `evac` while node 1 still
+    # held tablets or copies were still catching up (no version-delta guessing).
+    saw_same_plan_in_flight = False
+    before = None
+    prev_version = 0
+    for st in history:
         r = st["raft"]
         if (
-            (r["term"], r["leader"]) != (raft["term"], raft["leader"])
+            not plan_snapshot_bound(r)
+            or (r.get("term"), r.get("leader")) != leader_key
             or 1 not in r["slow_disk"]["suspect_nodes"]
-            or len(st["tablets"]) != len(expected)
-            or r["catalog_version"] < version
+            or len(st["tablets"]) != len(evac["tablets"])
+            or r["catalog_version"] < prev_version
         ):
             return False
-        version = r["catalog_version"]
-        if index and (r["expansion"] != plan or r["slow_disk"]["migrations_triggered"] != migrations):
-            return False
-        if version <= admitted:
-            if placement(st) != old or not caught_up(st):
+        prev_version = r["catalog_version"]
+        hist_plan = r.get("expansion")
+        if hist_plan is None:
+            if saw_same_plan_in_flight:
                 return False
+            if r.get("last_plan_id") != plan_id - 1 or r["catalog_version"] >= admitted:
+                return False
+            before = st
             continue
-        # Per tablet, one reconfiguration and at most one primary coverage
-        # report while every new secondary is still copying.
-        copying = {
-            t["tablet_id"] for t in st["tablets"]
-            if t["secondary_backfill_started"] and not t["secondary_caught_up"]
-        }
-        if not len(moving) <= version - admitted <= 2 * len(moving):
+        if (
+            not valid_active_plan(hist_plan, r)
+            or not same_plan_identity(hist_plan, plan)
+            or r["slow_disk"]["migrations_triggered"] != migrations
+        ):
             return False
-        if placement(st) != expected or copying != moving:
+        p1, s1, _, _ = tablet_counts(st)
+        if p1 > 0 or s1 > 0 or not caught_up(st):
+            saw_same_plan_in_flight = True
+
+    if not saw_same_plan_in_flight or raft["catalog_version"] < prev_version:
+        return False
+
+    if before is not None:
+        old = placement(before)
+        moving = {tid for tid, (_, _, s, _) in old.items() if s == 1}
+        if (
+            not moving
+            or sorted(moving) != plan["secondaries"]
+            or before["raft"]["slow_disk"]["migrations_triggered"] + 1 != migrations
+        ):
             return False
-    # Each newly covered secondary accounts for one version. Its old donor
-    # cannot have been retired before coverage, or in those same increments.
-    return version > admitted and raft["catalog_version"] == version + len(moving)
+        expected = dict(old)
+        target = plan["node"]
+        for tid in moving:
+            scope, primary, _, epoch = old[tid]
+            if primary == target:
+                return False
+            expected[tid] = (scope, primary, target, epoch + 1)
+        if placement(evac) != expected:
+            return False
+
+    last_done = raft.get("last_completed_plan")
+    if last_done is not None:
+        if not is_pos_int(last_done.get("plan_id")) or last_done["plan_id"] >= plan_id:
+            return False
+    return True
 
 
 class EvacuationHold:
     def __init__(self, history, evac, now, deadline, tablets, target_seconds):
         raft = evac["raft"]
-        self.leader = (raft["term"], raft["leader"])
+        self.leader = (raft.get("term"), raft.get("leader"))
         self.layout = placement(evac)
         self.tablets = tablets
         self.migrations = raft["slow_disk"]["migrations_triggered"]
-        self.version = raft["catalog_version"]
+        self.version = raft.get("catalog_version", 0)
+        self.evac_version = self.version
         self.pending = None
+        self.pending_plan_id = None
+        self.baseline_plan_id = None
+        self.completed_catalog_version = None
+        self.settled_catalog_version = None
         self.deadline = deadline
         self.target_seconds = target_seconds
-        self.finish_version = self.version
         self.first_violation = None
         self.first_expansion = None
         self.max_p = self.max_s = self.polls = 0
         self.max_migrations = self.migrations
         self.suspect_held = True
-        if raft["expansion"] is not None and witnessed_final_batch(history, evac):
-            # One RetireRetainedDonor per moved tablet, then FinishExpansion.
-            self.pending = raft["expansion"]
-            self.finish_version += len(self.pending["secondaries"]) + 1
+
+        last_plan_id = raft.get("last_plan_id")
+        if plan_snapshot_bound(raft) and is_pos_int(last_plan_id):
+            self.baseline_plan_id = last_plan_id
+            if raft.get("expansion") is not None:
+                if witnessed_final_batch(history, evac):
+                    self.pending = dict(raft["expansion"])
+                    self.pending_plan_id = raft["expansion"]["plan_id"]
+            else:
+                last_done = raft.get("last_completed_plan")
+                if valid_completed_plan(last_done, last_plan_id, max_ver=self.version):
+                    self.completed_catalog_version = last_done["completed_catalog_version"]
+                    self.settled_catalog_version = self.version
         self.observe(evac, now)
 
     def check_plan(self, raft, now, end=False):
-        plan = raft["expansion"]
-        version = raft["catalog_version"]
-        if not all(self.leader) or (raft["term"], raft["leader"]) != self.leader:
+        plan = raft.get("expansion")
+        version = raft.get("catalog_version")
+        last_plan_id = raft.get("last_plan_id")
+        last_done = raft.get("last_completed_plan")
+
+        if not all(self.leader) or (raft.get("term"), raft.get("leader")) != self.leader:
             return "leadership changed or unknown"
-        if version < self.version or version > self.finish_version:
+        if not plan_snapshot_bound(raft):
+            return "inconsistent plan/routing snapshot"
+        if not is_pos_int(last_plan_id) or self.baseline_plan_id is None:
+            return "missing authoritative plan_id"
+        if version < self.version:
             return "unexpected catalog change"
-        self.version = version
+        if last_plan_id != self.baseline_plan_id:
+            return "new plan admitted during hold"
+
+        if self.pending_plan_id is not None:
+            if self.deadline is not None and now > self.deadline:
+                return "evacuation exceeded original deadline"
+            if plan is not None:
+                if not valid_active_plan(plan, raft) or not same_plan_identity(plan, self.pending):
+                    return "new or unproven plan"
+                if last_done is not None and (
+                    not is_pos_int(last_done.get("plan_id"))
+                    or last_done["plan_id"] >= self.pending_plan_id
+                ):
+                    return "unexpected completed plan transition"
+                if end:
+                    return "evacuation plan did not finish"
+                self.version = version
+                return None
+            # Tail plan finished: require authoritative completion record for the exact plan_id.
+            if not valid_completed_plan(
+                last_done,
+                self.pending_plan_id,
+                expected_plan=self.pending,
+                min_ver=self.evac_version + 1,
+                max_ver=version,
+            ):
+                return "unverified plan completion"
+            self.completed_catalog_version = last_done["completed_catalog_version"]
+            self.settled_catalog_version = version
+            self.pending = None
+            self.pending_plan_id = None
+            self.deadline = None
+            self.version = version
+            return None
+
+        # Settled hold phase: zero new plans and stable authoritative completion state.
         if self.deadline is not None and now > self.deadline:
             return "evacuation exceeded original deadline"
         if plan is not None:
-            if plan != self.pending or version == self.finish_version:
-                return "new or unproven plan"
-            if end:
-                return "evacuation plan did not finish"
-        elif version != self.finish_version:
+            return "new or unproven plan"
+        if (
+            self.completed_catalog_version is None
+            or not valid_completed_plan(
+                last_done,
+                self.baseline_plan_id,
+                min_ver=self.completed_catalog_version,
+                max_ver=self.completed_catalog_version,
+            )
+        ):
             return "unverified plan completion"
-        else:
-            self.pending = None
-            self.deadline = None
+        if self.settled_catalog_version is None or version != self.settled_catalog_version:
+            return "unexpected catalog change"
+        self.deadline = None
+        self.version = version
         return None
 
     def observe(self, st, now, elapsed=None, *, end=False):
@@ -211,6 +374,10 @@ class EvacuationHold:
             "migrations_at_evac": self.migrations,
             "suspect_nodes": suspects,
             "expansion": plan,
+            "last_plan_id": raft.get("last_plan_id"),
+            "last_completed_plan": raft.get("last_completed_plan"),
+            "plan_catalog_version": raft.get("plan_catalog_version"),
+            "plan_snapshot_consistent": raft.get("plan_snapshot_consistent"),
         }
         if elapsed is not None:
             if not end:
@@ -458,6 +625,9 @@ def run(args, work):
                 "migrations_at_hold_end": migrations_at_hold_end,
                 "max_migrations_during_hold": hold.max_migrations,
                 "migrations_delta": hold.max_migrations - hold.migrations,
+                "baseline_plan_id": hold.baseline_plan_id,
+                "last_plan_id_at_hold_end": st_hold_end["raft"].get("last_plan_id"),
+                "last_completed_plan_at_hold_end": st_hold_end["raft"].get("last_completed_plan"),
                 "suspect_held_all_polls": hold.suspect_held,
                 "expansion_seen_during_hold": hold.first_expansion is not None,
                 "first_expansion": hold.first_expansion,
