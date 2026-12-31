@@ -2,10 +2,15 @@
 """Unit tests for the independent PromQL alerting ledger and workload in churn-alerts.py."""
 from __future__ import annotations
 
+import base64
+from contextlib import ExitStack, redirect_stdout
+import hashlib
 import importlib.util
+import io
 import json
 import math
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -312,6 +317,183 @@ class ChurnAlertsCheckerTests(unittest.TestCase):
                     self.assertEqual(counters.call_count, 16)
                     self.assertEqual(query_range.call_count, 4)
                     self.assertIn(f"sum by (le, service) ({bad}(", query.call_args.args[2])
+
+
+class CompatEvidenceTests(unittest.TestCase):
+    # Historical forward node1 deltas for Q1 and Q6, applied to nonzero starting counters.
+    @staticmethod
+    def metrics(raw=0, partial=0, window=0):
+        return (200, (
+            f'hourwing_peer_read_body_bytes_total{{kind="raw"}} {10 + raw}\n'
+            f'hourwing_peer_read_body_bytes_total{{kind="partial"}} {20 + partial}\n'
+            'hourwing_storage_rate_queries_total 30\n'
+            f'hourwing_storage_window_queries_total {40 + window}\n'
+            'unrelated_metric 50\n'
+        ).encode())
+
+    @classmethod
+    def setUpClass(cls):
+        ledger = ca.AlertLedger()
+        wl = ca.AlertWorkload(counter_slots=400, hist_pods=64, gauge_slots=200, churn_pct=0)
+        for tick in range(6):
+            ts = 1700000000 + tick * ca.SCRAPE_S
+            ledger.record(wl.generate_tick(tick, ts, allow_churn=False, allow_reset=True))
+        cls.replies = []
+        for q in ca.alert_query_suite(ts, ledger):
+            result = [{"metric": dict(k), "value": [ts, str(v)]} for k, v in q["expected"].items()]
+            body = json.dumps({"status": "success", "data": {"resultType": "vector", "result": result}}).encode()
+            after = {"Q1_rate_multi": cls.metrics(43676, 787), "Q6_max_window": cls.metrics(0, 1956, 1)}
+            cls.replies.extend([cls.metrics(), (200, body), after.get(q["name"], cls.metrics())] * 2)
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.args = SimpleNamespace(
+            start=1700000000, binary=Path(ca.__file__), older_binary=Path(__file__), threads=2,
+            memory_mib=512, out=root / "compat.json", evidence_dir=root / "proof",
+        )
+        self.cluster = stack.enter_context(patch.object(ca.ql, "Cluster")).return_value
+        self.cluster.http = {1: 101, 2: 102, 3: 103}
+        self.get = stack.enter_context(patch.object(ca.ql, "get"))
+        self.conn = stack.enter_context(patch.object(ca.http.client, "HTTPConnection")).return_value
+        self.reply = self.conn.getresponse.return_value
+        self.reply.status = 204
+        self.reply.read.return_value = b""
+
+    def events(self):
+        return [json.loads(line) for line in (self.args.evidence_dir / "events.jsonl").read_text().splitlines()]
+
+    def test_opt_in_preserves_summary_order_and_exact_http_bytes(self):
+        self.get.side_effect = self.replies * 2
+        with patch.object(self.args, "evidence_dir", None):
+            default = ca.cmd_compat(self.args)
+        self.assertFalse(self.args.evidence_dir.exists())
+        original_gets = self.get.call_args_list[:]
+        original_posts = self.conn.request.call_args_list[:]
+        self.get.reset_mock()
+        self.conn.request.reset_mock()
+        self.get.side_effect = self.replies * 2
+        args = self.args
+        argv = ["probe", "compat", "--binary", str(args.binary), "--older-binary", str(args.older_binary),
+                "--out", str(args.out), "--start", str(args.start), "--evidence-dir", str(args.evidence_dir)]
+        with patch.object(ca.sys, "argv", argv), redirect_stdout(io.StringIO()) as stdout:
+            ca.main()
+        self.assertEqual(json.loads(args.out.read_bytes()), default)
+        self.assertEqual(stdout.getvalue(), args.out.read_text())
+        self.assertEqual(self.get.call_args_list, original_gets)
+        self.assertEqual(self.conn.request.call_args_list, original_posts)
+        self.assertEqual((len(original_posts), len(original_gets)), (36, 72))
+        rows = self.events()
+        self.assertEqual(rows[-1]["event"], "complete")
+        self.assertNotIn("unrelated_metric", str(rows))
+        directions = [r for r in rows if r["event"] == "direction"]
+        self.assertEqual(len(directions), 2)
+        for meta, arm in zip(directions, (default["forward"], default["reverse"])):
+            for key in ("direction", "node1_sha256", "peers_sha256"):
+                self.assertEqual(meta[key], arm[key])
+            arm_rows = [r for r in rows if r["direction"] == arm["direction"]]
+            writes = [r for r in arm_rows if r["event"] == "write_request"]
+            receipts = [r for r in arm_rows if r["event"] == "write_response"]
+            self.assertEqual([(r["ts_s"], r["batch"], r["status"]) for r in receipts],
+                             [(w["ts_s"], w["batch"], 204) for w in writes])
+            queries = [r for r in arm_rows if r["event"] == "query_request"]
+            self.assertEqual([r["node"] + ":" + r["query"] for r in queries], list(arm["details"]))
+            self.assertEqual([r["eval_s"] for r in queries], [1700000075] * 12)
+        writes = [r for r in rows if r["event"] == "write_request"]
+        self.assertEqual([r["samples"] for r in writes], [400, 400, 56] * 12)
+        for row, call in zip(writes, original_posts):
+            self.assertEqual(base64.b64decode(row["body_base64"]), call.kwargs["body"])
+        gets = [r for r in rows if r.get("method") == "GET"]
+        self.assertEqual([(r["port"], r["path"]) for r in gets], [call.args for call in original_gets])
+        self.assertEqual([r["event"] for r in gets], ["before", "query_request", "after"] * 24)
+        self.assertIn('hourwing_peer_read_body_bytes_total{kind="raw"} 43686', gets[2]["lines"])
+        answers = [r for r in rows if r["event"] == "query_response"]
+        self.assertEqual([base64.b64decode(r["body_base64"]) for r in answers],
+                         [body for _, body in self.replies[1::3]] * 2)
+
+    def test_first_failed_answer_survives_cleanup_and_does_not_trigger_another_get(self):
+        # The first 400 counters match the query-memory probe at this start time.
+        self.args.start = 1798697338
+        # Replay that probe's rejection body as a failed instant query.
+        body = b'{"error":"node query memory budget exhausted","errorType":"query_memory","status":"error"}'
+        self.get.side_effect = [self.metrics(), (503, body)]
+        self.cluster.stop.side_effect = RuntimeError("secondary cleanup failure")
+        with self.assertRaisesRegex(RuntimeError, "failed 503"):
+            ca.cmd_compat(self.args)
+        self.assertEqual(self.get.call_count, 2)
+        events = self.events()
+        first = next(r for r in events if r["event"] == "write_request")
+        payload = base64.b64decode(first["body_base64"])
+        self.assertEqual(len(payload), 53129)
+        self.assertEqual(first["body_sha256"], hashlib.sha256(payload).hexdigest())
+        self.assertEqual(first["body_sha256"], "6272278da1ebb55935f324844ec7f9d81a3a8bbd7c8b3c1e14c6386a83398b9c")
+        response, cleanup, error = events[-3:]
+        self.assertEqual((response["event"], response["status"], response["query"]),
+                         ("query_response", 503, "Q1_rate_multi"))
+        self.assertEqual(base64.b64decode(response["body_base64"]), body)
+        self.assertEqual(response["body_sha256"], "5553b9f5c22e067c1022bb1e48e5f7780c36d7872b7268a550a101ae9df82da3")
+        self.assertEqual((cleanup["event"], error["event"]), ("cleanup_error", "error"))
+
+    def test_wrong_success_body_is_saved_before_ledger_failure(self):
+        wrong = b'{"status":"success","data":{"resultType":"vector","result":[]}}'
+        self.get.side_effect = self.replies[:4] + [(200, wrong)]
+        with self.assertRaisesRegex(RuntimeError, "node2:Q1_rate_multi: keys mismatch"):
+            ca.cmd_compat(self.args)
+        events = self.events()
+        answers = [r for r in events if r["event"] == "query_response"]
+        self.assertEqual([base64.b64decode(r["body_base64"]) for r in answers], [self.replies[1][1], wrong])
+        self.assertEqual([r["event"] for r in events[-2:]], ["query_response", "error"])
+        self.assertEqual(self.get.call_count, 5)
+
+    def test_startup_failed_write_and_missing_counter_leave_incomplete_records(self):
+        root = self.args.evidence_dir
+        with patch.object(self.cluster, "wait_ready", side_effect=RuntimeError("startup failed")):
+            with self.assertRaisesRegex(RuntimeError, "startup failed"):
+                ca.cmd_compat(self.args)
+        self.assertEqual([r["event"] for r in self.events()], ["direction", "launch", "error"])
+        self.conn.request.assert_not_called()
+        self.args.evidence_dir = root / "rejection"
+        with patch.object(self.reply, "status", 400):
+            self.reply.read.return_value = b"bad write"
+            with self.assertRaisesRegex(RuntimeError, "failed 400"):
+                ca.cmd_compat(self.args)
+        response = self.events()[-2]
+        self.assertEqual((response["status"], base64.b64decode(response["body_base64"])), (400, b"bad write"))
+        self.get.assert_not_called()
+        self.args.evidence_dir = root / "incomplete"
+        self.reply.read.return_value = b""
+        self.get.return_value = (200, b"hourwing_storage_rate_queries_total 0\n")
+        with self.assertRaisesRegex(RuntimeError, "missing or duplicate"):
+            ca.cmd_compat(self.args)
+        self.assertEqual([r["event"] for r in self.events()[-2:]], ["before", "error"])
+
+    def test_original_forward_assertions_still_fail_after_both_directions(self):
+        for i, reason in ((2, "clean raw fallback"), (32, "stay pushed")):
+            with self.subTest(reason=reason):
+                replies = self.replies * 2
+                replies[i] = self.metrics()
+                self.get.side_effect = replies
+                self.args.evidence_dir = self.args.out.parent / f"case-{i}"
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    ca.cmd_compat(self.args)
+                events = self.events()
+                self.assertEqual(sum(r["event"] == "query_response" for r in events), 24)
+                self.assertEqual(events[-1]["event"], "error")
+
+    def test_existing_evidence_or_summary_is_never_replaced(self):
+        self.args.evidence_dir.mkdir()
+        original = self.args.evidence_dir / "events.jsonl"
+        original.write_bytes(b"retained")
+        with self.assertRaises(FileExistsError):
+            ca.cmd_compat(self.args)
+        self.assertEqual(original.read_bytes(), b"retained")
+        self.args.evidence_dir = self.args.out.parent / "other"
+        self.args.out.write_bytes(b"summary")
+        with self.assertRaises(FileExistsError):
+            ca.cmd_compat(self.args)
+        self.assertEqual(self.args.out.read_bytes(), b"summary")
+        self.cluster.launch.assert_not_called()
 
 
 if __name__ == "__main__":

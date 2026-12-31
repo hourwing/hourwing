@@ -12,7 +12,9 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 import hashlib
 import http.client
 import importlib.util
@@ -425,7 +427,8 @@ class AlertWorkload:
 # ---------------------------------------------------------------------------
 
 def send_write_batches(
-    port: int, path: str, rows: list[tuple[dict[str, str], int, float]], batch_size: int = 400
+    port: int, path: str, rows: list[tuple[dict[str, str], int, float]], batch_size: int = 400,
+    *, evidence: _CompatEvidence | None = None,
 ) -> int:
     """Write rows in Snappy-compressed Prometheus Remote Write batches; returns HTTP request count."""
     sent = 0
@@ -438,9 +441,16 @@ def send_write_batches(
     try:
         for i in range(0, len(rows), batch_size):
             payload = write_payload(rows[i : i + batch_size])
+            if evidence:
+                evidence.record(
+                    "write_request", port=port, method="POST", path=path, batch=sent,
+                    ts_s=rows[i][1], samples=min(batch_size, len(rows) - i), body=payload,
+                )
             conn.request("POST", path, body=payload, headers=headers)
             resp = conn.getresponse()
             body = resp.read()
+            if evidence:
+                evidence.record("write_response", ts_s=rows[i][1], batch=sent, status=resp.status, body=body)
             if resp.status not in (200, 204):
                 raise RuntimeError(f"write {path} failed {resp.status}: {body[:200]!r}")
             sent += 1
@@ -481,9 +491,17 @@ def _instant_values(body: bytes, expr: str, ts_s: int) -> dict[tuple[tuple[str, 
     return out
 
 
-def promql_instant(port: int, api_prefix: str, expr: str, ts_s: int, timeout: int = 30) -> dict[tuple[tuple[str, str], ...], float]:
+def promql_instant(
+    port: int, api_prefix: str, expr: str, ts_s: int, timeout: int = 30,
+    *, evidence: _CompatEvidence | None = None,
+) -> dict[tuple[tuple[str, str], ...], float]:
     qs = urlencode({"query": expr, "time": str(ts_s)})
-    code, body = ql.get(port, f"{api_prefix}/query?{qs}", timeout=timeout)
+    path = f"{api_prefix}/query?{qs}"
+    if evidence:
+        evidence.record("query_request", port=port, method="GET", path=path, eval_s=ts_s)
+    code, body = ql.get(port, path, timeout=timeout)
+    if evidence:
+        evidence.record("query_response", status=code, body=body)
     if code != 200:
         raise RuntimeError(f"query {expr!r} failed {code}: {body[:240]!r}")
     return _instant_values(body, expr, ts_s)
@@ -1342,7 +1360,64 @@ def cmd_freshness(args) -> dict:
 # Subcommand 4: W3(e) Forward & Reverse Mixed-Version Rolling Compatibility
 # ---------------------------------------------------------------------------
 
+class _CompatEvidence:
+    """Append each exchange before validation, outside the disposable cluster directory."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.direction = self.node = self.query = None
+
+    def record(self, event: str, *, body: bytes | None = None, **fields) -> None:
+        if body is not None:
+            fields.update(
+                body_base64=base64.b64encode(body).decode("ascii"),
+                body_len=len(body), body_sha256=hashlib.sha256(body).hexdigest(),
+            )
+        entry = dict(event=event, direction=self.direction, node=self.node, query=self.query, **fields)
+        print(json.dumps(entry, allow_nan=False), file=self.stream, flush=True)
+
+    def counters(self, port: int, phase: str) -> dict[str, int]:
+        # Read the same /metrics once. Keep the source lines before float conversion or zero filling.
+        keys = {
+            *PEER_BYTE_KEYS[:2], "hourwing_storage_rate_queries_total", "hourwing_storage_window_queries_total"
+        }
+        status, body = ql.get(port, "/metrics")
+        if status != 200:
+            self.record(phase, port=port, method="GET", path="/metrics", status=status, body=body)
+            raise RuntimeError(f"/metrics returned {status}")
+        lines = [line for line in body.decode().splitlines() if line.rpartition(" ")[0] in keys]
+        self.record(phase, port=port, method="GET", path="/metrics", status=status, lines=lines)
+        counters = {k: int(float(v)) for k, v in (line.rsplit(" ", 1) for line in lines)}
+        if counters.keys() != keys or len(lines) != len(keys):
+            raise RuntimeError(f"{phase}: missing or duplicate compatibility counters")
+        return counters
+
+
 def cmd_compat(args) -> dict:
+    directory = getattr(args, "evidence_dir", None)
+    if directory is None:
+        return _run_compat(args, None)
+    events = directory / "events.jsonl"
+    summary = args.out.resolve()
+    if args.out.exists() or args.out.is_symlink() or summary == events.resolve() or summary in events.resolve().parents:
+        raise FileExistsError(f"compat requires a separate new summary file: {args.out}")
+    directory.mkdir(mode=0o700, parents=True)
+    with events.open("x", encoding="utf-8") as stream:
+        evidence = _CompatEvidence(stream)
+        try:
+            report = _run_compat(args, evidence)
+        except BaseException as exc:
+            # Exception text can contain command lines and response excerpts.
+            with suppress(OSError):
+                evidence.record("error", exception=type(exc).__name__)
+            raise
+        evidence.direction = evidence.node = evidence.query = None
+        evidence.record("complete", forward=report["forward"]["queries_verified"],
+                        reverse=report["reverse"]["queries_verified"])
+        return report
+
+
+def _run_compat(args, evidence: _CompatEvidence | None) -> dict:
     start_s = args.start
     ledger = AlertLedger()
     wl = AlertWorkload(counter_slots=400, hist_pods=64, gauge_slots=200, churn_pct=0.0)
@@ -1356,28 +1431,42 @@ def cmd_compat(args) -> dict:
     suite = alert_query_suite(eval_s, ledger)
 
     def run_mixed(name: str, node1_bin: Path, peers_bin: Path) -> dict:
+        if evidence:
+            evidence.direction, evidence.node, evidence.query = name, None, None
+            node1_sha, peers_sha = sha256_file(node1_bin), sha256_file(peers_bin)
+            evidence.record(
+                "direction", node1_sha256=node1_sha, peers_sha256=peers_sha,
+                start_s=start_s, eval_s=eval_s, tablets=8, threads=args.threads, memory_mib=args.memory_mib,
+            )
         with tempfile.TemporaryDirectory(prefix=f"hw-w3-compat-{name}-") as td:
             work = Path(td)
             ql.Cluster.create(work, tablets=8, route_key_shared_k={"large": 8})
             server_args = ("--memory-budget-mib", str(args.memory_mib), "--retention-period", "30d")
             c1 = ql.Cluster(work, node1_bin.resolve(), args.threads, server_args=server_args)
             c2 = ql.Cluster(work, peers_bin.resolve(), args.threads, server_args=server_args)
-            c1.launch(True, "n1", nodes=[1])
-            c2.launch(True, "n23", nodes=[2, 3])
-            c1.procs.update(c2.procs)
+            if evidence:
+                evidence.record("launch", http_ports=c1.http, node1=[1], peers=[2, 3])
             try:
+                c1.launch(True, "n1", nodes=[1])
+                c2.launch(True, "n23", nodes=[2, 3])
+                c1.procs.update(c2.procs)
                 c1.wait_ready()
+                if evidence:
+                    evidence.record("ready")
+                    evidence.node = "node1"
                 for rows in ticks_rows:
-                    send_write_batches(c1.http[1], f"{HW_API}/write", rows)
+                    send_write_batches(c1.http[1], f"{HW_API}/write", rows, evidence=evidence)
                 per_q = {}
                 for q in suite:
                     for coord_label, port in (("node1", c1.http[1]), ("node2", c1.http[2])):
-                        before = hw_query_counters(port)
-                        ans = promql_instant(port, HW_API, q["expr"], eval_s)
+                        if evidence:
+                            evidence.node, evidence.query = coord_label, q["name"]
+                        before = evidence.counters(port, "before") if evidence else hw_query_counters(port)
+                        ans = promql_instant(port, HW_API, q["expr"], eval_s, evidence=evidence)
                         ok, msg = check_map_close(ans, q["expected"], f"{name}:{coord_label}:{q['name']}")
                         if not ok:
                             raise RuntimeError(msg)
-                        after = hw_query_counters(port)
+                        after = evidence.counters(port, "after") if evidence else hw_query_counters(port)
                         d = delta_counters(before, after)
                         per_q[f"{coord_label}:{q['name']}"] = {
                             "raw_bytes": d['hourwing_peer_read_body_bytes_total{kind="raw"}'],
@@ -1387,21 +1476,36 @@ def cmd_compat(args) -> dict:
                         }
                 return {
                     "direction": name,
-                    "node1_sha256": sha256_file(node1_bin),
-                    "peers_sha256": sha256_file(peers_bin),
+                    "node1_sha256": node1_sha if evidence else sha256_file(node1_bin),
+                    "peers_sha256": peers_sha if evidence else sha256_file(peers_bin),
                     "queries_verified": len(per_q),
                     "details": per_q,
                 }
             finally:
-                c1.stop()
+                failed = sys.exc_info()[0] is not None
+                if failed:
+                    c1.procs.update(c2.procs)
+                try:
+                    c1.stop()
+                except Exception as exc:
+                    if not (failed and evidence):
+                        raise
+                    with suppress(OSError):
+                        evidence.record("cleanup_error", exception=type(exc).__name__)
 
     fwd = run_mixed("forward_w3_coord_old_peers", args.binary, args.older_binary)
     rev = run_mixed("reverse_old_coord_w3_peers", args.older_binary, args.binary)
+    if evidence:
+        evidence.direction, evidence.node, evidence.query = fwd["direction"], "node1", "Q1_rate_multi"
+        evidence.record("assert_raw_fallback")
     # In forward mode, Q1_rate_multi on W3 node1 must cleanly fall back to raw when peers are older.
     fwd_q1 = fwd["details"]["node1:Q1_rate_multi"]
     if fwd_q1["raw_bytes"] <= 0:
         raise RuntimeError(f"expected clean raw fallback on older peers for Q1_rate_multi: {fwd_q1}")
     # Meanwhile Q6_max_window (already supported by older peers) stays pushed!
+    if evidence:
+        evidence.query = "Q6_max_window"
+        evidence.record("assert_storage_window")
     fwd_q6 = fwd["details"]["node1:Q6_max_window"]
     if fwd_q6["storage_window"] != 1:
         raise RuntimeError(f"expected Q6_max_window to stay pushed on compatible peers: {fwd_q6}")
@@ -1597,6 +1701,10 @@ def main() -> None:
     p_compat.add_argument("--binary", type=Path, required=True)
     p_compat.add_argument("--older-binary", type=Path, required=True)
     p_compat.add_argument("--out", type=Path, required=True)
+    p_compat.add_argument(
+        "--evidence-dir", type=Path,
+        help="Write events.jsonl with base64 HTTP bodies and counter lines. Both directory and --out must be new.",
+    )
     p_compat.add_argument("--start", type=int, default=None)
     p_compat.add_argument("--memory-mib", type=int, default=512)
     p_compat.add_argument("--threads", type=int, default=2)
@@ -1625,8 +1733,13 @@ def main() -> None:
     }[args.cmd]
     report = fn(args)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
-    print(json.dumps(report, indent=2, allow_nan=False))
+    serialized = json.dumps(report, indent=2, allow_nan=False)
+    if getattr(args, "evidence_dir", None) is not None:
+        with args.out.open("x", encoding="utf-8") as output:
+            output.write(serialized + "\n")
+    else:
+        args.out.write_text(serialized + "\n")
+    print(serialized)
 
 
 if __name__ == "__main__":
