@@ -1135,4 +1135,264 @@ mod tests {
         assert!(st.active_by_tenant.is_empty());
         assert!(st.active_by_scope.is_empty());
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_http_waiter_disconnect_frees_quota_before_permit_handoff() {
+        use super::super::{ClusterHttpApp, MAX_INFLIGHT_QUERIES};
+        use crate::memory::MemoryBudget;
+        use crate::runtime::{ClusterMetricsSnapshot, ClusterRuntime, ClusterRuntimeConfig};
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::Request;
+        use hyper_util::rt::{TokioIo, TokioTimer};
+        use std::convert::Infallible;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn send_tcp(
+            app: Arc<ClusterHttpApp>,
+            raw: &'static str,
+        ) -> (TcpStream, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            client.set_nodelay(true).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let task = tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let a = app.clone();
+                    async move { Ok::<_, Infallible>(a.handle(req).await) }
+                });
+                let _ = http1::Builder::new()
+                    .keep_alive(true)
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(Duration::from_secs(30))
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+            client.write_all(raw.as_bytes()).await.unwrap();
+            client.flush().await.unwrap();
+            (client, task)
+        }
+
+        async fn read_http_response(stream: &mut TcpStream) -> String {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let (header_end, content_len) = loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF before HTTP response headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let end = pos + 4;
+                    let head = std::str::from_utf8(&buf[..end]).unwrap();
+                    let len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    break (end, len);
+                }
+            };
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF before HTTP response body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            String::from_utf8(buf).unwrap()
+        }
+
+        let executed = |snap: ClusterMetricsSnapshot| {
+            snap.pushdown_queries_executed + snap.fallback_queries_executed
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let mut config = ClusterRuntimeConfig::new(root.path());
+        config.memory = MemoryBudget::detect(60, Some(128)).unwrap();
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+        assert_eq!(app.query_slots.available_permits(), 1);
+        assert_eq!(
+            app.query_admission.available_permits(),
+            MAX_INFLIGHT_QUERIES
+        );
+
+        let tenant = app.query_slots.tenant_id(Some("acme"));
+        let scope = app.query_slots.scope_id(Some("acme:alerts"));
+        let held = match app
+            .query_slots
+            .try_acquire_or_enqueue_scoped(tenant, scope, None)
+            .expect("sole real permit for acme:alerts must succeed")
+        {
+            SlotTicket::Ready(permit) => permit,
+            SlotTicket::Queued(_) => panic!("expected immediate permit on idle QuerySlots"),
+        };
+        assert_eq!(app.query_slots.available_permits(), 0);
+
+        const WAITER_REQ: &str = "GET /api/v1/query?query=1&timeout=10s HTTP/1.1\r\nHost: localhost\r\nX-Scope-OrgID: acme:alerts\r\n\r\n";
+        const VICTIM_REQ: &str = "GET /api/v1/query?query=15&timeout=10s HTTP/1.1\r\nHost: localhost\r\nX-Scope-OrgID: acme:alerts\r\n\r\n";
+        const OVERCAP_REQ: &str = "GET /api/v1/query?query=16&timeout=10s HTTP/1.1\r\nHost: localhost\r\nX-Scope-OrgID: acme:alerts\r\n\r\n";
+        const SUCCESSOR_REQ: &str = "GET /api/v1/query?query=17&timeout=10s HTTP/1.1\r\nHost: localhost\r\nX-Scope-OrgID: acme:alerts\r\n\r\n";
+
+        let mut waiters = Vec::with_capacity(MAX_TENANT_OUTSTANDING - 2);
+        for _ in 0..(MAX_TENANT_OUTSTANDING - 2) {
+            waiters.push(send_tcp(app.clone(), WAITER_REQ).await);
+        }
+        let (victim_client, victim_task) = send_tcp(app.clone(), VICTIM_REQ).await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let reached = {
+                    let st = app.query_slots.state.lock();
+                    st.queued == (MAX_TENANT_OUTSTANDING - 1) as u64
+                        && st.waiting_len() == MAX_TENANT_OUTSTANDING - 1
+                        && st.outstanding_scope(scope) == MAX_TENANT_OUTSTANDING
+                        && st.outstanding_tenant(tenant) == MAX_TENANT_OUTSTANDING
+                };
+                if reached {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("15 same-product HTTP waiters did not reach QuerySlots cap");
+        assert_eq!(
+            app.query_admission.available_permits(),
+            MAX_INFLIGHT_QUERIES - (MAX_TENANT_OUTSTANDING - 1)
+        );
+        assert_eq!(executed(runtime.metrics_snapshot()), 0);
+        assert_eq!(runtime.metrics_snapshot().query_cancelled, 0);
+
+        let (mut overcap_client, overcap_task) = send_tcp(app.clone(), OVERCAP_REQ).await;
+        let overcap_resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_http_response(&mut overcap_client),
+        )
+        .await
+        .expect("over-cap 429 control did not respond");
+        assert!(
+            overcap_resp.starts_with("HTTP/1.1 429 "),
+            "expected full-cap 429 control, got {overcap_resp:?}"
+        );
+        assert!(overcap_resp.contains("too many concurrent PromQL queries for tenant"));
+        drop(overcap_client);
+        tokio::time::timeout(Duration::from_secs(5), overcap_task)
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let st = app.query_slots.state.lock();
+            assert_eq!(st.tenant_rejections, 1);
+            assert_eq!(st.queued, (MAX_TENANT_OUTSTANDING - 1) as u64);
+            assert_eq!(st.waiting_len(), MAX_TENANT_OUTSTANDING - 1);
+        }
+
+        drop(victim_client);
+        tokio::time::timeout(Duration::from_secs(5), victim_task)
+            .await
+            .expect("hyper connection task did not exit after queued waiter TCP disconnect")
+            .unwrap();
+        assert_eq!(app.query_slots.available_permits(), 0);
+        assert_eq!(
+            app.query_admission.available_permits(),
+            MAX_INFLIGHT_QUERIES - (MAX_TENANT_OUTSTANDING - 2)
+        );
+        assert_eq!(executed(runtime.metrics_snapshot()), 0);
+        assert_eq!(runtime.metrics_snapshot().query_cancelled, 0);
+
+        let (mut succ_client, succ_task) = send_tcp(app.clone(), SUCCESSOR_REQ).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let settled = {
+                    let st = app.query_slots.state.lock();
+                    st.queued == MAX_TENANT_OUTSTANDING as u64 || st.tenant_rejections > 1
+                };
+                if settled {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("successor HTTP alert did not reach QuerySlots");
+        {
+            let st = app.query_slots.state.lock();
+            assert_eq!(
+                st.tenant_rejections, 1,
+                "successor must be admitted rather than rejected with 429 after queued disconnect"
+            );
+            assert_eq!(st.queued, MAX_TENANT_OUTSTANDING as u64);
+            assert_eq!(st.waiting_len(), MAX_TENANT_OUTSTANDING - 1);
+            assert_eq!(st.outstanding_scope(scope), MAX_TENANT_OUTSTANDING);
+            assert_eq!(st.outstanding_tenant(tenant), MAX_TENANT_OUTSTANDING);
+        }
+        assert_eq!(app.query_slots.available_permits(), 0);
+        assert_eq!(
+            app.query_admission.available_permits(),
+            MAX_INFLIGHT_QUERIES - (MAX_TENANT_OUTSTANDING - 1)
+        );
+        assert_eq!(executed(runtime.metrics_snapshot()), 0);
+        assert_eq!(runtime.metrics_snapshot().query_cancelled, 0);
+
+        drop(held);
+
+        for (mut client, task) in waiters {
+            let resp =
+                tokio::time::timeout(Duration::from_secs(5), read_http_response(&mut client))
+                    .await
+                    .expect("surviving waiter did not return HTTP 200");
+            assert!(
+                resp.starts_with("HTTP/1.1 200 "),
+                "expected 200 for surviving waiter, got {resp:?}"
+            );
+            assert!(resp.contains("\"status\":\"success\"") && resp.contains(",\"1\"]"));
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        let succ_resp =
+            tokio::time::timeout(Duration::from_secs(5), read_http_response(&mut succ_client))
+                .await
+                .expect("admitted successor did not return HTTP 200");
+        assert!(
+            succ_resp.starts_with("HTTP/1.1 200 "),
+            "expected 200 for admitted successor, got {succ_resp:?}"
+        );
+        assert!(succ_resp.contains("\"status\":\"success\"") && succ_resp.contains(",\"17\"]"));
+        drop(succ_client);
+        tokio::time::timeout(Duration::from_secs(5), succ_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let snap = runtime.metrics_snapshot();
+        assert_eq!(snap.query_requests, (MAX_TENANT_OUTSTANDING + 1) as u64);
+        assert_eq!(executed(snap), (MAX_TENANT_OUTSTANDING - 1) as u64);
+        assert_eq!(snap.query_cancelled, 0);
+        assert_eq!(snap.query_errors, 0);
+        assert_eq!(app.query_slots.available_permits(), 1);
+        assert_eq!(
+            app.query_admission.available_permits(),
+            MAX_INFLIGHT_QUERIES
+        );
+        assert_eq!(runtime.query_memory.used(), 0);
+        {
+            let st = app.query_slots.state.lock();
+            assert_eq!(st.waiting_len(), 0);
+            assert_eq!(st.reading_len(), 0);
+            assert!(st.active_by_tenant.is_empty());
+            assert!(st.active_by_scope.is_empty());
+            assert_eq!(st.queued, MAX_TENANT_OUTSTANDING as u64);
+            assert_eq!(st.tenant_rejections, 1);
+        }
+        runtime.close().unwrap();
+    }
 }
