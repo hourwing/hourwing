@@ -21,12 +21,13 @@ Grafana Prometheus data source:
 Wait until every node is ready, then check placement and replicas:
   kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ include "hourwing.fullname" . }}-storage
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "hourwing.fullname" . }} {{ .Values.service.port }}
+  # Run from the extracted root of the matching native archive (or use hourwing if installed on PATH):
 {{- if .Values.auth.existingSecret }}
   # Strict mode (auth.existingSecret={{ .Values.auth.existingSecret }}): pass a single-line raw Bearer token file
   # with platform read access ("route": "*"), not tokens.json.
-  hourwing status --url http://127.0.0.1:{{ .Values.service.port }} --bearer-token-file /path/to/admin.token
+  ./hourwing status --url http://127.0.0.1:{{ .Values.service.port }} --bearer-token-file /path/to/admin.token
 {{- else }}
-  hourwing status --url http://127.0.0.1:{{ .Values.service.port }}
+  ./hourwing status --url http://127.0.0.1:{{ .Values.service.port }}
 {{- end }}
 
 Add storage nodes with --set storage.replicas=N (up to 6). Storage nodes cannot be removed.

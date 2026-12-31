@@ -130,16 +130,21 @@ helm template hourwing "$pkg_tmp/notes-chart" \
     --show-only templates/notes-render.yaml > "$pkg_tmp/anon-notes.yaml"
 
 repo_root="$(cd "$here/../../.." && pwd)"
-python3 -B - "$unpacked" "$pkg_tmp/strict-notes.yaml" "$pkg_tmp/anon-notes.yaml" "$repo_root" <<'PY'
+python3 -B - "$unpacked" "$pkg_tmp/strict-notes.yaml" "$pkg_tmp/anon-notes.yaml" "$repo_root" "$pkg_tmp" <<'PY'
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 unpacked = Path(sys.argv[1]).resolve()
 strict_notes = Path(sys.argv[2]).read_text()
 anon_notes = Path(sys.argv[3]).read_text()
 repo_root = Path(sys.argv[4]).resolve()
+pkg_tmp = Path(sys.argv[5]).resolve()
 
 
 def fail(msg: str) -> None:
@@ -214,6 +219,74 @@ def validate_tokens_json_examples(doc_name: str, text: str) -> None:
             fail(f"{doc_name}: tokens.json example must include a scoped tenant grant (route != '*')")
 
 
+def clean_env(home_dir: Path, tmp_dir: Path) -> dict[str, str]:
+    home_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    return {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(home_dir),
+        "TMPDIR": str(tmp_dir),
+        "LC_ALL": "C",
+    }
+
+
+def run_backup_help_checks(unpacked_native: Path, env: dict[str, str]) -> None:
+    online_required = [
+        ("cut", "--bearer-token-file"),
+        ("export-node", "--snapshot"),
+        ("assemble", "--config"),
+        ("verify", "--sha256"),
+        ("restore-plan", "--sha256"),
+        ("restore", "--isolation"),
+        ("restore", "--new-tls-dir"),
+        ("cleanup", "--receipt-sha256"),
+    ]
+    for sub, flag in online_required:
+        proc = subprocess.run(
+            ["python3", "-B", "tools/backup/online.py", sub, "--help"],
+            cwd=unpacked_native,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            fail(f"unpacked online.py {sub} --help exited {proc.returncode}: {proc.stderr.strip()}")
+        if flag not in proc.stdout:
+            fail(f"unpacked online.py {sub} --help output missing documented flag {flag}")
+
+    offline_required = [
+        ("create", "--stopped"),
+        ("verify", "--sha256"),
+        ("restore-plan", "--sha256"),
+        ("restore", "--backup"),
+    ]
+    for sub, flag in offline_required:
+        proc = subprocess.run(
+            ["python3", "-B", "tools/backup/offline.py", sub, "--help"],
+            cwd=unpacked_native,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            fail(f"unpacked offline.py {sub} --help exited {proc.returncode}: {proc.stderr.strip()}")
+        if flag not in proc.stdout:
+            fail(f"unpacked offline.py {sub} --help output missing documented flag {flag}")
+
+    helper_sh = unpacked_native / "deploy/helm/create-peer-tls-secret.sh"
+    if not helper_sh.is_file() or not os.access(helper_sh, os.X_OK):
+        fail(f"unpacked helper script missing or not executable: {helper_sh}")
+    proc = subprocess.run(
+        ["/bin/sh", "-n", "./deploy/helm/create-peer-tls-secret.sh"],
+        cwd=unpacked_native,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        fail(f"unpacked create-peer-tls-secret.sh syntax check failed: {proc.stderr.strip()}")
+
+
 # 1. Packaged chart README.md: all relative links must resolve inside the unpacked chart archive.
 chart_readme_path = unpacked / "README.md"
 chart_readme = chart_readme_path.read_text()
@@ -232,14 +305,14 @@ for match in re.finditer(r"\]\(([^)\s]+)\)", chart_readme):
     if not resolved.exists():
         fail(f"packaged chart README.md contains broken local relative link: {href}")
 
-# 2. Packaged chart README.md: structural strict-auth, namespace, status, and upgrade backup checks.
+# 2. Packaged chart README.md: strict-auth, namespace, explicit ./hourwing, and subcommand help checks.
 validate_tokens_json_examples("packaged chart README.md", chart_readme)
 sections = split_sections(chart_readme)
 install_sec = sections.get("Install", "")
 upgrades_sec = sections.get("Upgrades and Restarts", "")
 
 for want in (
-    "deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring",
+    "HOURWING=./hourwing ./deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring",
     "kubectl create secret generic hourwing-tokens --namespace monitoring --from-file=tokens.json",
     "helm install hourwing",
     "--namespace monitoring",
@@ -247,18 +320,26 @@ for want in (
     if want not in install_sec:
         fail(f"packaged chart README.md ## Install lacks: {want}")
 
-install_status_cmds = re.findall(r"`(hourwing status\s+[^`]+)`", install_sec)
-if not install_status_cmds or not all("--bearer-token-file" in cmd for cmd in install_status_cmds):
-    fail("packaged chart README.md ## Install hourwing status command must include --bearer-token-file")
+install_status_cmds = re.findall(r"`((?:\./)?hourwing status\s+[^`]+)`", install_sec)
+if not install_status_cmds:
+    fail("packaged chart README.md ## Install lacks ./hourwing status command")
+for cmd in install_status_cmds:
+    if not cmd.startswith("./hourwing status "):
+        fail(f"packaged chart README.md ## Install status command must use explicit ./hourwing: {cmd}")
+    if "--bearer-token-file" not in cmd:
+        fail(f"packaged chart README.md ## Install hourwing status command must include --bearer-token-file: {cmd}")
 
-if "python3 -B tools/backup/online.py --help" not in upgrades_sec:
-    fail("packaged chart README.md ## Upgrades and Restarts lacks runnable online.py --help command")
+if "python3 -B tools/backup/online.py <subcommand> --help" not in upgrades_sec:
+    fail("packaged chart README.md ## Upgrades and Restarts must reference per-subcommand online.py <subcommand> --help")
 if re.search(r"(?<!tools/backup/)offline\.py", chart_readme):
     fail("packaged chart README.md contains bare offline.py invocation without tools/backup/ path")
-if "hourwing status" in upgrades_sec and "--bearer-token-file" not in upgrades_sec:
+upgrade_status_cmds = re.findall(r"`((?:\./)?hourwing status\s+[^`]+)`", upgrades_sec)
+if not upgrade_status_cmds or not all(cmd.startswith("./hourwing status ") for cmd in upgrade_status_cmds):
+    fail("packaged chart README.md ## Upgrades and Restarts status command must use explicit ./hourwing")
+if "--bearer-token-file" not in upgrades_sec:
     fail("packaged chart README.md ## Upgrades and Restarts hourwing status must note --bearer-token-file")
 
-# 3. Rendered NOTES.txt: verify strict/monitoring vs anonymous/default sections and namespaces.
+# 3. Rendered NOTES.txt: verify strict/monitoring vs anonymous/default sections, namespaces, and ./hourwing.
 for want in (
     "kubectl -n monitoring rollout status",
     "kubectl -n monitoring port-forward",
@@ -266,7 +347,7 @@ for want in (
     "credentials_file: /path/to/route-writer.token",
     "Authorization: Bearer",
     '"route": "*"',
-    "hourwing status --url http://127.0.0.1:9201 --bearer-token-file /path/to/admin.token",
+    "./hourwing status --url http://127.0.0.1:9201 --bearer-token-file /path/to/admin.token",
 ):
     if want not in strict_notes:
         fail(f"strict NOTES.txt lacks: {want}")
@@ -274,7 +355,7 @@ for want in (
 for want in (
     "kubectl -n default rollout status",
     "kubectl -n default port-forward",
-    "hourwing status --url http://127.0.0.1:9201",
+    "./hourwing status --url http://127.0.0.1:9201",
 ):
     if want not in anon_notes:
         fail(f"anonymous NOTES.txt lacks: {want}")
@@ -283,22 +364,32 @@ for forbidden in ("--bearer-token-file", "credentials_file:", "Authorization: Be
     if forbidden in anon_notes:
         fail(f"anonymous NOTES.txt unexpectedly contains strict-mode auth requirement: {forbidden}")
 
-# 4. Native archive root README.md (when invoked inside a source checkout): verify bundled entrypoints.
+# 4. Native archive root README.md + real unpacked backup-script subcommand behavior (in clean PATH).
 root_readme_path = repo_root / "README.md"
+env = clean_env(pkg_tmp / "clean-home", pkg_tmp / "clean-tmp")
 if root_readme_path.is_file():
     root_readme = root_readme_path.read_text()
     validate_tokens_json_examples("README.md", root_readme)
-    for required_tool in (
-        "deploy/helm/create-peer-tls-secret.sh",
-        "tools/backup/online.py",
-        "tools/backup/offline.py",
+    stage = pkg_tmp / "native-scripts-unpack"
+    (stage / "tools/backup").mkdir(parents=True)
+    (stage / "deploy/helm").mkdir(parents=True)
+    for rel, mode in (
+        ("tools/backup/online.py", 0o644),
+        ("tools/backup/offline.py", 0o644),
+        ("deploy/helm/create-peer-tls-secret.sh", 0o755),
     ):
-        if not (repo_root / required_tool).is_file():
-            fail(f"repository missing archive tool referenced by README.md: {required_tool}")
+        src_file = repo_root / rel
+        if not src_file.is_file():
+            fail(f"repository missing archive tool referenced by README.md: {rel}")
+        dst_file = stage / rel
+        shutil.copy2(src_file, dst_file)
+        dst_file.chmod(mode)
+    run_backup_help_checks(stage, env)
+
     for want in (
         "(deploy/helm/create-peer-tls-secret.sh)",
-        "python3 -B tools/backup/online.py --help",
-        "python3 -B tools/backup/offline.py --help",
+        "python3 -B tools/backup/online.py <subcommand> --help",
+        "python3 -B tools/backup/offline.py <subcommand> --help",
         "helm show readme oci://ghcr.io/hourwing/charts/hourwing",
     ):
         if want not in root_readme:
@@ -306,11 +397,52 @@ if root_readme_path.is_file():
     if re.search(r"`offline\.py\s+", root_readme):
         fail("README.md contains bare offline.py command")
     native_status_lines = [
-        line for line in root_readme.splitlines()
-        if line.strip().startswith("hourwing status --url ")
+        line.strip() for line in root_readme.splitlines()
+        if re.match(r"^(?:\./)?hourwing status --url ", line.strip())
     ]
-    if not native_status_lines or not all("--bearer-token-file" in line for line in native_status_lines):
-        fail("README.md strict-mode hourwing status --url example must include --bearer-token-file")
+    if not native_status_lines:
+        fail("README.md lacks strict-mode ./hourwing status --url example")
+    for line in native_status_lines:
+        if not line.startswith("./hourwing status --url "):
+            fail(f"README.md native status command must use explicit ./hourwing: {line}")
+        if "--bearer-token-file" not in line:
+            fail(f"README.md strict-mode status example must include --bearer-token-file: {line}")
+
+# 5. Optional real native archive behavioral check (when HOURWING_NATIVE_ARCHIVE is set; no mock binary).
+native_archive = os.environ.get("HOURWING_NATIVE_ARCHIVE", "").strip()
+if native_archive:
+    archive_path = Path(native_archive)
+    if not archive_path.is_file():
+        fail(f"HOURWING_NATIVE_ARCHIVE not found: {archive_path}")
+    real_dir = pkg_tmp / "real-native-unpack"
+    real_dir.mkdir(parents=True)
+    with tarfile.open(archive_path, "r:gz") as tf:
+        members = tf.getmembers()
+        for m in members:
+            parts = Path(m.name).parts
+            if len(parts) <= 1:
+                continue
+            m.name = str(Path(*parts[1:]))
+            tf.extract(m, real_dir)
+    bin_path = real_dir / "hourwing"
+    if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
+        fail(f"real native archive missing executable ./hourwing: {bin_path}")
+    chart_yaml = (unpacked / "Chart.yaml").read_text()
+    app_match = re.search(r'^appVersion:\s*"?([^"\n]+)"?\s*$', chart_yaml, flags=re.MULTILINE)
+    if not app_match:
+        fail("Chart.yaml missing appVersion")
+    expected_prefix = f"hourwing {app_match.group(1)} "
+    ver = subprocess.run(["./hourwing", "--version"], cwd=real_dir, env=env, capture_output=True, text=True)
+    if ver.returncode != 0 or not ver.stdout.startswith(expected_prefix):
+        fail(f"real unpacked ./hourwing --version failed or mismatched {expected_prefix!r}: rc={ver.returncode} out={ver.stdout!r} err={ver.stderr!r}")
+    st = subprocess.run(["./hourwing", "status", "--help"], cwd=real_dir, env=env, capture_output=True, text=True)
+    if st.returncode != 0:
+        fail(f"real unpacked ./hourwing status --help exited {st.returncode}: {st.stderr.strip()}")
+    st_text = st.stdout + st.stderr
+    for flag in ("--url", "--json", "--bearer-token-file"):
+        if flag not in st_text:
+            fail(f"real unpacked ./hourwing status --help missing documented flag {flag}")
+    run_backup_help_checks(real_dir, env)
 PY
 
 echo "chart checks passed"

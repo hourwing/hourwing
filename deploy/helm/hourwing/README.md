@@ -53,7 +53,7 @@ This chart runs a Hourwing cluster on Kubernetes: three to six storage nodes in 
    helm test hourwing --namespace monitoring
    ```
 
-Prometheus writes to `http://hourwing.monitoring.svc:9201/r/<route>/api/v1/write` and Grafana queries `http://hourwing.monitoring.svc:9201/r/<route>`. With `auth.existingSecret`, clients must send `Authorization: Bearer <token>` matching a scoped grant on `<route>`, and operator status checks must pass a single-line platform-read (`"route": "*"`) token file: forward the Service to local port 9201 and run `hourwing status --json --bearer-token-file /path/to/admin.token` (omit `--bearer-token-file` only with `auth.allowAnonymous=true`) to inspect each storage node's primaries, secondaries and build.
+Prometheus writes to `http://hourwing.monitoring.svc:9201/r/<route>/api/v1/write` and Grafana queries `http://hourwing.monitoring.svc:9201/r/<route>`. With `auth.existingSecret`, clients must send `Authorization: Bearer <token>` matching a scoped grant on `<route>`, and operator status checks must pass a single-line platform-read (`"route": "*"`) token file: forward the Service to local port 9201 and, from the extracted root of the matching native archive for the operator host's OS and architecture, run `./hourwing status --json --bearer-token-file /path/to/admin.token` (or `hourwing` if installed on `PATH`; omit `--bearer-token-file` only with `auth.allowAnonymous=true`) to inspect each storage node's primaries, secondaries and build.
 
 ## Values
 
@@ -113,9 +113,9 @@ The chart does not support storage scale-down. It refuses to lower `storage.repl
 
 ## Upgrades and Restarts
 
-Before the `v0.1.0` release, including release candidates, keep every pod on the same revision. Before stopping pods to change builds, take an online V2 backup from the running cluster using the companion native archive (run `python3 -B tools/backup/online.py --help` for `cut`, `export-node`, `assemble`, `verify`, and `restore` flags; pass a platform-read Bearer token in strict mode), or stop the entire cluster and back up every storage pod's PersistentVolumeClaim with Kubernetes VolumeSnapshots or storage-layer backup, then rehearse recovery on an isolated copy before changing builds. Do not run `python3 -B tools/backup/offline.py` against Helm PVCs—that tool only backs up a stopped one-host `hourwing start` supervisor directory (see `docs/compatibility.md` in the source repository).
+Before the `v0.1.0` release, including release candidates, keep every pod on the same revision. From the extracted root of the native archive matching the deployed Hourwing version and the operator host's OS and architecture, either take an online V2 backup from the running cluster **before** stopping all pods (`cut` while running, per-pod volume `export-node` from each storage pod's `/var/lib/hourwing/data` directory, then `assemble`, `verify`, and `restore` on an isolated copy; run `python3 -B tools/backup/online.py <subcommand> --help` for per-subcommand flags such as `cut --help` for `--bearer-token-file`, `export-node --help` for `--snapshot`, `assemble --help` for `--config`, `verify --help` for `--sha256`, and `restore --help` for `--isolation` / `--new-tls-dir`), or stop **every** storage pod and gateway and back up every storage pod's PersistentVolumeClaim with Kubernetes VolumeSnapshots or storage-layer backup, then rehearse recovery on an isolated copy before changing builds. Do not run `python3 -B tools/backup/offline.py` against Helm PVCs—that tool only backs up a stopped one-host `hourwing start` supervisor directory (see `docs/compatibility.md` in the source repository).
 
-For supported releases, move one minor release at a time. The storage StatefulSet rolls from the highest ordinal down and waits `minReadySeconds` after readiness. The gateway Deployment and storage StatefulSet share `image.tag` and roll independently. Before storage can raise the cluster version, upgrade incompatible gateways or take them out of traffic. They cannot delay the raise and may return `503` afterward. Check `data.raft.cluster_version` and `data.nodes[].build` with `hourwing status --json` (adding `--bearer-token-file /path/to/admin.token` in strict mode) before deciding whether rollback on the same disks is safe.
+For supported releases, move one minor release at a time. The storage StatefulSet rolls from the highest ordinal down and waits `minReadySeconds` after readiness. The gateway Deployment and storage StatefulSet share `image.tag` and roll independently. Before storage can raise the cluster version, upgrade incompatible gateways or take them out of traffic. They cannot delay the raise and may return `503` afterward. From the extracted native archive root, check `data.raft.cluster_version` and `data.nodes[].build` with `./hourwing status --json` (adding `--bearer-token-file /path/to/admin.token` in strict mode) before deciding whether rollback on the same disks is safe.
 
 A returning node can catch up and take replicas back. Check both replica coverage and placement after each restart. The early kind report (`docs/evidence/2026-12-12-helm-elasticity-on-kind.md` in the source repository) predates replica return (`docs/evidence/2026-12-13-planned-return.md`).
 
@@ -126,8 +126,8 @@ If a pod exceeds `terminationGracePeriodSeconds`, Kubernetes can kill it. Affect
 Each pod reads `crl.pem` from the ConfigMap `peerTLS.crlConfigMap` through a symlink in its TLS directory and rereads it every two seconds, so an updated list applies once the kubelet refreshes the mounted file, typically within a minute, without a restart. On the host that keeps `ca.key`, revoke the certificate and run the Secret script again: it issues the replacement identity, updates the Secret and publishes the new list.
 
 ```bash
-hourwing cert --out hourwing-peer-tls --revoke node-2
-deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring
+./hourwing cert --out hourwing-peer-tls --revoke node-2
+HOURWING=./hourwing ./deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring
 kubectl -n monitoring delete pod hourwing-storage-1
 ```
 

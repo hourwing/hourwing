@@ -182,7 +182,7 @@ Tagged releases (`v*.*.*`) publish archives for `x86_64-unknown-linux-gnu`, `aar
 
 Verify the archive against `SHA256SUMS` and run `./hourwing --version` from its extracted root. Image and Helm users also need the native archive for the **same Hourwing version and the OS and architecture of the host running the tools**. The image and chart omit these scripts.
 
-- Keep `tools/backup/online.py` and `offline.py` together. Both use Python 3.9+ and the standard library. [Online V2](docs/online-backup.md) restore also needs the OpenSSL CLI. Release archives omit `docs/`; run `python3 -B tools/backup/online.py --help` (and `<subcommand> --help` for `cut`, `verify`, `restore-plan`, or `restore`) or `python3 -B tools/backup/offline.py --help` for full CLI usage. For example, verify a bundle with `python3 -B tools/backup/online.py verify --hourwing-bin "$PWD/hourwing" --backup "$BUNDLE" --sha256 "$D"` using the independently saved digest. Use [offline backup](docs/offline-backup.md) only on a stopped managed host.
+- Keep `tools/backup/online.py` and `offline.py` together. Both use Python 3.9+ and the standard library. [Online V2](docs/online-backup.md) restore also needs the OpenSSL CLI. Release archives omit `docs/`; run `python3 -B tools/backup/online.py <subcommand> --help` (`cut`, `export-node`, `assemble`, `verify`, `restore-plan`, `restore`, `cleanup`) or `python3 -B tools/backup/offline.py <subcommand> --help` (`create`, `verify`, `restore-plan`, `restore`) for each subcommand's required flags (top-level `python3 -B tools/backup/online.py --help` and `python3 -B tools/backup/offline.py --help` list subcommands only). For example, verify a bundle with `python3 -B tools/backup/online.py verify --hourwing-bin "$PWD/hourwing" --backup "$BUNDLE" --sha256 "$D"` using the independently saved digest. Use [offline backup](docs/offline-backup.md) only on a stopped managed host.
 - The peer TLS helper ([`deploy/helm/create-peer-tls-secret.sh`](deploy/helm/create-peer-tls-secret.sh)) needs a POSIX shell and configured `kubectl`. Run `HOURWING=./hourwing ./deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring` from the extracted root for the target namespace (see the script header for revocation and `HOURWING_CA_DIR` options). Keep the CA key offline.
 
 ### Kubernetes
@@ -286,8 +286,9 @@ hourwing \
   --threads 4
 
 # Inspect live cluster health, Raft leader, RF=2 tablet watermarks, and self-monitoring status
+# Run from the extracted native archive root (or use hourwing if installed on PATH).
 # With require_route_key: true, pass a single-line raw Bearer token file with "route": "*" read access (not tokens.json).
-hourwing status --url http://127.0.0.1:9200 --bearer-token-file /path/to/admin.token
+./hourwing status --url http://127.0.0.1:9200 --bearer-token-file /path/to/admin.token
 ```
 
 ### Key CLI Flags
