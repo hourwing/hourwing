@@ -2108,6 +2108,8 @@ impl SocketControlPlane {
             "members": state.last_membership.membership().voter_ids().collect::<Vec<_>>(),
             "storage_nodes": state.catalog.storage_nodes.keys().collect::<Vec<_>>(),
             "plan_metadata_present": true,
+            "plan_applied_log_id": state.plan_tracker.applied_log_id,
+            "plan_catalog_version": state.plan_tracker.catalog_version,
             "expansion": state.plan_tracker.expansion_status(state.catalog.expansion.as_ref()),
             "last_plan_id": state.plan_tracker.last_plan_id,
             "last_completed_plan": state.plan_tracker.last_completed_plan.as_ref().map(CompletedPlacementPlan::status),
@@ -2137,7 +2139,8 @@ impl SocketControlPlane {
         let (raft_status, leader_snapshot) = {
             let state = self.voter.store.inner.read();
             let raft_status = self.status_from_state(&m, now, &state);
-            let snap = leader_ok.then(|| (state.catalog.clone(), state.last_applied_log));
+            let snap = (leader_ok && m.current_leader == Some(self.voter.voter_id.0))
+                .then(|| (state.catalog.clone(), state.last_applied_log));
             (raft_status, snap)
         };
         let routing = leader_snapshot.map(|(catalog, applied_log_id)| {
@@ -3509,6 +3512,15 @@ mod tests {
         assert_eq!(recovered.read_committed().await.unwrap(), new);
         assert_eq!(recovered.applied_state().await.unwrap().0, new);
         assert_eq!(recovered.catalog_snapshot(), catalog);
+        {
+            let guard = recovered.inner.read();
+            assert_eq!(guard.plan_tracker.applied_log_id, new);
+            assert_eq!(guard.plan_tracker.applied_log_id, guard.last_applied_log);
+            assert_eq!(
+                guard.plan_tracker.catalog_version,
+                guard.catalog.catalog_version
+            );
+        }
 
         // Even an intervening snapshot must see the published prefix and preserve
         // the durable one. Publishing apply must not replace the file again.
@@ -3520,6 +3532,7 @@ mod tests {
             serde_json::to_vec(&*recovered.inner.read()).unwrap()
         );
         assert_eq!(recovered.inner.read().last_applied_log, new);
+        assert_eq!(recovered.inner.read().plan_tracker.applied_log_id, new);
         assert_eq!(sm.applied_state().await.unwrap().0, old);
         #[cfg(unix)]
         let image = std::fs::File::open(&path).unwrap();
@@ -3529,6 +3542,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sm.applied_state().await.unwrap().0, new);
+        {
+            let guard = sm.inner.read();
+            assert_eq!(guard.plan_tracker.applied_log_id, new);
+            assert_eq!(guard.plan_tracker.applied_log_id, guard.last_applied_log);
+            assert_eq!(
+                guard.plan_tracker.catalog_version,
+                guard.catalog.catalog_version
+            );
+        }
         assert_eq!(sm.catalog_snapshot(), catalog);
         assert_eq!(std::fs::read(segment).unwrap(), before);
         #[cfg(unix)]
@@ -4125,12 +4147,100 @@ mod tests {
         assert!(st1["last_completed_plan"].is_null());
 
         // Strict cf351b4f legacy reader compatibility while plan 1 is ACTIVE.
+        fn legacy_first_cluster_version() -> u16 {
+            1
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        enum LegacyCpBudgetKey {
+            Scope(u32),
+            Namespace(String),
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct LegacyCpShardId {
+            scope_group: u32,
+            tablet_id: u64,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct LegacyCpQuotaAmounts {
+            active: u64,
+            burst: u64,
+            rate_per_hour: u64,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct LegacyCpQuotaPolicyEntry {
+            key: LegacyCpBudgetKey,
+            limits: LegacyCpQuotaAmounts,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct LegacyCpShardAllocation {
+            key: LegacyCpBudgetKey,
+            shard: LegacyCpShardId,
+            issued: LegacyCpQuotaAmounts,
+            generation: u64,
+            #[serde(default)]
+            initial_grant_boot_id: Option<String>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        enum LegacyCpTransferParty {
+            IdlePool,
+            Shard(LegacyCpShardId),
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct LegacyCpPendingTransfer {
+            tx_id: u64,
+            policy_version: u64,
+            key: LegacyCpBudgetKey,
+            from: LegacyCpTransferParty,
+            to: LegacyCpShardId,
+            source_owner_epoch: u64,
+            expected_source_generation: u64,
+            amount: LegacyCpQuotaAmounts,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct LegacyCpQuotaLedger {
+            policy_version: u64,
+            quota_epoch: u64,
+            #[serde(default)]
+            policies: Vec<LegacyCpQuotaPolicyEntry>,
+            #[serde(default)]
+            allocations: Vec<LegacyCpShardAllocation>,
+            #[serde(default)]
+            pending_transfers: Vec<LegacyCpPendingTransfer>,
+            #[serde(default)]
+            min_effective_minute: Option<i64>,
+            next_tx_id: u64,
+        }
+
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         #[allow(dead_code)]
         struct LegacyCpReplicatedCatalog {
             catalog_version: u64,
-            #[serde(default)]
+            #[serde(default = "legacy_first_cluster_version")]
             cluster_version: u16,
             next_scope_id: u32,
             default_shared_k: u16,
@@ -4146,7 +4256,7 @@ mod tests {
             scope_placements: BTreeMap<u32, SerScopePlacement>,
             scope_quotas: BTreeMap<u32, SerQuotaLimits>,
             #[serde(default)]
-            quota_ledger: Option<serde_json::Value>,
+            quota_ledger: Option<LegacyCpQuotaLedger>,
             tablets: Vec<CpTabletRecord>,
             migrations_completed: u64,
             failovers_completed: u64,
@@ -4207,8 +4317,31 @@ mod tests {
                 .unwrap();
                 (cat, snap)
             };
-            let _: LegacyCpReplicatedCatalog = serde_json::from_slice(&catalog_bytes)
+            let decoded_cat: LegacyCpReplicatedCatalog = serde_json::from_slice(&catalog_bytes)
                 .unwrap_or_else(|e| panic!("LegacyCpReplicatedCatalog failed at {phase}: {e}"));
+            assert_eq!(decoded_cat.cluster_version, 1);
+
+            // Strict baseline decoder negative checks: omitting `cluster_version` defaults to 1,
+            // and malformed `"quota_ledger": 42` is strictly rejected.
+            let mut cat_no_ver: serde_json::Value = serde_json::from_slice(&catalog_bytes).unwrap();
+            cat_no_ver
+                .as_object_mut()
+                .unwrap()
+                .remove("cluster_version");
+            let decoded_no_ver: LegacyCpReplicatedCatalog =
+                serde_json::from_value(cat_no_ver).unwrap();
+            assert_eq!(decoded_no_ver.cluster_version, 1);
+
+            let mut bad_quota: serde_json::Value = serde_json::from_slice(&catalog_bytes).unwrap();
+            bad_quota
+                .as_object_mut()
+                .unwrap()
+                .insert("quota_ledger".into(), serde_json::json!(42));
+            assert!(
+                serde_json::from_value::<LegacyCpReplicatedCatalog>(bad_quota).is_err(),
+                "strict LegacyCpReplicatedCatalog must reject quota_ledger=42 at {phase}"
+            );
+
             let _: LegacyPersistedSnapshotImage = serde_json::from_slice(&snap_bytes)
                 .unwrap_or_else(|e| panic!("LegacyPersistedSnapshotImage failed at {phase}: {e}"));
 
@@ -4221,23 +4354,30 @@ mod tests {
             let _: LegacyCpStoreInner = serde_json::from_slice(&image_bytes)
                 .unwrap_or_else(|e| panic!("LegacyCpStoreInner failed at {phase}: {e}"));
 
-            // Also verify atomic status_with_leader_routing binds exact LogId and preserves
-            // strict legacy RoutingState wire compatibility.
+            // Also verify atomic status_with_leader_routing binds exact real plan_tracker LogId
+            // and preserves strict legacy RoutingState wire compatibility.
             let (raft_st, atomic_routing) = cp.status_with_leader_routing();
             let (atomic_rs, atomic_log_id) = atomic_routing.expect("leader must return routing");
             let _: LegacyRoutingState =
                 serde_json::from_slice(&serde_json::to_vec(&atomic_rs).unwrap())
                     .unwrap_or_else(|e| panic!("atomic LegacyRoutingState failed at {phase}: {e}"));
             let plan_log_id: Option<CpLogId> =
-                serde_json::from_value(raft_st["applied"].clone()).unwrap();
+                serde_json::from_value(raft_st["plan_applied_log_id"].clone()).unwrap();
             assert_eq!(atomic_log_id, plan_log_id);
+            let active_legacy_untracked =
+                crate::runtime::ClusterRuntime::active_expansion_is_legacy_untracked(
+                    &raft_st["expansion"],
+                );
             assert!(
                 crate::runtime::ClusterRuntime::compute_plan_snapshot_consistent(
+                    Some(cp.voter.voter_id.0),
                     atomic_rs.catalog.catalog_version,
                     atomic_log_id.as_ref(),
+                    Some(cp.voter.voter_id.0),
                     raft_st["plan_metadata_present"].as_bool().unwrap_or(false),
-                    raft_st["catalog_version"].as_u64(),
+                    raft_st["plan_catalog_version"].as_u64(),
                     plan_log_id.as_ref(),
+                    active_legacy_untracked,
                 ),
                 "atomic leader status+routing must be strictly consistent at {phase}"
             );
@@ -4248,6 +4388,84 @@ mod tests {
         };
 
         assert_legacy_readers_accept(&control, "plan1_active");
+
+        // Negative #1 on live SocketControlPlane: lagging `plan_tracker.applied_log_id` must
+        // surface via `plan_applied_log_id` and cause `plan_snapshot_consistent` to return false.
+        {
+            let saved_tracker = {
+                let mut state = control.voter.store.inner.write();
+                let saved = state.plan_tracker.clone();
+                let stale_idx = state
+                    .last_applied_log
+                    .expect("applied log exists")
+                    .index
+                    .saturating_sub(1);
+                state.plan_tracker.applied_log_id = Some(log_id(1, stale_idx));
+                saved
+            };
+            let (lag_raft, lag_routing) = control.status_with_leader_routing();
+            let (lag_rs, lag_routing_log) = lag_routing.expect("leader routing present");
+            let lag_plan_log: Option<CpLogId> =
+                serde_json::from_value(lag_raft["plan_applied_log_id"].clone()).unwrap();
+            assert_ne!(
+                lag_routing_log, lag_plan_log,
+                "status_from_state must expose real plan_tracker.applied_log_id rather than echoing raft.applied"
+            );
+            assert!(
+                !crate::runtime::ClusterRuntime::compute_plan_snapshot_consistent(
+                    Some(control.voter.voter_id.0),
+                    lag_rs.catalog.catalog_version,
+                    lag_routing_log.as_ref(),
+                    Some(control.voter.voter_id.0),
+                    lag_raft["plan_metadata_present"].as_bool().unwrap_or(false),
+                    lag_raft["plan_catalog_version"].as_u64(),
+                    lag_plan_log.as_ref(),
+                    crate::runtime::ClusterRuntime::active_expansion_is_legacy_untracked(
+                        &lag_raft["expansion"]
+                    ),
+                ),
+                "lagging plan_tracker.applied_log_id must fail plan_snapshot_consistent"
+            );
+
+            // Negative #2 on live SocketControlPlane: active expansion with `legacy_untracked=true`
+            // (checkpoint-recovered expansion lacking plan_id) must fail plan_snapshot_consistent.
+            {
+                let mut state = control.voter.store.inner.write();
+                state.plan_tracker = saved_tracker.clone();
+                state.plan_tracker.active_plan = None;
+            }
+            let (untracked_raft, untracked_routing) = control.status_with_leader_routing();
+            let (untracked_rs, untracked_routing_log) =
+                untracked_routing.expect("leader routing present");
+            let untracked_plan_log: Option<CpLogId> =
+                serde_json::from_value(untracked_raft["plan_applied_log_id"].clone()).unwrap();
+            assert_eq!(untracked_raft["expansion"]["legacy_untracked"], true);
+            assert!(untracked_raft["expansion"]["plan_id"].is_null());
+            assert!(
+                crate::runtime::ClusterRuntime::active_expansion_is_legacy_untracked(
+                    &untracked_raft["expansion"]
+                )
+            );
+            assert!(
+                !crate::runtime::ClusterRuntime::compute_plan_snapshot_consistent(
+                    Some(control.voter.voter_id.0),
+                    untracked_rs.catalog.catalog_version,
+                    untracked_routing_log.as_ref(),
+                    Some(control.voter.voter_id.0),
+                    untracked_raft["plan_metadata_present"]
+                        .as_bool()
+                        .unwrap_or(false),
+                    untracked_raft["plan_catalog_version"].as_u64(),
+                    untracked_plan_log.as_ref(),
+                    crate::runtime::ClusterRuntime::active_expansion_is_legacy_untracked(
+                        &untracked_raft["expansion"]
+                    ),
+                ),
+                "active legacy_untracked expansion must fail plan_snapshot_consistent"
+            );
+
+            control.voter.store.inner.write().plan_tracker = saved_tracker;
+        }
 
         // Move secondary onto target_sec with zero-copy settled state and finish plan 1.
         let (primary, epoch) = {

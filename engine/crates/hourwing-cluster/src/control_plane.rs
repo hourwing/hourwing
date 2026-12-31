@@ -2227,7 +2227,10 @@ impl RaftStateMachine<CpTypeConfig> for CpRaftStore {
                 if state.durable_term_blank == Some(entry.log_id)
                     && self.disk.as_ref().is_some_and(|disk| !disk.is_failed())
                 {
-                    state.last_applied_log = state.durable_term_blank.take();
+                    let applied = state.durable_term_blank.take();
+                    let catalog_ver = state.catalog.catalog_version;
+                    state.last_applied_log = applied;
+                    state.plan_tracker.sync_cursor(applied, catalog_ver);
                     return Ok(());
                 }
             }

@@ -100,8 +100,12 @@ impl CompletedPlacementPlan {
 }
 
 /// In-memory placement plan state machine owned exclusively by `CpStoreInner` (single writer
-/// in Raft `apply()` / snapshot recovery). Excluded from `CpReplicatedCatalog` and all on-disk
-/// / peer-RPC wire structs to keep wire format 100% byte-compatible with baseline `cf351b4f`.
+/// in Raft `apply()` / snapshot recovery). Excluded from `CpReplicatedCatalog`, on-disk
+/// checkpoints/snapshots, and `ROUTING` (`RoutingState`) payloads so those persisted and wire
+/// structures stay zero-breaking compatible with baseline `cf351b4f`, while `STATUS` only adds
+/// backward-compatible additive fields. Because `plan_tracker` is `#[serde(skip)]` in-memory
+/// state (v0.1.0 zero-disk-format-change boundary), plan history predating a checkpoint or
+/// snapshot restore is not retained across restarts/restores.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlacementPlanTracker {
     pub last_plan_id: u64,

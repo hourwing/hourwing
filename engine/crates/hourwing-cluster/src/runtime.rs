@@ -2317,15 +2317,50 @@ impl ClusterRuntime {
         best.map(|(_, peer_id, leader, catalog_ver, raft)| (peer_id, leader, catalog_ver, raft))
     }
 
+    fn select_plan_status_source<'a>(
+        peer_statuses: &'a BTreeMap<u64, Option<serde_json::Value>>,
+        atomic_source: Option<(u64, &'a serde_json::Value)>,
+    ) -> Option<(u64, Option<u64>, &'a serde_json::Value)> {
+        // When routing came from an atomic leader `STATUS` response, lock plan metadata strictly
+        // to that exact `(peer_id, response)` so a concurrent step-down can never splice routing
+        // from node A with plan fields from node B.
+        if let Some((peer_id, st)) = atomic_source {
+            let raft = st.get("raft")?;
+            let leader = raft.get("leader").and_then(serde_json::Value::as_u64);
+            return Some((peer_id, leader, raft));
+        }
+        Self::best_raft_status_peer(peer_statuses)
+            .map(|(peer_id, leader, _, raft)| (peer_id, Some(leader), raft))
+    }
+
+    pub(crate) fn active_expansion_is_legacy_untracked(expansion: &serde_json::Value) -> bool {
+        expansion.as_object().is_some_and(|obj| {
+            obj.get("legacy_untracked")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+                || obj
+                    .get("plan_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_none()
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compute_plan_snapshot_consistent(
+        routing_source_node: Option<u64>,
         routing_catalog_version: u64,
         routing_applied_log_id: Option<&crate::control_plane::CpLogId>,
+        plan_source_node: Option<u64>,
         plan_metadata_present: bool,
         plan_catalog_version: Option<u64>,
         plan_applied_log_id: Option<&crate::control_plane::CpLogId>,
+        active_expansion_legacy_untracked: bool,
     ) -> bool {
         routing_catalog_version > 0
             && plan_metadata_present
+            && !active_expansion_legacy_untracked
+            && routing_source_node.is_some()
+            && routing_source_node == plan_source_node
             && plan_catalog_version == Some(routing_catalog_version)
             && routing_applied_log_id.is_some()
             && routing_applied_log_id == plan_applied_log_id
@@ -2337,12 +2372,14 @@ impl ClusterRuntime {
             .as_ref()
             .map(|product| self.collect_product_peer_statuses(product));
         let mut routing_applied_log_id: Option<crate::control_plane::CpLogId> = None;
+        let mut routing_source_node: Option<u64> = None;
+        let mut atomic_status_source: Option<(u64, serde_json::Value)> = None;
         let mut snap: Option<Arc<RoutingTableSnapshot>> = None;
 
         // Fetch an atomic `(routing_snapshot, routing_applied_log_id, raft_status)` pair
         // from the active leader via `STATUS` so routing tablets and placement-plan metadata
-        // bind to the exact same `(catalog_version, applied_log_id)` without altering
-        // `RoutingState` or `CpReplicatedCatalog` wire formats.
+        // bind to the exact same `(source_node, catalog_version, applied_log_id)` without
+        // altering `RoutingState` or `CpReplicatedCatalog` wire formats.
         if let (Some(product), Some(statuses)) = (&self.product, peer_statuses.as_mut()) {
             for _ in 0..2 {
                 let Some((best_peer, _, _, _)) = Self::best_raft_status_peer(statuses) else {
@@ -2350,9 +2387,11 @@ impl ClusterRuntime {
                 };
                 match self.fetch_single_product_peer_status_with_routing(product, best_peer) {
                     Some((updated, Some((atomic_snap, atomic_log_id)))) => {
+                        atomic_status_source = Some((best_peer, updated.clone()));
                         statuses.insert(best_peer, Some(updated));
                         snap = Some(atomic_snap);
                         routing_applied_log_id = atomic_log_id;
+                        routing_source_node = Some(best_peer);
                         break;
                     }
                     Some((updated, None)) => {
@@ -2484,23 +2523,30 @@ impl ClusterRuntime {
             let mut plan_applied_log_id_typed: Option<crate::control_plane::CpLogId> = None;
             let mut plan_source_node: Option<u64> = None;
             let mut storage_nodes = json!([]);
-            if let Some((best_peer, leader, catalog_ver, raft)) =
-                Self::best_raft_status_peer(&peer_statuses)
+            let atomic_ref = atomic_status_source
+                .as_ref()
+                .map(|(peer_id, st)| (*peer_id, st));
+            if let Some((source_peer, leader, raft)) =
+                Self::select_plan_status_source(&peer_statuses, atomic_ref)
             {
-                raft_leader = Some(leader);
+                raft_leader = leader;
                 raft_term = raft.get("term").and_then(serde_json::Value::as_u64);
-                plan_source_node = Some(best_peer);
-                plan_catalog_version = Some(catalog_ver);
+                plan_source_node = Some(source_peer);
                 plan_metadata_present = raft
                     .get("plan_metadata_present")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
+                // Read the real `plan_tracker` cursor fields instead of echoing `raft.applied`
+                // / `raft.catalog_version`, so any tracker cursor lag surfaces immediately.
+                plan_catalog_version = raft
+                    .get("plan_catalog_version")
+                    .and_then(serde_json::Value::as_u64);
                 plan_applied_log_id = raft
-                    .get("applied")
+                    .get("plan_applied_log_id")
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
                 plan_applied_log_id_typed = raft
-                    .get("applied")
+                    .get("plan_applied_log_id")
                     .and_then(|v| serde_json::from_value(v.clone()).ok());
                 expansion = raft
                     .get("expansion")
@@ -2536,17 +2582,27 @@ impl ClusterRuntime {
                     }
                 }
             }
+            let active_expansion_legacy_untracked =
+                Self::active_expansion_is_legacy_untracked(&expansion);
             let plan_snapshot_consistent = Self::compute_plan_snapshot_consistent(
+                routing_source_node,
                 catalog_version,
                 routing_applied_log_id.as_ref(),
+                plan_source_node,
                 plan_metadata_present,
                 plan_catalog_version,
                 plan_applied_log_id_typed.as_ref(),
+                active_expansion_legacy_untracked,
             );
-            let leader_raft = raft_leader
-                .and_then(|leader| peer_statuses.get(&leader).and_then(Option::as_ref))
-                .or_else(|| peer_statuses.values().flatten().next())
-                .and_then(|st| st.get("raft"));
+            let leader_raft = atomic_status_source
+                .as_ref()
+                .and_then(|(_, st)| st.get("raft"))
+                .or_else(|| {
+                    raft_leader
+                        .and_then(|leader| peer_statuses.get(&leader).and_then(Option::as_ref))
+                        .or_else(|| peer_statuses.values().flatten().next())
+                        .and_then(|st| st.get("raft"))
+                });
             let slow_disk = leader_raft
                 .and_then(|raft| raft.get("slow_disk"))
                 .cloned()
@@ -2786,11 +2842,14 @@ impl ClusterRuntime {
                     "plan_applied_log_id": json!(null),
                     "plan_source_node": members.first().copied(),
                     "plan_snapshot_consistent": Self::compute_plan_snapshot_consistent(
+                        None,
                         catalog_version,
                         None,
+                        members.first().copied(),
                         false,
                         None,
                         None,
+                        false,
                     ),
                     "expansion": json!(null),
                     "last_plan_id": 0,
@@ -10493,84 +10552,221 @@ mod budget_tests {
             40,
         );
 
-        // Positive case: valid routing version > 0, plan_metadata_present == true, matching version
-        // and identical applied LogId (term, leader node_id, index).
+        // Positive case: same source node, valid routing version > 0, plan_metadata_present == true,
+        // matching version, identical applied LogId (term, leader node_id, index), and tracked plan.
         assert!(ClusterRuntime::compute_plan_snapshot_consistent(
+            Some(1),
             121,
             Some(&log_1_40),
+            Some(1),
             true,
             Some(121),
             Some(&log_1_40),
+            false,
         ));
 
         // Negative #1: missing plan metadata (e.g. legacy cf351b4f STATUS peer).
         assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            Some(1),
             121,
             Some(&log_1_40),
+            Some(1),
             false,
             Some(121),
             Some(&log_1_40),
+            false,
         ));
 
         // Negative #2: empty routing / catalog_version == 0 (including double-0).
         assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            Some(1),
             0,
             Some(&log_1_40),
+            Some(1),
             true,
             Some(0),
             Some(&log_1_40),
+            false,
         ));
         assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            Some(1),
             0,
             None,
+            Some(1),
             true,
             Some(0),
             None,
+            false,
         ));
 
         // Negative #3: same catalog_version > 0 but mismatched or missing applied_log_id.
         assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            Some(1),
             121,
             Some(&log_1_40),
+            Some(1),
             true,
             Some(121),
             Some(&log_1_41),
+            false,
         ));
         assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            Some(1),
             121,
             Some(&log_1_40),
+            Some(1),
             true,
             Some(121),
             Some(&log_2_40),
+            false,
         ));
         assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            Some(1),
             121,
             Some(&log_1_40),
+            Some(1),
             true,
             Some(121),
             Some(&log_1_40_node2),
+            false,
         ));
         assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            Some(1),
             121,
             None,
+            Some(1),
             true,
             Some(121),
             Some(&log_1_40),
+            false,
         ));
         assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            Some(1),
             121,
             Some(&log_1_40),
+            Some(1),
             true,
             Some(121),
             None,
+            false,
         ));
         assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            Some(1),
             121,
             Some(&log_1_40),
+            Some(1),
             true,
             Some(125),
             Some(&log_1_40),
+            false,
         ));
+
+        // Negative #4: cross-source mixing (routing from node A, plan from node B) or missing
+        // routing source must NEVER report consistent, even with matching version and LogId.
+        assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            Some(1),
+            121,
+            Some(&log_1_40),
+            Some(2),
+            true,
+            Some(121),
+            Some(&log_1_40),
+            false,
+        ));
+        assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            None,
+            121,
+            Some(&log_1_40),
+            Some(1),
+            true,
+            Some(121),
+            Some(&log_1_40),
+            false,
+        ));
+
+        // Negative #5: active expansion with `legacy_untracked == true` or null `plan_id`
+        // must fail plan_snapshot_consistent.
+        assert!(ClusterRuntime::active_expansion_is_legacy_untracked(
+            &json!({
+                "plan_id": null,
+                "legacy_untracked": true,
+                "kind": "rebalance",
+                "node": 3
+            })
+        ));
+        assert!(ClusterRuntime::active_expansion_is_legacy_untracked(
+            &json!({
+                "legacy_untracked": false,
+                "kind": "rebalance",
+                "node": 3
+            })
+        ));
+        assert!(!ClusterRuntime::active_expansion_is_legacy_untracked(
+            &json!(null)
+        ));
+        assert!(!ClusterRuntime::active_expansion_is_legacy_untracked(
+            &json!({
+                "plan_id": 112,
+                "legacy_untracked": false,
+                "kind": "rebalance",
+                "node": 3
+            })
+        ));
+        assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            Some(1),
+            121,
+            Some(&log_1_40),
+            Some(1),
+            true,
+            Some(121),
+            Some(&log_1_40),
+            true,
+        ));
+
+        // Negative #6: step-down interleaving where node 1 returned atomic routing and then
+        // reported `leader: null` in term 2 while peer 2 still holds stale term 1 `leader: 1`.
+        // `select_plan_status_source` must stay locked to node 1's atomic STATUS response rather
+        // than re-ranking to peer 2 and splicing node 1's routing with peer 2's plan fields.
+        let mut stepdown_peers = BTreeMap::new();
+        let node1_atomic = json!({
+            "raft": {
+                "leader": null,
+                "term": 2,
+                "catalog_version": 121,
+                "plan_metadata_present": true,
+                "plan_catalog_version": 121,
+                "plan_applied_log_id": log_1_40,
+                "last_plan_id": 112,
+                "expansion": null,
+            }
+        });
+        stepdown_peers.insert(1, Some(node1_atomic.clone()));
+        stepdown_peers.insert(
+            2,
+            Some(json!({
+                "raft": {
+                    "leader": 1,
+                    "term": 1,
+                    "catalog_version": 121,
+                    "plan_metadata_present": true,
+                    "plan_catalog_version": 121,
+                    "plan_applied_log_id": log_1_40,
+                    "last_plan_id": 94,
+                    "expansion": null,
+                }
+            })),
+        );
+        // Without atomic lock, best_raft_status_peer skips leaderless node 1 and picks node 2.
+        let (fallback_peer, _, _, _) =
+            ClusterRuntime::best_raft_status_peer(&stepdown_peers).expect("fallback peer");
+        assert_eq!(fallback_peer, 2);
+        // With atomic lock, select_plan_status_source stays strictly pinned to node 1's response.
+        let (locked_peer, locked_leader, locked_raft) =
+            ClusterRuntime::select_plan_status_source(&stepdown_peers, Some((1, &node1_atomic)))
+                .expect("atomic source pinned");
+        assert_eq!(locked_peer, 1);
+        assert_eq!(locked_leader, None);
+        assert_eq!(locked_raft["last_plan_id"], json!(112));
 
         let mut peers = BTreeMap::new();
         peers.insert(

@@ -95,6 +95,9 @@ impl Cursor {
             // write. The next builder's recorded position remains authoritative.
             state.last_applied_log = state.durable_applied();
             state.durable_term_blank = None;
+            state
+                .plan_tracker
+                .sync_cursor(state.last_applied_log, state.catalog.catalog_version);
             *self = next;
         }
         Ok(())
