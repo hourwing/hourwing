@@ -441,7 +441,7 @@ impl Coverage {
         };
         let sides = |points: [usize; 3]| match points {
             [0, 0, 0] => "unobserved",
-            [_, _, 1..] => "unknown",
+            [_, _, unknown] if unknown > 0 => "unknown",
             [_, 0, 0] => "required_only",
             [0, _, 0] => "forbidden_only",
             _ => "both",
