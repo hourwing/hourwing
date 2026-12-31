@@ -69,6 +69,172 @@ def win_stats(records, lo, hi):
     }
 
 
+def placement(st):
+    return {
+        t["tablet_id"]: (t["scope_group"], t["primary_node"], t["secondary_node"], t["epoch"])
+        for t in st["tablets"]
+    }
+
+
+def caught_up(st):
+    return all(t["primary_caught_up"] and t["secondary_caught_up"] for t in st["tablets"])
+
+
+def witnessed_final_batch(history, evac):
+    """Require a plan-free predecessor, admission, actual copy and then coverage."""
+    raft = evac["raft"]
+    plan = raft["expansion"]
+    if len(history) < 3 or plan.get("kind") != "rebalance" or plan.get("primaries") != []:
+        return False
+    before, opened = history[:2]
+    source = before["raft"]
+    target = plan.get("node")
+    old = placement(before)
+    moving = {tid for tid, (_, _, s, _) in old.items() if s == 1}
+    migrations = raft["slow_disk"]["migrations_triggered"]
+    admitted = opened["raft"]["catalog_version"]
+    if (
+        source["expansion"] is not None
+        or target not in (2, 3)
+        or not moving
+        or sorted(moving) != plan.get("secondaries")
+        or source["slow_disk"]["migrations_triggered"] + 1 != migrations
+        or admitted != source["catalog_version"] + 1
+    ):
+        return False
+
+    expected = dict(old)
+    for tid in moving:
+        scope, primary, _, epoch = old[tid]
+        if primary == target:
+            return False
+        expected[tid] = (scope, primary, target, epoch + 1)
+    if placement(evac) != expected:
+        return False
+
+    # A routing snapshot and the leader's plan are collected separately. Never
+    # infer continuity from an equal plan, counter or catalog version alone.
+    version = source["catalog_version"]
+    for index, st in enumerate(history):
+        r = st["raft"]
+        if (
+            (r["term"], r["leader"]) != (raft["term"], raft["leader"])
+            or 1 not in r["slow_disk"]["suspect_nodes"]
+            or len(st["tablets"]) != len(expected)
+            or r["catalog_version"] < version
+        ):
+            return False
+        version = r["catalog_version"]
+        if index and (r["expansion"] != plan or r["slow_disk"]["migrations_triggered"] != migrations):
+            return False
+        if version <= admitted:
+            if placement(st) != old or not caught_up(st):
+                return False
+            continue
+        # Per tablet, one reconfiguration and at most one primary coverage
+        # report while every new secondary is still copying.
+        copying = {
+            t["tablet_id"] for t in st["tablets"]
+            if t["secondary_backfill_started"] and not t["secondary_caught_up"]
+        }
+        if not len(moving) <= version - admitted <= 2 * len(moving):
+            return False
+        if placement(st) != expected or copying != moving:
+            return False
+    # Each newly covered secondary accounts for one version. Its old donor
+    # cannot have been retired before coverage, or in those same increments.
+    return version > admitted and raft["catalog_version"] == version + len(moving)
+
+
+class EvacuationHold:
+    def __init__(self, history, evac, now, deadline, tablets, target_seconds):
+        raft = evac["raft"]
+        self.leader = (raft["term"], raft["leader"])
+        self.layout = placement(evac)
+        self.tablets = tablets
+        self.migrations = raft["slow_disk"]["migrations_triggered"]
+        self.version = raft["catalog_version"]
+        self.pending = None
+        self.deadline = deadline
+        self.target_seconds = target_seconds
+        self.finish_version = self.version
+        self.first_violation = None
+        self.first_expansion = None
+        self.max_p = self.max_s = self.polls = 0
+        self.max_migrations = self.migrations
+        self.suspect_held = True
+        if raft["expansion"] is not None and witnessed_final_batch(history, evac):
+            # One RetireRetainedDonor per moved tablet, then FinishExpansion.
+            self.pending = raft["expansion"]
+            self.finish_version += len(self.pending["secondaries"]) + 1
+        self.observe(evac, now)
+
+    def check_plan(self, raft, now, end=False):
+        plan = raft["expansion"]
+        version = raft["catalog_version"]
+        if not all(self.leader) or (raft["term"], raft["leader"]) != self.leader:
+            return "leadership changed or unknown"
+        if version < self.version or version > self.finish_version:
+            return "unexpected catalog change"
+        self.version = version
+        if self.deadline is not None and now > self.deadline:
+            return "evacuation exceeded original deadline"
+        if plan is not None:
+            if plan != self.pending or version == self.finish_version:
+                return "new or unproven plan"
+            if end:
+                return "evacuation plan did not finish"
+        elif version != self.finish_version:
+            return "unverified plan completion"
+        else:
+            self.pending = None
+            self.deadline = None
+        return None
+
+    def observe(self, st, now, elapsed=None, *, end=False):
+        """Check both boundary reads as well as every timed poll."""
+        raft = st["raft"]
+        sd = raft["slow_disk"]
+        p1, s1, p, s = tablet_counts(st)
+        migs = sd["migrations_triggered"]
+        suspects = sd["suspect_nodes"]
+        plan = raft["expansion"]
+        self.max_p = max(self.max_p, p1)
+        self.max_s = max(self.max_s, s1)
+        self.max_migrations = max(self.max_migrations, migs)
+        self.suspect_held &= 1 in suspects
+        sample = {
+            "elapsed_hold_s": round(elapsed or 0.0, 2),
+            "primaries": p,
+            "secondaries": s,
+            "migrations_triggered": migs,
+            "migrations_at_evac": self.migrations,
+            "suspect_nodes": suspects,
+            "expansion": plan,
+        }
+        if elapsed is not None:
+            if not end:
+                self.polls += 1
+            if plan is not None and self.first_expansion is None:
+                self.first_expansion = sample
+
+        reason = self.check_plan(raft, now, end)
+        if p1 or s1 or migs < 1 or migs != self.migrations or 1 not in suspects:
+            reason = "node returned, migration counter changed or suspicion cleared"
+        elif (
+            len(st["tablets"]) != self.tablets
+            or len(self.layout) != self.tablets
+            or not all({p, s} == {2, 3} and epoch > 0 for _, p, s, epoch in self.layout.values())
+            or placement(st) != self.layout
+            or not caught_up(st)
+        ):
+            reason = "placement, epoch or coverage changed"
+        elif end and (not self.polls or elapsed < self.target_seconds):
+            reason = "incomplete sustained hold"
+        if reason and self.first_violation is None:
+            self.first_violation = {**sample, "reason": reason, "catalog_version": raft["catalog_version"]}
+
+
 def run(args, work):
     hw = args.binary.resolve()
     delay_file = work / "node1-delay-ms"
@@ -167,20 +333,23 @@ def run(args, work):
 
         t_primaries_zero = None
         t_fully_evacuated = None
+        history = [st_before]
         deadline = time.monotonic() + args.evac_timeout
         while time.monotonic() < deadline:
             st = get_status(status_port)
             p1, s1, _, _ = tablet_counts(st)
-            now_rel = time.monotonic() - origin
+            now = time.monotonic()
+            now_rel = now - origin
             if p1 == 0 and t_primaries_zero is None:
                 t_primaries_zero = round(now_rel - t_inject, 2)
-            all_cu = all(
-                t["primary_caught_up"] and t["secondary_caught_up"] for t in st["tablets"]
-            )
-            migrations = st["raft"].get("slow_disk", {}).get("migrations_triggered", 0)
-            if p1 == 0 and s1 == 0 and all_cu and migrations >= 1:
+            if p1 == 0 and s1 == 0 and caught_up(st):
                 t_fully_evacuated = round(now_rel - t_inject, 2)
+                st_evac = st
                 break
+            # Keep only the current batch and its last plan-free predecessor.
+            if st["raft"]["expansion"] is None:
+                history.clear()
+            history.append(st)
             time.sleep(0.3)
         if t_fully_evacuated is None:
             st_fail = get_status(status_port)
@@ -189,56 +358,23 @@ def run(args, work):
                 f"counts={tablet_counts(st_fail)} raft={st_fail['raft']}"
             )
 
-        st_evac = get_status(status_port)
-        migrations_at_evac = st_evac["raft"]["slow_disk"]["migrations_triggered"]
+        hold = EvacuationHold(history, st_evac, now, deadline, args.tablets, args.sustained_hold_seconds)
+        del history
+        hold.observe(get_status(status_port), time.monotonic())
 
         # Phase 2b (F1 regression): hold delay at 85 ms for >= 5 minutes (300 s by default).
         # Node 1 must stay at 0 tablets, remain suspect, and never trigger new migrations.
         t_hold_start = time.monotonic() - origin
         hold_deadline = time.monotonic() + args.sustained_hold_seconds
-        hold_polls = 0
-        max_node1_primaries = 0
-        max_node1_secondaries = 0
-        max_migrations_during_hold = migrations_at_evac
-        suspect_held_all_polls = True
-        expansion_seen_during_hold = False
-        first_violation = None
-
         while time.monotonic() < hold_deadline:
             st = get_status(status_port)
-            p1, s1, p, s = tablet_counts(st)
-            sd = st["raft"].get("slow_disk", {})
-            migs = sd.get("migrations_triggered", 0)
-            suspects = sd.get("suspect_nodes", [])
-            expansion = st["raft"].get("expansion")
-            hold_polls += 1
-            max_node1_primaries = max(max_node1_primaries, p1)
-            max_node1_secondaries = max(max_node1_secondaries, s1)
-            max_migrations_during_hold = max(max_migrations_during_hold, migs)
-            if 1 not in suspects:
-                suspect_held_all_polls = False
-            if expansion is not None:
-                expansion_seen_during_hold = True
-            if first_violation is None and (
-                p1 != 0
-                or s1 != 0
-                or migs != migrations_at_evac
-                or 1 not in suspects
-                or expansion is not None
-            ):
-                first_violation = {
-                    "elapsed_hold_s": round((time.monotonic() - origin) - t_hold_start, 2),
-                    "primaries": p,
-                    "secondaries": s,
-                    "migrations_triggered": migs,
-                    "migrations_at_evac": migrations_at_evac,
-                    "suspect_nodes": suspects,
-                    "expansion": expansion,
-                }
+            now = time.monotonic()
+            hold.observe(st, now, (now - origin) - t_hold_start)
             time.sleep(1.0)
 
         t_heal = time.monotonic() - origin
         st_hold_end = get_status(status_port)
+        hold.observe(st_hold_end, time.monotonic(), t_heal - t_hold_start, end=True)
         migrations_at_hold_end = st_hold_end["raft"]["slow_disk"]["migrations_triggered"]
 
         # Phase 3: clear slow disk -> verify local recovery probes clear suspicion & rebalance
@@ -248,12 +384,9 @@ def run(args, work):
         while time.monotonic() < deadline:
             st = get_status(status_port)
             _, _, p, s = tablet_counts(st)
-            all_cu = all(
-                t["primary_caught_up"] and t["secondary_caught_up"] for t in st["tablets"]
-            )
             suspects = st["raft"].get("slow_disk", {}).get("suspect_nodes", [])
             if (
-                all_cu
+                caught_up(st)
                 and (1 not in suspects)
                 and (max(p) - min(p) <= 1)
                 and (max(s) - min(s) <= 1)
@@ -318,16 +451,17 @@ def run(args, work):
             "sustained_hold": {
                 "target_seconds": args.sustained_hold_seconds,
                 "actual_seconds": round(t_heal - t_hold_start, 2),
-                "polls": hold_polls,
-                "max_node1_primaries": max_node1_primaries,
-                "max_node1_secondaries": max_node1_secondaries,
-                "migrations_at_evac": migrations_at_evac,
+                "polls": hold.polls,
+                "max_node1_primaries": hold.max_p,
+                "max_node1_secondaries": hold.max_s,
+                "migrations_at_evac": hold.migrations,
                 "migrations_at_hold_end": migrations_at_hold_end,
-                "max_migrations_during_hold": max_migrations_during_hold,
-                "migrations_delta": max_migrations_during_hold - migrations_at_evac,
-                "suspect_held_all_polls": suspect_held_all_polls,
-                "expansion_seen_during_hold": expansion_seen_during_hold,
-                "first_violation": first_violation,
+                "max_migrations_during_hold": hold.max_migrations,
+                "migrations_delta": hold.max_migrations - hold.migrations,
+                "suspect_held_all_polls": hold.suspect_held,
+                "expansion_seen_during_hold": hold.first_expansion is not None,
+                "first_expansion": hold.first_expansion,
+                "first_violation": hold.first_violation,
             },
             "phases": {
                 "healthy_baseline": win_stats(records_snap, 1.0, t_inject),
@@ -345,16 +479,16 @@ def run(args, work):
         print(json.dumps(report, indent=2))
 
         assert missing == 0, f"missing {missing} acknowledged samples out of {checked}"
-        assert first_violation is None, f"sustained 85ms hold failed: {first_violation}"
-        assert max_node1_primaries == 0 and max_node1_secondaries == 0, (
+        assert hold.first_violation is None, f"sustained 85ms hold failed: {hold.first_violation}"
+        assert hold.max_p == 0 and hold.max_s == 0, (
             f"node 1 received tablets during sustained slow hold: "
-            f"p1_max={max_node1_primaries}, s1_max={max_node1_secondaries}"
+            f"p1_max={hold.max_p}, s1_max={hold.max_s}"
         )
-        assert max_migrations_during_hold == migrations_at_evac, (
+        assert hold.max_migrations == hold.migrations, (
             f"migrations_triggered grew during sustained slow hold: "
-            f"{migrations_at_evac} -> {max_migrations_during_hold}"
+            f"{hold.migrations} -> {hold.max_migrations}"
         )
-        assert suspect_held_all_polls, "node 1 dropped out of suspect_nodes during sustained hold"
+        assert hold.suspect_held, "node 1 dropped out of suspect_nodes during sustained hold"
         assert t_rebalanced is not None, (
             f"node 1 did not recover and rebalance within {args.rebalance_timeout}s: "
             f"placement={tablet_counts(st_after)[2:]} slow_disk={st_after['raft'].get('slow_disk')}"
