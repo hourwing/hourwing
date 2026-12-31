@@ -270,6 +270,19 @@ class Quickstart(unittest.TestCase):
             self.assertEqual(port.get("host_ip"), "127.0.0.1", port)
         self._assert_portal_entry(config, "28381", "13000")
 
+    def test_console_mobile_table_css_contract(self):
+        css = (HERE / "console/console.css").read_text(encoding="utf-8")
+        table_wrap = re.search(r"\.table-wrap\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(table_wrap)
+        self.assertRegex(table_wrap.group(1), r"scroll-margin-top:\s*[1-9]\d*px")
+        self.assertRegex(table_wrap.group(1), r"padding-right:\s*[1-9]\d*px")
+        mobile_block = re.search(r"@media\s*\(max-width:\s*760px\)\s*\{([\s\S]*?)\n\}", css)
+        self.assertIsNotNone(mobile_block)
+        self.assertRegex(
+            mobile_block.group(1),
+            r"\.header-inner,\s*\.wrap\s*\{\s*width:\s*calc\(100%\s*-\s*32px\);\s*\}",
+        )
+
     @unittest.skipUnless(os.environ.get("HOURWING_TEST_NGINX") == "1", "requires a local Docker daemon")
     def test_local_site_with_nginx(self):
         cases = (
