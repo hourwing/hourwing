@@ -29,7 +29,12 @@ def services(overrides=None):
     if overrides:
         env.update(overrides)
     config = subprocess.check_output(
-        ["docker", "compose", "-f", HERE / "docker-compose.yml", "config", "--format", "json"],
+        [
+            "docker", "compose",
+            "--env-file", os.devnull,
+            "-f", HERE / "docker-compose.yml",
+            "config", "--format", "json",
+        ],
         env=env,
     )
     return json.loads(config)["services"]
@@ -54,9 +59,12 @@ class _PageLinkParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self._in_launch_tip = False
+        self._hero_depth = 0
         self._current_a = None
         self._current_zh_span = None
         self.all_links = []
+        self.hero_links = []
+        self.all_zh_texts = []
         self.launch_tip_links = []
         self.launch_tip_text_parts = []
         self.launch_tip_p_has_data_zh = False
@@ -64,18 +72,31 @@ class _PageLinkParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attr_map = dict(attrs)
+        if "data-zh" in attr_map:
+            self.all_zh_texts.append(attr_map["data-zh"])
+        if tag == "section":
+            classes = attr_map.get("class", "").split()
+            if self._hero_depth > 0 or "hero" in classes:
+                self._hero_depth += 1
         if tag == "p" and attr_map.get("data-tip") == "launch":
             self._in_launch_tip = True
             self.launch_tip_p_has_data_zh = "data-zh" in attr_map
         elif tag == "span" and self._in_launch_tip and "data-zh" in attr_map:
             self._current_zh_span = {"en": "", "zh": attr_map["data-zh"]}
         elif tag == "a":
-            self._current_a = {"href": attr_map.get("href", ""), "text": "", "in_launch": self._in_launch_tip}
+            self._current_a = {
+                "href": attr_map.get("href", ""),
+                "text": "",
+                "in_launch": self._in_launch_tip,
+                "in_hero": self._hero_depth > 0,
+            }
 
     def handle_endtag(self, tag):
         if tag == "a" and self._current_a is not None:
             entry = (self._current_a["href"], self._current_a["text"].strip())
             self.all_links.append(entry)
+            if self._current_a["in_hero"]:
+                self.hero_links.append(entry)
             if self._current_a["in_launch"]:
                 self.launch_tip_links.append(entry)
             self._current_a = None
@@ -84,6 +105,8 @@ class _PageLinkParser(HTMLParser):
             self._current_zh_span = None
         elif tag == "p" and self._in_launch_tip:
             self._in_launch_tip = False
+        elif tag == "section" and self._hero_depth > 0:
+            self._hero_depth -= 1
 
     def handle_data(self, data):
         if self._current_a is not None:
@@ -197,14 +220,25 @@ class Quickstart(unittest.TestCase):
         self.assertTrue(tip_href.startswith("/") and not tip_href.startswith("//"), tip_href)
         for origin in (f"http://localhost:{console_port}/", f"http://127.0.0.1:{console_port}/"):
             self.assertEqual(urljoin(origin, tip_href), f"{origin.rstrip('/')}/console/#query")
+        self.assertIn("/console/", tip_label)
         tip_text = "".join(portal.launch_tip_text_parts)
+        tip_zh_text = "".join(zh for _, zh in portal.launch_tip_zh_spans)
         for fixed_port in OVERRIDABLE_UI_PORTS:
             self.assertNotIn(fixed_port, tip_text)
+            self.assertNotIn(fixed_port, tip_zh_text)
         self.assertNotIn("18381", tip_label)
+        self.assertIn("HOURWING_CONSOLE_PORT", tip_text)
+        self.assertIn("HOURWING_CONSOLE_PORT", tip_zh_text)
         self.assertFalse(portal.launch_tip_p_has_data_zh)
         self.assertTrue(portal.launch_tip_zh_spans)
         for en_text, zh_text in portal.launch_tip_zh_spans:
             self.assertTrue(en_text and zh_text, (en_text, zh_text))
+        hero_console_links = [href for href, _ in portal.hero_links if "/console/" in href]
+        self.assertEqual(len(hero_console_links), 1, portal.hero_links)
+        hero_href = hero_console_links[0]
+        self.assertTrue(hero_href.startswith("/") and not hero_href.startswith("//"), hero_href)
+        for origin in (f"http://localhost:{console_port}/", f"http://127.0.0.1:{console_port}/"):
+            self.assertEqual(urljoin(origin, hero_href), f"{origin.rstrip('/')}/console/#query")
         portal_hrefs = {href for href, _ in portal.all_links}
         for route in ("/", "/bench/", "/console/", "/grafana/", "/console/#query"):
             self.assertIn(route, portal_hrefs)
@@ -212,12 +246,16 @@ class Quickstart(unittest.TestCase):
         hardcoded = re.compile(
             r"https?://(?:localhost|127\.0\.0\.1):(?:" + "|".join(OVERRIDABLE_UI_PORTS) + r")\b"
         )
+        hardcoded_host_port = re.compile(
+            r"(?:localhost|127\.0\.0\.1):(?:" + "|".join(OVERRIDABLE_UI_PORTS) + r")\b"
+        )
         for page in ("portal.html", "console.html", "index.html"):
             parsed = parse_html_links((HERE / "console" / page).read_text(encoding="utf-8"))
             for href, label in parsed.all_links:
                 self.assertIsNone(hardcoded.search(href), f"{page} link hardcodes UI port: {href}")
-                self.assertNotRegex(label, r"(?:localhost|127\.0\.0\.1):(?:" + "|".join(OVERRIDABLE_UI_PORTS) + r")\b",
-                                    f"{page} label hardcodes UI port: {label}")
+                self.assertIsNone(hardcoded_host_port.search(label), f"{page} label hardcodes UI port: {label}")
+            for zh_attr in parsed.all_zh_texts:
+                self.assertIsNone(hardcoded_host_port.search(zh_attr), f"{page} data-zh hardcodes UI port: {zh_attr}")
 
     def test_compose_port_overrides(self):
         config = services({
