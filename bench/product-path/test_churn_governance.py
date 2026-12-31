@@ -244,6 +244,114 @@ class GovernanceLedgerTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "missing routes"):
             cg.validate_route_acks({"route_acks": missing_acks}, urls, 625 * 120)
 
+    def test_w8_response_consistency_catches_cross_minute_partition_mismatch(self):
+        # Complete v2 response where summary dropped an expiring bucket on one node while
+        # cut-anchored attribution retained it -> MUST fail with conservation mismatch.
+        broken = {
+            "status": "success",
+            "data": {
+                "enabled": True,
+                "partial": False,
+                "generated_at_ms": 1_800_000_060_120,
+                "coverage": {
+                    "as_of_ms": 1_800_000_059_000,
+                    "bucket_start_ms": 1_799_999_940_000,
+                    "history_complete": True,
+                    "baseline_complete": True,
+                    "window_complete": False,
+                },
+                "totals": {
+                    "active_series": 50,
+                    "new_series_in_window": 14,
+                    "attributed_new_series": 20,
+                    "pure_churn_attributed_new_series": 20,
+                    "initial_new_series": 0,
+                    "recombination_new_series": 0,
+                    "incomplete_new_series": 0,
+                    "overflow_active_series": 0,
+                },
+                "top_products": [{"product": "t1:p1", "new_series": 14}],
+            },
+        }
+        errs = cg.validate_cardinality_response_consistency(broken)
+        self.assertTrue(any("conservation mismatch" in e for e in errs), errs)
+        self.assertTrue(any("attributed_new_series=20 > new_series_in_window=14" in e for e in errs), errs)
+
+        # Forward skew where summary counted an extra bucket beyond cut-anchored attribution -> MUST also fail.
+        overcounted = {
+            "enabled": True,
+            "partial": False,
+            "generated_at_ms": 1_800_000_060_050,
+            "coverage": {
+                "as_of_ms": 1_800_000_059_000,
+                "bucket_start_ms": 1_799_999_940_000,
+                "history_complete": True,
+                "baseline_complete": True,
+            },
+            "totals": {
+                "active_series": 50,
+                "new_series_in_window": 25,
+                "attributed_new_series": 20,
+                "pure_churn_attributed_new_series": 20,
+                "initial_new_series": 0,
+                "recombination_new_series": 0,
+                "incomplete_new_series": 0,
+                "overflow_active_series": 0,
+            },
+        }
+        errs_over = cg.validate_cardinality_response_consistency(overcounted)
+        self.assertTrue(any("conservation mismatch" in e for e in errs_over), errs_over)
+
+    def test_w8_response_consistency_allows_valid_edge_cases_and_compat_payloads(self):
+        # 1. Valid complete v2 response with recombination, single-label-only initial metric
+        #    (attributed < initial), truncated Top-N (shares < 100%), multi-label overlap
+        #    (sum(top_labels) > total), HLL distinct estimates, AND cross-minute generated_at_ms
+        #    after a fixed engine aligns summary and attribution to cut_ms -> MUST pass.
+        valid_complex = {
+            "enabled": True,
+            "partial": False,
+            "generated_at_ms": 1_800_000_060_010,
+            "coverage": {
+                "as_of_ms": 1_800_000_059_000,
+                "bucket_start_ms": 1_799_999_940_000,
+                "history_complete": True,
+                "baseline_complete": True,
+                "window_complete": False,
+            },
+            "totals": {
+                "active_series": 120,
+                "new_series_in_window": 25,
+                "attributed_new_series": 18,
+                "pure_churn_attributed_new_series": 15,
+                "initial_new_series": 7,
+                "recombination_new_series": 3,
+                "incomplete_new_series": 0,
+                "overflow_active_series": 0,
+            },
+            "top_tenants": [{"tenant": "t1", "new_series": 18}],  # truncated (< 25)
+            "top_labels": [
+                {"label": "env", "new_series": 25, "distinct_new_values": 1},
+                {"label": "pod", "new_series": 20, "distinct_new_values": 54},  # overlap + HLL
+            ],
+            "churn_attribution": {
+                "by_label": [
+                    {"label": "zone", "attributed_new_series": 5, "new_series_with_label": 2, "churn_share_pct": 20.0}
+                ],
+            },
+        }
+        self.assertEqual(cg.validate_cardinality_response_consistency(valid_complex), [])
+
+        # 2. history_gap / baseline_incomplete, partial=True, overflow>0, disabled, and legacy/compat
+        #    payloads without v2 partition keys MUST NOT false-positive.
+        for skip_case in (
+            {**valid_complex, "enabled": False, "totals": {**valid_complex["totals"], "new_series_in_window": 0}},
+            {**valid_complex, "partial": True, "totals": {**valid_complex["totals"], "new_series_in_window": 1}},
+            {**valid_complex, "coverage": {**valid_complex["coverage"], "baseline_complete": False}, "totals": {**valid_complex["totals"], "new_series_in_window": 1}},
+            {**valid_complex, "totals": {**valid_complex["totals"], "overflow_active_series": 4, "new_series_in_window": 1}},
+            {"enabled": True, "partial": False, "totals": {"active_series": 8, "new_series_in_window": 8}},
+        ):
+            self.assertEqual(cg.validate_cardinality_response_consistency(skip_case), [], skip_case)
+
 
 if __name__ == "__main__":
     unittest.main()

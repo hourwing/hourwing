@@ -619,6 +619,8 @@ class _ConsolePoller:
         self.cardinality_latencies_ms: list[float] = []
         self.errors: int = 0
         self.partial_responses: int = 0
+        self.consistency_errors: int = 0
+        self.first_consistency_error: str | None = None
         self.max_cut_age_ms: int = 0
 
     def start(self) -> None:
@@ -639,6 +641,8 @@ class _ConsolePoller:
             "polls": len(self.cardinality_latencies_ms),
             "errors": self.errors,
             "partial_responses": self.partial_responses,
+            "consistency_errors": self.consistency_errors,
+            "first_consistency_error": self.first_consistency_error,
             "cluster_p50_ms": _pct(self.cluster_latencies_ms, 0.50),
             "cluster_p99_ms": _pct(self.cluster_latencies_ms, 0.99),
             "cardinality_p50_ms": _pct(self.cardinality_latencies_ms, 0.50),
@@ -671,6 +675,13 @@ class _ConsolePoller:
                     data = json.loads(body).get("data", {})
                     if data.get("partial"):
                         self.partial_responses += 1
+                    else:
+                        c_errs = validate_cardinality_response_consistency(data)
+                        if c_errs:
+                            self.consistency_errors += 1
+                            self.errors += 1
+                            if self.first_consistency_error is None:
+                                self.first_consistency_error = c_errs[0]
                     cov = data.get("coverage", {})
                     as_of = cov.get("as_of_ms")
                     if isinstance(as_of, int):
@@ -748,11 +759,135 @@ def parse_metric_value(metrics_text: str, name: str) -> float | None:
     return None
 
 
+_MUTUALLY_EXCLUSIVE_NEW_SERIES_KEYS: tuple[str, ...] = (
+    "pure_churn_attributed_new_series",
+    "initial_new_series",
+    "recombination_new_series",
+    "incomplete_new_series",
+)
+
+
+def _is_nonneg_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def validate_cardinality_response_consistency(response_or_data: dict) -> list[str]:
+    """Validate exact new-series conservation within one `/api/v1/status/cardinality` response.
+
+    Enforces exact conservation only when the response guarantees complete v2 semantics:
+    `enabled` is not False, `partial` is not True, no active-only fallback or node failures,
+    `coverage.baseline_complete` is True, `overflow_active_series == 0`, and all four mutually
+    exclusive new-series partition fields are present.
+
+    Does not assume Top-N sums or share percentages total 100% (truncation, rounding,
+    multi-label overlap, absent mandatory labels, or single-label initial metrics) and does
+    not constrain HLL `distinct_new_values` estimates or reject valid cross-minute responses
+    whose counts remain conserved.
+    """
+    if not isinstance(response_or_data, dict):
+        return ["cardinality response payload must be a JSON object"]
+    api_data = (
+        response_or_data["data"]
+        if isinstance(response_or_data.get("data"), dict) and "totals" not in response_or_data
+        else response_or_data
+    )
+    if api_data.get("enabled") is False:
+        return []
+    if api_data.get("partial") is True:
+        return []
+    if int(api_data.get("active_only_fallback_nodes") or 0) > 0:
+        return []
+    if api_data.get("failure_reasons"):
+        return []
+
+    coverage = api_data.get("coverage")
+    if not isinstance(coverage, dict) or coverage.get("baseline_complete") is not True:
+        return []
+
+    totals = api_data.get("totals")
+    if not isinstance(totals, dict):
+        return ["cardinality response missing totals object"]
+    if int(totals.get("overflow_active_series") or 0) > 0:
+        return []
+    if "new_series_in_window" not in totals or not all(
+        k in totals for k in _MUTUALLY_EXCLUSIVE_NEW_SERIES_KEYS
+    ):
+        return []
+
+    errors: list[str] = []
+    for k in ("new_series_in_window", *_MUTUALLY_EXCLUSIVE_NEW_SERIES_KEYS):
+        if not _is_nonneg_int(totals[k]):
+            errors.append(f"totals.{k}={totals[k]!r} must be a non-negative integer")
+    if errors:
+        return errors
+
+    new_in_window = totals["new_series_in_window"]
+    pure_churn = totals["pure_churn_attributed_new_series"]
+    initial_new = totals["initial_new_series"]
+    recomb = totals["recombination_new_series"]
+    incomplete = totals["incomplete_new_series"]
+    partition_sum = pure_churn + initial_new + recomb + incomplete
+
+    timing_ctx = (
+        f"as_of_ms={coverage.get('as_of_ms')}, "
+        f"generated_at_ms={api_data.get('generated_at_ms')}, "
+        f"bucket_start_ms={coverage.get('bucket_start_ms')}"
+    )
+    if new_in_window != partition_sum:
+        errors.append(
+            "totals.new_series_in_window conservation mismatch: "
+            f"new_series_in_window={new_in_window} != "
+            f"pure_churn({pure_churn}) + initial({initial_new}) + "
+            f"recombination({recomb}) + incomplete({incomplete}) = {partition_sum} "
+            f"(delta={new_in_window - partition_sum}; {timing_ctx})"
+        )
+
+    if "attributed_new_series" in totals:
+        attributed = totals["attributed_new_series"]
+        if not _is_nonneg_int(attributed):
+            errors.append(f"totals.attributed_new_series={attributed!r} must be a non-negative integer")
+        else:
+            if attributed < pure_churn:
+                errors.append(
+                    f"totals.attributed_new_series={attributed} < "
+                    f"pure_churn_attributed_new_series={pure_churn} ({timing_ctx})"
+                )
+            if attributed > pure_churn + initial_new:
+                errors.append(
+                    f"totals.attributed_new_series={attributed} > "
+                    f"pure_churn({pure_churn}) + initial({initial_new}) ({timing_ctx})"
+                )
+            if attributed > new_in_window:
+                errors.append(
+                    f"totals.attributed_new_series={attributed} > "
+                    f"new_series_in_window={new_in_window} ({timing_ctx})"
+                )
+
+    for array_name in ("top_tenants", "top_products", "top_metrics", "top_labels"):
+        rows = api_data.get(array_name)
+        if not isinstance(rows, list):
+            continue
+        for idx, row in enumerate(rows):
+            if not isinstance(row, dict) or "new_series" not in row:
+                continue
+            val = row["new_series"]
+            if not _is_nonneg_int(val):
+                errors.append(f"{array_name}[{idx}].new_series={val!r} must be a non-negative integer")
+            elif val > new_in_window:
+                errors.append(
+                    f"{array_name}[{idx}].new_series={val} > "
+                    f"totals.new_series_in_window={new_in_window} ({timing_ctx})"
+                )
+
+    return errors
+
+
 def compare_against_ledger(api_data: dict, expected: dict) -> list[str]:
     """Compare `/api/v1/status/cardinality` response against independent GovernanceLedger truth."""
     errors: list[str] = []
     if api_data.get("partial") is True:
         errors.append("API returned partial=True; incomplete results cannot satisfy ground-truth check")
+    errors.extend(validate_cardinality_response_consistency(api_data))
     totals = api_data.get("totals", {})
     if totals.get("overflow_active_series", 0) > 0:
         errors.append(f"totals.overflow_active_series={totals.get('overflow_active_series')} > 0")
@@ -900,12 +1035,15 @@ def run_truth(args: argparse.Namespace) -> dict:
             truth_errors = compare_against_ledger(global_resp["data"], expected)
 
             scoped_resp = get_json(ports[2], "/r/beta:search/api/v1/status/cardinality?window=15m&limit=20")
+            scoped_consistency_errors = validate_cardinality_response_consistency(scoped_resp["data"])
+            truth_errors.extend(f"scoped(beta:search): {e}" for e in scoped_consistency_errors)
             scoped_text = json.dumps(scoped_resp)
             isolation_ok = (
                 "acme" not in scoped_text
                 and "http_requests_total" not in scoped_text
                 and scoped_resp["data"]["totals"]["active_series"] == 300
                 and [r["label"] for r in scoped_resp["data"]["churn_attribution"]["by_label"]] == ["shard"]
+                and not scoped_consistency_errors
             )
 
             over_active = [
@@ -1151,6 +1289,9 @@ def _measure_write_run(
                     )
 
             pre_gov = get_json(ports[0], f"/api/v1/status/cardinality?window={console_window}&limit=10")["data"]
+            pre_gov_errors = validate_cardinality_response_consistency(pre_gov)
+            if pre_gov_errors:
+                raise RuntimeError(f"pre-segment cardinality status inconsistent: {pre_gov_errors}")
             pre_new = int(pre_gov["totals"].get("new_series_in_window", 0))
 
             if console_poll:
@@ -1203,6 +1344,9 @@ def _measure_write_run(
             post_gov = get_json(ports[0], f"/api/v1/status/cardinality?window={console_window}&limit=10")["data"]
             if post_gov.get("partial"):
                 raise RuntimeError("post-segment cardinality status returned partial=True")
+            post_gov_errors = validate_cardinality_response_consistency(post_gov)
+            if post_gov_errors:
+                raise RuntimeError(f"post-segment cardinality status inconsistent: {post_gov_errors}")
             post_new = int(post_gov["totals"].get("new_series_in_window", 0))
             return {
                 "governance_enabled": governance_enabled,
@@ -1364,6 +1508,26 @@ def run_overhead(args: argparse.Namespace) -> dict:
     }
 
 
+def run_check_response(args: argparse.Namespace) -> dict:
+    checks = []
+    all_pass = True
+    for resp_path in args.response:
+        payload = json.loads(resp_path.read_text(encoding="utf-8"))
+        errors = validate_cardinality_response_consistency(payload)
+        ok = not errors
+        all_pass = all_pass and ok
+        checks.append({
+            "path": str(resp_path),
+            "passed": ok,
+            "errors": errors,
+        })
+    return {
+        "subcommand": "check-response",
+        "passed": all_pass,
+        "checks": checks,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1372,6 +1536,13 @@ def main() -> int:
     p_truth.add_argument("--binary", required=True)
     p_truth.add_argument("--tablets", type=int, default=16)
     p_truth.add_argument("--out", type=Path)
+
+    p_check = sub.add_parser(
+        "check-response",
+        help="Offline within-response consistency validation for saved /api/v1/status/cardinality JSON payloads",
+    )
+    p_check.add_argument("--response", type=Path, action="append", required=True)
+    p_check.add_argument("--out", type=Path)
 
     p_ovh = sub.add_parser("overhead", help="B2 pre-registered low-noise ABBA/BAAB ON vs OFF overhead benchmark")
     p_ovh.add_argument("--binary", required=True)
@@ -1391,7 +1562,12 @@ def main() -> int:
     p_ovh.add_argument("--out", type=Path)
 
     args = parser.parse_args()
-    result = run_truth(args) if args.cmd == "truth" else run_overhead(args)
+    if args.cmd == "truth":
+        result = run_truth(args)
+    elif args.cmd == "check-response":
+        result = run_check_response(args)
+    else:
+        result = run_overhead(args)
     text = json.dumps(result, indent=2)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
