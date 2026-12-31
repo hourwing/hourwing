@@ -765,6 +765,23 @@ impl PrimaryCardinality {
             .snapshot(self.wall_ms, window_ms, &self.active_by_scope, scope_filter)
     }
 
+    pub(super) fn governance_snapshot_at(
+        &mut self,
+        window_ms: i64,
+        cut_ms: i64,
+        scope_filter: Option<&BTreeSet<ScopeId>>,
+    ) -> governance::NodeGovernanceSnapshot {
+        self.prepare_governance_capture();
+        self.governance.snapshot_read_only(
+            self.wall_ms,
+            cut_ms,
+            window_ms,
+            &self.active_by_scope,
+            scope_filter,
+            true,
+        )
+    }
+
     #[inline]
     pub(in crate::runtime) fn can_capture_governance_read_only(&self) -> bool {
         let now = self.current_wall_ms();
@@ -790,8 +807,11 @@ impl PrimaryCardinality {
         i64,
     ) {
         let wall_ms = self.current_wall_ms();
+        // The exclusive end is the minute boundary after the gateway cut. Keep the
+        // actual capture time for generation and for undoing later active-set deltas.
         let summary = self.governance.snapshot_read_only(
             wall_ms,
+            window_end_ms.saturating_sub(1),
             window_ms,
             &self.active_by_scope,
             scope_filter,
@@ -1478,6 +1498,14 @@ impl PrimaryCardinality {
         (scope_blocks, fast_initial, continuous_since_ms)
     }
 
+    fn prepare_governance_capture(&mut self) {
+        self.expire();
+        let now_minute = self.wall_ms.div_euclid(EXPIRY_BUCKET_MS);
+        self.governance
+            .churn
+            .prune(now_minute, &mut self.governance.registry);
+    }
+
     #[allow(clippy::type_complexity)]
     pub(in crate::runtime) fn capture_compact_governance_mut(
         &mut self,
@@ -1493,11 +1521,7 @@ impl PrimaryCardinality {
         BTreeMap<ScopeId, Vec<governance::CompactMetricAttributionEntry>>,
         i64,
     ) {
-        self.expire();
-        let now_minute = self.wall_ms.div_euclid(EXPIRY_BUCKET_MS);
-        self.governance
-            .churn
-            .prune(now_minute, &mut self.governance.registry);
+        self.prepare_governance_capture();
         self.capture_compact_governance_read_only(
             window_ms,
             window_start_ms,
@@ -2813,6 +2837,220 @@ impl CardinalityGroup {
                 .enforcer
                 .settle_cardinality_held(scope, tenant, mirror_settle_new, 0, now);
         }
+    }
+}
+
+#[cfg(test)]
+mod governance_cut {
+    use super::*;
+    use governance::{
+        aggregate_cluster_governance_exact, build_cluster_exact_attribution_and_coverage,
+        CardinalityStatusRpcRequest, GovernanceCollectionReport, GovernanceProjection,
+        PeerGovernanceOutcome, GOVERNANCE_RPC_PROTOCOL_V2,
+    };
+
+    const WINDOW_MS: i64 = 120_000;
+
+    fn open_primary(root: &Path) -> Arc<ClusterRuntime> {
+        let mut cfg = ClusterRuntimeConfig::new(root);
+        cfg.node_count = 1;
+        cfg.tablet_count = 1;
+        let specs = build_uniform_shared_specs(1, 1).unwrap();
+        let control =
+            LocalControlPlane::new(&[NodeId(1)], &specs, &[], LeaseTimingConfig::default())
+                .unwrap();
+        let peers = BTreeMap::from([(1, SocketAddr::from(([127, 0, 0, 1], 0)))]);
+        let card = PrimaryCardinality::new(cfg.quota_limits, Default::default(), None);
+        let runtime = ClusterRuntime::open_product(
+            cfg,
+            NodeRole::All,
+            Arc::new(control),
+            Arc::new(SystemMonoClock::new()),
+            ProductRuntime {
+                cluster_name: "governance-cut".into(),
+                rpc: PeerRpc::for_test(1, Arc::new(peers)),
+                generation: "first".into(),
+                writes: Default::default(),
+                fanout: Default::default(),
+                scheduler: Default::default(),
+                cardinality: RwLock::new(card),
+                governance_snapshot_cache: Mutex::default(),
+                local_429_cache: Mutex::default(),
+                quota_explain: Default::default(),
+                maintenance: Default::default(),
+                maintenance_backlog: Default::default(),
+                maintenance_gate: Default::default(),
+                repair: Default::default(),
+                backup_op_lock: Mutex::new(()),
+                backup_v2: Mutex::default(),
+                backup_control: None,
+                local_disk: None,
+                local_draining: None,
+                node_admin: None,
+                raft_status: None,
+                _dir_lock: None,
+            },
+            &specs,
+            false,
+        )
+        .unwrap();
+        runtime.product_heartbeat();
+        runtime
+    }
+
+    fn populate(runtime: &ClusterRuntime) -> i64 {
+        let card = &runtime.product().unwrap().cardinality;
+        // Pin the monotonic wall floor ahead of SystemTime. M1 establishes the baseline,
+        // M2 leaves the window at M4, and M3 remains in both windows.
+        let m4 =
+            (card.read().current_wall_ms().div_euclid(EXPIRY_BUCKET_MS) + 1000) * EXPIRY_BUCKET_MS;
+        for (ago, count) in [(3, 3), (2, 9), (1, 3)] {
+            let timestamp = m4 - ago * EXPIRY_BUCKET_MS + 15_000;
+            card.write().wall_ms = timestamp;
+            let mut input = Vec::new();
+            for i in 0..count {
+                let pod = format!("pod-{ago}-{i}");
+                encode_series(
+                    &mut input,
+                    &[("__name__", "m_n3"), ("pod", pod.as_str())],
+                    &[RemoteSample {
+                        timestamp,
+                        value: 1.0,
+                    }],
+                );
+            }
+            let written = runtime
+                .ingest_remote_write(
+                    "/api/v1/write",
+                    &[],
+                    WriteProtocol::V1,
+                    &snappy_compress(&input),
+                    &input,
+                )
+                .unwrap();
+            assert_eq!(written.floats, count);
+        }
+        card.write().wall_ms = m4 + 124;
+        m4
+    }
+
+    enum Capture {
+        Local,
+        CompactRpc,
+        LegacyRpc,
+    }
+
+    fn check_v2(path: Capture) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = open_primary(dir.path());
+        let m4 = populate(&runtime);
+        let product = runtime.product().unwrap();
+        for (cut_ms, expected, covered, rate) in [(m4 - 1000, 12, 119, 0.1), (m4, 3, 60, 0.025)] {
+            let snap = match path {
+                Capture::Local => {
+                    runtime
+                        .local_cardinality_governance_compact(
+                            product, WINDOW_MS, cut_ms, None, None, None,
+                        )
+                        .unwrap()
+                        .0
+                }
+                Capture::CompactRpc | Capture::LegacyRpc => {
+                    let mut req = json!({
+                        "window_ms": WINDOW_MS,
+                        "protocol_version": GOVERNANCE_RPC_PROTOCOL_V2,
+                        "cut_ms": cut_ms,
+                        "projection": GovernanceProjection::ExactAttributionPage,
+                    });
+                    if matches!(path, Capture::CompactRpc) {
+                        req["compact_mode"] = json!(true);
+                    }
+                    runtime
+                        .local_cardinality_governance_with_cancel(
+                            serde_json::from_value(req).unwrap(),
+                            None,
+                            None,
+                        )
+                        .unwrap()
+                }
+            };
+            assert_eq!(snap.cut_ms, Some(cut_ms));
+            assert!(snap.next_cursor.is_none());
+            let legacy = matches!(path, Capture::LegacyRpc);
+            assert_eq!(snap.exact_created_page.is_some(), legacy);
+            assert_eq!(snap.exact_compact_metrics.is_some(), !legacy);
+            let outcome = PeerGovernanceOutcome::Complete(snap);
+            let (snaps, report) = GovernanceCollectionReport::from_outcomes(vec![outcome]);
+            let (exact, coverage) =
+                build_cluster_exact_attribution_and_coverage(&snaps, &report, 120, cut_ms);
+            let card = product.cardinality.read();
+            let response = aggregate_cluster_governance_exact(
+                &snaps,
+                &BTreeMap::from([(ScopeId::DEFAULT.0, "default".into())]),
+                card.config(),
+                card.defaults(),
+                50,
+                120,
+                report.partial,
+                false,
+                Some(&report),
+                exact.as_ref(),
+                Some(&coverage),
+            );
+            let data = &response["data"];
+            assert_eq!(data["generated_at_ms"], m4 + 124);
+            assert_eq!(data["partial"], false);
+            assert_eq!(data["coverage"]["as_of_ms"], cut_ms);
+            assert_eq!(data["coverage"]["covered_seconds"], covered);
+            assert_eq!(data["coverage"]["baseline_complete"], true);
+            assert_eq!(data["totals"]["active_series"], 15);
+            assert_eq!(data["totals"]["pure_churn_attributed_new_series"], expected);
+            assert_eq!(data["totals"]["new_series_in_window"], expected);
+            assert_eq!(data["totals"]["new_series_per_sec"], rate);
+            for key in ["top_tenants", "top_products", "top_metrics", "top_labels"] {
+                assert_eq!(data[key][0]["new_series"], expected, "{key}");
+                let by_rate = &data[format!("{key}_by_rate")][0];
+                assert_eq!(by_rate["new_series"], expected);
+                assert_eq!(by_rate["new_series_per_sec"], rate);
+            }
+            let pod = &data["churn_attribution"]["by_product_label"][0];
+            assert_eq!(pod["label"], "pod");
+            assert_eq!(pod["attributed_new_series"], expected);
+            assert_eq!(pod["new_series_with_label"], expected);
+        }
+    }
+
+    #[test]
+    fn local_compact_uses_gateway_cut() {
+        check_v2(Capture::Local);
+    }
+
+    #[test]
+    fn rpc_compact_uses_gateway_cut() {
+        check_v2(Capture::CompactRpc);
+    }
+
+    #[test]
+    fn rpc_without_compact_mode_uses_gateway_cut() {
+        check_v2(Capture::LegacyRpc);
+    }
+
+    #[test]
+    fn v1_keeps_local_window_without_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = open_primary(dir.path());
+        let m4 = populate(&runtime);
+        let req = CardinalityStatusRpcRequest {
+            window_ms: WINDOW_MS,
+            ..Default::default()
+        };
+        let snap = runtime
+            .local_cardinality_governance_with_cancel(req, None, None)
+            .unwrap();
+        assert_eq!(snap.wall_ms, m4 + 124);
+        assert_eq!(snap.cut_ms, None);
+        assert_eq!(snap.accepted_version, None);
+        assert_eq!(snap.churn_scopes[0].new_series, 3);
     }
 }
 

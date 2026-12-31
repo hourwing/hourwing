@@ -3476,18 +3476,25 @@ impl GovernanceState {
     ) -> NodeGovernanceSnapshot {
         let now_minute = wall_ms.div_euclid(CHURN_BUCKET_MS);
         self.churn.prune(now_minute, &mut self.registry);
-        self.snapshot_read_only(wall_ms, window_ms, active_by_scope, scope_filter, true)
+        self.snapshot_read_only(
+            wall_ms,
+            wall_ms,
+            window_ms,
+            active_by_scope,
+            scope_filter,
+            true,
+        )
     }
 
     pub(crate) fn snapshot_read_only(
         &self,
         wall_ms: i64,
+        cut_ms: i64,
         window_ms: i64,
         active_by_scope: &FastHashMap<ScopeId, u64>,
         scope_filter: Option<&BTreeSet<ScopeId>>,
         include_metric_label_sketches: bool,
     ) -> NodeGovernanceSnapshot {
-        let now_minute = wall_ms.div_euclid(CHURN_BUCKET_MS);
         let allowed = |s: ScopeId| scope_filter.is_none_or(|set| set.contains(&s));
 
         let active_by_scope_total: BTreeMap<u32, u64> = active_by_scope
@@ -3521,11 +3528,8 @@ impl GovernanceState {
             });
         }
 
-        // Merge churn buckets across `[now_minute - window_buckets + 1, now_minute]`.
-        let window_buckets = (window_ms.max(CHURN_BUCKET_MS) + CHURN_BUCKET_MS - 1)
-            .div_euclid(CHURN_BUCKET_MS)
-            .clamp(1, MAX_CHURN_BUCKETS);
-        let min_minute = now_minute.saturating_sub(window_buckets - 1);
+        let min_minute = governance_window_start_ms(cut_ms, window_ms).div_euclid(CHURN_BUCKET_MS);
+        let cut_minute = cut_ms.div_euclid(CHURN_BUCKET_MS);
 
         struct MergedScope {
             new_series: u64,
@@ -3534,8 +3538,7 @@ impl GovernanceState {
             labels: BTreeMap<String, (u64, ValueSketch)>,
         }
         let mut merged: BTreeMap<u32, MergedScope> = BTreeMap::new();
-        for (&minute, bucket) in self.churn.buckets.range(min_minute..=now_minute) {
-            let _ = minute;
+        for (_, bucket) in self.churn.buckets.range(min_minute..=cut_minute) {
             for (&scope, sb) in &bucket.by_scope {
                 if !allowed(scope) || sb.new_series == 0 {
                     continue;

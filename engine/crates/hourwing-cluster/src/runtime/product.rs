@@ -2187,7 +2187,7 @@ impl ClusterRuntime {
         // Phase 1: short cardinality lock to capture summary + reconstructed baseline/created IDs.
         let (summary, id_sets, continuous_since_ms) = {
             let mut card = product.cardinality.write();
-            let summary = card.governance_snapshot(window_ms, filter);
+            let summary = card.governance_snapshot_at(window_ms, cut_ms, filter);
             let (sets, cont_since) =
                 if summary.enabled && projection != Some(GovernanceProjection::Summary) {
                     card.reconstruct_window_identities(window_start_ms, window_end_ms, filter)
