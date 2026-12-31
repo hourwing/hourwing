@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -10,19 +11,93 @@ import tempfile
 import time
 import unittest
 from contextlib import ExitStack
+from html.parser import HTMLParser
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
+from urllib.parse import urljoin
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "bench/product-path"))
 from wire import write_payload
 
+PORT_ENV_VARS = ("HOURWING_CONSOLE_PORT", "HOURWING_GRAFANA_PORT", "HOURWING_PROMETHEUS_PORT")
+OVERRIDABLE_UI_PORTS = ("18381", "3000", "9090")
 
-def services():
+
+def services(overrides=None):
+    env = {k: v for k, v in os.environ.items() if k not in PORT_ENV_VARS}
+    if overrides:
+        env.update(overrides)
     config = subprocess.check_output(
-        ["docker", "compose", "-f", HERE / "docker-compose.yml", "config", "--format", "json"]
+        ["docker", "compose", "-f", HERE / "docker-compose.yml", "config", "--format", "json"],
+        env=env,
     )
     return json.loads(config)["services"]
+
+
+def render_nginx_template(console_env):
+    template = (HERE / "config/console.nginx.conf.template").read_text(encoding="utf-8")
+    pattern = console_env.get("NGINX_ENVSUBST_FILTER", "")
+    selected = {
+        key: str(value)
+        for key, value in console_env.items()
+        if not pattern or re.search(pattern, key)
+    }
+    return re.sub(
+        r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",
+        lambda match: selected.get(match.group(1), match.group(0)),
+        template,
+    )
+
+
+class _PageLinkParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self._in_launch_tip = False
+        self._current_a = None
+        self._current_zh_span = None
+        self.all_links = []
+        self.launch_tip_links = []
+        self.launch_tip_text_parts = []
+        self.launch_tip_p_has_data_zh = False
+        self.launch_tip_zh_spans = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        if tag == "p" and attr_map.get("data-tip") == "launch":
+            self._in_launch_tip = True
+            self.launch_tip_p_has_data_zh = "data-zh" in attr_map
+        elif tag == "span" and self._in_launch_tip and "data-zh" in attr_map:
+            self._current_zh_span = {"en": "", "zh": attr_map["data-zh"]}
+        elif tag == "a":
+            self._current_a = {"href": attr_map.get("href", ""), "text": "", "in_launch": self._in_launch_tip}
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self._current_a is not None:
+            entry = (self._current_a["href"], self._current_a["text"].strip())
+            self.all_links.append(entry)
+            if self._current_a["in_launch"]:
+                self.launch_tip_links.append(entry)
+            self._current_a = None
+        elif tag == "span" and self._current_zh_span is not None:
+            self.launch_tip_zh_spans.append((self._current_zh_span["en"].strip(), self._current_zh_span["zh"].strip()))
+            self._current_zh_span = None
+        elif tag == "p" and self._in_launch_tip:
+            self._in_launch_tip = False
+
+    def handle_data(self, data):
+        if self._current_a is not None:
+            self._current_a["text"] += data
+        if self._current_zh_span is not None:
+            self._current_zh_span["en"] += data
+        if self._in_launch_tip:
+            self.launch_tip_text_parts.append(data)
+
+
+def parse_html_links(html):
+    parser = _PageLinkParser()
+    parser.feed(html)
+    return parser
 
 
 def stop(process):
@@ -31,15 +106,20 @@ def stop(process):
     process.wait(timeout=10)
 
 
-def http(port, path, body=None):
+def http_response(port, path, body=None):
     conn = HTTPConnection("127.0.0.1", port, timeout=5)
     try:
         headers = {"Content-Encoding": "snappy", "Content-Type": "application/x-protobuf"}
         conn.request("GET" if body is None else "POST", path, body, headers)
         response = conn.getresponse()
-        return response.status, response.read()
+        return response.status, response.read(), dict(response.getheaders())
     finally:
         conn.close()
+
+
+def http(port, path, body=None):
+    status, payload, _ = http_response(port, path, body)
+    return status, payload
 
 
 def eventually(check):
@@ -94,35 +174,107 @@ class Quickstart(unittest.TestCase):
                              "service_completed_successfully")
             self.assertEqual(config["hourwing-gateway"]["depends_on"][name]["condition"], "service_healthy")
             self.assertFalse(config[name]["environment"].get("HOURWING_RETENTION_PERIOD"))
+        self._assert_portal_entry(config, "18381", "3000")
+
+    def _assert_portal_entry(self, config, console_port, grafana_port):
+        console = config["console"]
+        self.assertEqual(console["ports"][0]["host_ip"], "127.0.0.1")
+        self.assertEqual(console["ports"][0]["target"], 8080)
+        self.assertEqual(console["ports"][0]["published"], console_port)
+        self.assertEqual(console["environment"]["HOURWING_GRAFANA_PORT"], grafana_port)
+        rendered_nginx = render_nginx_template(console["environment"])
+        self.assertNotIn("${HOURWING_", rendered_nginx)
+        self.assertIn("listen 8080;", rendered_nginx)
+        self.assertIn("try_files /portal.html =404;", rendered_nginx)
+        self.assertIn(f"rewrite ^/grafana(/.*)$ http://localhost:{grafana_port}$1 redirect;", rendered_nginx)
+        self.assertIn("limit_except GET { deny all; }", rendered_nginx)
+        self.assertIn("location / { return 404; }", rendered_nginx)
+
+        portal_html = (HERE / "console/portal.html").read_text(encoding="utf-8")
+        portal = parse_html_links(portal_html)
+        self.assertEqual(len(portal.launch_tip_links), 1)
+        tip_href, tip_label = portal.launch_tip_links[0]
+        self.assertTrue(tip_href.startswith("/") and not tip_href.startswith("//"), tip_href)
+        for origin in (f"http://localhost:{console_port}/", f"http://127.0.0.1:{console_port}/"):
+            self.assertEqual(urljoin(origin, tip_href), f"{origin.rstrip('/')}/console/#query")
+        tip_text = "".join(portal.launch_tip_text_parts)
+        for fixed_port in OVERRIDABLE_UI_PORTS:
+            self.assertNotIn(fixed_port, tip_text)
+        self.assertNotIn("18381", tip_label)
+        self.assertFalse(portal.launch_tip_p_has_data_zh)
+        self.assertTrue(portal.launch_tip_zh_spans)
+        for en_text, zh_text in portal.launch_tip_zh_spans:
+            self.assertTrue(en_text and zh_text, (en_text, zh_text))
+        portal_hrefs = {href for href, _ in portal.all_links}
+        for route in ("/", "/bench/", "/console/", "/grafana/", "/console/#query"):
+            self.assertIn(route, portal_hrefs)
+
+        hardcoded = re.compile(
+            r"https?://(?:localhost|127\.0\.0\.1):(?:" + "|".join(OVERRIDABLE_UI_PORTS) + r")\b"
+        )
+        for page in ("portal.html", "console.html", "index.html"):
+            parsed = parse_html_links((HERE / "console" / page).read_text(encoding="utf-8"))
+            for href, label in parsed.all_links:
+                self.assertIsNone(hardcoded.search(href), f"{page} link hardcodes UI port: {href}")
+                self.assertNotRegex(label, r"(?:localhost|127\.0\.0\.1):(?:" + "|".join(OVERRIDABLE_UI_PORTS) + r")\b",
+                                    f"{page} label hardcodes UI port: {label}")
+
+    def test_compose_port_overrides(self):
+        config = services({
+            "HOURWING_CONSOLE_PORT": "28381",
+            "HOURWING_GRAFANA_PORT": "13000",
+            "HOURWING_PROMETHEUS_PORT": "19090",
+        })
+        ports = [port for service in config.values() for port in service.get("ports", [])]
+        self.assertCountEqual([p["published"] for p in ports],
+                              ["9200", "9201", "9202", "9203", "19090", "13000", "28381"])
+        for port in ports:
+            self.assertEqual(port.get("host_ip"), "127.0.0.1", port)
+        self._assert_portal_entry(config, "28381", "13000")
 
     @unittest.skipUnless(os.environ.get("HOURWING_TEST_NGINX") == "1", "requires a local Docker daemon")
     def test_local_site_with_nginx(self):
-        config = services()["console"]
-        command = ["docker", "run", "--detach", "--rm", "--add-host", "hourwing-gateway:127.0.0.1",
-                   "--publish", "127.0.0.1::8080"]
-        for key, value in config["environment"].items():
-            command.extend(["--env", f"{key}={value}"])
-        for volume in config["volumes"]:
-            self.assertTrue(volume["read_only"])
-            command.extend(["--volume", f'{volume["source"]}:{volume["target"]}:ro'])
-        container = subprocess.check_output(command + [config["image"]], text=True).strip()
-        self.addCleanup(subprocess.check_call, ["docker", "stop", "--timeout", "3", container], stdout=subprocess.DEVNULL)
-        address = subprocess.check_output(["docker", "port", container, "8080/tcp"], text=True).strip()
-        host, port = address.split(":")
-        self.assertEqual(host, "127.0.0.1")
-        port = int(port)
-        eventually(lambda: self.assertEqual(http(port, "/")[0], 200))
+        cases = (
+            (None, "18381", "3000"),
+            ({"HOURWING_CONSOLE_PORT": "28381", "HOURWING_GRAFANA_PORT": "13000"}, "28381", "13000"),
+        )
         assets = HERE / "console"
-        paths = {"/": "portal.html", "/portal.css": "portal.css", "/portal.js": "portal.js",
-                 "/bench/": "index.html", "/bench/evolution.js": "evolution.js", "/bench/live.css": "live.css",
-                 "/console/": "console.html", "/console/console.js": "console.js", "/console/console.css": "console.css"}
-        for route, name in paths.items():
-            with self.subTest(route=route):
-                self.assertEqual(http(port, route), (200, (assets / name).read_bytes()))
-        [report] = [volume for volume in config["volumes"] if volume["target"] == "/srv/report.json"]
-        self.assertEqual(http(port, "/bench/api/evolution"), (200, Path(report["source"]).read_bytes()))
-        self.assertEqual(http(port, "/bench/api/run", b"{}")[0], 404)
-        self.assertEqual(http(port, "/api/v1/write", b"")[0], 404)
+        for overrides, console_port, grafana_port in cases:
+            with self.subTest(console_port=console_port, grafana_port=grafana_port):
+                config = services(overrides)["console"]
+                command = ["docker", "run", "--detach", "--rm", "--add-host", "hourwing-gateway:127.0.0.1",
+                           "--publish", "127.0.0.1::8080"]
+                for key, value in config["environment"].items():
+                    command.extend(["--env", f"{key}={value}"])
+                for volume in config["volumes"]:
+                    self.assertTrue(volume["read_only"])
+                    command.extend(["--volume", f'{volume["source"]}:{volume["target"]}:ro'])
+                container = subprocess.check_output(command + [config["image"]], text=True).strip()
+                try:
+                    address = subprocess.check_output(["docker", "port", container, "8080/tcp"], text=True).strip()
+                    host, port = address.split(":")
+                    self.assertEqual(host, "127.0.0.1")
+                    port = int(port)
+                    eventually(lambda: self.assertEqual(http(port, "/")[0], 200))
+                    paths = {"/": "portal.html", "/portal.css": "portal.css", "/portal.js": "portal.js",
+                             "/bench/": "index.html", "/bench/evolution.js": "evolution.js", "/bench/live.css": "live.css",
+                             "/console/": "console.html", "/console/console.js": "console.js", "/console/console.css": "console.css"}
+                    for route, name in paths.items():
+                        with self.subTest(route=route):
+                            self.assertEqual(http(port, route), (200, (assets / name).read_bytes()))
+                    root_html = http(port, "/")[1].decode("utf-8")
+                    tip_href, _ = parse_html_links(root_html).launch_tip_links[0]
+                    self.assertEqual(urljoin(f"http://localhost:{console_port}/", tip_href),
+                                     f"http://localhost:{console_port}/console/#query")
+                    [report] = [volume for volume in config["volumes"] if volume["target"] == "/srv/report.json"]
+                    self.assertEqual(http(port, "/bench/api/evolution"), (200, Path(report["source"]).read_bytes()))
+                    redir_status, _, redir_headers = http_response(port, "/grafana/")
+                    self.assertEqual(redir_status, 302)
+                    self.assertEqual(redir_headers.get("Location"), f"http://localhost:{grafana_port}/")
+                    self.assertEqual(http(port, "/bench/api/run", b"{}")[0], 404)
+                    self.assertEqual(http(port, "/api/v1/write", b"")[0], 404)
+                finally:
+                    subprocess.check_call(["docker", "stop", "--timeout", "3", container], stdout=subprocess.DEVNULL)
 
     def test_interrupted_first_boot_and_retention_change(self):
         binary = shutil.which("hourwing")

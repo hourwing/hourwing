@@ -215,7 +215,7 @@ docker compose up -d --build --wait</code></pre>
           <pre tabindex="0" data-command="stop" hidden><code>docker compose stop</code></pre>
         </div>
         <div id="copy-note" class="sr-only" role="status"></div>
-        <p class="tip" data-tip="launch"><span data-zh="集群就绪后打开">When ready, open</span> <a href="http://localhost:18381/console/#query" target="_blank" rel="noopener noreferrer">localhost:18381/console/</a> <svg class="icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18 18 6M6 6h12v12"/></svg></p>
+        <p class="tip" data-tip="launch"><span data-zh="集群就绪后打开">When ready, open</span> <a href="/console/#query">/console/</a><span data-zh="（使用当前入口端口，可通过 HOURWING_CONSOLE_PORT 覆盖）"> (uses this entry port; override with HOURWING_CONSOLE_PORT)</span></p>
         <p class="tip" data-tip="query" hidden data-zh="第一次抓取后，每个在线存储节点都应返回 1。">After the first scrape, each reachable storage node should return 1.</p>
         <p class="tip" data-tip="stop" hidden data-zh="在刚才的目录中停止服务。数据卷会保留，下次启动可以继续使用。">Run this in the same directory. Compose keeps your data volumes for the next start.</p>
       </div>
