@@ -1291,6 +1291,19 @@ function formatMetricLabels(metricObj) {
   return rest.length > 0 ? `${name}{${rest.join(", ")}}` : (name || "{}");
 }
 
+function encodeRouteKeyPath(scope) {
+  const raw = String(scope || "");
+  const parts = raw.split(":");
+  if (
+    parts.length === 2 &&
+    raw.length <= 128 &&
+    parts.every((seg) => /^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9_-])?$/.test(seg) && !seg.includes(".."))
+  ) {
+    return `${parts[0]}:${parts[1]}`;
+  }
+  return encodeURIComponent(raw);
+}
+
 async function runPromql() {
   const scope = $("query-scope").value || "hourwing-internal";
   const expr = ($("query-input").value || "").trim();
@@ -1305,7 +1318,7 @@ async function runPromql() {
   if (!expr) return;
   metaEl.textContent = activeLang === "en" ? "Running…" : "正在查询…";
 
-  const base = scope === "default" ? "/api/v1/query" : `/r/${encodeURIComponent(scope)}/api/v1/query`;
+  const base = scope === "default" ? "/api/v1/query" : `/r/${encodeRouteKeyPath(scope)}/api/v1/query`;
   const url = `${base}?query=${encodeURIComponent(expr)}`;
   const t0 = performance.now();
   try {
