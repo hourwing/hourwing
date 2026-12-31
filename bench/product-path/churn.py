@@ -533,6 +533,17 @@ def run(args, cluster, report):
             audit(report, guard, "late_restarted")
 
 
+def validate_resource_limits(settings):
+    """Check the resource options shared by churn and real-time receipts."""
+    positive = (settings["node_target_mib"], settings["rss_mib"], settings["reserve_disk_mib"])
+    swap, plateau = settings["swap_growth_mib"], settings["plateau_mib"]
+    # JSON inputs must also satisfy the numeric types enforced by argparse.
+    if (any(type(value) is not int for value in (*positive, swap))
+            or type(plateau) not in (int, float) or min(positive) <= 0
+            or swap < 0 or not math.isfinite(plateau) or plateau < 0):
+        raise ValueError("node, RSS and disk limits must be positive, swap and plateau limits nonnegative")
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -572,9 +583,10 @@ def parse_args(argv=None):
     if (args.series < 1 or not 1 <= args.rounds <= 256 or not math.isfinite(args.period)
             or args.period <= 0 or periods * args.period * args.rounds + args.rounds * mixed.STEP >= WINDOW):
         parser.error("use positive series and period, 1..256 rounds and keep hot samples within two hours")
-    if (min(args.node_target_mib, args.rss_mib, args.reserve_disk_mib) <= 0
-            or args.swap_growth_mib < 0 or not math.isfinite(args.plateau_mib) or args.plateau_mib < 0):
-        parser.error("node, RSS and disk limits must be positive, swap and plateau limits nonnegative")
+    try:
+        validate_resource_limits(vars(args))
+    except ValueError as exc:
+        parser.error(str(exc))
     return args
 
 

@@ -140,6 +140,23 @@ class WindowHistory(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.compare(soak_report(True, 2), soak_report(False, 2))
 
+    def test_acceptance_requires_valid_resource_limits_on_both_sides(self):
+        fixed, fresh = soak_report(True), soak_report(False)
+        for key, value in (("plateau_mib", float("inf")), ("plateau_mib", -0.1), ("rss_mib", 0),
+                           ("node_target_mib", 0), ("reserve_disk_mib", 0), ("swap_growth_mib", -1)):
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, "limits"):
+                self.compare({**fixed, key: value}, {**fresh, key: value})
+        # Numeric equality alone cannot distinguish a JSON boolean or float from an integer.
+        for left, right in ((True, 1), (1, 1.0)):
+            with self.subTest(left=left, right=right), self.assertRaisesRegex(ValueError, "limits"):
+                self.compare({**fixed, "rss_mib": left}, {**fresh, "rss_mib": right})
+        for run in (fixed, fresh):
+            run.update(plateau_mib=0.0, swap_growth_mib=0)
+        self.assertTrue(self.compare(fixed, fresh)["passed"])
+        for run in (fixed, fresh):
+            run["plateau_mib"] = float("inf")
+        self.assertTrue(history_pair.compare(fixed, fresh, 3, check_schedule=True)["passed"])
+
     def test_acceptance_caps_the_reported_band_but_diagnostics_keep_it(self):
         for kind, band, span, passed in (("cold", 65, 64.1, False), ("hot", 65, 64.1, False),
                                          ("cold", 65, 64, True), ("hot", 63, 63.1, False)):

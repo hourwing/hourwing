@@ -337,6 +337,11 @@ def compare(fixed, rotating, block, *, require_both_phases=False, check_schedule
     soak = is_soak(fixed)
     if soak != is_soak(rotating):
         raise ValueError("different probe formats")
+    if require_both_phases:
+        from churn import validate_resource_limits
+
+        validate_resource_limits(fixed)
+        validate_resource_limits(rotating)
     for name in SAME + (("num_probes", "cold_gap_s") if soak else ()):
         if fixed[name] != rotating[name]:
             raise ValueError(f"different {name}")

@@ -769,7 +769,8 @@ class ChurnTests(unittest.TestCase):
         proc.wait.assert_called_once()
 
     def test_invalid_limits(self):
-        for flag, value in (("--reserve-disk-mib", "0"), ("--swap-growth-mib", "-1"),
+        for flag, value in (("--node-target-mib", "0"), ("--reserve-disk-mib", "0"), ("--swap-growth-mib", "-1"),
+                            ("--plateau-mib", "1e309"), ("--plateau-mib", "-0.1"),
                             ("--rss-mib", "0"), ("--period", "nan"), ("--period", "900"),
                             ("--writers", "9"), ("--batch", "20001"), ("--rounds", "0")):
             with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
