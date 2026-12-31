@@ -55,6 +55,7 @@ const I18N = {
     "gov_by_product_label": "按产品 × 标签",
     "gov_window": "窗口",
     "gov_churn_note": "将窗口内的新增序列归因到发生变化的标签键；未变化的静态标签归因占比为 0%。",
+    "gov_distinct_note": "不同标签值数可能为估算值（含变化标签摘要、归因与来源标签榜）。",
     "gov_col_driver": "变化标签",
     "gov_col_distinct": "新增唯一值",
     "gov_col_attributed": "归因新序列",
@@ -166,6 +167,7 @@ const I18N = {
     "gov_by_product_label": "Product × label",
     "gov_window": "Window",
     "gov_churn_note": "Attributes new series in the selected window to changing label keys. Invariant labels receive 0%.",
+    "gov_distinct_note": "Distinct label value counts (summary, attribution, and label sources) may be estimated.",
     "gov_col_driver": "Changing label",
     "gov_col_distinct": "Distinct values",
     "gov_col_attributed": "Attributed new",
@@ -616,6 +618,8 @@ function selectGovernanceRows(data, dim, rankMode = "active") {
 function renderGovernance(data) {
   const dict = I18N[activeLang];
   const en = activeLang === "en";
+  const distinctNote = $("gov-distinct-note");
+  if (distinctNote) distinctNote.textContent = dict.gov_distinct_note;
   const notice = $("gov-notice");
   if (govUnavailable || !data) {
     notice.hidden = false;
