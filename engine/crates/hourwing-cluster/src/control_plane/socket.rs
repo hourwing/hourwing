@@ -569,7 +569,7 @@ impl RaftNetworkV2<CpTypeConfig> for SocketConnection {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct RoutingState {
+pub(crate) struct RoutingState {
     catalog: CpReplicatedCatalog,
     /// Advisory only. This cannot grant a lease or change replica eligibility.
     #[serde(default)]
@@ -584,7 +584,7 @@ struct RoutingState {
 }
 
 impl RoutingState {
-    fn snapshot(&self) -> Result<RoutingTableSnapshot, ControlPlaneError> {
+    pub(crate) fn snapshot(&self) -> Result<RoutingTableSnapshot, ControlPlaneError> {
         self.catalog.build_routing_snapshot(&VolatileLeaderOverlay {
             default_genesis_lease_valid: false,
             heartbeat_healthy_override: self.healthy.clone(),
@@ -2052,9 +2052,12 @@ impl SocketControlPlane {
             .contains(&self.rpc.id)
     }
 
-    pub(crate) fn status(&self) -> serde_json::Value {
-        let m = self.voter.raft_metrics();
-        let now = self.voter.clock.now();
+    fn status_from_state(
+        &self,
+        m: &openraft::RaftMetrics<CpTypeConfig>,
+        now: MonoInstant,
+        state: &CpStoreInner,
+    ) -> serde_json::Value {
         let builds: BTreeMap<u64, serde_json::Value> = self
             .voter
             .presence
@@ -2068,7 +2071,6 @@ impl SocketControlPlane {
                 )
             })
             .collect();
-        let state = self.voter.store.inner.read();
         let live_nodes: BTreeSet<u64> = state
             .catalog
             .storage_nodes
@@ -2087,7 +2089,7 @@ impl SocketControlPlane {
             now,
         );
         let (applied_voter_configs, membership_log_id, pending_removals, pending_handoff) =
-            super::member_ops::applied_status_fields(&state, m.current_leader);
+            super::member_ops::applied_status_fields(state, m.current_leader);
         serde_json::json!({
             "leader": m.current_leader, "term": m.current_term, "applied": state.last_applied_log,
             "committed": state.committed, "vote": state.vote, "snapshot": state.current_snapshot.as_ref().map(|(m, _)| m),
@@ -2105,13 +2107,58 @@ impl SocketControlPlane {
             "pending_handoff": pending_handoff,
             "members": state.last_membership.membership().voter_ids().collect::<Vec<_>>(),
             "storage_nodes": state.catalog.storage_nodes.keys().collect::<Vec<_>>(),
-            "expansion": state.catalog.expansion_status(),
-            "last_plan_id": state.catalog.last_plan_id,
-            "last_completed_plan": state.catalog.last_completed_plan.as_ref().map(CompletedPlacementPlan::status),
-            "plan_history": state.catalog.plan_history.iter().map(CompletedPlacementPlan::status).collect::<Vec<_>>(),
+            "plan_metadata_present": true,
+            "expansion": state.plan_tracker.expansion_status(state.catalog.expansion.as_ref()),
+            "last_plan_id": state.plan_tracker.last_plan_id,
+            "last_completed_plan": state.plan_tracker.last_completed_plan.as_ref().map(CompletedPlacementPlan::status),
+            "plan_history": state.plan_tracker.plan_history.iter().map(CompletedPlacementPlan::status).collect::<Vec<_>>(),
             "learners": state.last_membership.membership().non_write_voter_ids().collect::<Vec<_>>(),
             "routes": state.catalog.route_key_to_scope,
         })
+    }
+
+    pub(crate) fn status(&self) -> serde_json::Value {
+        let m = self.voter.raft_metrics();
+        let now = self.voter.clock.now();
+        let state = self.voter.store.inner.read();
+        self.status_from_state(&m, now, &state)
+    }
+
+    /// Captures both `raft` status (including in-memory plan metadata) and the leader's
+    /// `RoutingState` + `applied_log_id` under one `inner.read()` lock so callers get a
+    /// strictly consistent `(catalog_version, applied_log_id)` snapshot without adding
+    /// any serialized field to `RoutingState` or `CpReplicatedCatalog`.
+    pub(crate) fn status_with_leader_routing(
+        &self,
+    ) -> (serde_json::Value, Option<(RoutingState, Option<CpLogId>)>) {
+        let now = self.voter.clock.now();
+        let leader_ok = self.voter.leader_quorum_ok(now);
+        let m = self.voter.raft_metrics();
+        let (raft_status, leader_snapshot) = {
+            let state = self.voter.store.inner.read();
+            let raft_status = self.status_from_state(&m, now, &state);
+            let snap = leader_ok.then(|| (state.catalog.clone(), state.last_applied_log));
+            (raft_status, snap)
+        };
+        let routing = leader_snapshot.map(|(catalog, applied_log_id)| {
+            let (overlay, _, valid_until) = self
+                .voter
+                .build_leader_overlay_for_catalog(now, &catalog, true, true);
+            let valid_for_ns = valid_until
+                .0
+                .saturating_sub(now.0)
+                .min(self.voter.lease_timing.effective_local_lease_ns());
+            let routing_state = RoutingState {
+                catalog,
+                reconfiguring: self.rpc.recent_reconfiguration(),
+                healthy: overlay.heartbeat_healthy_override,
+                watermarks: overlay.watermarks.into_iter().collect(),
+                leases: overlay.primary_lease_valid.into_iter().collect(),
+                valid_for_ns,
+            };
+            (routing_state, applied_log_id)
+        });
+        (raft_status, routing)
     }
 
     /// Resolves with the reason once the control plane stopped at a cluster version beyond this
@@ -2175,6 +2222,20 @@ impl ControlPlaneService for SocketControlPlane {
         let clock = self.voter.clock.as_ref();
         self.routing_cache
             .fetch_now(clock, self.voter.lease_timing, || self.fetch_from_leader())
+    }
+
+    fn local_leader_status_and_routing(
+        &self,
+        _: MonoInstant,
+    ) -> Option<(
+        Arc<RoutingTableSnapshot>,
+        Option<CpLogId>,
+        serde_json::Value,
+    )> {
+        let (raft_status, routing) = self.status_with_leader_routing();
+        let (routing_state, applied_log_id) = routing?;
+        let snapshot = Arc::new(routing_state.snapshot().ok()?);
+        Some((snapshot, applied_log_id, raft_status))
     }
 
     fn ensure_route_key(&self, key: &RouteKey) -> Result<ScopeId, ControlPlaneError> {
@@ -4038,6 +4099,7 @@ mod tests {
 
         // Plan 1: admit -> failover to target_sec -> cover -> finish.
         let v0 = control.voter.store.catalog_snapshot().catalog_version;
+        let expected_p1_id = v0 + 1;
         let plan1 = StorageExpansion {
             node: target_sec,
             primaries: BTreeSet::new(),
@@ -4051,13 +4113,141 @@ mod tests {
                     plan: plan1,
                 })
                 .unwrap(),
-            CpResponse::CatalogVersion(v0 + 1)
+            CpResponse::CatalogVersion(expected_p1_id)
         );
         let st1 = control.status();
-        assert_eq!(st1["last_plan_id"], 1);
-        assert_eq!(st1["expansion"]["plan_id"], 1);
-        assert_eq!(st1["expansion"]["admitted_catalog_version"], v0 + 1);
+        assert_eq!(st1["plan_metadata_present"], true);
+        assert_eq!(st1["last_plan_id"], expected_p1_id);
+        assert_eq!(st1["expansion"]["plan_id"], expected_p1_id);
+        assert_eq!(st1["expansion"]["legacy_untracked"], false);
+        assert_eq!(st1["expansion"]["admitted_catalog_version"], expected_p1_id);
+        assert!(st1["expansion"]["admitted_log_id"].is_object());
         assert!(st1["last_completed_plan"].is_null());
+
+        // Strict cf351b4f legacy reader compatibility while plan 1 is ACTIVE.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct LegacyCpReplicatedCatalog {
+            catalog_version: u64,
+            #[serde(default)]
+            cluster_version: u16,
+            next_scope_id: u32,
+            default_shared_k: u16,
+            storage_nodes: BTreeMap<u64, bool>,
+            #[serde(default)]
+            draining_nodes: BTreeSet<u64>,
+            #[serde(default)]
+            removed_nodes: BTreeSet<u64>,
+            #[serde(default)]
+            expansion: Option<StorageExpansion>,
+            route_key_to_scope: BTreeMap<String, u32>,
+            scope_to_route_key: BTreeMap<u32, String>,
+            scope_placements: BTreeMap<u32, SerScopePlacement>,
+            scope_quotas: BTreeMap<u32, SerQuotaLimits>,
+            #[serde(default)]
+            quota_ledger: Option<serde_json::Value>,
+            tablets: Vec<CpTabletRecord>,
+            migrations_completed: u64,
+            failovers_completed: u64,
+            committed_client_mutations: u64,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct LegacyRoutingState {
+            catalog: LegacyCpReplicatedCatalog,
+            #[serde(default)]
+            reconfiguring: bool,
+            healthy: BTreeMap<NodeId, bool>,
+            watermarks: Vec<((ScopeGroupId, TabletId, NodeId), u64)>,
+            leases: Vec<((TabletId, Epoch, NodeId), bool)>,
+            #[serde(default)]
+            valid_for_ns: u64,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct LegacyPersistedSnapshotImage {
+            meta: CpSnapshotMeta,
+            catalog: LegacyCpReplicatedCatalog,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct LegacyCpStoreInner {
+            vote: Option<CpVote>,
+            committed: Option<CpLogId>,
+            last_purged_log_id: Option<CpLogId>,
+            log: BTreeMap<u64, CpEntry>,
+            last_applied_log: Option<CpLogId>,
+            last_membership: CpStoredMembership,
+            catalog: LegacyCpReplicatedCatalog,
+            #[serde(default, rename = "snapshot_idx")]
+            _legacy_snapshot_idx: Option<u64>,
+            current_snapshot: Option<(CpSnapshotMeta, Vec<u8>)>,
+            snapshots_built: u64,
+            snapshots_installed: u64,
+        }
+
+        let assert_legacy_readers_accept = |cp: &SocketControlPlane, phase: &str| {
+            let (catalog_bytes, snap_bytes) = {
+                let state = cp.voter.store.inner.read();
+                let cat = serde_json::to_vec(&state.catalog).unwrap();
+                let snap = serde_json::to_vec(&PersistedSnapshotImage {
+                    meta: CpSnapshotMeta {
+                        last_log_id: state.last_applied_log,
+                        last_membership: state.last_membership.clone(),
+                    },
+                    catalog: state.catalog.clone(),
+                })
+                .unwrap();
+                (cat, snap)
+            };
+            let _: LegacyCpReplicatedCatalog = serde_json::from_slice(&catalog_bytes)
+                .unwrap_or_else(|e| panic!("LegacyCpReplicatedCatalog failed at {phase}: {e}"));
+            let _: LegacyPersistedSnapshotImage = serde_json::from_slice(&snap_bytes)
+                .unwrap_or_else(|e| panic!("LegacyPersistedSnapshotImage failed at {phase}: {e}"));
+
+            let routing = cp.routing_reply().unwrap();
+            let routing_bytes = serde_json::to_vec(&routing).unwrap();
+            let _: LegacyRoutingState = serde_json::from_slice(&routing_bytes)
+                .unwrap_or_else(|e| panic!("LegacyRoutingState failed at {phase}: {e}"));
+
+            let image_bytes = cp.durable_raft_image_for_backup().unwrap();
+            let _: LegacyCpStoreInner = serde_json::from_slice(&image_bytes)
+                .unwrap_or_else(|e| panic!("LegacyCpStoreInner failed at {phase}: {e}"));
+
+            // Also verify atomic status_with_leader_routing binds exact LogId and preserves
+            // strict legacy RoutingState wire compatibility.
+            let (raft_st, atomic_routing) = cp.status_with_leader_routing();
+            let (atomic_rs, atomic_log_id) = atomic_routing.expect("leader must return routing");
+            let _: LegacyRoutingState =
+                serde_json::from_slice(&serde_json::to_vec(&atomic_rs).unwrap())
+                    .unwrap_or_else(|e| panic!("atomic LegacyRoutingState failed at {phase}: {e}"));
+            let plan_log_id: Option<CpLogId> =
+                serde_json::from_value(raft_st["applied"].clone()).unwrap();
+            assert_eq!(atomic_log_id, plan_log_id);
+            assert!(
+                crate::runtime::ClusterRuntime::compute_plan_snapshot_consistent(
+                    atomic_rs.catalog.catalog_version,
+                    atomic_log_id.as_ref(),
+                    raft_st["plan_metadata_present"].as_bool().unwrap_or(false),
+                    raft_st["catalog_version"].as_u64(),
+                    plan_log_id.as_ref(),
+                ),
+                "atomic leader status+routing must be strictly consistent at {phase}"
+            );
+            // Legacy reachability::data_status must ignore include_routing_snapshot requests.
+            assert!(cp
+                .data_status(1, br#"{"include_routing_snapshot":true}"#)
+                .is_none());
+        };
+
+        assert_legacy_readers_accept(&control, "plan1_active");
 
         // Move secondary onto target_sec with zero-copy settled state and finish plan 1.
         let (primary, epoch) = {
@@ -4088,16 +4278,18 @@ mod tests {
 
         let st_done1 = control.status();
         assert!(st_done1["expansion"].is_null());
-        assert_eq!(st_done1["last_plan_id"], 1);
-        assert_eq!(st_done1["last_completed_plan"]["plan_id"], 1);
+        assert_eq!(st_done1["last_plan_id"], expected_p1_id);
+        assert_eq!(st_done1["last_completed_plan"]["plan_id"], expected_p1_id);
         assert_eq!(st_done1["last_completed_plan"]["outcome"], "completed");
         assert_eq!(
             st_done1["last_completed_plan"]["completed_catalog_version"],
             st_done1["catalog_version"]
         );
+        assert_legacy_readers_accept(&control, "plan1_completed");
 
         // Admit plan 2 (move secondary back to orig_sec), then shut down and restart from disk.
         let v2 = control.voter.store.catalog_snapshot().catalog_version;
+        let expected_p2_id = v2 + 1;
         let plan2 = StorageExpansion {
             node: orig_sec,
             primaries: BTreeSet::new(),
@@ -4110,9 +4302,10 @@ mod tests {
                 plan: plan2,
             })
             .unwrap();
+        assert_legacy_readers_accept(&control, "plan2_active_before_restart");
         control.voter.raft.shutdown().await.unwrap();
 
-        // Reopen from persisted WAL/snapshot and verify plan_id continuity & status output.
+        // Reopen from persisted WAL/snapshot and verify deterministic plan_id continuity.
         let reopened = open_control(true);
         for _ in 0..100 {
             if reopened.voter.is_raft_leader() && reopened.voter.settled_applied_log_id().is_some()
@@ -4124,13 +4317,20 @@ mod tests {
         assert!(reopened.voter.is_raft_leader());
 
         let st_reopened = reopened.status();
-        assert_eq!(st_reopened["last_plan_id"], 2);
-        assert_eq!(st_reopened["expansion"]["plan_id"], 2);
-        assert_eq!(st_reopened["expansion"]["admitted_catalog_version"], v2 + 1);
-        assert_eq!(st_reopened["last_completed_plan"]["plan_id"], 1);
+        assert_eq!(st_reopened["last_plan_id"], expected_p2_id);
+        assert_eq!(st_reopened["expansion"]["plan_id"], expected_p2_id);
+        assert_eq!(
+            st_reopened["expansion"]["admitted_catalog_version"],
+            expected_p2_id
+        );
+        assert_eq!(
+            st_reopened["last_completed_plan"]["plan_id"],
+            expected_p1_id
+        );
         assert_eq!(st_reopened["last_completed_plan"]["outcome"], "completed");
+        assert_legacy_readers_accept(&reopened, "plan2_active_after_restart");
 
-        // Complete plan 2 and admit plan 3 to prove monotonicity after restart.
+        // Complete plan 2 and admit plan 3 to prove strict monotonicity after restart.
         let epoch2 = reopened
             .voter
             .store
@@ -4161,6 +4361,7 @@ mod tests {
             .unwrap();
 
         let v3 = reopened.voter.store.catalog_snapshot().catalog_version;
+        let expected_p3_id = v3 + 1;
         reopened
             .voter
             .propose(CpRequest::BeginRebalance {
@@ -4173,11 +4374,13 @@ mod tests {
             })
             .unwrap();
         let st3 = reopened.status();
-        assert_eq!(st3["last_plan_id"], 3);
-        assert_eq!(st3["expansion"]["plan_id"], 3);
-        assert_eq!(st3["last_completed_plan"]["plan_id"], 2);
+        assert_eq!(st3["last_plan_id"], expected_p3_id);
+        assert_eq!(st3["expansion"]["plan_id"], expected_p3_id);
+        assert_eq!(st3["last_completed_plan"]["plan_id"], expected_p2_id);
         assert_eq!(st3["last_completed_plan"]["outcome"], "completed");
         assert_eq!(st3["plan_history"].as_array().unwrap().len(), 2);
+        assert!(expected_p1_id < expected_p2_id && expected_p2_id < expected_p3_id);
+        assert_legacy_readers_accept(&reopened, "plan3_active");
 
         reopened.voter.raft.shutdown().await.unwrap();
     }

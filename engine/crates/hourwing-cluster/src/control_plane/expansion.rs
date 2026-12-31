@@ -15,7 +15,7 @@ pub struct StorageExpansion {
     pub secondaries: BTreeSet<u64>,
 }
 
-/// Bounded number of recently finished placement plans retained in the replicated catalog.
+/// Bounded number of recently finished placement plans retained in the in-memory tracker.
 pub const MAX_PLAN_HISTORY: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +41,10 @@ pub enum PlacementPlanOutcome {
 }
 
 /// Authoritative metadata for the active [`StorageExpansion`] assigned deterministically
-/// by the replicated catalog state machine on admission.
+/// by the control-plane Raft `apply()` single writer on admission.
+///
+/// `plan_id` is checkpoint-independent: it equals `admitted_catalog_version`, paired with
+/// `admitted_log_id`, so nodes replaying from different checkpoints assign identical IDs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActivePlacementPlan {
@@ -49,12 +52,14 @@ pub struct ActivePlacementPlan {
     pub kind: PlacementPlanKind,
     pub reason: PlacementPlanReason,
     pub admitted_catalog_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admitted_log_id: Option<CpLogId>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub source_nodes: BTreeSet<u64>,
 }
 
-/// Authoritative record of a completed or cancelled placement plan stored in the replicated
-/// catalog so status endpoints can report plan outcomes without inferring from version deltas.
+/// Authoritative record of a completed or cancelled placement plan tracked in memory by
+/// the control-plane Raft `apply()` single writer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompletedPlacementPlan {
@@ -67,9 +72,12 @@ pub struct CompletedPlacementPlan {
     pub secondaries: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub source_nodes: BTreeSet<u64>,
+    pub admitted_catalog_version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub admitted_catalog_version: Option<u64>,
+    pub admitted_log_id: Option<CpLogId>,
     pub completed_catalog_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_log_id: Option<CpLogId>,
 }
 
 impl CompletedPlacementPlan {
@@ -84,8 +92,126 @@ impl CompletedPlacementPlan {
             "secondaries": self.secondaries,
             "source_nodes": self.source_nodes,
             "admitted_catalog_version": self.admitted_catalog_version,
+            "admitted_log_id": self.admitted_log_id,
             "completed_catalog_version": self.completed_catalog_version,
+            "completed_log_id": self.completed_log_id,
         })
+    }
+}
+
+/// In-memory placement plan state machine owned exclusively by `CpStoreInner` (single writer
+/// in Raft `apply()` / snapshot recovery). Excluded from `CpReplicatedCatalog` and all on-disk
+/// / peer-RPC wire structs to keep wire format 100% byte-compatible with baseline `cf351b4f`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlacementPlanTracker {
+    pub last_plan_id: u64,
+    pub active_plan: Option<ActivePlacementPlan>,
+    pub last_completed_plan: Option<CompletedPlacementPlan>,
+    pub plan_history: Vec<CompletedPlacementPlan>,
+    pub applied_log_id: Option<CpLogId>,
+    pub catalog_version: u64,
+}
+
+impl PlacementPlanTracker {
+    pub(super) fn reset_for_snapshot(
+        &mut self,
+        applied_log_id: Option<CpLogId>,
+        catalog_version: u64,
+    ) {
+        self.last_plan_id = 0;
+        self.active_plan = None;
+        self.last_completed_plan = None;
+        self.plan_history.clear();
+        self.applied_log_id = applied_log_id;
+        self.catalog_version = catalog_version;
+    }
+
+    pub(super) fn sync_cursor(&mut self, applied_log_id: Option<CpLogId>, catalog_version: u64) {
+        self.applied_log_id = applied_log_id;
+        self.catalog_version = catalog_version;
+    }
+
+    pub(super) fn record_admitted(
+        &mut self,
+        admitted_catalog_version: u64,
+        admitted_log_id: Option<CpLogId>,
+        kind: PlacementPlanKind,
+        reason: PlacementPlanReason,
+        source_nodes: BTreeSet<u64>,
+    ) {
+        let plan_id = admitted_catalog_version;
+        self.last_plan_id = plan_id;
+        self.active_plan = Some(ActivePlacementPlan {
+            plan_id,
+            kind,
+            reason,
+            admitted_catalog_version,
+            admitted_log_id,
+            source_nodes,
+        });
+        self.applied_log_id = admitted_log_id;
+        self.catalog_version = admitted_catalog_version;
+    }
+
+    pub(super) fn record_settled(
+        &mut self,
+        plan: StorageExpansion,
+        outcome: PlacementPlanOutcome,
+        completed_catalog_version: u64,
+        completed_log_id: Option<CpLogId>,
+    ) {
+        self.applied_log_id = completed_log_id;
+        self.catalog_version = completed_catalog_version;
+        // If this node recovered from a checkpoint containing an already-active legacy expansion
+        // whose admission was never observed, do not fabricate a synthetic plan_id or completion.
+        let Some(meta) = self.active_plan.take() else {
+            return;
+        };
+        let completed = CompletedPlacementPlan {
+            plan_id: meta.plan_id,
+            kind: meta.kind,
+            reason: meta.reason,
+            outcome,
+            node: plan.node,
+            primaries: plan.primaries,
+            secondaries: plan.secondaries,
+            source_nodes: meta.source_nodes,
+            admitted_catalog_version: meta.admitted_catalog_version,
+            admitted_log_id: meta.admitted_log_id,
+            completed_catalog_version,
+            completed_log_id,
+        };
+        self.last_completed_plan = Some(completed.clone());
+        self.plan_history.push(completed);
+        if self.plan_history.len() > MAX_PLAN_HISTORY {
+            let excess = self.plan_history.len() - MAX_PLAN_HISTORY;
+            self.plan_history.drain(0..excess);
+        }
+    }
+
+    pub(super) fn expansion_status(
+        &self,
+        expansion: Option<&StorageExpansion>,
+    ) -> Option<serde_json::Value> {
+        let plan = expansion?;
+        let mut status = plan.status();
+        status["status"] = "active".into();
+        if let Some(meta) = &self.active_plan {
+            status["plan_id"] = meta.plan_id.into();
+            status["legacy_untracked"] = false.into();
+            status["admitted_catalog_version"] = meta.admitted_catalog_version.into();
+            status["admitted_log_id"] = serde_json::json!(meta.admitted_log_id);
+            status["reason"] = serde_json::json!(meta.reason);
+            status["source_nodes"] = serde_json::json!(meta.source_nodes);
+        } else {
+            status["plan_id"] = serde_json::Value::Null;
+            status["legacy_untracked"] = true.into();
+            status["admitted_catalog_version"] = serde_json::Value::Null;
+            status["admitted_log_id"] = serde_json::Value::Null;
+            status["reason"] = serde_json::Value::Null;
+            status["source_nodes"] = serde_json::json!([]);
+        }
+        Some(status)
     }
 }
 
@@ -225,100 +351,18 @@ impl CpReplicatedCatalog {
         sources
     }
 
-    pub(super) fn admit_plan(
-        &mut self,
-        plan: StorageExpansion,
-        kind: PlacementPlanKind,
-        reason: PlacementPlanReason,
-        source_nodes: BTreeSet<u64>,
-    ) {
-        self.catalog_version += 1;
-        self.last_plan_id = self.last_plan_id.saturating_add(1);
-        self.active_plan = Some(ActivePlacementPlan {
-            plan_id: self.last_plan_id,
-            kind,
-            reason,
-            admitted_catalog_version: self.catalog_version,
-            source_nodes,
-        });
-        self.expansion = Some(plan);
-    }
-
-    pub(super) fn settle_active_plan(
-        &mut self,
-        plan: StorageExpansion,
-        outcome: PlacementPlanOutcome,
-    ) {
-        let meta = self.active_plan.take();
-        self.catalog_version += 1;
-        let default_kind = if plan.is_rebalance() {
-            PlacementPlanKind::Rebalance
-        } else {
-            PlacementPlanKind::Expansion
-        };
-        let default_reason = if plan.is_rebalance() {
-            PlacementPlanReason::Rebalance
-        } else {
-            PlacementPlanReason::Expansion
-        };
-        let (plan_id, kind, reason, admitted_catalog_version, source_nodes) = match meta {
-            Some(m) => (
-                m.plan_id,
-                m.kind,
-                m.reason,
-                Some(m.admitted_catalog_version),
-                m.source_nodes,
-            ),
-            None => {
-                self.last_plan_id = self.last_plan_id.saturating_add(1);
-                (
-                    self.last_plan_id,
-                    default_kind,
-                    default_reason,
-                    None,
-                    BTreeSet::new(),
-                )
-            }
-        };
-        let completed = CompletedPlacementPlan {
-            plan_id,
-            kind,
-            reason,
-            outcome,
-            node: plan.node,
-            primaries: plan.primaries,
-            secondaries: plan.secondaries,
-            source_nodes,
-            admitted_catalog_version,
-            completed_catalog_version: self.catalog_version,
-        };
-        self.last_completed_plan = Some(completed.clone());
-        self.plan_history.push(completed);
-        if self.plan_history.len() > MAX_PLAN_HISTORY {
-            let excess = self.plan_history.len() - MAX_PLAN_HISTORY;
-            self.plan_history.drain(0..excess);
-        }
-    }
-
-    pub(super) fn expansion_status(&self) -> Option<serde_json::Value> {
-        let plan = self.expansion.as_ref()?;
-        let mut status = plan.status();
-        status["status"] = "active".into();
-        if let Some(meta) = &self.active_plan {
-            status["plan_id"] = meta.plan_id.into();
-            status["admitted_catalog_version"] = meta.admitted_catalog_version.into();
-            status["reason"] = serde_json::json!(meta.reason);
-            status["source_nodes"] = serde_json::json!(meta.source_nodes);
-        } else {
-            status["plan_id"] = serde_json::Value::Null;
-            status["admitted_catalog_version"] = serde_json::Value::Null;
-            status["reason"] = serde_json::Value::Null;
-            status["source_nodes"] = serde_json::json!([]);
-        }
-        Some(status)
-    }
-
+    #[cfg(test)]
     pub(super) fn start_expansion(&mut self, version: u64, plan: StorageExpansion) -> CpResponse {
+        self.start_expansion_tracked(version, plan, None, None)
+    }
+
+    pub(super) fn start_expansion_tracked(
+        &mut self,
+        version: u64,
+        plan: StorageExpansion,
+        log_id: Option<CpLogId>,
+        tracker: Option<&mut PlacementPlanTracker>,
+    ) -> CpResponse {
         let count = self.storage_nodes.len() + 1;
         let next_id = self
             .storage_nodes
@@ -351,12 +395,17 @@ impl CpReplicatedCatalog {
         }
         let source_nodes = self.plan_source_nodes(&plan);
         self.storage_nodes.insert(plan.node, true);
-        self.admit_plan(
-            plan,
-            PlacementPlanKind::Expansion,
-            PlacementPlanReason::Expansion,
-            source_nodes,
-        );
+        self.expansion = Some(plan);
+        self.catalog_version += 1;
+        if let Some(tracker) = tracker {
+            tracker.record_admitted(
+                self.catalog_version,
+                log_id,
+                PlacementPlanKind::Expansion,
+                PlacementPlanReason::Expansion,
+                source_nodes,
+            );
+        }
         CpResponse::CatalogVersion(self.catalog_version)
     }
 
@@ -370,7 +419,17 @@ impl CpReplicatedCatalog {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn finish_expansion(&mut self, node: u64) -> CpResponse {
+        self.finish_expansion_tracked(node, None, None)
+    }
+
+    pub(super) fn finish_expansion_tracked(
+        &mut self,
+        node: u64,
+        log_id: Option<CpLogId>,
+        tracker: Option<&mut PlacementPlanTracker>,
+    ) -> CpResponse {
         if !self.expansion_complete()
             || self.expansion.as_ref().is_none_or(|plan| plan.node != node)
         {
@@ -380,7 +439,15 @@ impl CpReplicatedCatalog {
             .expansion
             .take()
             .expect("expansion_complete requires active plan");
-        self.settle_active_plan(plan, PlacementPlanOutcome::Completed);
+        self.catalog_version += 1;
+        if let Some(tracker) = tracker {
+            tracker.record_settled(
+                plan,
+                PlacementPlanOutcome::Completed,
+                self.catalog_version,
+                log_id,
+            );
+        }
         CpResponse::CatalogVersion(self.catalog_version)
     }
 }
@@ -603,9 +670,20 @@ mod tests {
         assert!(rebalance::target_safe_for_new_placement(5, &catalog, &slow, &disk, t_ok).is_ok());
     }
 
+    fn test_log_id(term: u64, leader: u64, index: u64) -> CpLogId {
+        CpLogId::new(
+            openraft::impls::leader_id_adv::LeaderId {
+                term,
+                node_id: leader,
+            },
+            index,
+        )
+    }
+
     #[test]
-    fn placement_plan_ids_are_monotonic_and_track_full_lifecycle_and_history_cap() {
+    fn placement_plan_ids_are_deterministic_monotonic_and_track_full_lifecycle_and_history_cap() {
         let mut catalog = CpReplicatedCatalog::default();
+        let mut tracker = PlacementPlanTracker::default();
         for spec in crate::runtime::build_uniform_shared_specs(3, 8).unwrap() {
             catalog
                 .insert_tablet_spec(&SerTabletSpec::from(&spec))
@@ -619,10 +697,10 @@ mod tests {
             t1.primary_caught_up = true;
             t1.secondary_caught_up = true;
         }
-        assert_eq!(catalog.last_plan_id, 0);
-        assert!(catalog.active_plan.is_none());
-        assert!(catalog.last_completed_plan.is_none());
-        assert!(catalog.plan_history.is_empty());
+        assert_eq!(tracker.last_plan_id, 0);
+        assert!(tracker.active_plan.is_none());
+        assert!(tracker.last_completed_plan.is_none());
+        assert!(tracker.plan_history.is_empty());
 
         // Rejected admission must NOT advance last_plan_id.
         let bad_plan = StorageExpansion {
@@ -631,29 +709,48 @@ mod tests {
             secondaries: BTreeSet::from([1]),
         };
         assert!(matches!(
-            catalog.start_rebalance(catalog.catalog_version + 99, bad_plan.clone()),
+            catalog.start_rebalance_tracked(
+                catalog.catalog_version + 99,
+                bad_plan.clone(),
+                Some(test_log_id(1, 1, 5)),
+                Some(&mut tracker),
+            ),
             CpResponse::Rejected(_)
         ));
-        assert_eq!(catalog.last_plan_id, 0);
-        assert!(catalog.active_plan.is_none());
+        assert_eq!(tracker.last_plan_id, 0);
+        assert!(tracker.active_plan.is_none());
 
         // Admit plan 1: move tablet 1 secondary from node 1 -> node 3.
         let ver_before = catalog.catalog_version;
+        let log_admit_1 = test_log_id(1, 1, 10);
         assert_eq!(
-            catalog.start_rebalance(ver_before, bad_plan.clone()),
+            catalog.start_rebalance_tracked(
+                ver_before,
+                bad_plan.clone(),
+                Some(log_admit_1),
+                Some(&mut tracker),
+            ),
             CpResponse::CatalogVersion(ver_before + 1)
         );
         let admitted_v1 = catalog.catalog_version;
-        assert_eq!(catalog.last_plan_id, 1);
-        let active = catalog.active_plan.as_ref().expect("active plan recorded");
-        assert_eq!(active.plan_id, 1);
+        assert_eq!(tracker.last_plan_id, admitted_v1);
+        let active = tracker.active_plan.as_ref().expect("active plan recorded");
+        assert_eq!(active.plan_id, admitted_v1);
         assert_eq!(active.kind, PlacementPlanKind::Rebalance);
         assert_eq!(active.reason, PlacementPlanReason::Rebalance);
         assert_eq!(active.admitted_catalog_version, admitted_v1);
+        assert_eq!(active.admitted_log_id, Some(log_admit_1));
         assert_eq!(active.source_nodes, BTreeSet::from([1]));
-        let exp_status = catalog.expansion_status().expect("expansion status");
-        assert_eq!(exp_status["plan_id"], 1);
+        let exp_status = tracker
+            .expansion_status(catalog.expansion.as_ref())
+            .expect("expansion status");
+        assert_eq!(exp_status["plan_id"], admitted_v1);
+        assert_eq!(exp_status["legacy_untracked"], false);
         assert_eq!(exp_status["admitted_catalog_version"], admitted_v1);
+        assert_eq!(
+            exp_status["admitted_log_id"],
+            serde_json::json!(log_admit_1)
+        );
         assert_eq!(exp_status["status"], "active");
         assert_eq!(exp_status["kind"], "rebalance");
         assert_eq!(exp_status["reason"], "rebalance");
@@ -681,12 +778,12 @@ mod tests {
                 },
             );
         }
-        catalog.catalog_version += 1; // reconfigure
+        catalog.catalog_version += 1;
         assert!(matches!(
-            catalog.finish_expansion(3),
+            catalog.finish_expansion_tracked(3, Some(test_log_id(1, 1, 11)), Some(&mut tracker),),
             CpResponse::Rejected(_)
         ));
-        assert_eq!(catalog.active_plan.as_ref().unwrap().plan_id, 1);
+        assert_eq!(tracker.active_plan.as_ref().unwrap().plan_id, admitted_v1);
 
         // Both primary and secondary coverage arrive (+2 versions), still has retained donor.
         {
@@ -698,7 +795,7 @@ mod tests {
         }
         catalog.catalog_version += 2;
         assert!(matches!(
-            catalog.finish_expansion(3),
+            catalog.finish_expansion_tracked(3, Some(test_log_id(1, 1, 12)), Some(&mut tracker),),
             CpResponse::Rejected(_)
         ));
 
@@ -711,28 +808,32 @@ mod tests {
             .clear();
         catalog.catalog_version += 1;
         let pre_finish_ver = catalog.catalog_version;
+        let log_finish_1 = test_log_id(1, 1, 15);
         assert_eq!(
-            catalog.finish_expansion(3),
+            catalog.finish_expansion_tracked(3, Some(log_finish_1), Some(&mut tracker)),
             CpResponse::CatalogVersion(pre_finish_ver + 1)
         );
         assert!(catalog.expansion.is_none());
-        assert!(catalog.active_plan.is_none());
-        assert_eq!(catalog.last_plan_id, 1);
-        let done = catalog
+        assert!(tracker.active_plan.is_none());
+        assert_eq!(tracker.last_plan_id, admitted_v1);
+        let done = tracker
             .last_completed_plan
             .as_ref()
             .expect("last_completed_plan recorded");
-        assert_eq!(done.plan_id, 1);
+        assert_eq!(done.plan_id, admitted_v1);
         assert_eq!(done.outcome, PlacementPlanOutcome::Completed);
         assert_eq!(done.kind, PlacementPlanKind::Rebalance);
         assert_eq!(done.node, 3);
         assert_eq!(done.secondaries, BTreeSet::from([1]));
         assert_eq!(done.source_nodes, BTreeSet::from([1]));
-        assert_eq!(done.admitted_catalog_version, Some(admitted_v1));
+        assert_eq!(done.admitted_catalog_version, admitted_v1);
+        assert_eq!(done.admitted_log_id, Some(log_admit_1));
         assert_eq!(done.completed_catalog_version, pre_finish_ver + 1);
-        assert_eq!(catalog.plan_history.len(), 1);
+        assert_eq!(done.completed_log_id, Some(log_finish_1));
+        assert_eq!(tracker.plan_history.len(), 1);
 
         // Run more plans past MAX_PLAN_HISTORY to verify monotonic IDs and bounded history.
+        let mut admitted_ids = vec![admitted_v1];
         for round in 2..=(MAX_PLAN_HISTORY as u64 + 3) {
             let target = if round % 2 == 0 { 1 } else { 3 };
             let plan = StorageExpansion {
@@ -741,51 +842,54 @@ mod tests {
                 secondaries: BTreeSet::from([1]),
             };
             let v = catalog.catalog_version;
+            let admit_log = test_log_id(1, 1, 20 + round * 2);
+            let finish_log = test_log_id(1, 1, 21 + round * 2);
             assert_eq!(
-                catalog.start_rebalance(v, plan),
+                catalog.start_rebalance_tracked(v, plan, Some(admit_log), Some(&mut tracker)),
                 CpResponse::CatalogVersion(v + 1)
             );
-            assert_eq!(catalog.last_plan_id, round);
-            assert_eq!(catalog.active_plan.as_ref().unwrap().plan_id, round);
+            let expected_id = v + 1;
+            assert!(expected_id > *admitted_ids.last().unwrap());
+            admitted_ids.push(expected_id);
+            assert_eq!(tracker.last_plan_id, expected_id);
+            assert_eq!(tracker.active_plan.as_ref().unwrap().plan_id, expected_id);
             catalog.tablets.get_mut(&(0, 1)).unwrap().secondary = Some(target);
             assert!(matches!(
-                catalog.finish_expansion(target),
+                catalog.finish_expansion_tracked(target, Some(finish_log), Some(&mut tracker)),
                 CpResponse::CatalogVersion(_)
             ));
         }
-        let expected_last = MAX_PLAN_HISTORY as u64 + 3;
-        assert_eq!(catalog.last_plan_id, expected_last);
-        assert_eq!(catalog.plan_history.len(), MAX_PLAN_HISTORY);
+        let expected_last = *admitted_ids.last().unwrap();
+        let expected_first_kept = admitted_ids[admitted_ids.len() - MAX_PLAN_HISTORY];
+        assert_eq!(tracker.last_plan_id, expected_last);
+        assert_eq!(tracker.plan_history.len(), MAX_PLAN_HISTORY);
         assert_eq!(
-            catalog.plan_history.first().unwrap().plan_id,
-            expected_last - MAX_PLAN_HISTORY as u64 + 1
+            tracker.plan_history.first().unwrap().plan_id,
+            expected_first_kept
         );
-        assert_eq!(catalog.plan_history.last().unwrap().plan_id, expected_last);
+        assert_eq!(tracker.plan_history.last().unwrap().plan_id, expected_last);
         assert_eq!(
-            catalog.last_completed_plan.as_ref().unwrap().plan_id,
+            tracker.last_completed_plan.as_ref().unwrap().plan_id,
             expected_last
         );
+
+        // Serialized catalog must NEVER emit any plan metadata fields.
+        let catalog_json = serde_json::to_value(&catalog).unwrap();
+        let obj = catalog_json.as_object().unwrap();
+        assert!(!obj.contains_key("last_plan_id"));
+        assert!(!obj.contains_key("active_plan"));
+        assert!(!obj.contains_key("last_completed_plan"));
+        assert!(!obj.contains_key("plan_history"));
     }
 
     #[test]
-    fn legacy_catalog_json_without_plan_fields_deserializes_cleanly() {
+    fn legacy_untracked_expansion_does_not_fabricate_plan_id_or_fake_completion() {
         let mut catalog = CpReplicatedCatalog::default();
         for spec in crate::runtime::build_uniform_shared_specs(3, 4).unwrap() {
             catalog
                 .insert_tablet_spec(&SerTabletSpec::from(&spec))
                 .unwrap();
         }
-        // Baseline catalog without plans omits all new optional fields.
-        let baseline_json = serde_json::to_value(&catalog).unwrap();
-        let obj = baseline_json.as_object().unwrap();
-        assert!(!obj.contains_key("last_plan_id"));
-        assert!(!obj.contains_key("active_plan"));
-        assert!(!obj.contains_key("last_completed_plan"));
-        assert!(!obj.contains_key("plan_history"));
-        let decoded: CpReplicatedCatalog = serde_json::from_value(baseline_json).unwrap();
-        assert_eq!(decoded, catalog);
-
-        // Legacy snapshot that had an active `expansion` but none of the new plan fields.
         let mut legacy = serde_json::to_value(&catalog).unwrap();
         legacy["expansion"] = serde_json::json!({
             "node": 3,
@@ -794,26 +898,265 @@ mod tests {
         });
         let mut restored: CpReplicatedCatalog =
             serde_json::from_value(legacy).expect("legacy active expansion must deserialize");
-        assert_eq!(restored.last_plan_id, 0);
-        assert!(restored.active_plan.is_none());
-        let exp_status = restored.expansion_status().expect("status present");
+        let mut tracker = PlacementPlanTracker::default();
+        tracker.reset_for_snapshot(Some(test_log_id(1, 1, 5)), restored.catalog_version);
+
+        assert_eq!(tracker.last_plan_id, 0);
+        assert!(tracker.active_plan.is_none());
+        let exp_status = tracker
+            .expansion_status(restored.expansion.as_ref())
+            .expect("status present");
         assert_eq!(exp_status["kind"], "rebalance");
         assert_eq!(exp_status["status"], "active");
-        assert!(
-            exp_status["plan_id"].is_null(),
-            "legacy in-flight expansion without metadata must not fabricate a plan_id"
-        );
-        // Completing the restored legacy expansion still records a valid completed plan.
+        assert!(exp_status["plan_id"].is_null());
+        assert_eq!(exp_status["legacy_untracked"], true);
+
+        // Completing a restored legacy expansion whose admission was never observed must NOT
+        // fabricate a fake plan_id or fake CompletedPlacementPlan.
         let t1 = restored.tablets.get_mut(&(0, 1)).unwrap();
         t1.primary = 2;
         t1.secondary = Some(3);
         assert!(matches!(
-            restored.finish_expansion(3),
+            restored.finish_expansion_tracked(3, Some(test_log_id(1, 1, 6)), Some(&mut tracker),),
             CpResponse::CatalogVersion(_)
         ));
-        let done = restored.last_completed_plan.as_ref().unwrap();
-        assert_eq!(done.plan_id, 1);
-        assert_eq!(done.admitted_catalog_version, None);
-        assert_eq!(done.outcome, PlacementPlanOutcome::Completed);
+        assert_eq!(tracker.last_plan_id, 0);
+        assert!(tracker.last_completed_plan.is_none());
+        assert!(tracker.plan_history.is_empty());
+
+        // Subsequent plan admitted on this node gets the exact deterministic catalog_version ID.
+        let v_before = restored.catalog_version;
+        let next_log = test_log_id(1, 1, 7);
+        assert_eq!(
+            restored.start_rebalance_tracked(
+                v_before,
+                StorageExpansion {
+                    node: 1,
+                    primaries: BTreeSet::new(),
+                    secondaries: BTreeSet::from([1]),
+                },
+                Some(next_log),
+                Some(&mut tracker),
+            ),
+            CpResponse::CatalogVersion(v_before + 1)
+        );
+        assert_eq!(tracker.last_plan_id, v_before + 1);
+        assert_eq!(
+            tracker.active_plan.as_ref().unwrap().admitted_log_id,
+            Some(next_log)
+        );
+    }
+
+    #[test]
+    fn dual_checkpoint_same_prefix_replay_produces_identical_plan_id_and_log_id() {
+        let store = CpRaftStore::new();
+        let specs = crate::runtime::build_uniform_shared_specs(3, 4).unwrap();
+        let mut base_state = CpStoreInner::default();
+        let boot_entry = CpEntry {
+            log_id: test_log_id(1, 1, 1),
+            payload: EntryPayload::Normal(CpRequest::BootstrapCluster {
+                storage_nodes: vec![1, 2, 3],
+                shared_shuffle_k: DEFAULT_SHARED_SHUFFLE_K,
+                initial_tablets: specs.iter().map(SerTabletSpec::from).collect(),
+            }),
+        };
+        Record::Apply(vec![boot_entry])
+            .execute(&mut base_state, &store)
+            .unwrap();
+
+        let (tid, primary, orig_sec, target_sec, epoch0) = {
+            let t = base_state.catalog.tablets.values().next().unwrap();
+            let orig_sec = t.secondary.unwrap();
+            let target = [1u64, 2, 3]
+                .into_iter()
+                .find(|&n| n != t.primary && n != orig_sec)
+                .unwrap();
+            (t.tablet_id, t.primary, orig_sec, target, t.epoch)
+        };
+
+        // Checkpoint A: BEFORE old plan 1 (serialized as on-disk JSON, stripping in-memory tracker).
+        let checkpoint_before_plan1 = serde_json::to_vec(&base_state).unwrap();
+
+        // Build WAL entries for old plan 1 (admit -> failover -> finish).
+        let v_before_p1 = base_state.catalog.catalog_version;
+        let plan1_entries = vec![
+            CpEntry {
+                log_id: test_log_id(1, 1, 2),
+                payload: EntryPayload::Normal(CpRequest::BeginRebalance {
+                    version: v_before_p1,
+                    plan: StorageExpansion {
+                        node: target_sec,
+                        primaries: BTreeSet::new(),
+                        secondaries: BTreeSet::from([tid]),
+                    },
+                }),
+            },
+            CpEntry {
+                log_id: test_log_id(1, 1, 3),
+                payload: EntryPayload::Normal(CpRequest::FailoverTablet {
+                    scope_group: 0,
+                    tablet_id: tid,
+                    new_epoch: epoch0 + 1,
+                    new_primary: primary,
+                    new_secondary: Some(target_sec),
+                    backfill_cut_seq: 0,
+                    backfill_time_range: None,
+                    donor_node: None,
+                    retain_old_donor: None,
+                }),
+            },
+            CpEntry {
+                log_id: test_log_id(1, 1, 4),
+                payload: EntryPayload::Normal(CpRequest::FinishExpansion { node: target_sec }),
+            },
+        ];
+
+        // Node A: restores earlier checkpoint, replays WAL entries of old plan 1.
+        let mut node_a: CpStoreInner = serde_json::from_slice(&checkpoint_before_plan1).unwrap();
+        node_a
+            .plan_tracker
+            .reset_for_snapshot(node_a.last_applied_log, node_a.catalog.catalog_version);
+        Record::Apply(plan1_entries)
+            .execute(&mut node_a, &store)
+            .unwrap();
+
+        // Checkpoint B: AFTER old plan 1 finished (serialized as on-disk JSON, so Node B
+        // starts with an empty in-memory plan_tracker, never replaying plan 1).
+        let checkpoint_after_plan1 = serde_json::to_vec(&node_a).unwrap();
+        let mut node_b: CpStoreInner = serde_json::from_slice(&checkpoint_after_plan1).unwrap();
+        node_b
+            .plan_tracker
+            .reset_for_snapshot(node_b.last_applied_log, node_b.catalog.catalog_version);
+
+        assert_eq!(node_a.catalog, node_b.catalog);
+        assert_eq!(node_a.last_applied_log, node_b.last_applied_log);
+        assert!(
+            node_a.plan_tracker.last_plan_id > 0 && node_b.plan_tracker.last_plan_id == 0,
+            "node A replayed plan 1 while node B started at post-plan-1 checkpoint"
+        );
+
+        // Now BOTH nodes apply the exact same new plan 2 admission entry.
+        let v_before_p2 = node_a.catalog.catalog_version;
+        let plan2_log_id = test_log_id(1, 1, 5);
+        let plan2_entry = CpEntry {
+            log_id: plan2_log_id,
+            payload: EntryPayload::Normal(CpRequest::BeginRebalance {
+                version: v_before_p2,
+                plan: StorageExpansion {
+                    node: orig_sec,
+                    primaries: BTreeSet::new(),
+                    secondaries: BTreeSet::from([tid]),
+                },
+            }),
+        };
+        Record::Apply(vec![plan2_entry.clone()])
+            .execute(&mut node_a, &store)
+            .unwrap();
+        Record::Apply(vec![plan2_entry])
+            .execute(&mut node_b, &store)
+            .unwrap();
+
+        let active_a = node_a.plan_tracker.active_plan.as_ref().unwrap();
+        let active_b = node_b.plan_tracker.active_plan.as_ref().unwrap();
+        assert_eq!(active_a, active_b);
+        assert_eq!(active_a.plan_id, v_before_p2 + 1);
+        assert_eq!(active_b.plan_id, v_before_p2 + 1);
+        assert_eq!(active_a.admitted_catalog_version, v_before_p2 + 1);
+        assert_eq!(active_b.admitted_catalog_version, v_before_p2 + 1);
+        assert_eq!(active_a.admitted_log_id, Some(plan2_log_id));
+        assert_eq!(active_b.admitted_log_id, Some(plan2_log_id));
+        assert_eq!(
+            node_a.plan_tracker.last_plan_id,
+            node_b.plan_tracker.last_plan_id
+        );
+        assert_eq!(
+            node_a.plan_tracker.applied_log_id,
+            node_b.plan_tracker.applied_log_id
+        );
+
+        // Complete plan 2 on both nodes and verify identical completion records.
+        let finish_p2_log = test_log_id(1, 1, 7);
+        let p2_finish_entries = vec![
+            CpEntry {
+                log_id: test_log_id(1, 1, 6),
+                payload: EntryPayload::Normal(CpRequest::FailoverTablet {
+                    scope_group: 0,
+                    tablet_id: tid,
+                    new_epoch: epoch0 + 2,
+                    new_primary: primary,
+                    new_secondary: Some(orig_sec),
+                    backfill_cut_seq: 0,
+                    backfill_time_range: None,
+                    donor_node: None,
+                    retain_old_donor: None,
+                }),
+            },
+            CpEntry {
+                log_id: finish_p2_log,
+                payload: EntryPayload::Normal(CpRequest::FinishExpansion { node: orig_sec }),
+            },
+        ];
+        Record::Apply(p2_finish_entries.clone())
+            .execute(&mut node_a, &store)
+            .unwrap();
+        Record::Apply(p2_finish_entries)
+            .execute(&mut node_b, &store)
+            .unwrap();
+        let done_a = node_a.plan_tracker.last_completed_plan.as_ref().unwrap();
+        let done_b = node_b.plan_tracker.last_completed_plan.as_ref().unwrap();
+        assert_eq!(done_a, done_b);
+        assert_eq!(done_a.plan_id, v_before_p2 + 1);
+        assert_eq!(done_a.outcome, PlacementPlanOutcome::Completed);
+        assert_eq!(done_a.admitted_log_id, Some(plan2_log_id));
+        assert_eq!(done_a.completed_log_id, Some(finish_p2_log));
+
+        // Also verify `Cancelled` outcome tracks identically when destination node fails.
+        node_a.catalog.storage_nodes.insert(4, true);
+        node_b.catalog.storage_nodes.insert(4, true);
+        let v_before_p3 = node_a.catalog.catalog_version;
+        let admit_p3_log = test_log_id(1, 1, 8);
+        let cancel_p3_log = test_log_id(1, 1, 10);
+        let p3_entries = vec![
+            CpEntry {
+                log_id: admit_p3_log,
+                payload: EntryPayload::Normal(CpRequest::BeginRebalance {
+                    version: v_before_p3,
+                    plan: StorageExpansion {
+                        node: 4,
+                        primaries: BTreeSet::new(),
+                        secondaries: BTreeSet::from([tid]),
+                    },
+                }),
+            },
+            CpEntry {
+                log_id: test_log_id(1, 1, 9),
+                payload: EntryPayload::Normal(CpRequest::SetNodeMembership {
+                    node_id: 4,
+                    healthy: false,
+                }),
+            },
+            CpEntry {
+                log_id: cancel_p3_log,
+                payload: EntryPayload::Normal(CpRequest::CancelRebalance {
+                    version: v_before_p3 + 2,
+                    node: 4,
+                }),
+            },
+        ];
+        let res_a = Record::Apply(p3_entries.clone())
+            .execute(&mut node_a, &store)
+            .unwrap();
+        let res_b = Record::Apply(p3_entries)
+            .execute(&mut node_b, &store)
+            .unwrap();
+        assert_eq!(res_a, res_b);
+        assert!(matches!(res_a[2], CpResponse::CatalogVersion(_)));
+        let cancel_a = node_a.plan_tracker.last_completed_plan.as_ref().unwrap();
+        let cancel_b = node_b.plan_tracker.last_completed_plan.as_ref().unwrap();
+        assert_eq!(cancel_a, cancel_b);
+        assert_eq!(cancel_a.plan_id, v_before_p3 + 1);
+        assert_eq!(cancel_a.outcome, PlacementPlanOutcome::Cancelled);
+        assert_eq!(cancel_a.admitted_log_id, Some(admit_p3_log));
+        assert_eq!(cancel_a.completed_log_id, Some(cancel_p3_log));
     }
 }

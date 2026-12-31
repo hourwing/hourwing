@@ -564,13 +564,37 @@ impl ProductNode {
                                 if let Some(reply) = control.data_status(peer, &body) {
                                     return peer_rpc::reply(Ok(reply)).map(bytes::Bytes::from).map_err(|e| e.to_string());
                                 }
-                                peer_rpc::reply(Ok(serde_json::json!({
-                                    "raft": control.status(),
-                                    "storage": runtime.product_storage_status(),
-                                    "topology": expansion.status_topology(control.peer_rpc()),
-                                })))
-                                .map(bytes::Bytes::from)
-                                .map_err(|e| e.to_string())
+                                #[derive(Default, serde::Deserialize)]
+                                struct StatusRequest {
+                                    #[serde(default)]
+                                    include_routing_snapshot: bool,
+                                }
+                                let include_routing = serde_json::from_slice::<StatusRequest>(&body)
+                                    .map(|req| req.include_routing_snapshot)
+                                    .unwrap_or(false);
+                                let payload = if include_routing {
+                                    let (raft_status, routing) = control.status_with_leader_routing();
+                                    let mut obj = serde_json::json!({
+                                        "raft": raft_status,
+                                        "storage": runtime.product_storage_status(),
+                                        "topology": expansion.status_topology(control.peer_rpc()),
+                                    });
+                                    if let Some((routing_state, applied_log_id)) = routing {
+                                        obj["routing_state"] = serde_json::json!(routing_state);
+                                        obj["routing_applied_log_id"] =
+                                            serde_json::json!(applied_log_id);
+                                    }
+                                    obj
+                                } else {
+                                    serde_json::json!({
+                                        "raft": control.status(),
+                                        "storage": runtime.product_storage_status(),
+                                        "topology": expansion.status_topology(control.peer_rpc()),
+                                    })
+                                };
+                                peer_rpc::reply(Ok(payload))
+                                    .map(bytes::Bytes::from)
+                                    .map_err(|e| e.to_string())
                             })
                             .await?,
                         peer_rpc::CARDINALITY_STATUS => {

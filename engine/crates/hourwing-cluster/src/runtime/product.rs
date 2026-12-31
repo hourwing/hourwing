@@ -3274,30 +3274,62 @@ impl ClusterRuntime {
         (snapshots, report, exact_attr, coverage)
     }
 
-    pub(super) fn fetch_single_product_peer_status(
+    pub(super) fn fetch_single_product_peer_status_with_routing(
         &self,
         product: &ProductRuntime,
         peer_id: u64,
-    ) -> Option<serde_json::Value> {
+    ) -> Option<(
+        serde_json::Value,
+        Option<(
+            Arc<RoutingTableSnapshot>,
+            Option<crate::control_plane::CpLogId>,
+        )>,
+    )> {
         if self.node_role.has_storage() && peer_id == product.rpc.id {
+            if let Some((snap, applied_log_id, raft)) = self
+                .control_plane
+                .local_leader_status_and_routing(self.clock.now())
+            {
+                return Some((
+                    json!({
+                        "raft": raft,
+                        "storage": self.product_storage_status(),
+                    }),
+                    Some((snap, applied_log_id)),
+                ));
+            }
             let raft = product
                 .raft_status
                 .as_ref()
                 .map_or_else(|| json!(null), |f| f());
-            return Some(json!({
-                "raft": raft,
-                "storage": self.product_storage_status(),
-            }));
+            return Some((
+                json!({
+                    "raft": raft,
+                    "storage": self.product_storage_status(),
+                }),
+                None,
+            ));
         }
-        product
+        let mut reply = product
             .rpc
             .call_with_timeout::<_, serde_json::Value>(
                 peer_id,
                 peer_rpc::STATUS,
-                &(),
+                &json!({ "include_routing_snapshot": true }),
                 Duration::from_millis(1500),
             )
-            .ok()
+            .ok()?;
+        let routing = reply.as_object_mut().and_then(|obj| {
+            let state_val = obj.remove("routing_state")?;
+            let log_id_val = obj.remove("routing_applied_log_id");
+            let state: crate::control_plane::socket::RoutingState =
+                serde_json::from_value(state_val).ok()?;
+            let snap = Arc::new(state.snapshot().ok()?);
+            let applied_log_id: Option<crate::control_plane::CpLogId> =
+                log_id_val.and_then(|v| serde_json::from_value(v).ok());
+            Some((snap, applied_log_id))
+        });
+        Some((reply, routing))
     }
 
     pub(super) fn collect_product_peer_statuses(

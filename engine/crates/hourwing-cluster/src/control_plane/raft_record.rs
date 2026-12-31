@@ -122,6 +122,9 @@ impl Record {
                 state.durable_term_blank = None;
                 state.last_membership = meta.last_membership.clone();
                 state.catalog = decoded.catalog;
+                state
+                    .plan_tracker
+                    .reset_for_snapshot(state.last_applied_log, state.catalog.catalog_version);
                 state.current_snapshot = Some((decoded.meta, image.as_bytes().to_vec()));
                 state.snapshots_installed = state.snapshots_installed.saturating_add(1);
             }
@@ -162,7 +165,13 @@ impl CpStoreInner {
                     self.catalog.cluster_version_after(req, &members),
                     &format!("Raft entry {}", entry.log_id.index),
                 )?;
-                self.catalog.apply_entry(req.clone(), &members, &voters)
+                self.catalog.apply_entry_with_tracker(
+                    req.clone(),
+                    &members,
+                    &voters,
+                    Some(entry.log_id),
+                    Some(&mut self.plan_tracker),
+                )
             }
             EntryPayload::Membership(mem) => {
                 self.last_membership = StoredMembership::new(Some(entry.log_id), mem.clone());
@@ -170,6 +179,8 @@ impl CpStoreInner {
             }
         };
         self.last_applied_log = Some(entry.log_id);
+        self.plan_tracker
+            .sync_cursor(self.last_applied_log, self.catalog.catalog_version);
         Ok(response)
     }
 }

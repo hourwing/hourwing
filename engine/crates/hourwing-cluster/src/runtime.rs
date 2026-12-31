@@ -2317,52 +2317,59 @@ impl ClusterRuntime {
         best.map(|(_, peer_id, leader, catalog_ver, raft)| (peer_id, leader, catalog_ver, raft))
     }
 
+    pub(crate) fn compute_plan_snapshot_consistent(
+        routing_catalog_version: u64,
+        routing_applied_log_id: Option<&crate::control_plane::CpLogId>,
+        plan_metadata_present: bool,
+        plan_catalog_version: Option<u64>,
+        plan_applied_log_id: Option<&crate::control_plane::CpLogId>,
+    ) -> bool {
+        routing_catalog_version > 0
+            && plan_metadata_present
+            && plan_catalog_version == Some(routing_catalog_version)
+            && routing_applied_log_id.is_some()
+            && routing_applied_log_id == plan_applied_log_id
+    }
+
     pub fn cluster_status_json(&self) -> serde_json::Value {
         let mut peer_statuses = self
             .product
             .as_ref()
             .map(|product| self.collect_product_peer_statuses(product));
-        let mut snap = if self.product.is_some() {
-            self.control_plane
-                .current_routing_snapshot(self.clock.now())
-                .or_else(|_| self.control_plane.routing_snapshot(self.clock.now()))
-                .ok()
-        } else {
-            self.refresh_snapshot().ok()
-        };
+        let mut routing_applied_log_id: Option<crate::control_plane::CpLogId> = None;
+        let mut snap: Option<Arc<RoutingTableSnapshot>> = None;
 
-        // Align the routing snapshot (tablets / catalog_version) and the authoritative
-        // control-plane status (expansion / last_plan_id / last_completed_plan) to the
-        // same applied catalog_version whenever possible.
+        // Fetch an atomic `(routing_snapshot, routing_applied_log_id, raft_status)` pair
+        // from the active leader via `STATUS` so routing tablets and placement-plan metadata
+        // bind to the exact same `(catalog_version, applied_log_id)` without altering
+        // `RoutingState` or `CpReplicatedCatalog` wire formats.
         if let (Some(product), Some(statuses)) = (&self.product, peer_statuses.as_mut()) {
-            for _ in 0..4 {
-                let Some(snap_ver) = snap.as_ref().map(|s| s.catalog_version()) else {
+            for _ in 0..2 {
+                let Some((best_peer, _, _, _)) = Self::best_raft_status_peer(statuses) else {
                     break;
                 };
-                let Some((best_peer, _, plan_ver, _)) = Self::best_raft_status_peer(statuses)
-                else {
-                    break;
-                };
-                if snap_ver == plan_ver {
-                    break;
-                }
-                if snap_ver < plan_ver {
-                    match self
-                        .control_plane
-                        .current_routing_snapshot(self.clock.now())
-                    {
-                        Ok(fresh) => snap = Some(fresh),
-                        Err(_) => break,
+                match self.fetch_single_product_peer_status_with_routing(product, best_peer) {
+                    Some((updated, Some((atomic_snap, atomic_log_id)))) => {
+                        statuses.insert(best_peer, Some(updated));
+                        snap = Some(atomic_snap);
+                        routing_applied_log_id = atomic_log_id;
+                        break;
                     }
-                } else {
-                    match self.fetch_single_product_peer_status(product, best_peer) {
-                        Some(updated) => {
-                            statuses.insert(best_peer, Some(updated));
-                        }
-                        None => break,
+                    Some((updated, None)) => {
+                        statuses.insert(best_peer, Some(updated));
                     }
+                    None => break,
                 }
             }
+            if snap.is_none() {
+                snap = self
+                    .control_plane
+                    .current_routing_snapshot(self.clock.now())
+                    .or_else(|_| self.control_plane.routing_snapshot(self.clock.now()))
+                    .ok();
+            }
+        } else {
+            snap = self.refresh_snapshot().ok();
         }
 
         let self_metrics = self.metrics_snapshot();
@@ -2471,8 +2478,10 @@ impl ClusterRuntime {
             let mut last_plan_id = json!(0);
             let mut last_completed_plan = json!(null);
             let mut plan_history = json!([]);
+            let mut plan_metadata_present = false;
             let mut plan_catalog_version: Option<u64> = None;
             let mut plan_applied_log_id = json!(null);
+            let mut plan_applied_log_id_typed: Option<crate::control_plane::CpLogId> = None;
             let mut plan_source_node: Option<u64> = None;
             let mut storage_nodes = json!([]);
             if let Some((best_peer, leader, catalog_ver, raft)) =
@@ -2482,26 +2491,35 @@ impl ClusterRuntime {
                 raft_term = raft.get("term").and_then(serde_json::Value::as_u64);
                 plan_source_node = Some(best_peer);
                 plan_catalog_version = Some(catalog_ver);
+                plan_metadata_present = raft
+                    .get("plan_metadata_present")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
                 plan_applied_log_id = raft
                     .get("applied")
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
+                plan_applied_log_id_typed = raft
+                    .get("applied")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
                 expansion = raft
                     .get("expansion")
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
-                last_plan_id = raft
-                    .get("last_plan_id")
-                    .cloned()
-                    .unwrap_or_else(|| json!(0));
-                last_completed_plan = raft
-                    .get("last_completed_plan")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                plan_history = raft
-                    .get("plan_history")
-                    .cloned()
-                    .unwrap_or_else(|| json!([]));
+                if plan_metadata_present {
+                    last_plan_id = raft
+                        .get("last_plan_id")
+                        .cloned()
+                        .unwrap_or_else(|| json!(0));
+                    last_completed_plan = raft
+                        .get("last_completed_plan")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    plan_history = raft
+                        .get("plan_history")
+                        .cloned()
+                        .unwrap_or_else(|| json!([]));
+                }
                 storage_nodes = raft["storage_nodes"].clone();
                 cluster_version = raft["cluster_version"].clone();
                 if let Some(arr) = raft.get("members").and_then(serde_json::Value::as_array) {
@@ -2518,8 +2536,13 @@ impl ClusterRuntime {
                     }
                 }
             }
-            let plan_snapshot_consistent =
-                plan_catalog_version.is_some_and(|v| v == catalog_version);
+            let plan_snapshot_consistent = Self::compute_plan_snapshot_consistent(
+                catalog_version,
+                routing_applied_log_id.as_ref(),
+                plan_metadata_present,
+                plan_catalog_version,
+                plan_applied_log_id_typed.as_ref(),
+            );
             let leader_raft = raft_leader
                 .and_then(|leader| peer_statuses.get(&leader).and_then(Option::as_ref))
                 .or_else(|| peer_statuses.values().flatten().next())
@@ -2683,6 +2706,8 @@ impl ClusterRuntime {
                     "leader": raft_leader,
                     "term": raft_term,
                     "catalog_version": catalog_version,
+                    "routing_applied_log_id": routing_applied_log_id,
+                    "plan_metadata_present": plan_metadata_present,
                     "plan_catalog_version": plan_catalog_version,
                     "plan_applied_log_id": plan_applied_log_id,
                     "plan_source_node": plan_source_node,
@@ -2755,10 +2780,18 @@ impl ClusterRuntime {
                     "leader": members.first().copied(),
                     "term": 1,
                     "catalog_version": catalog_version,
-                    "plan_catalog_version": catalog_version,
+                    "routing_applied_log_id": json!(null),
+                    "plan_metadata_present": false,
+                    "plan_catalog_version": json!(null),
                     "plan_applied_log_id": json!(null),
                     "plan_source_node": members.first().copied(),
-                    "plan_snapshot_consistent": true,
+                    "plan_snapshot_consistent": Self::compute_plan_snapshot_consistent(
+                        catalog_version,
+                        None,
+                        false,
+                        None,
+                        None,
+                    ),
                     "expansion": json!(null),
                     "last_plan_id": 0,
                     "last_completed_plan": json!(null),
@@ -10415,18 +10448,129 @@ mod budget_tests {
     }
 
     #[test]
-    fn cluster_status_best_raft_peer_and_standalone_plan_fields_stay_consistent() {
+    fn cluster_status_best_raft_peer_and_plan_consistency_negatives() {
         let root = tempfile::tempdir().unwrap();
         let runtime = ClusterRuntime::open(ClusterRuntimeConfig::new(root.path())).unwrap();
         let status = runtime.cluster_status_json();
         let raft = &status["data"]["raft"];
-        assert_eq!(raft["plan_catalog_version"], raft["catalog_version"]);
-        assert_eq!(raft["plan_snapshot_consistent"], json!(true));
+        // Standalone LocalControlPlane has no Raft LogId or plan metadata -> must NOT false-positive.
+        assert_eq!(raft["plan_metadata_present"], json!(false));
+        assert!(raft["routing_applied_log_id"].is_null());
+        assert!(raft["plan_applied_log_id"].is_null());
+        assert_eq!(raft["plan_snapshot_consistent"], json!(false));
         assert_eq!(raft["last_plan_id"], json!(0));
         assert!(raft["expansion"].is_null());
         assert!(raft["last_completed_plan"].is_null());
         assert_eq!(raft["plan_history"], json!([]));
         runtime.close().unwrap();
+
+        let log_1_40 = crate::control_plane::CpLogId::new(
+            openraft::impls::leader_id_adv::LeaderId {
+                term: 1,
+                node_id: 1,
+            },
+            40,
+        );
+        let log_1_41 = crate::control_plane::CpLogId::new(
+            openraft::impls::leader_id_adv::LeaderId {
+                term: 1,
+                node_id: 1,
+            },
+            41,
+        );
+        let log_2_40 = crate::control_plane::CpLogId::new(
+            openraft::impls::leader_id_adv::LeaderId {
+                term: 2,
+                node_id: 1,
+            },
+            40,
+        );
+        let log_1_40_node2 = crate::control_plane::CpLogId::new(
+            openraft::impls::leader_id_adv::LeaderId {
+                term: 1,
+                node_id: 2,
+            },
+            40,
+        );
+
+        // Positive case: valid routing version > 0, plan_metadata_present == true, matching version
+        // and identical applied LogId (term, leader node_id, index).
+        assert!(ClusterRuntime::compute_plan_snapshot_consistent(
+            121,
+            Some(&log_1_40),
+            true,
+            Some(121),
+            Some(&log_1_40),
+        ));
+
+        // Negative #1: missing plan metadata (e.g. legacy cf351b4f STATUS peer).
+        assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            121,
+            Some(&log_1_40),
+            false,
+            Some(121),
+            Some(&log_1_40),
+        ));
+
+        // Negative #2: empty routing / catalog_version == 0 (including double-0).
+        assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            0,
+            Some(&log_1_40),
+            true,
+            Some(0),
+            Some(&log_1_40),
+        ));
+        assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            0,
+            None,
+            true,
+            Some(0),
+            None,
+        ));
+
+        // Negative #3: same catalog_version > 0 but mismatched or missing applied_log_id.
+        assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            121,
+            Some(&log_1_40),
+            true,
+            Some(121),
+            Some(&log_1_41),
+        ));
+        assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            121,
+            Some(&log_1_40),
+            true,
+            Some(121),
+            Some(&log_2_40),
+        ));
+        assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            121,
+            Some(&log_1_40),
+            true,
+            Some(121),
+            Some(&log_1_40_node2),
+        ));
+        assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            121,
+            None,
+            true,
+            Some(121),
+            Some(&log_1_40),
+        ));
+        assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            121,
+            Some(&log_1_40),
+            true,
+            Some(121),
+            None,
+        ));
+        assert!(!ClusterRuntime::compute_plan_snapshot_consistent(
+            121,
+            Some(&log_1_40),
+            true,
+            Some(125),
+            Some(&log_1_40),
+        ));
 
         let mut peers = BTreeMap::new();
         peers.insert(
@@ -10436,7 +10580,7 @@ mod budget_tests {
                     "leader": 1,
                     "term": 3,
                     "catalog_version": 125,
-                    "last_plan_id": 7,
+                    "last_plan_id": 112,
                     "expansion": null,
                 }
             })),
@@ -10448,8 +10592,8 @@ mod budget_tests {
                     "leader": 1,
                     "term": 3,
                     "catalog_version": 121,
-                    "last_plan_id": 7,
-                    "expansion": {"plan_id": 7, "kind": "rebalance", "node": 3},
+                    "last_plan_id": 112,
+                    "expansion": {"plan_id": 112, "kind": "rebalance", "node": 3},
                 }
             })),
         );
@@ -10458,6 +10602,6 @@ mod budget_tests {
         assert_eq!(best_peer, 1, "leader must take precedence in same term");
         assert_eq!(leader, 1);
         assert_eq!(ver, 121);
-        assert_eq!(best_raft["expansion"]["plan_id"], json!(7));
+        assert_eq!(best_raft["expansion"]["plan_id"], json!(112));
     }
 }

@@ -237,6 +237,19 @@ pub trait ControlPlaneService: Send + Sync {
         self.routing_snapshot(now_mono)
     }
 
+    /// Returns an atomic `(routing_snapshot, applied_log_id, raft_status_json)` view captured
+    /// under one state-machine read lock when this node is the active Raft leader.
+    fn local_leader_status_and_routing(
+        &self,
+        _now_mono: MonoInstant,
+    ) -> Option<(
+        Arc<RoutingTableSnapshot>,
+        Option<crate::control_plane::CpLogId>,
+        serde_json::Value,
+    )> {
+        None
+    }
+
     /// Convenience helper converting wall/monotonic ms if needed by callers.
     fn now_mono_millis(&self, mono: MonoInstant) -> MonoMillis {
         MonoMillis(mono.as_nanos() / 1_000_000)

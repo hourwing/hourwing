@@ -520,7 +520,18 @@ impl CpReplicatedCatalog {
         seen.len() == count
     }
 
+    #[cfg(test)]
     pub(super) fn start_rebalance(&mut self, version: u64, plan: StorageExpansion) -> CpResponse {
+        self.start_rebalance_tracked(version, plan, None, None)
+    }
+
+    pub(super) fn start_rebalance_tracked(
+        &mut self,
+        version: u64,
+        plan: StorageExpansion,
+        log_id: Option<CpLogId>,
+        tracker: Option<&mut PlacementPlanTracker>,
+    ) -> CpResponse {
         if self.catalog_version != version
             || self.expansion.is_some()
             || !self.stable_pairs()
@@ -538,7 +549,17 @@ impl CpReplicatedCatalog {
         } else {
             PlacementPlanReason::Rebalance
         };
-        self.admit_plan(plan, PlacementPlanKind::Rebalance, reason, source_nodes);
+        self.expansion = Some(plan);
+        self.catalog_version += 1;
+        if let Some(tracker) = tracker {
+            tracker.record_admitted(
+                self.catalog_version,
+                log_id,
+                PlacementPlanKind::Rebalance,
+                reason,
+                source_nodes,
+            );
+        }
         CpResponse::CatalogVersion(self.catalog_version)
     }
 
@@ -552,7 +573,13 @@ impl CpReplicatedCatalog {
             && self.valid_rebalance_moves(plan)
     }
 
-    pub(super) fn cancel_rebalance(&mut self, version: u64, node: u64) -> CpResponse {
+    pub(super) fn cancel_rebalance_tracked(
+        &mut self,
+        version: u64,
+        node: u64,
+        log_id: Option<CpLogId>,
+        tracker: Option<&mut PlacementPlanTracker>,
+    ) -> CpResponse {
         if self.catalog_version != version
             || self
                 .expansion
@@ -565,7 +592,15 @@ impl CpReplicatedCatalog {
             .expansion
             .take()
             .expect("cancel_rebalance checked active plan");
-        self.settle_active_plan(plan, PlacementPlanOutcome::Cancelled);
+        self.catalog_version += 1;
+        if let Some(tracker) = tracker {
+            tracker.record_settled(
+                plan,
+                PlacementPlanOutcome::Cancelled,
+                self.catalog_version,
+                log_id,
+            );
+        }
         CpResponse::CatalogVersion(self.catalog_version)
     }
 }
@@ -1251,20 +1286,13 @@ mod tests {
         rejected(&state, first_attempt);
         let retry = cancel(state.catalog_version);
         let mut expected = state.clone();
-        let active_plan = expected.expansion.take().unwrap();
-        expected.settle_active_plan(active_plan, PlacementPlanOutcome::Cancelled);
+        expected.expansion = None;
+        expected.catalog_version += 1;
         assert_eq!(
             state.apply_one(retry.clone()),
             CpResponse::CatalogVersion(expected.catalog_version)
         );
         assert_eq!(state, expected);
-        assert_eq!(
-            state
-                .last_completed_plan
-                .as_ref()
-                .map(|p| (p.plan_id, p.outcome)),
-            Some((1, PlacementPlanOutcome::Cancelled))
-        );
         rejected(&state, retry);
         rejected(&state, cancel(state.catalog_version));
         state.apply_one(membership(true));

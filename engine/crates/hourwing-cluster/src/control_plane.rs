@@ -34,7 +34,7 @@ mod rebalance;
 pub use disk_watermarks::{DiskWatermarkConfig, DiskWatermarkLevel};
 pub use expansion::{
     ActivePlacementPlan, CompletedPlacementPlan, PlacementPlanKind, PlacementPlanOutcome,
-    PlacementPlanReason, StorageExpansion, MAX_PLAN_HISTORY,
+    PlacementPlanReason, PlacementPlanTracker, StorageExpansion, MAX_PLAN_HISTORY,
 };
 use raft_record::Record;
 pub(crate) use rebalance::RebalanceCandidate;
@@ -492,10 +492,6 @@ mod serde_tablet_map {
     }
 }
 
-fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
-}
-
 /// Complete deterministic Raft-replicated catalog state machine (`D1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -518,18 +514,6 @@ pub struct CpReplicatedCatalog {
     pub removed_nodes: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expansion: Option<StorageExpansion>,
-    /// Monotonically increasing placement plan ID assigned on each admitted expansion/rebalance.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub last_plan_id: u64,
-    /// Authoritative metadata for the active `expansion` plan.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_plan: Option<ActivePlacementPlan>,
-    /// Authoritative record of the most recently completed or cancelled placement plan.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_completed_plan: Option<CompletedPlacementPlan>,
-    /// Bounded recent history (oldest to newest, capped at `MAX_PLAN_HISTORY`) of finished plans.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub plan_history: Vec<CompletedPlacementPlan>,
     pub route_key_to_scope: BTreeMap<String, u32>,
     pub scope_to_route_key: BTreeMap<u32, String>,
     pub scope_placements: BTreeMap<u32, SerScopePlacement>,
@@ -568,10 +552,6 @@ impl Default for CpReplicatedCatalog {
             draining_nodes: BTreeSet::new(),
             removed_nodes: BTreeSet::new(),
             expansion: None,
-            last_plan_id: 0,
-            active_plan: None,
-            last_completed_plan: None,
-            plan_history: Vec::new(),
             route_key_to_scope: BTreeMap::new(),
             scope_to_route_key: BTreeMap::new(),
             scope_placements,
@@ -1017,7 +997,17 @@ impl CpReplicatedCatalog {
         CpResponse::CatalogVersion(self.catalog_version)
     }
 
+    #[cfg(test)]
     fn apply_request(&mut self, req: CpRequest) -> CpResponse {
+        self.apply_request_with_tracker(req, None, None)
+    }
+
+    pub(super) fn apply_request_with_tracker(
+        &mut self,
+        req: CpRequest,
+        log_id: Option<CpLogId>,
+        mut tracker: Option<&mut PlacementPlanTracker>,
+    ) -> CpResponse {
         self.committed_client_mutations = self.committed_client_mutations.saturating_add(1);
         match req {
             CpRequest::Batch(requests) => CpResponse::Batch(
@@ -1025,20 +1015,38 @@ impl CpReplicatedCatalog {
                     .into_iter()
                     .map(|req| match req {
                         CpRequest::Batch(_) => CpResponse::Rejected("nested batch".into()),
-                        req => self.apply_one(req),
+                        req => self.apply_one_with_tracker(req, log_id, tracker.as_deref_mut()),
                     })
                     .collect(),
             ),
-            req => self.apply_one(req),
+            req => self.apply_one_with_tracker(req, log_id, tracker),
         }
     }
 
+    #[cfg(test)]
     fn apply_one(&mut self, req: CpRequest) -> CpResponse {
+        self.apply_one_with_tracker(req, None, None)
+    }
+
+    fn apply_one_with_tracker(
+        &mut self,
+        req: CpRequest,
+        log_id: Option<CpLogId>,
+        tracker: Option<&mut PlacementPlanTracker>,
+    ) -> CpResponse {
         match req {
-            CpRequest::BeginExpansion { version, plan } => self.start_expansion(version, plan),
-            CpRequest::FinishExpansion { node } => self.finish_expansion(node),
-            CpRequest::BeginRebalance { version, plan } => self.start_rebalance(version, plan),
-            CpRequest::CancelRebalance { version, node } => self.cancel_rebalance(version, node),
+            CpRequest::BeginExpansion { version, plan } => {
+                self.start_expansion_tracked(version, plan, log_id, tracker)
+            }
+            CpRequest::FinishExpansion { node } => {
+                self.finish_expansion_tracked(node, log_id, tracker)
+            }
+            CpRequest::BeginRebalance { version, plan } => {
+                self.start_rebalance_tracked(version, plan, log_id, tracker)
+            }
+            CpRequest::CancelRebalance { version, node } => {
+                self.cancel_rebalance_tracked(version, node, log_id, tracker)
+            }
             CpRequest::SetNodeDrain { node_id, draining } => self.set_node_drain(node_id, draining),
             CpRequest::RemoveStorageNode { .. } => CpResponse::Rejected(
                 "RemoveStorageNode must be applied as a top-level entry with Raft membership"
@@ -1950,6 +1958,10 @@ struct CpStoreInner {
     durable_term_blank: Option<CpLogId>,
     last_membership: CpStoredMembership,
     catalog: CpReplicatedCatalog,
+    /// In-memory placement plan tracker maintained exclusively by Raft `apply()` / snapshot install.
+    /// Excluded from checkpoint and snapshot wire serialization to preserve byte-level compatibility.
+    #[serde(skip)]
+    plan_tracker: PlacementPlanTracker,
     // OpenRaft 0.9 kept a local snapshot ID allocator here.
     #[serde(default, rename = "snapshot_idx", skip_serializing)]
     _legacy_snapshot_idx: Option<u64>,
@@ -3887,40 +3899,24 @@ impl OpenRaftVoterHandle {
         })
     }
 
-    fn routing_state_with_deadline(
-        &self,
-        now_mono: MonoInstant,
-    ) -> Result<
-        (
-            CpReplicatedCatalog,
-            VolatileLeaderOverlay,
-            LeaderRoutingKey,
-            MonoInstant,
-        ),
-        ControlPlaneError,
-    > {
+    fn leader_quorum_ok(&self, now_mono: MonoInstant) -> bool {
         let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.state != ServerState::Leader {
-            return Err(ControlPlaneError::NotLeader {
-                leader_hint: metrics.current_leader.map(NodeId),
-            });
+            return false;
         }
         let product = matches!(self.quorum_source, QuorumSource::Socket(_));
-        let (quorum_ok, term, _) =
+        let (quorum_ok, _, _) =
             self.refresh_quorum_contact_for(now_mono, product.then_some("snapshot"));
-        let (last_applied_index, catalog) = {
-            let inner = self.store.inner.read();
-            (
-                inner.last_applied_log.map_or(0, |id| id.index),
-                inner.catalog.clone(),
-            )
-        };
+        !product || quorum_ok
+    }
 
-        if product && !quorum_ok {
-            return Err(ControlPlaneError::QuorumUnavailable(
-                "routing requires a current majority".into(),
-            ));
-        }
+    fn build_leader_overlay_for_catalog(
+        &self,
+        now_mono: MonoInstant,
+        catalog: &CpReplicatedCatalog,
+        quorum_ok: bool,
+        product: bool,
+    ) -> (VolatileLeaderOverlay, u64, MonoInstant) {
         let mut overlay = VolatileLeaderOverlay {
             default_genesis_lease_valid: quorum_ok && !product,
             ..VolatileLeaderOverlay::default()
@@ -3961,6 +3957,45 @@ impl OpenRaftVoterHandle {
             }
             vol.generation
         };
+        (overlay, volatile_gen, MonoInstant(valid_until_ns))
+    }
+
+    fn routing_state_with_deadline(
+        &self,
+        now_mono: MonoInstant,
+    ) -> Result<
+        (
+            CpReplicatedCatalog,
+            VolatileLeaderOverlay,
+            LeaderRoutingKey,
+            MonoInstant,
+        ),
+        ControlPlaneError,
+    > {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if metrics.state != ServerState::Leader {
+            return Err(ControlPlaneError::NotLeader {
+                leader_hint: metrics.current_leader.map(NodeId),
+            });
+        }
+        let product = matches!(self.quorum_source, QuorumSource::Socket(_));
+        let (quorum_ok, term, _) =
+            self.refresh_quorum_contact_for(now_mono, product.then_some("snapshot"));
+        let (last_applied_index, catalog) = {
+            let inner = self.store.inner.read();
+            (
+                inner.last_applied_log.map_or(0, |id| id.index),
+                inner.catalog.clone(),
+            )
+        };
+
+        if product && !quorum_ok {
+            return Err(ControlPlaneError::QuorumUnavailable(
+                "routing requires a current majority".into(),
+            ));
+        }
+        let (overlay, volatile_gen, valid_until) =
+            self.build_leader_overlay_for_catalog(now_mono, &catalog, quorum_ok, product);
 
         let key = LeaderRoutingKey {
             term,
@@ -3968,7 +4003,7 @@ impl OpenRaftVoterHandle {
             catalog_version: catalog.catalog_version,
             volatile_gen,
         };
-        Ok((catalog, overlay, key, MonoInstant(valid_until_ns)))
+        Ok((catalog, overlay, key, valid_until))
     }
 
     fn routing_state(

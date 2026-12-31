@@ -51,11 +51,15 @@ fn decode_image(bytes: &[u8], versions: VersionRange) -> io::Result<CpStoreInner
             "raft-state.json is at cluster version {version}, and this build runs cluster versions {versions}; start a build that runs cluster version {version}"
         )));
     }
-    serde_json::from_slice(bytes).map_err(|e| {
+    let mut state: CpStoreInner = serde_json::from_slice(bytes).map_err(|e| {
         invalid(format!(
             "load raft-state.json, which may hold entries of a newer build: {e}"
         ))
-    })
+    })?;
+    state
+        .plan_tracker
+        .reset_for_snapshot(state.last_applied_log, state.catalog.catalog_version);
+    Ok(state)
 }
 
 fn validate(state: &CpStoreInner, versions: VersionRange) -> io::Result<()> {

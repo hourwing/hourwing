@@ -41,11 +41,23 @@ pub(super) fn probe_cluster_version(bytes: &[u8]) -> io::Result<u16> {
 impl CpReplicatedCatalog {
     /// Applies one committed entry. `members` are the Raft voters and learners at its position
     /// in the log; `voters` are the active Raft voters at that position.
+    #[cfg(test)]
     pub(crate) fn apply_entry(
         &mut self,
         req: CpRequest,
         members: &BTreeSet<u64>,
         voters: &BTreeSet<u64>,
+    ) -> CpResponse {
+        self.apply_entry_with_tracker(req, members, voters, None, None)
+    }
+
+    pub(super) fn apply_entry_with_tracker(
+        &mut self,
+        req: CpRequest,
+        members: &BTreeSet<u64>,
+        voters: &BTreeSet<u64>,
+        log_id: Option<CpLogId>,
+        tracker: Option<&mut PlacementPlanTracker>,
     ) -> CpResponse {
         match req {
             CpRequest::RaiseClusterVersion { version, checked } => {
@@ -67,7 +79,7 @@ impl CpReplicatedCatalog {
                 self.committed_client_mutations = self.committed_client_mutations.saturating_add(1);
                 quota_ledger::apply_quota_ledger_command(self, cmd)
             }
-            req => self.apply_request(req),
+            req => self.apply_request_with_tracker(req, log_id, tracker),
         }
     }
 
