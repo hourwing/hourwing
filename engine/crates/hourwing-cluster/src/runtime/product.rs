@@ -3274,6 +3274,32 @@ impl ClusterRuntime {
         (snapshots, report, exact_attr, coverage)
     }
 
+    pub(super) fn fetch_single_product_peer_status(
+        &self,
+        product: &ProductRuntime,
+        peer_id: u64,
+    ) -> Option<serde_json::Value> {
+        if self.node_role.has_storage() && peer_id == product.rpc.id {
+            let raft = product
+                .raft_status
+                .as_ref()
+                .map_or_else(|| json!(null), |f| f());
+            return Some(json!({
+                "raft": raft,
+                "storage": self.product_storage_status(),
+            }));
+        }
+        product
+            .rpc
+            .call_with_timeout::<_, serde_json::Value>(
+                peer_id,
+                peer_rpc::STATUS,
+                &(),
+                Duration::from_millis(1500),
+            )
+            .ok()
+    }
+
     pub(super) fn collect_product_peer_statuses(
         &self,
         product: &ProductRuntime,

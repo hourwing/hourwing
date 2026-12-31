@@ -32,7 +32,10 @@ pub(crate) mod quota_ledger;
 mod raft_record;
 mod rebalance;
 pub use disk_watermarks::{DiskWatermarkConfig, DiskWatermarkLevel};
-pub use expansion::StorageExpansion;
+pub use expansion::{
+    ActivePlacementPlan, CompletedPlacementPlan, PlacementPlanKind, PlacementPlanOutcome,
+    PlacementPlanReason, StorageExpansion, MAX_PLAN_HISTORY,
+};
 use raft_record::Record;
 pub(crate) use rebalance::RebalanceCandidate;
 pub(crate) mod reachability;
@@ -489,6 +492,10 @@ mod serde_tablet_map {
     }
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Complete deterministic Raft-replicated catalog state machine (`D1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -511,6 +518,18 @@ pub struct CpReplicatedCatalog {
     pub removed_nodes: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expansion: Option<StorageExpansion>,
+    /// Monotonically increasing placement plan ID assigned on each admitted expansion/rebalance.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_plan_id: u64,
+    /// Authoritative metadata for the active `expansion` plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_plan: Option<ActivePlacementPlan>,
+    /// Authoritative record of the most recently completed or cancelled placement plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_completed_plan: Option<CompletedPlacementPlan>,
+    /// Bounded recent history (oldest to newest, capped at `MAX_PLAN_HISTORY`) of finished plans.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan_history: Vec<CompletedPlacementPlan>,
     pub route_key_to_scope: BTreeMap<String, u32>,
     pub scope_to_route_key: BTreeMap<u32, String>,
     pub scope_placements: BTreeMap<u32, SerScopePlacement>,
@@ -549,6 +568,10 @@ impl Default for CpReplicatedCatalog {
             draining_nodes: BTreeSet::new(),
             removed_nodes: BTreeSet::new(),
             expansion: None,
+            last_plan_id: 0,
+            active_plan: None,
+            last_completed_plan: None,
+            plan_history: Vec::new(),
             route_key_to_scope: BTreeMap::new(),
             scope_to_route_key: BTreeMap::new(),
             scope_placements,

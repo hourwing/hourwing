@@ -528,8 +528,17 @@ impl CpReplicatedCatalog {
         {
             return CpResponse::Rejected("stale or invalid rebalance placement".into());
         }
-        self.expansion = Some(plan);
-        self.catalog_version += 1;
+        let source_nodes = self.plan_source_nodes(&plan);
+        let reason = if !source_nodes.is_empty()
+            && source_nodes
+                .iter()
+                .all(|id| self.draining_nodes.contains(id))
+        {
+            PlacementPlanReason::Drain
+        } else {
+            PlacementPlanReason::Rebalance
+        };
+        self.admit_plan(plan, PlacementPlanKind::Rebalance, reason, source_nodes);
         CpResponse::CatalogVersion(self.catalog_version)
     }
 
@@ -552,8 +561,11 @@ impl CpReplicatedCatalog {
         {
             return CpResponse::Rejected("stale or unsafe rebalance cancellation".into());
         }
-        self.expansion = None;
-        self.catalog_version += 1;
+        let plan = self
+            .expansion
+            .take()
+            .expect("cancel_rebalance checked active plan");
+        self.settle_active_plan(plan, PlacementPlanOutcome::Cancelled);
         CpResponse::CatalogVersion(self.catalog_version)
     }
 }
@@ -1239,13 +1251,20 @@ mod tests {
         rejected(&state, first_attempt);
         let retry = cancel(state.catalog_version);
         let mut expected = state.clone();
-        expected.expansion = None;
-        expected.catalog_version += 1;
+        let active_plan = expected.expansion.take().unwrap();
+        expected.settle_active_plan(active_plan, PlacementPlanOutcome::Cancelled);
         assert_eq!(
             state.apply_one(retry.clone()),
             CpResponse::CatalogVersion(expected.catalog_version)
         );
         assert_eq!(state, expected);
+        assert_eq!(
+            state
+                .last_completed_plan
+                .as_ref()
+                .map(|p| (p.plan_id, p.outcome)),
+            Some((1, PlacementPlanOutcome::Cancelled))
+        );
         rejected(&state, retry);
         rejected(&state, cancel(state.catalog_version));
         state.apply_one(membership(true));

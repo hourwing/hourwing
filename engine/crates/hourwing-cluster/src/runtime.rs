@@ -2290,8 +2290,81 @@ impl ClusterRuntime {
         )
     }
 
+    fn best_raft_status_peer(
+        peer_statuses: &BTreeMap<u64, Option<serde_json::Value>>,
+    ) -> Option<(u64, u64, u64, &serde_json::Value)> {
+        let mut best: Option<((u64, bool, u64), u64, u64, u64, &serde_json::Value)> = None;
+        for (&peer_id, st_opt) in peer_statuses {
+            let Some(raft) = st_opt.as_ref().and_then(|st| st.get("raft")) else {
+                continue;
+            };
+            let Some(leader) = raft.get("leader").and_then(serde_json::Value::as_u64) else {
+                continue;
+            };
+            let term = raft
+                .get("term")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let catalog_ver = raft
+                .get("catalog_version")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let rank = (term, leader == peer_id, catalog_ver);
+            if best.is_none_or(|(prev_rank, _, _, _, _)| rank > prev_rank) {
+                best = Some((rank, peer_id, leader, catalog_ver, raft));
+            }
+        }
+        best.map(|(_, peer_id, leader, catalog_ver, raft)| (peer_id, leader, catalog_ver, raft))
+    }
+
     pub fn cluster_status_json(&self) -> serde_json::Value {
-        let snap = self.refresh_snapshot().ok();
+        let mut peer_statuses = self
+            .product
+            .as_ref()
+            .map(|product| self.collect_product_peer_statuses(product));
+        let mut snap = if self.product.is_some() {
+            self.control_plane
+                .current_routing_snapshot(self.clock.now())
+                .or_else(|_| self.control_plane.routing_snapshot(self.clock.now()))
+                .ok()
+        } else {
+            self.refresh_snapshot().ok()
+        };
+
+        // Align the routing snapshot (tablets / catalog_version) and the authoritative
+        // control-plane status (expansion / last_plan_id / last_completed_plan) to the
+        // same applied catalog_version whenever possible.
+        if let (Some(product), Some(statuses)) = (&self.product, peer_statuses.as_mut()) {
+            for _ in 0..4 {
+                let Some(snap_ver) = snap.as_ref().map(|s| s.catalog_version()) else {
+                    break;
+                };
+                let Some((best_peer, _, plan_ver, _)) = Self::best_raft_status_peer(statuses)
+                else {
+                    break;
+                };
+                if snap_ver == plan_ver {
+                    break;
+                }
+                if snap_ver < plan_ver {
+                    match self
+                        .control_plane
+                        .current_routing_snapshot(self.clock.now())
+                    {
+                        Ok(fresh) => snap = Some(fresh),
+                        Err(_) => break,
+                    }
+                } else {
+                    match self.fetch_single_product_peer_status(product, best_peer) {
+                        Some(updated) => {
+                            statuses.insert(best_peer, Some(updated));
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+
         let self_metrics = self.metrics_snapshot();
         let self_healthy = self.health_check().is_ok();
         let self_poisoned = self.is_storage_poisoned();
@@ -2388,53 +2461,65 @@ impl ClusterRuntime {
         let (cluster_name, mode, raft_json, nodes_json, summary_json) = if let Some(product) =
             &self.product
         {
-            let peer_statuses = self.collect_product_peer_statuses(product);
+            let peer_statuses = peer_statuses.unwrap_or_default();
             let mut raft_leader: Option<u64> = None;
             let mut raft_term: Option<u64> = None;
             let mut cluster_version = json!(null);
             let mut raft_members = crate::product::genesis_voters(self.config.node_count).to_vec();
             let mut raft_learners = Vec::<u64>::new();
             let mut expansion = json!(null);
+            let mut last_plan_id = json!(0);
+            let mut last_completed_plan = json!(null);
+            let mut plan_history = json!([]);
+            let mut plan_catalog_version: Option<u64> = None;
+            let mut plan_applied_log_id = json!(null);
+            let mut plan_source_node: Option<u64> = None;
             let mut storage_nodes = json!([]);
-            let mut best_rank: Option<(u64, bool, u64)> = None;
-            for (&peer_id, st_opt) in &peer_statuses {
-                let Some(raft) = st_opt.as_ref().and_then(|st| st.get("raft")) else {
-                    continue;
-                };
-                let Some(leader) = raft.get("leader").and_then(serde_json::Value::as_u64) else {
-                    continue;
-                };
-                let term = raft
-                    .get("term")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                let catalog_ver = raft
-                    .get("catalog_version")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                let rank = (term, leader == peer_id, catalog_ver);
-                if best_rank.is_none_or(|prev| rank > prev) {
-                    best_rank = Some(rank);
-                    raft_leader = Some(leader);
-                    expansion = raft["expansion"].clone();
-                    storage_nodes = raft["storage_nodes"].clone();
-                    raft_term = Some(term);
-                    cluster_version = raft["cluster_version"].clone();
-                    if let Some(arr) = raft.get("members").and_then(serde_json::Value::as_array) {
-                        let parsed: Vec<u64> =
-                            arr.iter().filter_map(serde_json::Value::as_u64).collect();
-                        if !parsed.is_empty() {
-                            raft_members = parsed;
-                            raft_learners = raft["learners"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(serde_json::Value::as_u64)
-                                .collect();
-                        }
+            if let Some((best_peer, leader, catalog_ver, raft)) =
+                Self::best_raft_status_peer(&peer_statuses)
+            {
+                raft_leader = Some(leader);
+                raft_term = raft.get("term").and_then(serde_json::Value::as_u64);
+                plan_source_node = Some(best_peer);
+                plan_catalog_version = Some(catalog_ver);
+                plan_applied_log_id = raft
+                    .get("applied")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                expansion = raft
+                    .get("expansion")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                last_plan_id = raft
+                    .get("last_plan_id")
+                    .cloned()
+                    .unwrap_or_else(|| json!(0));
+                last_completed_plan = raft
+                    .get("last_completed_plan")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                plan_history = raft
+                    .get("plan_history")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                storage_nodes = raft["storage_nodes"].clone();
+                cluster_version = raft["cluster_version"].clone();
+                if let Some(arr) = raft.get("members").and_then(serde_json::Value::as_array) {
+                    let parsed: Vec<u64> =
+                        arr.iter().filter_map(serde_json::Value::as_u64).collect();
+                    if !parsed.is_empty() {
+                        raft_members = parsed;
+                        raft_learners = raft["learners"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(serde_json::Value::as_u64)
+                            .collect();
                     }
                 }
             }
+            let plan_snapshot_consistent =
+                plan_catalog_version.is_some_and(|v| v == catalog_version);
             let leader_raft = raft_leader
                 .and_then(|leader| peer_statuses.get(&leader).and_then(Option::as_ref))
                 .or_else(|| peer_statuses.values().flatten().next())
@@ -2598,6 +2683,10 @@ impl ClusterRuntime {
                     "leader": raft_leader,
                     "term": raft_term,
                     "catalog_version": catalog_version,
+                    "plan_catalog_version": plan_catalog_version,
+                    "plan_applied_log_id": plan_applied_log_id,
+                    "plan_source_node": plan_source_node,
+                    "plan_snapshot_consistent": plan_snapshot_consistent,
                     "cluster_version": cluster_version,
                     "members": raft_members,
                     "learners": raft_learners,
@@ -2605,6 +2694,9 @@ impl ClusterRuntime {
                     "draining_nodes": draining_nodes_vec,
                     "removed_nodes": removed_nodes_vec,
                     "expansion": expansion,
+                    "last_plan_id": last_plan_id,
+                    "last_completed_plan": last_completed_plan,
+                    "plan_history": plan_history,
                     "slow_disk": slow_disk,
                     "disk_watermarks": disk_watermarks,
                     "blocked_reason": blocked_reason,
@@ -2663,6 +2755,14 @@ impl ClusterRuntime {
                     "leader": members.first().copied(),
                     "term": 1,
                     "catalog_version": catalog_version,
+                    "plan_catalog_version": catalog_version,
+                    "plan_applied_log_id": json!(null),
+                    "plan_source_node": members.first().copied(),
+                    "plan_snapshot_consistent": true,
+                    "expansion": json!(null),
+                    "last_plan_id": 0,
+                    "last_completed_plan": json!(null),
+                    "plan_history": json!([]),
                     "members": members,
                 }),
                 nodes,
@@ -10312,5 +10412,52 @@ mod budget_tests {
         assert_eq!(err.error_type, "cancelled");
         assert_eq!(attempts.get(), 1);
         runtime.close().unwrap();
+    }
+
+    #[test]
+    fn cluster_status_best_raft_peer_and_standalone_plan_fields_stay_consistent() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = ClusterRuntime::open(ClusterRuntimeConfig::new(root.path())).unwrap();
+        let status = runtime.cluster_status_json();
+        let raft = &status["data"]["raft"];
+        assert_eq!(raft["plan_catalog_version"], raft["catalog_version"]);
+        assert_eq!(raft["plan_snapshot_consistent"], json!(true));
+        assert_eq!(raft["last_plan_id"], json!(0));
+        assert!(raft["expansion"].is_null());
+        assert!(raft["last_completed_plan"].is_null());
+        assert_eq!(raft["plan_history"], json!([]));
+        runtime.close().unwrap();
+
+        let mut peers = BTreeMap::new();
+        peers.insert(
+            2,
+            Some(json!({
+                "raft": {
+                    "leader": 1,
+                    "term": 3,
+                    "catalog_version": 125,
+                    "last_plan_id": 7,
+                    "expansion": null,
+                }
+            })),
+        );
+        peers.insert(
+            1,
+            Some(json!({
+                "raft": {
+                    "leader": 1,
+                    "term": 3,
+                    "catalog_version": 121,
+                    "last_plan_id": 7,
+                    "expansion": {"plan_id": 7, "kind": "rebalance", "node": 3},
+                }
+            })),
+        );
+        let (best_peer, leader, ver, best_raft) =
+            ClusterRuntime::best_raft_status_peer(&peers).expect("best peer selected");
+        assert_eq!(best_peer, 1, "leader must take precedence in same term");
+        assert_eq!(leader, 1);
+        assert_eq!(ver, 121);
+        assert_eq!(best_raft["expansion"]["plan_id"], json!(7));
     }
 }

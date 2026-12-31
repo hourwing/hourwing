@@ -2105,7 +2105,10 @@ impl SocketControlPlane {
             "pending_handoff": pending_handoff,
             "members": state.last_membership.membership().voter_ids().collect::<Vec<_>>(),
             "storage_nodes": state.catalog.storage_nodes.keys().collect::<Vec<_>>(),
-            "expansion": state.catalog.expansion.as_ref().map(StorageExpansion::status),
+            "expansion": state.catalog.expansion_status(),
+            "last_plan_id": state.catalog.last_plan_id,
+            "last_completed_plan": state.catalog.last_completed_plan.as_ref().map(CompletedPlacementPlan::status),
+            "plan_history": state.catalog.plan_history.iter().map(CompletedPlacementPlan::status).collect::<Vec<_>>(),
             "learners": state.last_membership.membership().non_write_voter_ids().collect::<Vec<_>>(),
             "routes": state.catalog.route_key_to_scope,
         })
@@ -3976,6 +3979,207 @@ mod tests {
             !ready && elapsed < Duration::from_millis(2250),
             "late remote ProbeCapabilities must time out within 2s budget: ready={ready} elapsed={elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn plan_id_and_completed_outcome_persist_across_raft_restart_and_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr: std::net::SocketAddr = ([127, 0, 0, 1], 1).into();
+        let open_control = |enrolled: bool| {
+            let rpc = PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1u64, addr)])));
+            let clock = Arc::new(SimClock::new(10 * SECOND));
+            let local_disk = crate::control_plane::disk_watermarks::LocalDiskState::new(
+                dir.path().to_path_buf(),
+                Default::default(),
+            );
+            SocketControlPlane::open(
+                rpc,
+                clock,
+                dir.path().join("raft-state.json"),
+                enrolled,
+                BTreeMap::new(),
+                crate::control_plane::repair::DEFAULT_DEAD_NODE_DELAY_NS,
+                local_disk,
+            )
+            .unwrap()
+        };
+
+        let control = open_control(false);
+        control.initialize_genesis_voter().await.unwrap();
+        for _ in 0..100 {
+            if control.voter.is_raft_leader() && control.voter.settled_applied_log_id().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(control.voter.is_raft_leader());
+
+        let specs = crate::runtime::build_uniform_shared_specs(3, 4).unwrap();
+        control
+            .voter
+            .propose(CpRequest::BootstrapCluster {
+                storage_nodes: vec![1, 2, 3],
+                shared_shuffle_k: DEFAULT_SHARED_SHUFFLE_K,
+                initial_tablets: specs.iter().map(SerTabletSpec::from).collect(),
+            })
+            .unwrap();
+
+        // Pick a tablet whose primary != 3 and secondary != 3 so we can move its secondary to 3.
+        let (tid, target_sec, orig_sec) = {
+            let cat = control.voter.store.catalog_snapshot();
+            let t = cat.tablets.values().next().unwrap();
+            let orig_sec = t.secondary.unwrap();
+            let target = [1u64, 2, 3]
+                .into_iter()
+                .find(|&n| n != t.primary && n != orig_sec)
+                .unwrap();
+            (t.tablet_id, target, orig_sec)
+        };
+
+        // Plan 1: admit -> failover to target_sec -> cover -> finish.
+        let v0 = control.voter.store.catalog_snapshot().catalog_version;
+        let plan1 = StorageExpansion {
+            node: target_sec,
+            primaries: BTreeSet::new(),
+            secondaries: BTreeSet::from([tid]),
+        };
+        assert_eq!(
+            control
+                .voter
+                .propose(CpRequest::BeginRebalance {
+                    version: v0,
+                    plan: plan1,
+                })
+                .unwrap(),
+            CpResponse::CatalogVersion(v0 + 1)
+        );
+        let st1 = control.status();
+        assert_eq!(st1["last_plan_id"], 1);
+        assert_eq!(st1["expansion"]["plan_id"], 1);
+        assert_eq!(st1["expansion"]["admitted_catalog_version"], v0 + 1);
+        assert!(st1["last_completed_plan"].is_null());
+
+        // Move secondary onto target_sec with zero-copy settled state and finish plan 1.
+        let (primary, epoch) = {
+            let cat = control.voter.store.catalog_snapshot();
+            let t = cat.tablets.get(&(0, tid)).unwrap();
+            (t.primary, t.epoch)
+        };
+        control
+            .voter
+            .raft
+            .client_write(CpRequest::FailoverTablet {
+                scope_group: 0,
+                tablet_id: tid,
+                new_epoch: epoch + 1,
+                new_primary: primary,
+                new_secondary: Some(target_sec),
+                backfill_cut_seq: 0,
+                backfill_time_range: None,
+                donor_node: None,
+                retain_old_donor: None,
+            })
+            .await
+            .unwrap();
+        control
+            .voter
+            .propose(CpRequest::FinishExpansion { node: target_sec })
+            .unwrap();
+
+        let st_done1 = control.status();
+        assert!(st_done1["expansion"].is_null());
+        assert_eq!(st_done1["last_plan_id"], 1);
+        assert_eq!(st_done1["last_completed_plan"]["plan_id"], 1);
+        assert_eq!(st_done1["last_completed_plan"]["outcome"], "completed");
+        assert_eq!(
+            st_done1["last_completed_plan"]["completed_catalog_version"],
+            st_done1["catalog_version"]
+        );
+
+        // Admit plan 2 (move secondary back to orig_sec), then shut down and restart from disk.
+        let v2 = control.voter.store.catalog_snapshot().catalog_version;
+        let plan2 = StorageExpansion {
+            node: orig_sec,
+            primaries: BTreeSet::new(),
+            secondaries: BTreeSet::from([tid]),
+        };
+        control
+            .voter
+            .propose(CpRequest::BeginRebalance {
+                version: v2,
+                plan: plan2,
+            })
+            .unwrap();
+        control.voter.raft.shutdown().await.unwrap();
+
+        // Reopen from persisted WAL/snapshot and verify plan_id continuity & status output.
+        let reopened = open_control(true);
+        for _ in 0..100 {
+            if reopened.voter.is_raft_leader() && reopened.voter.settled_applied_log_id().is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(reopened.voter.is_raft_leader());
+
+        let st_reopened = reopened.status();
+        assert_eq!(st_reopened["last_plan_id"], 2);
+        assert_eq!(st_reopened["expansion"]["plan_id"], 2);
+        assert_eq!(st_reopened["expansion"]["admitted_catalog_version"], v2 + 1);
+        assert_eq!(st_reopened["last_completed_plan"]["plan_id"], 1);
+        assert_eq!(st_reopened["last_completed_plan"]["outcome"], "completed");
+
+        // Complete plan 2 and admit plan 3 to prove monotonicity after restart.
+        let epoch2 = reopened
+            .voter
+            .store
+            .catalog_snapshot()
+            .tablets
+            .get(&(0, tid))
+            .unwrap()
+            .epoch;
+        reopened
+            .voter
+            .raft
+            .client_write(CpRequest::FailoverTablet {
+                scope_group: 0,
+                tablet_id: tid,
+                new_epoch: epoch2 + 1,
+                new_primary: primary,
+                new_secondary: Some(orig_sec),
+                backfill_cut_seq: 0,
+                backfill_time_range: None,
+                donor_node: None,
+                retain_old_donor: None,
+            })
+            .await
+            .unwrap();
+        reopened
+            .voter
+            .propose(CpRequest::FinishExpansion { node: orig_sec })
+            .unwrap();
+
+        let v3 = reopened.voter.store.catalog_snapshot().catalog_version;
+        reopened
+            .voter
+            .propose(CpRequest::BeginRebalance {
+                version: v3,
+                plan: StorageExpansion {
+                    node: target_sec,
+                    primaries: BTreeSet::new(),
+                    secondaries: BTreeSet::from([tid]),
+                },
+            })
+            .unwrap();
+        let st3 = reopened.status();
+        assert_eq!(st3["last_plan_id"], 3);
+        assert_eq!(st3["expansion"]["plan_id"], 3);
+        assert_eq!(st3["last_completed_plan"]["plan_id"], 2);
+        assert_eq!(st3["last_completed_plan"]["outcome"], "completed");
+        assert_eq!(st3["plan_history"].as_array().unwrap().len(), 2);
+
+        reopened.voter.raft.shutdown().await.unwrap();
     }
 }
 
