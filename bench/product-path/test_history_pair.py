@@ -70,13 +70,26 @@ def soak_report(reuse, windows=3):
                acknowledged_points=points, waves=[], timed_writes=dict(count=10 * rounds))
     stages = run["stages"]
     del stages["expiry"]
-    stages.update(soak=dict(completed=True, wall_elapsed_s=rounds * period),
+    stages.update(soak=dict(completed=True, wall_elapsed_s=rounds * period, elapsed_s=rounds * period),
                   final_probe_expiry=dict(completed=True, probes_expired=windows, active=[30000] * 3),
                   late_writes=dict(completed=True))
-    for name in history_pair.AUDITS:
+    run["rss_node_order"] = ["1", "2", "3"]
+    run["process_generations"] = {
+        "fresh": dict(pids={"1": 11, "2": 12, "3": 13}),
+        "restart": dict(pids={"1": 21, "2": 22, "3": 23}),
+        "late_restart": dict(pids={"1": 31, "2": 32, "3": 33}),
+    }
+    for name, base in zip(history_pair.AUDITS, (10, 20, 20, 30)):
         stages[name].update(verified_points=points if name.startswith("late_") else points - hot - cold,
                             directory=[ids, ids, 0], bounds_failures_total=[0] * 3,
-                            maintenance_failed=[0] * 3)
+                            maintenance_failed=[0] * 3, pids=[base + 1, base + 2, base + 3])
+    order = (
+        "fresh_preflight", "fresh_launch", "fresh_ready", "soak", "final_probe_expiry", "live", "fresh_stop",
+        "restart_preflight", "restart_launch", "restart_ready", "restarted", "late_writes", "late_live",
+        "restart_stop", "late_restart_preflight", "late_restart_launch", "late_restart_ready",
+        "late_restarted", "late_restart_stop",
+    )
+    run["stages"] = {name: {"completed": True, "elapsed_s": 0.1, **stages.get(name, {})} for name in order}
 
     def write(kind, first, count, seconds, finish, elapsed, **timing):
         run["waves"].append(dict(kind=kind, first=first, count=count, seconds=seconds,
@@ -126,6 +139,83 @@ class WindowHistory(unittest.TestCase):
             self.assertEqual(result["schedule"]["rotating"]["cold_p99_ms"], 1000)
         with self.assertRaises(ValueError):
             self.compare(soak_report(True, 2), soak_report(False, 2))
+
+    def test_acceptance_caps_the_reported_band_but_diagnostics_keep_it(self):
+        for kind, band, span, passed in (("cold", 65, 64.1, False), ("hot", 65, 64.1, False),
+                                         ("cold", 65, 64, True), ("hot", 63, 63.1, False)):
+            with self.subTest(kind=kind, band=band, span=span):
+                fixed, fresh = soak_report(True), soak_report(False)
+                self.assertEqual(fixed["plateau_mib"], 64)
+                fixed["plateau_mib"] = fresh["plateau_mib"] = band
+                run = fixed if kind == "hot" else fresh
+                rows = [w["rss_mib"] for w in run["waves"] if w["kind"] == kind]
+                rows[-1][0] += span
+                phase = churn.capacity.rss_trend(rows)
+                phase["plateau"] = phase["tail_span_mib"] <= band
+                run["hot_memory" if kind == "hot" else "memory"] = phase
+                self.assertEqual(phase["tail_span_mib"], span)
+                result = self.compare(fixed, fresh)
+                self.assertEqual(result["both_phases_within_band"], passed)
+                self.assertEqual(result["passed"], passed)
+                diagnostic = history_pair.compare(fixed, fresh, 3, check_schedule=True)
+                self.assertEqual(diagnostic["passed"], span <= band)
+
+    def test_acceptance_needs_completed_stops_and_launches_in_order(self):
+        fixed, fresh = soak_report(True), soak_report(False)
+        for name in ("fresh_launch", "fresh_stop", "restart_ready", "restart_stop",
+                     "late_restart_launch", "late_restart_stop"):
+            changed = deepcopy(fixed)
+            changed["stages"][name]["completed"] = False
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                self.compare(changed, fresh)
+        stages = deepcopy(fresh["stages"])
+        stages["fresh_stop"] = stages.pop("fresh_stop")
+        with self.assertRaisesRegex(ValueError, "order"):
+            self.compare(fixed, {**fresh, "stages": stages})
+        fresh["stages"]["restart_ready"]["elapsed_s"] = -1
+        with self.assertRaisesRegex(ValueError, "restart_ready"):
+            self.compare(fixed, fresh)
+        del fresh["stages"]["restart_ready"]
+        with self.assertRaises(ValueError):
+            self.compare(fixed, fresh)
+
+    def test_acceptance_checks_audits_by_node_and_generation(self):
+        fixed, fresh = soak_report(True), soak_report(False)
+        for name in history_pair.AUDITS:
+            changed = deepcopy(fixed)
+            changed["stages"][name]["pids"].reverse()
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                self.compare(changed, fresh)
+        with self.assertRaises(ValueError):
+            self.compare({**fixed, "rss_node_order": ["2", "1", "3"]}, fresh)
+        changed = deepcopy(fixed)
+        pids = changed["process_generations"]["fresh"]["pids"]
+        pids["4"] = pids.pop("3")
+        with self.assertRaises(ValueError):
+            self.compare(changed, fresh)
+        generations = fresh["process_generations"]
+        generations["late_restart"]["pids"]["1"] = generations["restart"]["pids"]["1"]
+        with self.assertRaisesRegex(ValueError, "late_restarted"):
+            history_pair.compare(fixed, fresh, 3, require_both_phases=True)
+        fresh["stages"]["late_restarted"]["pids"][0] = 21
+        self.assertTrue(self.compare(fixed, fresh)["passed"])  # PID reused after a completed stop.
+        for invalid in (0, True, 21.0, 32):
+            generations["late_restart"]["pids"]["1"] = invalid
+            fresh["stages"]["late_restarted"]["pids"][0] = invalid
+            with self.subTest(pid=invalid), self.assertRaises(ValueError):
+                self.compare(fixed, fresh)
+
+    def test_missing_process_evidence_is_diagnostic_only(self):
+        fixed, fresh = soak_report(True), soak_report(False)
+        for key in ("rss_node_order", "process_generations"):
+            changed = deepcopy(fresh)
+            del changed[key]
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.compare(fixed, changed)
+            self.assertTrue(history_pair.compare(fixed, changed, 3)["passed"])
+        del fresh["stages"]["restarted"]["pids"]
+        with self.assertRaisesRegex(ValueError, "restarted"):
+            self.compare(fixed, fresh)
 
     def test_rejects_bad_population_missing_or_misplaced_probe_and_bad_writes(self):
         fixed, fresh = soak_report(True), soak_report(False)

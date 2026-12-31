@@ -12,6 +12,12 @@ SAME = (
     "swap_growth_mib", "probe_ids", "planned_points", "groups", "tenant_cap_per_primary",
 )
 AUDITS = ("live", "restarted", "late_live", "late_restarted")
+SOAK_GENERATIONS = {
+    "fresh": ("soak", "final_probe_expiry", "live"),
+    "restart": ("restarted", "late_writes", "late_live"),
+    "late_restart": ("late_restarted",),
+}
+ACCEPTANCE_PLATEAU_MIB = 64
 WINDOW, BUCKET = 2 * 3600, 60
 
 
@@ -26,6 +32,40 @@ def exact(row, **fields):
 def nodes_sum_to(nodes, total):
     return (isinstance(nodes, list) and len(nodes) == 3
             and all(type(n) is int and n >= 0 for n in nodes) and sum(nodes) == total)
+
+
+def verify_soak_restarts(run):
+    # churn.stage inserts entries on start. The raw receipt preserves this order.
+    stages = run.get("stages")
+    order = [name for gen, work in SOAK_GENERATIONS.items()
+             for name in (f"{gen}_preflight", f"{gen}_launch", f"{gen}_ready", *work, f"{gen}_stop")]
+    if not isinstance(stages, dict) or list(stages) != order:
+        raise ValueError("missing or out-of-order soak restart stages")
+    for name, entry in stages.items():
+        elapsed = entry.get("elapsed_s") if isinstance(entry, dict) else None
+        if (type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0
+                or entry.get("completed") is not True):
+            raise ValueError(f"incomplete or invalid soak stage: {name}")
+
+    nodes = ["1", "2", "3"]
+    generations = run.get("process_generations")
+    if (run.get("rss_node_order") != nodes or not isinstance(generations, dict)
+            or generations.keys() != SOAK_GENERATIONS.keys()):
+        raise ValueError("invalid soak nodes or process generations")
+    for gen, work in SOAK_GENERATIONS.items():
+        record = generations[gen]
+        pids = record.get("pids") if isinstance(record, dict) else None
+        # Processes must be distinct while running. The OS can reuse PIDs after stop.
+        if (not isinstance(pids, dict) or pids.keys() != set(nodes)
+                or any(type(pid) is not int or pid <= 0 for pid in pids.values())
+                or len(set(pids.values())) != len(nodes)):
+            raise ValueError(f"invalid process IDs for {gen}")
+        expected = [pids[node] for node in nodes]
+        for name in work:
+            if name in AUDITS:
+                observed = stages[name].get("pids")
+                if observed != expected or any(type(pid) is not int for pid in observed):
+                    raise ValueError(f"audit PIDs at {name} disagree with {gen}")
 
 
 def soak_probe_count(run):
@@ -304,6 +344,9 @@ def compare(fixed, rotating, block, *, require_both_phases=False, check_schedule
         raise ValueError("different dashboard load")
     if not 1 <= block <= fixed["rounds"]:
         raise ValueError("block size must be in 1..rounds")
+    if soak and require_both_phases:
+        verify_soak_restarts(fixed)
+        verify_soak_restarts(rotating)
     stable, stable_hot = checked_samples(fixed, True)
     fresh, fresh_hot = checked_samples(rotating, False)
     cold = rotating["cold_per_period"]
@@ -315,7 +358,10 @@ def compare(fixed, rotating, block, *, require_both_phases=False, check_schedule
     if stable_hot is not None:
         hot_phase = phase_summary(stable_hot, fresh_hot, block, cold)
         spans = [stable[1], fresh[1], stable_hot[1], fresh_hot[1]]
-        both_phases_within_band = max(spans) <= fixed["plateau_mib"]
+        band = fixed["plateau_mib"]
+        if require_both_phases:
+            band = min(band, ACCEPTANCE_PLATEAU_MIB)
+        both_phases_within_band = max(spans) <= band
     # The diagnostic does not redefine the probe's round-end memory and deadline gates.
     run_gates = all(r["passed"] is True and not r["failure_reasons"] and r["within_deadlines"] is True
                     and r["memory"]["tail_span_mib"] <= r["plateau_mib"] for r in (fixed, rotating))
@@ -342,7 +388,8 @@ def main():
     parser.add_argument("rotating", type=Path)
     parser.add_argument("--block", type=int, default=8, help="rounds per minimum and median")
     parser.add_argument("--require-both-phases", action="store_true",
-                        help="also require both hot-write RSS spans to fit the same band")
+                        help="require hot and cold spans within the configured band capped at 64 MiB, "
+                             "and verify process generations for real-time soaks")
     parser.add_argument("--check-schedule", action="store_true",
                         help="check raw wave IDs, timestamps, values, ACK counts and shared deadlines")
     args = parser.parse_args()
