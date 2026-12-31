@@ -9,6 +9,7 @@ use hourwing_tablet_contract::{
     TabletStorageEngine, DEFAULT_MACRO_SEGMENTS, SLOTS_PER_MACRO_SEGMENT,
 };
 use hourwing_tablet_store::{PersistentTabletPool, TabletPoolConfig};
+use std::ops::Range;
 
 const METRIC: &str = "s5_backup_metric";
 const WRITE: &str = "/r/s5:bak/api/v1/write";
@@ -334,7 +335,25 @@ enum Expect {
     Unknown,
 }
 
+type SourceReceipt = (bool, u64, u64, String);
+
 impl Cut {
+    fn compare(self, entries: &[Option<SourceReceipt>; 2]) -> (Expect, Option<&'static str>) {
+        match entries {
+            [None, _] | [_, None] => (Expect::Unknown, Some("missing_receipt")),
+            [Some((true, epoch, seq, _)), Some(_)]
+                if entries[0] == entries[1] && *epoch == self.epoch && *seq > 0 =>
+            {
+                if *seq <= self.seq {
+                    (Expect::Required, None)
+                } else {
+                    (Expect::Forbidden, None)
+                }
+            }
+            _ => (Expect::Unknown, Some("inconsistent_receipts")),
+        }
+    }
+
     fn classify(self, sources: &Replicas, tid: u64, id: SubBatchId) -> (Expect, Value) {
         let entries = self.nodes.map(|node| {
             let replica = sources.get(&(node, tid))?;
@@ -348,18 +367,7 @@ impl Cut {
                 hex(&entry.payload_sha256),
             ))
         });
-        let verdict = match &entries {
-            [Some((true, epoch, seq, _)), Some(_)]
-                if entries[0] == entries[1] && *epoch == self.epoch && *seq > 0 =>
-            {
-                if *seq <= self.seq {
-                    Expect::Required
-                } else {
-                    Expect::Forbidden
-                }
-            }
-            _ => Expect::Unknown,
-        };
+        let (verdict, unknown_reason) = self.compare(&entries);
         let evidence = entries.map(|entry| {
             entry.map(|(stable, epoch, seq, digest)| {
                 json!({
@@ -370,12 +378,81 @@ impl Cut {
         (
             verdict,
             json!({"tablet":tid,"sub_batch_id_le":hex(&id.to_le_bytes()),"primary":evidence[0],
-            "secondary":evidence[1],"cut_epoch":self.epoch,"cut_seq":self.seq,"class":format!("{verdict:?}")}),
+            "secondary":evidence[1],"cut_epoch":self.epoch,"cut_seq":self.seq,
+            "class":format!("{verdict:?}"),"unknown_reason":unknown_reason}),
         )
     }
 }
 
-type Samples = BTreeMap<(String, i64), (f64, Expect)>;
+// HTTP timing describes coverage only. Membership uses both receipts and the actual tablet cut.
+#[derive(Clone, Copy, Debug)]
+struct Windows {
+    overlap: bool,
+    freeze_window: bool,
+    spans_t: bool,
+}
+
+impl Windows {
+    fn for_request(request: Range<u64>, v2: Range<u64>, freeze: Range<u64>) -> Self {
+        assert!(request.start <= request.end);
+        let intersects = |w: &Range<u64>| request.start < w.end && request.end > w.start;
+        Self {
+            overlap: intersects(&v2),
+            freeze_window: intersects(&freeze),
+            spans_t: request.start < freeze.start && request.end > freeze.start,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Coverage {
+    all: [usize; 3],
+    overlap: [usize; 3],
+    freeze_window: [usize; 3],
+    spans_t: [usize; 3],
+}
+
+impl Coverage {
+    fn add(&mut self, windows: Windows, class: Expect, points: usize) {
+        let i = class as usize;
+        self.all[i] += points;
+        if windows.overlap {
+            self.overlap[i] += points;
+        }
+        if windows.freeze_window {
+            self.freeze_window[i] += points;
+        }
+        if windows.spans_t {
+            self.spans_t[i] += points;
+        }
+    }
+
+    fn overlap_only(&self) -> [usize; 3] {
+        std::array::from_fn(|i| self.overlap[i] - self.freeze_window[i])
+    }
+
+    fn report(&self) -> Value {
+        let timing = if self.freeze_window != [0; 3] {
+            "freeze_window"
+        } else if self.overlap != [0; 3] {
+            "overlap_only"
+        } else {
+            "no_overlap"
+        };
+        let sides = |points: [usize; 3]| match points {
+            [0, 0, 0] => "unobserved",
+            [_, _, 1..] => "unknown",
+            [_, 0, 0] => "required_only",
+            [0, _, 0] => "forbidden_only",
+            _ => "both",
+        };
+        json!({"timing":timing,"overlap_only":counts(self.overlap_only()),
+            "overlap_sides":sides(self.overlap),"freeze_sides":sides(self.freeze_window),
+            "spans_t_sides":sides(self.spans_t)})
+    }
+}
+
+type Samples = BTreeMap<(String, i64), (f64, Expect, Windows)>;
 
 pub(super) struct Sealed {
     points: Samples,
@@ -421,23 +498,24 @@ pub(super) fn seal(
 
     // Same host and clock as ReserveV2 / Finalize. Exclude millisecond ties and
     // all time spent launching Python, assembling, verifying and cleaning up.
-    let begin = owner["created_at_ms"].as_u64().unwrap();
-    let frozen = receipt["t_observed_ms"].as_u64().unwrap();
-    let unfrozen = receipt["unfrozen_at_ms"].as_u64().unwrap();
-    let end = receipt["completed_at_ms"].as_u64().unwrap();
-    assert!(begin <= frozen && frozen <= unfrozen && unfrozen <= end);
-    let mut all = [0; 3];
-    let mut overlap = [0; 3];
-    let mut frozen_window = [0; 3];
-    let mut spanning_t = [0; 3];
+    let begin = owner["created_at_ms"].as_u64().expect("S5 created_at_ms");
+    let frozen = receipt["t_observed_ms"].as_u64().expect("S5 t_observed_ms");
+    let unfrozen = receipt["unfrozen_at_ms"]
+        .as_u64()
+        .expect("S5 unfrozen_at_ms");
+    let end = receipt["completed_at_ms"]
+        .as_u64()
+        .expect("S5 completed_at_ms");
+    assert!(
+        begin <= frozen && frozen <= unfrozen && unfrozen <= end,
+        "inconsistent S5 times: reserved={begin} T={frozen} unfrozen={unfrozen} completed={end}"
+    );
+    let mut coverage = Coverage::default();
     let mut points = Samples::new();
     let mut records = Vec::new();
     let mut seen = BTreeSet::new();
     for batch in &batches {
-        assert!(batch.start <= batch.end);
-        let intersect = batch.start < end && batch.end > begin;
-        let spans = batch.start < frozen && batch.end > frozen;
-        let during_freeze = batch.start < unfrozen && batch.end > frozen;
+        let windows = Windows::for_request(batch.start..batch.end, begin..end, frozen..unfrozen);
         let request = protocol_digest(b"remote-write-request-body-v1", &batch.body);
         let mut subs = Vec::new();
         for (&tid, ids) in &routes.by_tablet {
@@ -445,25 +523,17 @@ pub(super) fn seal(
             assert!(seen.insert(sub), "reused S5 sub-batch identity");
             let (class, detail) = cuts[&tid].classify(&sources, tid, sub);
             subs.push(detail);
-            all[class as usize] += ids.len();
-            if intersect {
-                overlap[class as usize] += ids.len();
-            }
-            if spans {
-                spanning_t[class as usize] += ids.len();
-            }
-            if during_freeze {
-                frozen_window[class as usize] += ids.len();
-            }
+            coverage.add(windows, class, ids.len());
             for sid in ids {
                 assert!(points
-                    .insert((sid.clone(), batch.ts), (batch.value, class))
+                    .insert((sid.clone(), batch.ts), (batch.value, class, windows))
                     .is_none());
             }
         }
         records.push(
             json!({"timestamp_ms":batch.ts,"value":batch.value,"start_ms":batch.start,
-            "end_ms":batch.end,"http":204,"overlap":intersect,"spans_t":spans,"freeze_window":during_freeze,
+            "end_ms":batch.end,"http":204,"overlap":windows.overlap,
+            "spans_t":windows.spans_t,"freeze_window":windows.freeze_window,
             "snappy":hex(&batch.body),"request_digest":hex(&request),"sub_batches":subs}),
         );
     }
@@ -471,8 +541,9 @@ pub(super) fn seal(
     let summary = json!({"bundle_sha256":bundle_sha,"cut_id":receipt["cut_id"],"attempt":receipt["attempt"],
         "cut_point_sha256":receipt["cut_point_sha256"],"reserved_ms":begin,"t_observed_ms":frozen,
         "unfrozen_ms":unfrozen,"completed_ms":end,"scope":routes.scope.0,
-        "batches":batches.len(),"points":points.len(),"all":counts(all),"overlap":counts(overlap),
-        "freeze_window":counts(frozen_window),"spans_t":counts(spanning_t)});
+        "batches":batches.len(),"points":points.len(),"all":counts(coverage.all),
+        "overlap":counts(coverage.overlap),"freeze_window":counts(coverage.freeze_window),
+        "spans_t":counts(coverage.spans_t),"coverage":coverage.report()});
     let mut file = File::create_new(bundle.with_file_name("s5-source.jsonl")).unwrap();
     for record in &records {
         writeln!(file, "{record}").unwrap();
@@ -484,8 +555,8 @@ pub(super) fn seal(
     Sealed {
         points,
         cuts,
-        overlaps: overlap.iter().sum(),
-        unknown: all[Expect::Unknown as usize],
+        overlaps: coverage.overlap.iter().sum(),
+        unknown: coverage.all[Expect::Unknown as usize],
     }
 }
 
@@ -511,7 +582,7 @@ impl Sealed {
             assert!(!times.is_empty() && times.len() == values.len(), "{row}");
             for (ts, v) in times.iter().zip(values) {
                 let key = (sid.to_owned(), ts.as_i64().unwrap());
-                let (expected, class) = self
+                let (expected, class, windows) = self
                     .points
                     .get(&key)
                     .unwrap_or_else(|| panic!("{stage} node {id}: extra {key:?}"));
@@ -522,7 +593,7 @@ impl Sealed {
                 assert_ne!(
                     *class,
                     Expect::Forbidden,
-                    "{stage} node {id}: post-cut leak {key:?}"
+                    "{stage} node {id}: post-cut leak {key:?} {windows:?}"
                 );
                 assert_eq!(
                     v.as_f64().unwrap().to_bits(),
@@ -531,23 +602,27 @@ impl Sealed {
                 );
             }
         }
-        let mut present = [0; 3];
-        let mut absent = [0; 3];
-        for (key, (_, class)) in &self.points {
+        let mut present = Coverage::default();
+        let mut absent = Coverage::default();
+        for (key, (_, class, windows)) in &self.points {
             if seen.contains(key) {
-                present[*class as usize] += 1;
+                present.add(*windows, *class, 1);
             } else {
-                absent[*class as usize] += 1;
+                absent.add(*windows, *class, 1);
                 assert_ne!(
                     *class,
                     Expect::Required,
-                    "{stage} node {id}: missing {key:?}"
+                    "{stage} node {id}: missing {key:?} {windows:?}"
                 );
             }
         }
+        let parity = |seen, missing| json!({"present":counts(seen),"absent":counts(missing)});
         eprintln!(
             "S5_PARITY {}",
-            json!({"stage":stage,"node":id,"present":counts(present),"absent":counts(absent)})
+            json!({"stage":stage,"node":id,"present":counts(present.all),"absent":counts(absent.all),
+                "overlap_only":parity(present.overlap_only(),absent.overlap_only()),
+                "freeze_window":parity(present.freeze_window,absent.freeze_window),
+                "spans_t":parity(present.spans_t,absent.spans_t)})
         );
     }
 
@@ -633,9 +708,77 @@ impl Sealed {
         assert_eq!(self.unknown, 0, "S5 receipts incomplete or crossed epochs");
         for class in [Expect::Required, Expect::Forbidden] {
             assert!(
-                self.points.values().any(|(_, c)| *c == class),
+                self.points.values().any(|(_, c, _)| *c == class),
                 "no {class:?} points"
             );
         }
+    }
+}
+
+#[test]
+fn s5_freeze_coverage_excludes_ordinary_overlap() {
+    // Five requests from one S5 run, in ms relative to 1_798_609_500_000.
+    // Each of these batches had all 16 points on the same side of the cut.
+    let windows = |request| Windows::for_request(request, 3843..4237, 3905..3961);
+    let mut coverage = Coverage::default();
+    coverage.add(windows(3231..3247), Expect::Required, SERIES);
+    assert_eq!(coverage.report()["timing"], "no_overlap");
+
+    coverage.add(windows(3846..3895), Expect::Required, SERIES);
+    coverage.add(windows(3987..3997), Expect::Forbidden, SERIES);
+    let ordinary = coverage.report();
+    assert_eq!(ordinary["timing"], "overlap_only");
+    assert_eq!(ordinary["overlap_sides"], "both");
+    assert_eq!(ordinary["freeze_sides"], "unobserved");
+
+    coverage.add(windows(3852..3906), Expect::Required, SERIES);
+    assert_eq!(coverage.report()["freeze_sides"], "required_only");
+    coverage.add(windows(3926..3967), Expect::Forbidden, SERIES);
+    let frozen = coverage.report();
+    assert_eq!(frozen["timing"], "freeze_window");
+    assert_eq!(frozen["freeze_sides"], "both");
+    assert_eq!(frozen["spans_t_sides"], "required_only");
+    assert_eq!(frozen["overlap_only"], counts([16, 16, 0]));
+    assert_eq!(coverage.freeze_window, [16, 16, 0]);
+}
+
+#[test]
+fn s5_freeze_timing_cannot_replace_matching_source_receipts() {
+    // Tablet 1 in the two observed freeze requests. Drop or mix their receipts
+    // only for the negative controls.
+    let cut = Cut {
+        epoch: 1,
+        seq: 23,
+        nodes: [1, 2],
+    };
+    let at_cut = Some((
+        true,
+        1,
+        23,
+        "4a2c7b5fdcb978648158156879c2e568487c22a9fa9734c4a7cfa390de9a4eb4".to_owned(),
+    ));
+    let after = Some((
+        true,
+        1,
+        24,
+        "0d91ceffe3eb5604384cd9029836d3d4b15b673bb559ea9baed866baba7454b6".to_owned(),
+    ));
+    assert_eq!(
+        cut.compare(&[at_cut.clone(), at_cut.clone()]),
+        (Expect::Required, None)
+    );
+    let confirmed = cut.compare(&[after.clone(), after.clone()]);
+    assert_eq!(confirmed, (Expect::Forbidden, None));
+    let windows = |request| Windows::for_request(request, 3843..4237, 3905..3961);
+    for (secondary, reason) in [(None, "missing_receipt"), (after, "inconsistent_receipts")] {
+        let (class, detail) = cut.compare(&[at_cut.clone(), secondary]);
+        assert_eq!((class, detail), (Expect::Unknown, Some(reason)));
+        let mut coverage = Coverage::default();
+        coverage.add(windows(3926..3967), confirmed.0, 1);
+        assert_eq!(coverage.report()["freeze_sides"], "forbidden_only");
+        coverage.add(windows(3852..3906), class, 1);
+        assert_eq!(coverage.report()["timing"], "freeze_window");
+        assert_eq!(coverage.report()["freeze_sides"], "unknown");
+        assert_eq!(coverage.freeze_window, [0, 1, 1]);
     }
 }
