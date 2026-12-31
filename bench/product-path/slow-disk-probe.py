@@ -14,8 +14,10 @@ Verifies W6 slow-disk F1/F2 guarantees end-to-end against a compiled `hourwing` 
 """
 
 import argparse
+from collections import Counter
 import importlib.util
 import json
+import math
 import os
 import shutil
 import statistics
@@ -88,21 +90,40 @@ def is_nonneg_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def valid_log_id(value):
+    if not isinstance(value, dict):
+        return False
+    leader_id = value.get("leader_id")
+    return (
+        isinstance(leader_id, dict)
+        and is_pos_int(leader_id.get("term"))
+        and is_pos_int(leader_id.get("node_id"))
+        and is_pos_int(value.get("index"))
+    )
+
+
 def plan_snapshot_bound(raft):
-    """Require the status endpoint to bind routing tablets and plan metadata to one catalog version."""
+    """Require routing tablets and plan metadata to share one valid version and exact LogId."""
     version = raft.get("catalog_version")
     plan_version = raft.get("plan_catalog_version")
     consistent = raft.get("plan_snapshot_consistent")
+    metadata_present = raft.get("plan_metadata_present")
+    routing_log_id = raft.get("routing_applied_log_id")
+    plan_log_id = raft.get("plan_applied_log_id")
     return (
-        is_nonneg_int(version)
-        and is_nonneg_int(plan_version)
+        is_pos_int(version)
+        and is_pos_int(plan_version)
+        and metadata_present is True
         and consistent is True
         and plan_version == version
+        and valid_log_id(routing_log_id)
+        and valid_log_id(plan_log_id)
+        and routing_log_id == plan_log_id
     )
 
 
 def valid_active_plan(plan, raft):
-    """Validate an in-flight placement plan carrying an authoritative state-machine plan_id."""
+    """Validate an in-flight placement plan carrying a deterministic checkpoint-independent plan_id."""
     if not isinstance(plan, dict):
         return False
     plan_id = plan.get("plan_id")
@@ -113,9 +134,11 @@ def valid_active_plan(plan, raft):
         is_pos_int(plan_id)
         and is_pos_int(admitted)
         and is_pos_int(last_plan_id)
-        and is_nonneg_int(version)
+        and is_pos_int(version)
+        and plan_id == admitted
         and plan_id == last_plan_id
         and admitted <= version
+        and plan.get("legacy_untracked") is not True
         and plan.get("status") == "active"
         and plan.get("kind") in ("rebalance", "expansion")
         and isinstance(plan.get("node"), int)
@@ -129,12 +152,16 @@ def valid_completed_plan(record, expected_plan_id, *, expected_plan=None, min_ve
     if not isinstance(record, dict):
         return False
     plan_id = record.get("plan_id")
+    admitted = record.get("admitted_catalog_version")
     completed_ver = record.get("completed_catalog_version")
     if (
         not is_pos_int(plan_id)
+        or not is_pos_int(admitted)
+        or plan_id != admitted
         or plan_id != expected_plan_id
         or record.get("outcome") != "completed"
         or not is_pos_int(completed_ver)
+        or completed_ver <= admitted
         or completed_ver < min_ver
         or (max_ver is not None and completed_ver > max_ver)
     ):
@@ -145,9 +172,72 @@ def valid_completed_plan(record, expected_plan_id, *, expected_plan=None, min_ve
             and record.get("node") == expected_plan.get("node")
             and record.get("primaries") == expected_plan.get("primaries")
             and record.get("secondaries") == expected_plan.get("secondaries")
-            and record.get("admitted_catalog_version") == expected_plan.get("admitted_catalog_version")
+            and admitted == expected_plan.get("admitted_catalog_version")
         )
     return True
+
+
+def verify_write_ledger(records):
+    """Audit every write attempt and surface any non-204 status (including network errors)."""
+    non_204 = [r for r in records if r[2] != 204]
+    return len(records), non_204
+
+
+def verify_query_range_multiset(expected_metric, expected_points, result):
+    """Verify full `(series, timestamp_ms, value)` multiset equality across all returned series."""
+    expected_key = tuple(sorted((str(k), str(v)) for k, v in expected_metric.items()))
+    expected_counter = Counter()
+    for ts_ms, val in expected_points:
+        expected_counter[(expected_key, int(ts_ms), float(val))] += 1
+
+    actual_counter = Counter()
+    malformed = 0
+    if not isinstance(result, list):
+        return {
+            "checked": sum(expected_counter.values()),
+            "missing": sum(expected_counter.values()),
+            "extra": 0,
+            "malformed": 1,
+            "series_count": 0,
+        }
+
+    for series in result:
+        if (
+            not isinstance(series, dict)
+            or not isinstance(series.get("metric"), dict)
+            or not isinstance(series.get("values"), list)
+        ):
+            malformed += 1
+            continue
+        series_key = tuple(sorted((str(k), str(v)) for k, v in series["metric"].items()))
+        for entry in series["values"]:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                malformed += 1
+                continue
+            try:
+                t_float = float(entry[0])
+                v_float = float(entry[1])
+            except (TypeError, ValueError):
+                malformed += 1
+                continue
+            if not (math.isfinite(t_float) and math.isfinite(v_float)):
+                malformed += 1
+                continue
+            ts_ms = round(t_float * 1000.0)
+            if abs(t_float * 1000.0 - ts_ms) >= 1e-3:
+                malformed += 1
+                continue
+            actual_counter[(series_key, ts_ms, v_float)] += 1
+
+    missing = sum((expected_counter - actual_counter).values())
+    extra = sum((actual_counter - expected_counter).values())
+    return {
+        "checked": sum(expected_counter.values()),
+        "missing": missing,
+        "extra": extra,
+        "malformed": malformed,
+        "series_count": len(result),
+    }
 
 
 def same_plan_identity(lhs, rhs):
@@ -205,7 +295,8 @@ def witnessed_final_batch(history, evac):
         if hist_plan is None:
             if saw_same_plan_in_flight:
                 return False
-            if r.get("last_plan_id") != plan_id - 1 or r["catalog_version"] >= admitted:
+            prev_last_id = r.get("last_plan_id")
+            if not is_nonneg_int(prev_last_id) or prev_last_id >= plan_id or r["catalog_version"] >= admitted:
                 return False
             before = st
             continue
@@ -376,7 +467,10 @@ class EvacuationHold:
             "expansion": plan,
             "last_plan_id": raft.get("last_plan_id"),
             "last_completed_plan": raft.get("last_completed_plan"),
+            "plan_metadata_present": raft.get("plan_metadata_present"),
             "plan_catalog_version": raft.get("plan_catalog_version"),
+            "routing_applied_log_id": raft.get("routing_applied_log_id"),
+            "plan_applied_log_id": raft.get("plan_applied_log_id"),
             "plan_snapshot_consistent": raft.get("plan_snapshot_consistent"),
         }
         if elapsed is not None:
@@ -571,8 +665,11 @@ def run(args, work):
             records_snap = list(records)
             acked_snap = list(acked)
 
-        # Phase 4: verify every acknowledged sample across all series
+        # Phase 4: strict 0 non-204 write audit and full `(series, timestamp_ms, value)` multiset readback
+        total_write_attempts, non_204_writes = verify_write_ledger(records_snap)
         missing = 0
+        extra = 0
+        malformed = 0
         checked = 0
         for wid in range(args.writers):
             w_acked = [(seq, ts_s) for w, seq, ts_s in acked_snap if w == wid]
@@ -580,7 +677,9 @@ def run(args, work):
                 continue
             lo_s = min(ts_s for _, ts_s in w_acked)
             hi_s = max(ts_s for _, ts_s in w_acked)
+            expected_points = [(ts_s * 1000, float(seq)) for seq, ts_s in w_acked]
             for s_idx in range(args.series_per_writer):
+                expected_metric = {"__name__": "w6_sd", "w": str(wid), "s": str(s_idx)}
                 q = f'w6_sd{{w="{wid}",s="{s_idx}"}}'
                 code, body = ql.get(
                     status_port,
@@ -591,13 +690,11 @@ def run(args, work):
                 if code != 200:
                     raise RuntimeError(f"query_range for {q} returned HTTP {code}")
                 res = json.loads(body)["data"]["result"]
-                got = (
-                    {int(round(float(t))): float(v) for t, v in res[0]["values"]} if res else {}
-                )
-                for seq, ts_s in w_acked:
-                    checked += 1
-                    if got.get(ts_s) != float(seq):
-                        missing += 1
+                audit = verify_query_range_multiset(expected_metric, expected_points, res)
+                checked += audit["checked"]
+                missing += audit["missing"]
+                extra += audit["extra"]
+                malformed += audit["malformed"]
 
         report = {
             "binary_sha256": subprocess.check_output(
@@ -640,15 +737,32 @@ def run(args, work):
                 ),
                 "sustained_evacuated_while_slow": win_stats(records_snap, t_hold_start, t_heal),
             },
+            "write_ledger": {
+                "total_attempts": total_write_attempts,
+                "non_204_count": len(non_204_writes),
+                "non_204_samples": [
+                    {"t_rel_s": round(r[0], 3), "dt_ms": round(r[1], 2), "code": r[2], "wid": r[3], "seq": r[4]}
+                    for r in non_204_writes[:10]
+                ],
+            },
             "ledger_checked": checked,
             "ledger_missing": missing,
+            "ledger_extra": extra,
+            "ledger_malformed": malformed,
         }
         if args.out is not None:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report, indent=2))
 
-        assert missing == 0, f"missing {missing} acknowledged samples out of {checked}"
+        assert len(non_204_writes) == 0, (
+            f"expected 0 non-204 writes across {total_write_attempts} attempts, "
+            f"got {len(non_204_writes)}: {non_204_writes[:5]}"
+        )
+        assert missing == 0 and extra == 0 and malformed == 0, (
+            f"readback multiset mismatch out of {checked}: "
+            f"missing={missing}, extra={extra}, malformed={malformed}"
+        )
         assert hold.first_violation is None, f"sustained 85ms hold failed: {hold.first_violation}"
         assert hold.max_p == 0 and hold.max_s == 0, (
             f"node 1 received tablets during sustained slow hold: "

@@ -1,16 +1,13 @@
 """Offline unit & counterexample checks for the slow-disk probe's authoritative plan_id hold."""
 
 import importlib.util
-import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
 from copy import deepcopy
 from pathlib import Path
-from unittest.mock import patch
 
 
 PROBE_PATH = Path(__file__).with_name("slow-disk-probe.py")
@@ -19,9 +16,26 @@ probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
 
 
-def active_plan(plan_id, node, secondaries, *, primaries=None, admitted=16, kind="rebalance", reason="rebalance"):
+def make_log_id(term=1, node_id=1, index=40):
+    return {"leader_id": {"term": term, "node_id": node_id}, "index": index}
+
+
+def active_plan(
+    plan_id,
+    node,
+    secondaries,
+    *,
+    primaries=None,
+    admitted=None,
+    admitted_log_id=None,
+    kind="rebalance",
+    reason="rebalance",
+    legacy_untracked=False,
+):
+    admitted_ver = plan_id if admitted is None else admitted
     return {
         "plan_id": plan_id,
+        "legacy_untracked": legacy_untracked,
         "kind": kind,
         "reason": reason,
         "status": "active",
@@ -29,7 +43,8 @@ def active_plan(plan_id, node, secondaries, *, primaries=None, admitted=16, kind
         "primaries": list(primaries or []),
         "secondaries": list(secondaries),
         "source_nodes": [1],
-        "admitted_catalog_version": admitted,
+        "admitted_catalog_version": admitted_ver,
+        "admitted_log_id": make_log_id(index=37) if admitted_log_id is None else admitted_log_id,
     }
 
 
@@ -39,12 +54,13 @@ def completed_plan(
     secondaries,
     *,
     primaries=None,
-    admitted=16,
-    completed=25,
+    admitted=None,
+    completed=125,
     kind="rebalance",
     reason="rebalance",
     outcome="completed",
 ):
+    admitted_ver = plan_id if admitted is None else admitted
     return {
         "plan_id": plan_id,
         "kind": kind,
@@ -54,8 +70,10 @@ def completed_plan(
         "primaries": list(primaries or []),
         "secondaries": list(secondaries),
         "source_nodes": [1],
-        "admitted_catalog_version": admitted,
+        "admitted_catalog_version": admitted_ver,
+        "admitted_log_id": make_log_id(index=37),
         "completed_catalog_version": completed,
+        "completed_log_id": make_log_id(index=42),
     }
 
 
@@ -66,11 +84,14 @@ def status(
     *,
     copying=False,
     migrations=7,
-    last_plan_id=7,
+    last_plan_id=112,
     last_completed=None,
     term=1,
     leader=1,
+    plan_metadata_present=True,
     plan_catalog_version=None,
+    routing_applied_log_id=None,
+    plan_applied_log_id=None,
     plan_snapshot_consistent=True,
     tablets=None,
 ):
@@ -94,12 +115,19 @@ def status(
             tablet(9, 3, 2, 2),
         ]
 
+    default_log = make_log_id(term=term, node_id=leader, index=max(version, 1))
+    r_log = default_log if routing_applied_log_id is None else routing_applied_log_id
+    p_log = default_log if plan_applied_log_id is None else plan_applied_log_id
+
     return {
         "raft": {
             "leader": leader,
             "term": term,
             "catalog_version": version,
+            "routing_applied_log_id": deepcopy(r_log),
+            "plan_metadata_present": plan_metadata_present,
             "plan_catalog_version": version if plan_catalog_version is None else plan_catalog_version,
+            "plan_applied_log_id": deepcopy(p_log),
             "plan_snapshot_consistent": plan_snapshot_consistent,
             "expansion": deepcopy(plan),
             "last_plan_id": last_plan_id,
@@ -112,21 +140,21 @@ def status(
 
 class SlowDiskHoldTest(unittest.TestCase):
     def setUp(self):
-        self.prev_done = completed_plan(6, 3, [7, 10, 13, 19], admitted=97, completed=111)
-        self.tail_plan = active_plan(7, 3, [16, 22, 28], admitted=112)
-        self.tail_done = completed_plan(7, 3, [16, 22, 28], admitted=112, completed=125)
-        # Replays the real 0485fe3f timeline: v111 -> v112 (admit plan 7) -> v115 (copying)
-        # -> v121 (+6: 3P+3S coverage, first evacuated & caught up) -> v125 (3D+F completed).
+        # Checkpoint-independent deterministic plan IDs equal admitted_catalog_version:
+        # prior plan admitted at v97 (completed v111); tail plan admitted at v112 (completed v125).
+        self.prev_done = completed_plan(97, 3, [7, 10, 13, 19], admitted=97, completed=111)
+        self.tail_plan = active_plan(112, 3, [16, 22, 28], admitted=112)
+        self.tail_done = completed_plan(112, 3, [16, 22, 28], admitted=112, completed=125)
         self.history = [
-            status(111, None, 1, migrations=6, last_plan_id=6, last_completed=self.prev_done),
-            status(112, self.tail_plan, 1, migrations=7, last_plan_id=7, last_completed=self.prev_done),
+            status(111, None, 1, migrations=6, last_plan_id=97, last_completed=self.prev_done),
+            status(112, self.tail_plan, 1, migrations=7, last_plan_id=112, last_completed=self.prev_done),
             status(
                 115,
                 self.tail_plan,
                 3,
                 copying=True,
                 migrations=7,
-                last_plan_id=7,
+                last_plan_id=112,
                 last_completed=self.prev_done,
             ),
         ]
@@ -136,7 +164,7 @@ class SlowDiskHoldTest(unittest.TestCase):
             3,
             copying=False,
             migrations=7,
-            last_plan_id=7,
+            last_plan_id=112,
             last_completed=self.prev_done,
         )
         self.clear = status(
@@ -145,7 +173,7 @@ class SlowDiskHoldTest(unittest.TestCase):
             3,
             copying=False,
             migrations=7,
-            last_plan_id=7,
+            last_plan_id=112,
             last_completed=self.tail_done,
         )
 
@@ -161,7 +189,7 @@ class SlowDiskHoldTest(unittest.TestCase):
         hold.observe(self.clear, 330.2, 300.0, end=True)
         self.assertIsNone(hold.first_violation)
         self.assertEqual(hold.polls, 3)
-        self.assertEqual(hold.baseline_plan_id, 7)
+        self.assertEqual(hold.baseline_plan_id, 112)
         self.assertEqual(hold.first_expansion["expansion"], self.evac["raft"]["expansion"])
         self.assertEqual(hold.first_expansion["elapsed_hold_s"], 0.1)
 
@@ -171,41 +199,39 @@ class SlowDiskHoldTest(unittest.TestCase):
         hold.observe(self.clear, 330.0, 300.0, end=True)
         self.assertIsNone(hold.first_expansion)
         self.assertIsNone(hold.first_violation)
-        self.assertEqual(hold.baseline_plan_id, 7)
+        self.assertEqual(hold.baseline_plan_id, 112)
 
     def test_same_version_same_counter_new_plan_id_is_rejected(self):
-        # Same catalog_version=121, same migrations=7, same node/tablets, but new plan_id=8!
-        impostor = active_plan(8, 3, [16, 22, 28], admitted=112)
+        # Same catalog_version=121, same migrations=7, same node/tablets, but new plan_id=120!
+        impostor = active_plan(120, 3, [16, 22, 28], admitted=120)
         bad_evac = status(
             121,
             impostor,
             3,
             migrations=7,
-            last_plan_id=8,
+            last_plan_id=120,
             last_completed=self.tail_done,
         )
         hold = probe.EvacuationHold(self.history, bad_evac, 30.0, 90.0, 4, 300.0)
         self.assertIsNotNone(hold.first_violation)
         self.assertEqual(hold.first_violation["reason"], "new or unproven plan")
 
-        # Mid-tail replacement with new plan_id=8 at same version & counter.
         hold2 = self.hold()
         hold2.observe(bad_evac, 31.0, 1.0)
         self.assertIsNotNone(hold2.first_violation)
         self.assertEqual(hold2.first_violation["reason"], "new plan admitted during hold")
 
-    def test_missing_plan_id_or_last_plan_id_is_rejected(self):
+    def test_missing_or_legacy_untracked_plan_id_is_rejected(self):
         no_plan_id = deepcopy(self.tail_plan)
         no_plan_id.pop("plan_id")
-        bad_active = status(121, no_plan_id, 3, migrations=7, last_plan_id=7, last_completed=self.prev_done)
+        bad_active = status(121, no_plan_id, 3, migrations=7, last_plan_id=112, last_completed=self.prev_done)
         self.assertFalse(probe.witnessed_final_batch(self.history, bad_active))
         hold_missing_active = probe.EvacuationHold(self.history, bad_active, 30.0, 90.0, 4, 300.0)
         self.assertIsNotNone(hold_missing_active.first_violation)
 
-        null_plan_id = deepcopy(self.tail_plan)
-        null_plan_id["plan_id"] = None
-        bad_null = status(121, null_plan_id, 3, migrations=7, last_plan_id=7, last_completed=self.prev_done)
-        self.assertFalse(probe.witnessed_final_batch(self.history, bad_null))
+        untracked = active_plan(112, 3, [16, 22, 28], admitted=112, legacy_untracked=True)
+        bad_untracked = status(121, untracked, 3, migrations=7, last_plan_id=112, last_completed=self.prev_done)
+        self.assertFalse(probe.witnessed_final_batch(self.history, bad_untracked))
 
         no_last_id = deepcopy(self.clear)
         no_last_id["raft"].pop("last_plan_id")
@@ -214,71 +240,159 @@ class SlowDiskHoldTest(unittest.TestCase):
         self.assertEqual(hold_no_last.first_violation["reason"], "missing authoritative plan_id")
 
     def test_mid_hold_new_plan_or_completed_plan_advance_is_rejected(self):
-        # Case A: live plan appears mid-hold even at same version and migration count (#452->#453).
         hold = probe.EvacuationHold([], self.clear, 30.0, 90.0, 4, 300.0)
-        recovery_plan = active_plan(8, 1, [], primaries=[16, 22, 28], admitted=125)
+        recovery_plan = active_plan(126, 1, [], primaries=[16, 22, 28], admitted=126)
         st_recovery = status(
-            125,
+            126,
             recovery_plan,
             3,
             migrations=7,
-            last_plan_id=8,
+            last_plan_id=126,
             last_completed=self.tail_done,
         )
         hold.observe(st_recovery, 60.0, 30.0)
         self.assertIsNotNone(hold.first_violation)
         self.assertEqual(hold.first_violation["reason"], "new plan admitted during hold")
 
-        # Case B: new plan starts & completes between two polls (expansion is None both times,
-        # but last_plan_id and last_completed_plan.plan_id advance from 7 -> 8).
         hold2 = probe.EvacuationHold([], self.clear, 30.0, 90.0, 4, 300.0)
-        sneaky_done = completed_plan(8, 2, [9], admitted=126, completed=128)
+        sneaky_done = completed_plan(126, 2, [9], admitted=126, completed=128)
         st_sneaky = status(
             128,
             None,
             3,
             migrations=7,
-            last_plan_id=8,
+            last_plan_id=126,
             last_completed=sneaky_done,
         )
         hold2.observe(st_sneaky, 60.0, 30.0)
         self.assertIsNotNone(hold2.first_violation)
         self.assertEqual(hold2.first_violation["reason"], "new plan admitted during hold")
 
-        # Case C: expansion reappears with old plan_id=7 after plan 7 already settled.
         hold3 = self.hold()
         hold3.observe(self.clear, 31.0, 1.0)
         hold3.observe(
-            status(125, self.tail_plan, 3, migrations=7, last_plan_id=7, last_completed=self.tail_done),
+            status(125, self.tail_plan, 3, migrations=7, last_plan_id=112, last_completed=self.tail_done),
             32.0,
             2.0,
         )
         self.assertIsNotNone(hold3.first_violation)
         self.assertEqual(hold3.first_violation["reason"], "new or unproven plan")
 
-    def test_cancelled_outcome_or_inconsistent_snapshot_is_rejected(self):
+    def test_cancelled_outcome_and_consistency_negatives_are_rejected(self):
         # Cancelled outcome on tail plan must fail completion verification.
         hold = self.hold()
-        cancelled = completed_plan(7, 3, [16, 22, 28], admitted=112, completed=125, outcome="cancelled")
-        hold.observe(status(125, None, 3, migrations=7, last_plan_id=7, last_completed=cancelled), 31.0, 1.0)
+        cancelled = completed_plan(112, 3, [16, 22, 28], admitted=112, completed=125, outcome="cancelled")
+        hold.observe(status(125, None, 3, migrations=7, last_plan_id=112, last_completed=cancelled), 31.0, 1.0)
         self.assertIsNotNone(hold.first_violation)
         self.assertEqual(hold.first_violation["reason"], "unverified plan completion")
 
-        # Cross-version routing/plan mismatch must fail immediately.
-        hold2 = self.hold()
-        mismatched = status(
+        # Negative #1: plan_metadata_present == False even if plan_snapshot_consistent were spoofed.
+        hold_meta = self.hold()
+        no_meta = status(
             121,
             self.tail_plan,
             3,
             migrations=7,
-            last_plan_id=7,
+            last_plan_id=112,
             last_completed=self.prev_done,
-            plan_catalog_version=125,
-            plan_snapshot_consistent=False,
+            plan_metadata_present=False,
+            plan_snapshot_consistent=True,
         )
-        hold2.observe(mismatched, 31.0, 1.0)
-        self.assertIsNotNone(hold2.first_violation)
-        self.assertEqual(hold2.first_violation["reason"], "inconsistent plan/routing snapshot")
+        hold_meta.observe(no_meta, 31.0, 1.0)
+        self.assertIsNotNone(hold_meta.first_violation)
+        self.assertEqual(hold_meta.first_violation["reason"], "inconsistent plan/routing snapshot")
+
+        # Negative #2: same catalog_version=121 but mismatched applied_log_id index/term.
+        hold_log = self.hold()
+        mismatched_log = status(
+            121,
+            self.tail_plan,
+            3,
+            migrations=7,
+            last_plan_id=112,
+            last_completed=self.prev_done,
+            routing_applied_log_id=make_log_id(term=1, node_id=1, index=40),
+            plan_applied_log_id=make_log_id(term=1, node_id=1, index=41),
+            plan_snapshot_consistent=True,
+        )
+        hold_log.observe(mismatched_log, 31.0, 1.0)
+        self.assertIsNotNone(hold_log.first_violation)
+        self.assertEqual(hold_log.first_violation["reason"], "inconsistent plan/routing snapshot")
+
+        # Negative #3: double-zero catalog_version must fail plan_snapshot_bound.
+        zero_st = status(
+            0,
+            None,
+            3,
+            migrations=7,
+            last_plan_id=112,
+            last_completed=self.tail_done,
+            plan_catalog_version=0,
+            plan_snapshot_consistent=True,
+        )
+        self.assertFalse(probe.plan_snapshot_bound(zero_st["raft"]))
+
+    def test_write_ledger_rejects_any_non_204_write(self):
+        clean = [
+            (0.1, 1.2, 204, 0, 0),
+            (0.2, 1.5, 204, 1, 0),
+        ]
+        total, bad = probe.verify_write_ledger(clean)
+        self.assertEqual(total, 2)
+        self.assertEqual(bad, [])
+
+        dirty = [
+            (0.1, 1.2, 204, 0, 0),
+            (0.2, 12.0, 503, 1, 0),
+            (0.3, 15000.0, -1, 2, 0),
+        ]
+        total, bad = probe.verify_write_ledger(dirty)
+        self.assertEqual(total, 3)
+        self.assertEqual(len(bad), 2)
+        self.assertEqual([r[2] for r in bad], [503, -1])
+
+    def test_query_range_multiset_catches_duplicates_extra_series_and_label_mismatch(self):
+        metric = {"__name__": "w6_sd", "w": "0", "s": "1"}
+        expected = [(1798738782000, 0.0), (1798738783000, 1.0)]
+
+        # Exact match passes with 0 missing, 0 extra, 0 malformed.
+        exact_res = [{"metric": metric, "values": [[1798738782, "0"], [1798738783, "1"]]}]
+        audit = probe.verify_query_range_multiset(metric, expected, exact_res)
+        self.assertEqual((audit["checked"], audit["missing"], audit["extra"], audit["malformed"]), (2, 0, 0, 0))
+
+        # Duplicate point at same timestamp (a naive dict overwrite would hide this!).
+        dup_res = [
+            {
+                "metric": metric,
+                "values": [[1798738782, "0"], [1798738782, "0"], [1798738783, "1"]],
+            }
+        ]
+        dup_audit = probe.verify_query_range_multiset(metric, expected, dup_res)
+        self.assertEqual(dup_audit["missing"], 0)
+        self.assertEqual(dup_audit["extra"], 1)
+
+        # Extra second series in result (a naive res[0]-only check would hide this!).
+        extra_series_res = [
+            {"metric": metric, "values": [[1798738782, "0"], [1798738783, "1"]]},
+            {"metric": {"__name__": "w6_sd", "w": "0", "s": "2"}, "values": [[1798738782, "0"]]},
+        ]
+        extra_audit = probe.verify_query_range_multiset(metric, expected, extra_series_res)
+        self.assertEqual(extra_audit["missing"], 0)
+        self.assertEqual(extra_audit["extra"], 1)
+
+        # Wrong label on returned series.
+        wrong_label_res = [
+            {"metric": {"__name__": "w6_sd", "w": "9", "s": "1"}, "values": [[1798738782, "0"], [1798738783, "1"]]}
+        ]
+        label_audit = probe.verify_query_range_multiset(metric, expected, wrong_label_res)
+        self.assertEqual(label_audit["missing"], 2)
+        self.assertEqual(label_audit["extra"], 2)
+
+        # Sub-millisecond timestamp drift is flagged as malformed instead of silently rounded.
+        drift_res = [{"metric": metric, "values": [[1798738782.0004, "0"], [1798738783, "1"]]}]
+        drift_audit = probe.verify_query_range_multiset(metric, expected, drift_res)
+        self.assertEqual(drift_audit["malformed"], 1)
+        self.assertEqual(drift_audit["missing"], 1)
 
     def test_unwitnessed_tail_without_prior_history_is_rejected(self):
         for history in ([], [self.history[0]], [self.evac]):
@@ -343,20 +457,19 @@ class SlowDiskHoldTest(unittest.TestCase):
         self.assertIn("must be >= 300", proc.stderr)
 
     def test_subprocess_exit_codes_for_positive_and_counterexample_replays(self):
-        # Verify end-to-end exit code 0 on positive replay and non-zero on each strict counterexample.
         cases = {
             "positive_v115_v121_v125": (0, self.history, self.evac, [self.evac, self.clear, self.clear], 300.0),
             "counterexample_new_plan_id_same_ver_cnt": (
                 1,
                 self.history,
-                status(121, active_plan(8, 3, [16, 22, 28], admitted=112), 3, migrations=7, last_plan_id=8, last_completed=self.tail_done),
+                status(121, active_plan(120, 3, [16, 22, 28], admitted=120), 3, migrations=7, last_plan_id=120, last_completed=self.tail_done),
                 [self.clear],
                 300.0,
             ),
             "counterexample_missing_plan_id": (
                 1,
                 self.history,
-                status(121, {k: v for k, v in self.tail_plan.items() if k != "plan_id"}, 3, migrations=7, last_plan_id=7, last_completed=self.prev_done),
+                status(121, {k: v for k, v in self.tail_plan.items() if k != "plan_id"}, 3, migrations=7, last_plan_id=112, last_completed=self.prev_done),
                 [self.clear],
                 300.0,
             ),
@@ -365,7 +478,7 @@ class SlowDiskHoldTest(unittest.TestCase):
                 [],
                 self.clear,
                 [
-                    status(125, active_plan(8, 1, [], primaries=[16], admitted=125), 3, migrations=7, last_plan_id=8, last_completed=self.tail_done),
+                    status(126, active_plan(126, 1, [], primaries=[16], admitted=126), 3, migrations=7, last_plan_id=126, last_completed=self.tail_done),
                     self.clear,
                 ],
                 300.0,
