@@ -12,7 +12,18 @@ impl Slab {
     pub(super) fn copy_at(&self, offset: usize, dst: &mut [u8]) {
         assert!(offset <= self.len() && dst.len() <= self.len() - offset);
         match self {
-            Slab::File(file, range) => file.copy_at(range.start + offset, dst),
+            Slab::File(file, range) => {
+                #[cfg(test)]
+                let was_touched = file.is_mapping_touched();
+                file.copy_at(range.start + offset, dst);
+                #[cfg(test)]
+                if file.kind() == PageKind::Allocator {
+                    tests::ALLOCATOR_COPY_AT_CALLS.set(tests::ALLOCATOR_COPY_AT_CALLS.get() + 1);
+                    if file.has_backing_fd() && !was_touched && !file.is_mapping_touched() {
+                        tests::ALLOCATOR_COPY_AT_OK.set(tests::ALLOCATOR_COPY_AT_OK.get() + 1);
+                    }
+                }
+            }
             Slab::Heap(bytes) => dst.copy_from_slice(&bytes[offset..offset + dst.len()]),
         }
     }
@@ -161,12 +172,18 @@ impl Run {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use hourwing_faultfs::{Fs, RealFs};
 
     thread_local! {
         pub(super) static WINDOW_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static ALLOCATOR_COPY_AT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        pub(super) static ALLOCATOR_COPY_AT_OK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(in super::super) fn allocator_copy_at_counts() -> (u64, u64) {
+        (ALLOCATOR_COPY_AT_CALLS.get(), ALLOCATOR_COPY_AT_OK.get())
     }
 
     fn collision_run(rows: u64, widths: &[(u64, usize)]) -> (Run, PageFile) {

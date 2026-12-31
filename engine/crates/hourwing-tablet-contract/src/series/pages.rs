@@ -3685,11 +3685,16 @@ mod paging_tests {
         assert_eq!(column.get(2048).unwrap().origin_ordinal, 0);
     }
 
-    #[test]
-    fn s1_allocator_hot_budget_zero_syscall_and_cold_coalesced_fallback() {
+    fn build_sealed_allocator_keys(
+        count: u64,
+    ) -> (
+        Arc<ReplicaSeriesDirectory>,
+        Arc<PrimarySeriesAllocator>,
+        Vec<(ScopeId, SeriesId, Vec<u8>)>,
+    ) {
         let (mut dir, mut alloc) = indexes();
-        let mut keys = Vec::with_capacity(512);
-        for local in 1..=512u64 {
+        let mut keys = Vec::with_capacity(count as usize);
+        for local in 1..=count {
             let def = label_row(local, false);
             let packed = encode_canonical_label_bytes(&def.canonical_labels);
             Arc::make_mut(&mut dir).apply_series_def_ref(&def).unwrap();
@@ -3699,9 +3704,90 @@ mod paging_tests {
             keys.push((def.scope_id, def.series_id, packed));
         }
         seal_indexes(&mut dir, &mut alloc, 1);
+        (dir, alloc, keys)
+    }
+
+    fn allocator_page_files(alloc: &PrimarySeriesAllocator) -> Vec<PageFile> {
+        let mut files = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut push = |slab: &Slab| {
+            if let Slab::File(file, _) = slab {
+                assert_eq!(file.kind(), PageKind::Allocator);
+                if let Some(id) = file.backing_id() {
+                    if seen.insert((id, file.len())) {
+                        files.push(file.clone());
+                    }
+                } else {
+                    files.push(file.clone());
+                }
+            }
+        };
+        if let Some(cold) = &alloc.flat.cold {
+            for run in &cold.runs {
+                push(&run.data);
+                push(&run.offsets);
+            }
+        }
+        for run in &alloc.flat.arena.slabs.runs {
+            push(&run.bytes);
+        }
+        for col in &alloc.flat.by_id.by_slot {
+            for sec in &col.sections {
+                push(&sec.bytes);
+            }
+        }
+        for run in alloc.flat.by_id.overflow.runs.iter().flatten() {
+            push(&run.bytes);
+        }
+        files
+    }
+
+    fn allocator_total_page_bytes(alloc: &PrimarySeriesAllocator) -> u64 {
+        let files = allocator_page_files(alloc);
+        assert!(
+            !files.is_empty(),
+            "sealed allocator must hold file-backed pages"
+        );
+        files.iter().map(|file| file.len() as u64).sum()
+    }
+
+    fn allocator_touched_bytes(alloc: &PrimarySeriesAllocator) -> u64 {
+        let files = allocator_page_files(alloc);
+        assert!(
+            !files.is_empty(),
+            "sealed allocator must hold file-backed pages"
+        );
+        files
+            .iter()
+            .filter(|file| {
+                let fast = file.is_mapping_touched();
+                assert_eq!(
+                    file.try_is_touched(),
+                    Some(fast),
+                    "uncontended allocator mapping touched state should agree"
+                );
+                fast
+            })
+            .map(|file| file.len() as u64)
+            .sum()
+    }
+
+    #[test]
+    fn s1_allocator_hot_budget_zero_syscall_and_cold_coalesced_fallback() {
+        let (dir, mut alloc, keys) = build_sealed_allocator_keys(512);
+        let expected_page_bytes = allocator_total_page_bytes(&alloc);
+        assert!(expected_page_bytes > 0);
+        assert_eq!(
+            allocator_touched_bytes(&alloc),
+            0,
+            "freshly sealed allocator must start unpinned"
+        );
 
         // 1) Cold fallback (budget = 0): zero Allocator pinning, coalesced reads <= 4/lookup.
-        let before_cold = PageFile::metrics_snapshot().kind(PageKind::Allocator);
+        let (before_cold_calls, before_cold_ok) = window::tests::allocator_copy_at_counts();
+        let before_cold_global_ok = PageFile::metrics_snapshot()
+            .kind(PageKind::Allocator)
+            .copy_at_ok_total;
         for &(scope, expected_id, ref packed) in &keys {
             let hit = alloc
                 .find_existing_packed_shared_with_budget(
@@ -3715,13 +3801,28 @@ mod paging_tests {
                 .unwrap();
             assert_eq!(hit.map(|(id, _, _)| id), Some(expected_id));
         }
-        let after_cold = PageFile::metrics_snapshot().kind(PageKind::Allocator);
-        let cold_copy_ops = after_cold
-            .copy_at_ok_total
-            .saturating_sub(before_cold.copy_at_ok_total);
+        let (after_cold_calls, after_cold_ok) = window::tests::allocator_copy_at_counts();
+        let after_cold_global_ok = PageFile::metrics_snapshot()
+            .kind(PageKind::Allocator)
+            .copy_at_ok_total;
+        let cold_copy_calls = after_cold_calls - before_cold_calls;
+        let cold_copy_ops = after_cold_ok - before_cold_ok;
         assert_eq!(
-            after_cold.touched_bytes, before_cold.touched_bytes,
+            allocator_touched_bytes(&alloc),
+            0,
             "cold fallback with budget=0 must not pin Allocator pages"
+        );
+        assert!(
+            cold_copy_ops > 0,
+            "cold fallback positive control must execute real FD-backed copy_at reads"
+        );
+        assert_eq!(
+            cold_copy_calls, cold_copy_ops,
+            "cold fallback must complete via FD-backed copy_at without falling back to pin"
+        );
+        assert!(
+            after_cold_global_ok.saturating_sub(before_cold_global_ok) >= cold_copy_ops,
+            "global copy_at_ok_total delta must cover this thread's FD-backed copy_at reads"
         );
         // With cached SlabRun.ends and coalesced matches_packed_cold, each lookup
         // does 1 offsets + 1 bucket + <=2 label copy_at (<= 4 total, down from 6-7).
@@ -3731,8 +3832,34 @@ mod paging_tests {
             keys.len()
         );
 
+        // Tight nonzero budget smaller than the mapping must also stay cold.
+        let (before_tight_calls, before_tight_ok) = window::tests::allocator_copy_at_counts();
+        let (scope0, expected0, ref packed0) = keys[0];
+        let tight_hit = alloc
+            .find_existing_packed_shared_with_budget(
+                scope0,
+                SlotId(1),
+                packed0,
+                Some(TabletSeq(u64::MAX)),
+                &dir,
+                1,
+            )
+            .unwrap();
+        assert_eq!(tight_hit.map(|(id, _, _)| id), Some(expected0));
+        let (after_tight_calls, after_tight_ok) = window::tests::allocator_copy_at_counts();
+        assert_eq!(
+            allocator_touched_bytes(&alloc),
+            0,
+            "tight budget smaller than mapping must not pin Allocator pages"
+        );
+        assert!(
+            after_tight_ok > before_tight_ok
+                && after_tight_calls - before_tight_calls == after_tight_ok - before_tight_ok,
+            "tight budget lookup must stay on FD-backed cold copy_at path"
+        );
+
         // 2) Hot write budget: pins Allocator once and serves all lookups with 0 copy_at syscalls.
-        let before_hot = PageFile::metrics_snapshot();
+        let (before_hot_calls, before_hot_ok) = window::tests::allocator_copy_at_counts();
         for &(scope, expected_id, ref packed) in &keys {
             let hit = alloc
                 .find_existing_packed_shared_with_budget(
@@ -3746,22 +3873,20 @@ mod paging_tests {
                 .unwrap();
             assert_eq!(hit.map(|(id, _, _)| id), Some(expected_id));
         }
-        let after_hot = PageFile::metrics_snapshot();
-        let hot_copy_ops = after_hot
-            .kind(PageKind::Allocator)
-            .copy_at_ok_total
-            .saturating_sub(before_hot.kind(PageKind::Allocator).copy_at_ok_total);
+        let (after_hot_calls, after_hot_ok) = window::tests::allocator_copy_at_counts();
         assert_eq!(
-            hot_copy_ops, 0,
+            after_hot_calls - before_hot_calls,
+            0,
             "hot write lookup within Allocator budget must perform 0 copy_at syscalls"
         );
-        assert!(
-            after_hot.kind(PageKind::Allocator).touched_bytes
-                > before_hot.kind(PageKind::Allocator).touched_bytes,
+        assert_eq!(after_hot_ok - before_hot_ok, 0);
+        assert_eq!(
+            allocator_touched_bytes(&alloc),
+            expected_page_bytes,
             "hot write lookup should pin Allocator mapping once"
         );
 
-        // 3) Idle trim unpins the Allocator mapping cleanly back to baseline.
+        // 3) Idle trim unpins the Allocator mapping cleanly back to cold.
         let mut candidates = Vec::new();
         Arc::get_mut(&mut alloc)
             .unwrap()
@@ -3770,11 +3895,199 @@ mod paging_tests {
         for mut page in candidates {
             assert!(page.unpin());
         }
-        let after_unpin = PageFile::metrics_snapshot().kind(PageKind::Allocator);
         assert_eq!(
-            after_unpin.touched_bytes,
-            before_hot.kind(PageKind::Allocator).touched_bytes,
-            "idle unpin must release Allocator touched_bytes back to baseline"
+            allocator_touched_bytes(&alloc),
+            0,
+            "idle unpin must release Allocator touched_bytes back to 0"
         );
+
+        // 4) Post-unpin cold positive control confirms lookup returns to FD-backed copy_at.
+        let (before_recheck_calls, before_recheck_ok) = window::tests::allocator_copy_at_counts();
+        let recheck_hit = alloc
+            .find_existing_packed_shared_with_budget(
+                scope0,
+                SlotId(1),
+                packed0,
+                Some(TabletSeq(u64::MAX)),
+                &dir,
+                0,
+            )
+            .unwrap();
+        assert_eq!(recheck_hit.map(|(id, _, _)| id), Some(expected0));
+        let (after_recheck_calls, after_recheck_ok) = window::tests::allocator_copy_at_counts();
+        assert_eq!(allocator_touched_bytes(&alloc), 0);
+        assert!(
+            after_recheck_ok > before_recheck_ok
+                && after_recheck_calls - before_recheck_calls
+                    == after_recheck_ok - before_recheck_ok
+        );
+    }
+
+    #[test]
+    fn s1_allocator_budget_observation_isolates_concurrent_allocator_drop_and_cold_reads() {
+        let (dir1, mut alloc1, keys1) = build_sealed_allocator_keys(512);
+        let (dir2, alloc2, keys2) = build_sealed_allocator_keys(512);
+        let (dir3, alloc3, keys3) = build_sealed_allocator_keys(64);
+        let expected_alloc1_bytes = allocator_total_page_bytes(&alloc1);
+
+        // Pin alloc2 via real hot lookup so dropping it during alloc1's cold window
+        // genuinely decrements global PageKind::Allocator touched_bytes.
+        let (s2, expected2, ref p2) = keys2[0];
+        assert_eq!(
+            alloc2
+                .find_existing_packed_shared_with_budget(
+                    s2,
+                    SlotId(1),
+                    p2,
+                    Some(TabletSeq(u64::MAX)),
+                    &dir2,
+                    64 << 20,
+                )
+                .unwrap()
+                .map(|(id, _, _)| id),
+            Some(expected2)
+        );
+        assert!(allocator_touched_bytes(&alloc2) > 0);
+        assert_eq!(allocator_touched_bytes(&alloc1), 0);
+
+        // Interleaving 1: concurrent drop(alloc2) during alloc1 cold lookups.
+        let b_drop_start = Arc::new(std::sync::Barrier::new(2));
+        let b_drop_done = Arc::new(std::sync::Barrier::new(2));
+        let b_drop_start_t = b_drop_start.clone();
+        let b_drop_done_t = b_drop_done.clone();
+        let dropper = std::thread::spawn(move || {
+            b_drop_start_t.wait();
+            drop(alloc2);
+            drop(dir2);
+            b_drop_done_t.wait();
+        });
+
+        let (before_cold_calls, before_cold_ok) = window::tests::allocator_copy_at_counts();
+        let before_drop_global = PageFile::metrics_snapshot()
+            .kind(PageKind::Allocator)
+            .drop_while_touched_total;
+        b_drop_start.wait();
+        for &(scope, expected_id, ref packed) in &keys1 {
+            let hit = alloc1
+                .find_existing_packed_shared_with_budget(
+                    scope,
+                    SlotId(1),
+                    packed,
+                    Some(TabletSeq(u64::MAX)),
+                    &dir1,
+                    0,
+                )
+                .unwrap();
+            assert_eq!(hit.map(|(id, _, _)| id), Some(expected_id));
+        }
+        b_drop_done.wait();
+        dropper.join().unwrap();
+
+        let (after_cold_calls, after_cold_ok) = window::tests::allocator_copy_at_counts();
+        let after_drop_global = PageFile::metrics_snapshot()
+            .kind(PageKind::Allocator)
+            .drop_while_touched_total;
+        assert!(
+            after_drop_global > before_drop_global,
+            "concurrent helper must actually drop a touched Allocator mapping during cold window"
+        );
+        assert_eq!(allocator_touched_bytes(&alloc1), 0);
+        let cold_copy_ops = after_cold_ok - before_cold_ok;
+        assert!(cold_copy_ops > 0 && cold_copy_ops <= (keys1.len() as u64) * 4);
+        assert_eq!(after_cold_calls - before_cold_calls, cold_copy_ops);
+
+        // Interleaving 2: concurrent cold reads on alloc3 during alloc1 hot lookups.
+        let b_read_start = Arc::new(std::sync::Barrier::new(2));
+        let b_read_done = Arc::new(std::sync::Barrier::new(2));
+        let b_read_start_t = b_read_start.clone();
+        let b_read_done_t = b_read_done.clone();
+        let cold_reader = std::thread::spawn(move || {
+            b_read_start_t.wait();
+            for &(scope, expected_id, ref packed) in &keys3 {
+                let hit = alloc3
+                    .find_existing_packed_shared_with_budget(
+                        scope,
+                        SlotId(1),
+                        packed,
+                        Some(TabletSeq(u64::MAX)),
+                        &dir3,
+                        0,
+                    )
+                    .unwrap();
+                assert_eq!(hit.map(|(id, _, _)| id), Some(expected_id));
+            }
+            b_read_done_t.wait();
+        });
+
+        let (before_hot_calls, before_hot_ok) = window::tests::allocator_copy_at_counts();
+        let before_hot_global_copy = PageFile::metrics_snapshot()
+            .kind(PageKind::Allocator)
+            .copy_at_ok_total;
+        b_read_start.wait();
+        for &(scope, expected_id, ref packed) in &keys1 {
+            let hit = alloc1
+                .find_existing_packed_shared_with_budget(
+                    scope,
+                    SlotId(1),
+                    packed,
+                    Some(TabletSeq(u64::MAX)),
+                    &dir1,
+                    64 << 20,
+                )
+                .unwrap();
+            assert_eq!(hit.map(|(id, _, _)| id), Some(expected_id));
+        }
+        b_read_done.wait();
+        cold_reader.join().unwrap();
+
+        let (after_hot_calls, after_hot_ok) = window::tests::allocator_copy_at_counts();
+        let after_hot_global_copy = PageFile::metrics_snapshot()
+            .kind(PageKind::Allocator)
+            .copy_at_ok_total;
+        assert!(
+            after_hot_global_copy > before_hot_global_copy,
+            "concurrent helper must actually increment global Allocator copy_at_ok_total during hot window"
+        );
+        assert_eq!(after_hot_calls - before_hot_calls, 0);
+        assert_eq!(after_hot_ok - before_hot_ok, 0);
+        assert_eq!(allocator_touched_bytes(&alloc1), expected_alloc1_bytes);
+
+        // Interleaving 3: concurrent pin on alloc4 while unpinning alloc1.
+        let (dir4, alloc4, keys4) = build_sealed_allocator_keys(64);
+        let b_pin_start = Arc::new(std::sync::Barrier::new(2));
+        let b_pin_done = Arc::new(std::sync::Barrier::new(2));
+        let b_pin_start_t = b_pin_start.clone();
+        let b_pin_done_t = b_pin_done.clone();
+        let pinner = std::thread::spawn(move || {
+            b_pin_start_t.wait();
+            let (s4, expected4, ref p4) = keys4[0];
+            let hit = alloc4
+                .find_existing_packed_shared_with_budget(
+                    s4,
+                    SlotId(1),
+                    p4,
+                    Some(TabletSeq(u64::MAX)),
+                    &dir4,
+                    64 << 20,
+                )
+                .unwrap();
+            assert_eq!(hit.map(|(id, _, _)| id), Some(expected4));
+            assert!(allocator_touched_bytes(&alloc4) > 0);
+            b_pin_done_t.wait();
+            (dir4, alloc4)
+        });
+
+        b_pin_start.wait();
+        let mut candidates = Vec::new();
+        Arc::get_mut(&mut alloc1)
+            .unwrap()
+            .unpin_identity_pages_matching(Some(std::time::Duration::ZERO), true, &mut candidates);
+        assert!(!candidates.is_empty());
+        for mut page in candidates {
+            assert!(page.unpin());
+        }
+        b_pin_done.wait();
+        assert_eq!(allocator_touched_bytes(&alloc1), 0);
+        let _keep_alive_until_checked = pinner.join().unwrap();
     }
 }
