@@ -102,6 +102,19 @@ def valid_log_id(value):
     )
 
 
+def log_id_le(lhs, rhs):
+    """Order Raft LogIds: lhs must not exceed rhs in index or term (and equal index requires equality)."""
+    if not (valid_log_id(lhs) and valid_log_id(rhs)):
+        return False
+    lt, rt = lhs["leader_id"]["term"], rhs["leader_id"]["term"]
+    li, ri = lhs["index"], rhs["index"]
+    if li > ri or lt > rt:
+        return False
+    if li == ri:
+        return lhs == rhs
+    return True
+
+
 def plan_snapshot_bound(raft):
     """Require routing tablets and plan metadata to share one valid version and exact LogId."""
     version = raft.get("catalog_version")
@@ -110,7 +123,7 @@ def plan_snapshot_bound(raft):
     metadata_present = raft.get("plan_metadata_present")
     routing_log_id = raft.get("routing_applied_log_id")
     plan_log_id = raft.get("plan_applied_log_id")
-    return (
+    if not (
         is_pos_int(version)
         and is_pos_int(plan_version)
         and metadata_present is True
@@ -119,7 +132,23 @@ def plan_snapshot_bound(raft):
         and valid_log_id(routing_log_id)
         and valid_log_id(plan_log_id)
         and routing_log_id == plan_log_id
-    )
+    ):
+        return False
+    history = raft.get("plan_history")
+    if history is not None:
+        if not isinstance(history, list):
+            return False
+        for item in history:
+            if not isinstance(item, dict):
+                return False
+            adm_log = item.get("admitted_log_id")
+            done_log = item.get("completed_log_id")
+            if not (
+                log_id_le(adm_log, done_log)
+                and log_id_le(done_log, plan_log_id)
+            ):
+                return False
+    return True
 
 
 def valid_active_plan(plan, raft):
@@ -128,6 +157,8 @@ def valid_active_plan(plan, raft):
         return False
     plan_id = plan.get("plan_id")
     admitted = plan.get("admitted_catalog_version")
+    admitted_log_id = plan.get("admitted_log_id")
+    applied_log_id = raft.get("plan_applied_log_id")
     last_plan_id = raft.get("last_plan_id")
     version = raft.get("catalog_version")
     return (
@@ -138,22 +169,35 @@ def valid_active_plan(plan, raft):
         and plan_id == admitted
         and plan_id == last_plan_id
         and admitted <= version
-        and plan.get("legacy_untracked") is not True
+        and plan.get("legacy_untracked") is False
+        and valid_log_id(admitted_log_id)
+        and log_id_le(admitted_log_id, applied_log_id)
         and plan.get("status") == "active"
         and plan.get("kind") in ("rebalance", "expansion")
         and isinstance(plan.get("node"), int)
+        and not isinstance(plan.get("node"), bool)
         and isinstance(plan.get("primaries"), list)
         and isinstance(plan.get("secondaries"), list)
     )
 
 
-def valid_completed_plan(record, expected_plan_id, *, expected_plan=None, min_ver=0, max_ver=None):
+def valid_completed_plan(
+    record,
+    expected_plan_id,
+    *,
+    expected_plan=None,
+    min_ver=0,
+    max_ver=None,
+    applied_log_id=None,
+):
     """Validate `raft.last_completed_plan` for an authoritative completed placement plan."""
     if not isinstance(record, dict):
         return False
     plan_id = record.get("plan_id")
     admitted = record.get("admitted_catalog_version")
     completed_ver = record.get("completed_catalog_version")
+    admitted_log_id = record.get("admitted_log_id")
+    completed_log_id = record.get("completed_log_id")
     if (
         not is_pos_int(plan_id)
         or not is_pos_int(admitted)
@@ -164,6 +208,10 @@ def valid_completed_plan(record, expected_plan_id, *, expected_plan=None, min_ve
         or completed_ver <= admitted
         or completed_ver < min_ver
         or (max_ver is not None and completed_ver > max_ver)
+        or not valid_log_id(admitted_log_id)
+        or not valid_log_id(completed_log_id)
+        or not log_id_le(admitted_log_id, completed_log_id)
+        or (applied_log_id is not None and not log_id_le(completed_log_id, applied_log_id))
     ):
         return False
     if expected_plan is not None:
@@ -173,6 +221,7 @@ def valid_completed_plan(record, expected_plan_id, *, expected_plan=None, min_ve
             and record.get("primaries") == expected_plan.get("primaries")
             and record.get("secondaries") == expected_plan.get("secondaries")
             and admitted == expected_plan.get("admitted_catalog_version")
+            and admitted_log_id == expected_plan.get("admitted_log_id")
         )
     return True
 
@@ -184,7 +233,7 @@ def verify_write_ledger(records):
 
 
 def verify_query_range_multiset(expected_metric, expected_points, result):
-    """Verify full `(series, timestamp_ms, value)` multiset equality across all returned series."""
+    """Verify strict response shape and full `(series, timestamp_ms, value)` multiset equality."""
     expected_key = tuple(sorted((str(k), str(v)) for k, v in expected_metric.items()))
     expected_counter = Counter()
     for ts_ms, val in expected_points:
@@ -192,12 +241,15 @@ def verify_query_range_multiset(expected_metric, expected_points, result):
 
     actual_counter = Counter()
     malformed = 0
+    unexpected_series = 0
+    seen_series_keys = set()
     if not isinstance(result, list):
         return {
             "checked": sum(expected_counter.values()),
             "missing": sum(expected_counter.values()),
             "extra": 0,
             "malformed": 1,
+            "unexpected_series": 0,
             "series_count": 0,
         }
 
@@ -210,13 +262,23 @@ def verify_query_range_multiset(expected_metric, expected_points, result):
             malformed += 1
             continue
         series_key = tuple(sorted((str(k), str(v)) for k, v in series["metric"].items()))
+        if series_key != expected_key:
+            unexpected_series += 1
+            malformed += 1
+        elif series_key in seen_series_keys:
+            malformed += 1
+        seen_series_keys.add(series_key)
         for entry in series["values"]:
             if not isinstance(entry, (list, tuple)) or len(entry) != 2:
                 malformed += 1
                 continue
+            raw_t, raw_v = entry[0], entry[1]
+            if isinstance(raw_t, bool) or isinstance(raw_v, bool):
+                malformed += 1
+                continue
             try:
-                t_float = float(entry[0])
-                v_float = float(entry[1])
+                t_float = float(raw_t)
+                v_float = float(raw_v)
             except (TypeError, ValueError):
                 malformed += 1
                 continue
@@ -236,6 +298,7 @@ def verify_query_range_multiset(expected_metric, expected_points, result):
         "missing": missing,
         "extra": extra,
         "malformed": malformed,
+        "unexpected_series": unexpected_series,
         "series_count": len(result),
     }
 
@@ -246,6 +309,7 @@ def same_plan_identity(lhs, rhs):
     return (
         lhs.get("plan_id") == rhs.get("plan_id")
         and lhs.get("admitted_catalog_version") == rhs.get("admitted_catalog_version")
+        and lhs.get("admitted_log_id") == rhs.get("admitted_log_id")
         and lhs.get("kind") == rhs.get("kind")
         and lhs.get("node") == rhs.get("node")
         and lhs.get("primaries") == rhs.get("primaries")
@@ -334,7 +398,13 @@ def witnessed_final_batch(history, evac):
 
     last_done = raft.get("last_completed_plan")
     if last_done is not None:
-        if not is_pos_int(last_done.get("plan_id")) or last_done["plan_id"] >= plan_id:
+        if (
+            not isinstance(last_done, dict)
+            or not is_pos_int(last_done.get("plan_id"))
+            or last_done["plan_id"] >= plan_id
+            or not log_id_le(last_done.get("admitted_log_id"), last_done.get("completed_log_id"))
+            or not log_id_le(last_done.get("completed_log_id"), raft.get("plan_applied_log_id"))
+        ):
             return False
     return True
 
@@ -370,7 +440,12 @@ class EvacuationHold:
                     self.pending_plan_id = raft["expansion"]["plan_id"]
             else:
                 last_done = raft.get("last_completed_plan")
-                if valid_completed_plan(last_done, last_plan_id, max_ver=self.version):
+                if valid_completed_plan(
+                    last_done,
+                    last_plan_id,
+                    max_ver=self.version,
+                    applied_log_id=raft.get("plan_applied_log_id"),
+                ):
                     self.completed_catalog_version = last_done["completed_catalog_version"]
                     self.settled_catalog_version = self.version
         self.observe(evac, now)
@@ -380,6 +455,7 @@ class EvacuationHold:
         version = raft.get("catalog_version")
         last_plan_id = raft.get("last_plan_id")
         last_done = raft.get("last_completed_plan")
+        applied_log_id = raft.get("plan_applied_log_id")
 
         if not all(self.leader) or (raft.get("term"), raft.get("leader")) != self.leader:
             return "leadership changed or unknown"
@@ -399,8 +475,11 @@ class EvacuationHold:
                 if not valid_active_plan(plan, raft) or not same_plan_identity(plan, self.pending):
                     return "new or unproven plan"
                 if last_done is not None and (
-                    not is_pos_int(last_done.get("plan_id"))
+                    not isinstance(last_done, dict)
+                    or not is_pos_int(last_done.get("plan_id"))
                     or last_done["plan_id"] >= self.pending_plan_id
+                    or not log_id_le(last_done.get("admitted_log_id"), last_done.get("completed_log_id"))
+                    or not log_id_le(last_done.get("completed_log_id"), applied_log_id)
                 ):
                     return "unexpected completed plan transition"
                 if end:
@@ -414,6 +493,7 @@ class EvacuationHold:
                 expected_plan=self.pending,
                 min_ver=self.evac_version + 1,
                 max_ver=version,
+                applied_log_id=applied_log_id,
             ):
                 return "unverified plan completion"
             self.completed_catalog_version = last_done["completed_catalog_version"]
@@ -436,6 +516,7 @@ class EvacuationHold:
                 self.baseline_plan_id,
                 min_ver=self.completed_catalog_version,
                 max_ver=self.completed_catalog_version,
+                applied_log_id=applied_log_id,
             )
         ):
             return "unverified plan completion"
@@ -550,32 +631,55 @@ def run(args, work):
         stop = threading.Event()
         records = []
         acked = []
+        writer_errors = []
         lock = threading.Lock()
         origin = time.monotonic()
         base_s = int(time.time()) - 3600
 
         def writer(wid):
             seq = 0
-            while not stop.is_set():
-                ts_s = base_s + seq
-                rows = [
-                    ({"__name__": "w6_sd", "w": str(wid), "s": str(s)}, ts_s, float(seq))
-                    for s in range(args.series_per_writer)
-                ]
-                body = write_payload(rows)
-                p = ports[(wid + seq) % len(ports)]
-                t0 = time.monotonic()
-                try:
-                    code, _ = ql.post(p, "/r/large/api/v1/write", body, timeout=15)
-                except OSError:
-                    code = -1
-                dt_ms = (time.monotonic() - t0) * 1000.0
+            try:
+                while not stop.is_set():
+                    ts_s = base_s + seq
+                    rows = [
+                        ({"__name__": "w6_sd", "w": str(wid), "s": str(s)}, ts_s, float(seq))
+                        for s in range(args.series_per_writer)
+                    ]
+                    body = write_payload(rows)
+                    p = ports[(wid + seq) % len(ports)]
+                    t0 = time.monotonic()
+                    err_detail = None
+                    try:
+                        code, _ = ql.post(p, "/r/large/api/v1/write", body, timeout=15)
+                    except Exception as exc:
+                        code = -1
+                        err_detail = f"{type(exc).__name__}: {exc}"
+                    dt_ms = (time.monotonic() - t0) * 1000.0
+                    with lock:
+                        records.append((t0 - origin, dt_ms, code, wid, seq))
+                        if err_detail is not None:
+                            writer_errors.append(
+                                {
+                                    "wid": wid,
+                                    "seq": seq,
+                                    "t_rel_s": round(t0 - origin, 3),
+                                    "error": err_detail,
+                                }
+                            )
+                        if code == 204:
+                            acked.append((wid, seq, ts_s))
+                    seq += 1
+                    time.sleep(0.025)
+            except BaseException as exc:
                 with lock:
-                    records.append((t0 - origin, dt_ms, code, wid, seq))
-                    if code == 204:
-                        acked.append((wid, seq, ts_s))
-                seq += 1
-                time.sleep(0.025)
+                    writer_errors.append(
+                        {
+                            "wid": wid,
+                            "seq": seq,
+                            "fatal": True,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
 
         threads = [
             threading.Thread(target=writer, args=(k,), daemon=True)
@@ -664,9 +768,16 @@ def run(args, work):
         with lock:
             records_snap = list(records)
             acked_snap = list(acked)
+            writer_errors_snap = list(writer_errors)
 
-        # Phase 4: strict 0 non-204 write audit and full `(series, timestamp_ms, value)` multiset readback
+        # Phase 4: strict 0 non-204 write audit, per-writer >0 acked coverage, and full multiset readback
         total_write_attempts, non_204_writes = verify_write_ledger(records_snap)
+        acked_per_writer = {wid: 0 for wid in range(args.writers)}
+        for wid, _, _ in acked_snap:
+            if wid in acked_per_writer:
+                acked_per_writer[wid] += 1
+        zero_acked_writers = [wid for wid, cnt in acked_per_writer.items() if cnt <= 0]
+
         missing = 0
         extra = 0
         malformed = 0
@@ -740,6 +851,9 @@ def run(args, work):
             "write_ledger": {
                 "total_attempts": total_write_attempts,
                 "non_204_count": len(non_204_writes),
+                "writer_error_count": len(writer_errors_snap),
+                "writer_errors": writer_errors_snap[:10],
+                "acked_per_writer": acked_per_writer,
                 "non_204_samples": [
                     {"t_rel_s": round(r[0], 3), "dt_ms": round(r[1], 2), "code": r[2], "wid": r[3], "seq": r[4]}
                     for r in non_204_writes[:10]
@@ -755,28 +869,46 @@ def run(args, work):
             args.out.write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report, indent=2))
 
-        assert len(non_204_writes) == 0, (
-            f"expected 0 non-204 writes across {total_write_attempts} attempts, "
-            f"got {len(non_204_writes)}: {non_204_writes[:5]}"
-        )
-        assert missing == 0 and extra == 0 and malformed == 0, (
-            f"readback multiset mismatch out of {checked}: "
-            f"missing={missing}, extra={extra}, malformed={malformed}"
-        )
-        assert hold.first_violation is None, f"sustained 85ms hold failed: {hold.first_violation}"
-        assert hold.max_p == 0 and hold.max_s == 0, (
-            f"node 1 received tablets during sustained slow hold: "
-            f"p1_max={hold.max_p}, s1_max={hold.max_s}"
-        )
-        assert hold.max_migrations == hold.migrations, (
-            f"migrations_triggered grew during sustained slow hold: "
-            f"{hold.migrations} -> {hold.max_migrations}"
-        )
-        assert hold.suspect_held, "node 1 dropped out of suspect_nodes during sustained hold"
-        assert t_rebalanced is not None, (
-            f"node 1 did not recover and rebalance within {args.rebalance_timeout}s: "
-            f"placement={tablet_counts(st_after)[2:]} slow_disk={st_after['raft'].get('slow_disk')}"
-        )
+        # Explicit runtime checks (never `assert`, so `python3 -O` cannot strip failure gates).
+        if writer_errors_snap:
+            raise RuntimeError(
+                f"writer thread error(s) observed ({len(writer_errors_snap)}): {writer_errors_snap[:5]}"
+            )
+        if non_204_writes:
+            raise RuntimeError(
+                f"expected 0 non-204 writes across {total_write_attempts} attempts, "
+                f"got {len(non_204_writes)}: {non_204_writes[:5]}"
+            )
+        if zero_acked_writers or total_write_attempts <= 0 or checked <= 0:
+            raise RuntimeError(
+                f"insufficient write/readback coverage: total_attempts={total_write_attempts}, "
+                f"checked={checked}, zero_acked_writers={zero_acked_writers}, "
+                f"acked_per_writer={acked_per_writer}"
+            )
+        if missing != 0 or extra != 0 or malformed != 0:
+            raise RuntimeError(
+                f"readback multiset mismatch out of {checked}: "
+                f"missing={missing}, extra={extra}, malformed={malformed}"
+            )
+        if hold.first_violation is not None:
+            raise RuntimeError(f"sustained 85ms hold failed: {hold.first_violation}")
+        if hold.max_p != 0 or hold.max_s != 0:
+            raise RuntimeError(
+                f"node 1 received tablets during sustained slow hold: "
+                f"p1_max={hold.max_p}, s1_max={hold.max_s}"
+            )
+        if hold.max_migrations != hold.migrations:
+            raise RuntimeError(
+                f"migrations_triggered grew during sustained slow hold: "
+                f"{hold.migrations} -> {hold.max_migrations}"
+            )
+        if not hold.suspect_held:
+            raise RuntimeError("node 1 dropped out of suspect_nodes during sustained hold")
+        if t_rebalanced is None:
+            raise RuntimeError(
+                f"node 1 did not recover and rebalance within {args.rebalance_timeout}s: "
+                f"placement={tablet_counts(st_after)[2:]} slow_disk={st_after['raft'].get('slow_disk')}"
+            )
     finally:
         for p in procs.values():
             p.terminate()

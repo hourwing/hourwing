@@ -394,6 +394,245 @@ class SlowDiskHoldTest(unittest.TestCase):
         self.assertEqual(drift_audit["malformed"], 1)
         self.assertEqual(drift_audit["missing"], 1)
 
+    def test_query_range_multiset_rejects_empty_extra_series_and_json_booleans(self):
+        metric = {"__name__": "w6_sd", "w": "0", "s": "1"}
+        expected = [(1798738782000, 0.0), (1798738783000, 1.0)]
+
+        # Extra series with empty values must be flagged as malformed/unexpected_series.
+        empty_extra_res = [
+            {"metric": metric, "values": [[1798738782, "0"], [1798738783, "1"]]},
+            {"metric": {"w": "other"}, "values": []},
+        ]
+        empty_extra = probe.verify_query_range_multiset(metric, expected, empty_extra_res)
+        self.assertEqual(empty_extra["unexpected_series"], 1)
+        self.assertGreaterEqual(empty_extra["malformed"], 1)
+
+        # Duplicate series object for the same metric with empty values must be flagged as malformed.
+        dup_series_res = [
+            {"metric": metric, "values": [[1798738782, "0"], [1798738783, "1"]]},
+            {"metric": metric, "values": []},
+        ]
+        dup_series = probe.verify_query_range_multiset(metric, expected, dup_series_res)
+        self.assertGreaterEqual(dup_series["malformed"], 1)
+
+        # JSON booleans (`True` == 1, `False` == 0) must be strictly rejected before float conversion.
+        bool_val_res = [{"metric": metric, "values": [[1798738782, False], [1798738783, True]]}]
+        bool_val = probe.verify_query_range_multiset(metric, expected, bool_val_res)
+        self.assertEqual(bool_val["malformed"], 2)
+        self.assertEqual(bool_val["missing"], 2)
+
+        bool_ts_res = [{"metric": metric, "values": [[True, "0"], [1798738783, "1"]]}]
+        bool_ts = probe.verify_query_range_multiset(metric, expected, bool_ts_res)
+        self.assertEqual(bool_ts["malformed"], 1)
+        self.assertEqual(bool_ts["missing"], 1)
+
+    def test_forged_out_of_bounds_plan_log_ids_and_missing_legacy_flag_are_rejected(self):
+        # 1. Forged active plan admitted_log_id.index > applied_log_id.index (e.g. 136 vs 39).
+        bad_active = active_plan(
+            112,
+            3,
+            [16, 22, 28],
+            admitted=112,
+            admitted_log_id=make_log_id(index=136),
+        )
+        evac_bad_adm = status(
+            121,
+            bad_active,
+            3,
+            migrations=7,
+            last_plan_id=112,
+            last_completed=self.prev_done,
+            routing_applied_log_id=make_log_id(index=39),
+            plan_applied_log_id=make_log_id(index=39),
+        )
+        self.assertFalse(probe.valid_active_plan(bad_active, evac_bad_adm["raft"]))
+        hold_bad_adm = probe.EvacuationHold(self.history, evac_bad_adm, 30.0, 90.0, 4, 300.0)
+        self.assertIsNotNone(hold_bad_adm.first_violation)
+
+        # 2. Active plan missing `legacy_untracked` (must strictly be False, not merely != True).
+        missing_legacy = deepcopy(self.tail_plan)
+        missing_legacy.pop("legacy_untracked")
+        self.assertFalse(probe.valid_active_plan(missing_legacy, self.evac["raft"]))
+        none_legacy = deepcopy(self.tail_plan)
+        none_legacy["legacy_untracked"] = None
+        self.assertFalse(probe.valid_active_plan(none_legacy, self.evac["raft"]))
+
+        # 3. Forged completed_log_id.index > applied_log_id.index (e.g. 141 vs 41).
+        forged_done = deepcopy(self.tail_done)
+        forged_done["completed_log_id"] = make_log_id(index=141)
+        clear_forged_done = status(
+            125,
+            None,
+            3,
+            migrations=7,
+            last_plan_id=112,
+            last_completed=forged_done,
+            routing_applied_log_id=make_log_id(index=41),
+            plan_applied_log_id=make_log_id(index=41),
+        )
+        self.assertFalse(
+            probe.valid_completed_plan(
+                forged_done,
+                112,
+                applied_log_id=clear_forged_done["raft"]["plan_applied_log_id"],
+            )
+        )
+        hold_forged_done = self.hold()
+        hold_forged_done.observe(clear_forged_done, 31.0, 1.0)
+        self.assertIsNotNone(hold_forged_done.first_violation)
+        self.assertEqual(hold_forged_done.first_violation["reason"], "unverified plan completion")
+
+        # 4. Inverted admitted_log_id > completed_log_id on completed plan.
+        inverted_done = deepcopy(self.tail_done)
+        inverted_done["admitted_log_id"] = make_log_id(index=45)
+        inverted_done["completed_log_id"] = make_log_id(index=42)
+        self.assertFalse(
+            probe.valid_completed_plan(
+                inverted_done,
+                112,
+                applied_log_id=make_log_id(index=125),
+            )
+        )
+
+        # 5. Out-of-bounds plan_history LogId rejected by plan_snapshot_bound.
+        bad_hist_st = deepcopy(self.clear)
+        bad_hist_st["raft"]["plan_history"] = [forged_done]
+        bad_hist_st["raft"]["routing_applied_log_id"] = make_log_id(index=41)
+        bad_hist_st["raft"]["plan_applied_log_id"] = make_log_id(index=41)
+        self.assertFalse(probe.plan_snapshot_bound(bad_hist_st["raft"]))
+
+    def test_truncated_503_incomplete_read_fails_in_normal_and_optimized_mode(self):
+        # Reproduce a real http.client.HTTPResponse decoding a truncated 503 (`IncompleteRead`,
+        # which is NOT an OSError) as well as a complete 503, verifying `probe.run()` hard-fails
+        # under BOTH `python3` and `python3 -O`.
+        harness = """
+import argparse, http.client, importlib.util, io, json, sys, tempfile
+from pathlib import Path
+
+mode = sys.argv[1]
+probe_path = Path(sys.argv[2])
+spec = importlib.util.spec_from_file_location("p_run", probe_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+class _BytesSock:
+    def __init__(self, raw):
+        self._buf = io.BytesIO(raw)
+    def makefile(self, *_a, **_kw):
+        return self._buf
+
+def truncated_503():
+    resp = http.client.HTTPResponse(_BytesSock(b"HTTP/1.1 503 Service Unavailable\\r\\nContent-Length: 1\\r\\n\\r\\n"))
+    resp.begin()
+    return resp.status, resp.read()
+
+log_id = {"leader_id": {"term": 1, "node_id": 1}, "index": 41}
+done = {
+    "plan_id": 112, "kind": "rebalance", "reason": "rebalance", "outcome": "completed",
+    "node": 3, "primaries": [], "secondaries": [16], "source_nodes": [1],
+    "admitted_catalog_version": 112, "admitted_log_id": {"leader_id": {"term": 1, "node_id": 1}, "index": 36},
+    "completed_catalog_version": 125, "completed_log_id": log_id,
+}
+def mk_tab(tid, p, s, epoch=2):
+    return {
+        "scope_group": 0, "tablet_id": tid, "primary_node": p, "secondary_node": s,
+        "epoch": epoch, "primary_caught_up": True, "secondary_caught_up": True,
+        "secondary_backfill_started": False,
+    }
+balanced = [mk_tab(0, 1, 2), mk_tab(1, 2, 3), mk_tab(2, 3, 1)]
+evacuated = [mk_tab(0, 2, 3, 3), mk_tab(1, 2, 3, 3), mk_tab(2, 3, 2, 3)]
+def mk_st(tabs, suspects):
+    return {
+        "raft": {
+            "leader": 1, "term": 1, "catalog_version": 125,
+            "routing_applied_log_id": log_id, "plan_metadata_present": True,
+            "plan_catalog_version": 125, "plan_applied_log_id": log_id,
+            "plan_snapshot_consistent": True, "expansion": None,
+            "last_plan_id": 112, "last_completed_plan": done,
+            "slow_disk": {"migrations_triggered": 7, "suspect_nodes": suspects},
+        },
+        "tablets": tabs,
+    }
+
+class _DummyProc:
+    def terminate(self): pass
+    def wait(self, timeout=None): return 0
+    def kill(self): pass
+
+def fake_create(work, **_kw):
+    (work / "layout.json").write_text(json.dumps({"http": {"1": 1, "2": 2, "3": 3}}))
+    (work / "cluster.json").write_text("{}")
+
+mod.ql.Cluster.create = staticmethod(fake_create)
+mod.subprocess.run = lambda *a, **kw: None
+mod.subprocess.Popen = lambda *a, **kw: _DummyProc()
+mod.subprocess.check_output = lambda *a, **kw: "deadbeef  bin\\n"
+mod.time.sleep = lambda _s: None
+
+t_state = [0.0]
+def fake_mono():
+    t_state[0] += 0.5
+    return t_state[0]
+mod.time.monotonic = fake_mono
+
+phase = {"healed": False}
+def fake_get(_port, path, timeout=5):
+    if path == "/-/ready":
+        return 200, b"ok"
+    if path == "/api/v1/status/cluster":
+        if phase["healed"]:
+            return 200, json.dumps({"data": mk_st(balanced, [])}).encode()
+        return 200, json.dumps({"data": mk_st(evacuated, [1])}).encode()
+    return 200, json.dumps({"status": "success", "data": {"result": []}}).encode()
+
+def fake_post(_port, _path, body, timeout=10):
+    if body == mod.write_payload([]):
+        return 204, b""
+    if mode == "truncated_503":
+        return truncated_503()
+    if mode == "full_503":
+        return 503, b"x"
+    raise AssertionError(f"unknown mode {mode}")
+
+mod.ql.get = fake_get
+mod.ql.post = fake_post
+
+orig_write_text = Path.write_text
+def hooked_write_text(self, text, *a, **kw):
+    if self.name == "node1-delay-ms" and text == "0" and t_state[0] > 5.0:
+        phase["healed"] = True
+    return orig_write_text(self, text, *a, **kw)
+Path.write_text = hooked_write_text
+
+with tempfile.TemporaryDirectory() as td:
+    work = Path(td)
+    dummy_bin = work / "hourwing"
+    dummy_bin.write_bytes(b"")
+    args = argparse.Namespace(
+        binary=dummy_bin, delay_ms=85, tablets=3, writers=1, series_per_writer=1,
+        baseline_seconds=0.1, sustained_hold_seconds=1.0, evac_timeout=20.0,
+        rebalance_timeout=20.0, out=None,
+    )
+    mod.run(args, work)
+"""
+        for opt_flag in ([], ["-O"]):
+            for mode in ("truncated_503", "full_503"):
+                with self.subTest(opt=opt_flag, mode=mode):
+                    res = subprocess.run(
+                        [sys.executable, *opt_flag, "-B", "-c", harness, mode, str(PROBE_PATH)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(
+                        res.returncode,
+                        0,
+                        f"expected hard failure for opt={opt_flag} mode={mode}; stdout={res.stdout} stderr={res.stderr}",
+                    )
+                    if mode == "truncated_503":
+                        self.assertIn("IncompleteRead", res.stderr)
+                    else:
+                        self.assertIn("non-204", res.stderr)
+
     def test_unwitnessed_tail_without_prior_history_is_rejected(self):
         for history in ([], [self.history[0]], [self.evac]):
             with self.subTest(length=len(history)):
@@ -504,7 +743,8 @@ for i, st in enumerate(polls):
     is_end = (i == len(polls) - 1)
     elapsed = payload["end_elapsed"] if is_end else float(i + 1)
     hold.observe(st, 30.0 + elapsed, elapsed, end=is_end)
-assert hold.first_violation is None, f"hold failed: {hold.first_violation}"
+if hold.first_violation is not None:
+    raise SystemExit(f"hold failed: {hold.first_violation}")
 """
         with tempfile.TemporaryDirectory() as tmp:
             for name, (expected_rc, hist, evac, polls, end_elapsed) in cases.items():
