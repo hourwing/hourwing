@@ -253,6 +253,8 @@ def run_backup_help_checks(unpacked_native: Path, env: dict[str, str]) -> None:
             fail(f"unpacked online.py {sub} --help exited {proc.returncode}: {proc.stderr.strip()}")
         if flag not in proc.stdout:
             fail(f"unpacked online.py {sub} --help output missing documented flag {flag}")
+        if ("--hourwing-bin" in proc.stdout) != (sub not in ("cut", "export-node")):
+            fail(f"unexpected --hourwing-bin support for online.py {sub}")
 
     offline_required = [
         ("create", "--stopped"),
@@ -285,6 +287,74 @@ def run_backup_help_checks(unpacked_native: Path, env: dict[str, str]) -> None:
     )
     if proc.returncode != 0:
         fail(f"unpacked create-peer-tls-secret.sh syntax check failed: {proc.stderr.strip()}")
+
+
+def validate_native_readme(doc_label: str, readme_path: Path, package_root: Path) -> None:
+    if not readme_path.is_file():
+        fail(f"{doc_label} missing: {readme_path}")
+    native_readme = readme_path.read_text()
+    validate_tokens_json_examples(doc_label, native_readme)
+    for required_tool in (
+        "deploy/helm/create-peer-tls-secret.sh",
+        "tools/backup/online.py",
+        "tools/backup/offline.py",
+    ):
+        if not (package_root / required_tool).is_file():
+            fail(f"{doc_label}: missing archive tool {required_tool} under {package_root}")
+    for want in (
+        "(deploy/helm/create-peer-tls-secret.sh)",
+        "python3 -B tools/backup/online.py <subcommand> --help",
+        "python3 -B tools/backup/offline.py <subcommand> --help",
+        "helm show readme oci://ghcr.io/hourwing/charts/hourwing",
+    ):
+        if want not in native_readme:
+            fail(f"{doc_label} lacks self-contained native archive guidance: {want}")
+    if re.search(r"`offline\.py\s+", native_readme):
+        fail(f"{doc_label} contains bare offline.py command")
+    native_status_lines = [
+        line.strip() for line in native_readme.splitlines()
+        if re.match(r"^(?:\./)?hourwing status --url ", line.strip())
+    ]
+    if not native_status_lines:
+        fail(f"{doc_label} lacks strict-mode ./hourwing status --url example")
+    for line in native_status_lines:
+        if not line.startswith("./hourwing status --url "):
+            fail(f"{doc_label} native status command must use explicit ./hourwing: {line}")
+        if "--bearer-token-file" not in line:
+            fail(f"{doc_label} strict-mode status example must include --bearer-token-file: {line}")
+
+
+def check_native_commands(root: Path, env: dict[str, str]) -> None:
+    def expect_error(argv: list[str], message: str, **extra_env: str) -> None:
+        result = subprocess.run(argv, cwd=root, env={**env, **extra_env},
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode != 1 or message not in result.stderr:
+            fail(f"{argv}: expected exit 1 with {message!r}, got {result.returncode}: {result.stderr.strip()}")
+
+    # Stop before the HTTP request, even on a host with a running cluster.
+    readme = (root / "README.md").read_text()
+    status = "./hourwing status --json"
+    if not any(line.startswith("| Query `503`") and f"`{status}`" in line for line in readme.splitlines()):
+        fail(f"unpacked README.md Query 503 row must use {status}")
+    expect_error([*status.split(), "--bearer-token-file", "../missing.token"], "read bearer token file")
+
+    # Both failed lookup and a rejected backup exit 1. Check which validation ran.
+    (root.parent / "empty-input").mkdir(mode=0o700)
+    (root.parent / "new-tls").mkdir(mode=0o700)
+    online = ["python3", "-B", "tools/backup/online.py"]
+    assemble = [*online, "assemble", "--receipt", "../missing-receipt", "--receipt-sha256", "0" * 64,
+                "--node-dir", "1=../empty-input", "--config", "../missing-config", "--backup", "../assembled"]
+    restore_args = [*online, "restore", "--sha256", "0" * 64, "--out", "../out",
+                    "--isolation", "isolated-network", "--new-tls-dir", "../new-tls"]
+    restore = [*restore_args, "--backup", "../empty-input"]
+    binary = str(root / "hourwing")
+    for argv, next_error in ((assemble, "filesystem error (ENOENT)"), (restore, "invalid online backup layout")):
+        expect_error(argv, "hourwing binary not found for backup-inspect")
+        expect_error([*argv, "--hourwing-bin", binary], next_error)
+        expect_error(argv, next_error, HOURWING_BIN=binary)
+    expect_error([*restore, "--hourwing-bin", "README.md"], "binary is not executable", HOURWING_BIN=binary)
+    expect_error([*restore_args, "--backup", ".", "--hourwing-bin", binary],
+                 "refusing to execute a binary located inside a backup")
 
 
 # 1. Packaged chart README.md: all relative links must resolve inside the unpacked chart archive.
@@ -331,6 +401,10 @@ for cmd in install_status_cmds:
 
 if "python3 -B tools/backup/online.py <subcommand> --help" not in upgrades_sec:
     fail("packaged chart README.md ## Upgrades and Restarts must reference per-subcommand online.py <subcommand> --help")
+for want in ('`--hourwing-bin "$PWD/hourwing"`', '`export HOURWING_BIN="$PWD/hourwing"`',
+             "`cut` and `export-node`", "`assemble`, `verify`, `cleanup`, `restore-plan`, and `restore`"):
+    if want not in upgrades_sec:
+        fail(f"packaged chart README.md lacks native backup guidance: {want}")
 if re.search(r"(?<!tools/backup/)offline\.py", chart_readme):
     fail("packaged chart README.md contains bare offline.py invocation without tools/backup/ path")
 upgrade_status_cmds = re.findall(r"`((?:\./)?hourwing status\s+[^`]+)`", upgrades_sec)
@@ -364,51 +438,11 @@ for forbidden in ("--bearer-token-file", "credentials_file:", "Authorization: Be
     if forbidden in anon_notes:
         fail(f"anonymous NOTES.txt unexpectedly contains strict-mode auth requirement: {forbidden}")
 
-# 4. Native archive root README.md + real unpacked backup-script subcommand behavior (in clean PATH).
-root_readme_path = repo_root / "README.md"
+# 4. Native archive verification:
+#    - When HOURWING_NATIVE_ARCHIVE is set, unpack and validate the ACTUAL archive's README.md,
+#      ./hourwing binary, and bundled tools (never substituting source-tree README.md).
+#    - Otherwise (CI/chart mode), validate the source-tree README.md and staged archive tools.
 env = clean_env(pkg_tmp / "clean-home", pkg_tmp / "clean-tmp")
-if root_readme_path.is_file():
-    root_readme = root_readme_path.read_text()
-    validate_tokens_json_examples("README.md", root_readme)
-    stage = pkg_tmp / "native-scripts-unpack"
-    (stage / "tools/backup").mkdir(parents=True)
-    (stage / "deploy/helm").mkdir(parents=True)
-    for rel, mode in (
-        ("tools/backup/online.py", 0o644),
-        ("tools/backup/offline.py", 0o644),
-        ("deploy/helm/create-peer-tls-secret.sh", 0o755),
-    ):
-        src_file = repo_root / rel
-        if not src_file.is_file():
-            fail(f"repository missing archive tool referenced by README.md: {rel}")
-        dst_file = stage / rel
-        shutil.copy2(src_file, dst_file)
-        dst_file.chmod(mode)
-    run_backup_help_checks(stage, env)
-
-    for want in (
-        "(deploy/helm/create-peer-tls-secret.sh)",
-        "python3 -B tools/backup/online.py <subcommand> --help",
-        "python3 -B tools/backup/offline.py <subcommand> --help",
-        "helm show readme oci://ghcr.io/hourwing/charts/hourwing",
-    ):
-        if want not in root_readme:
-            fail(f"README.md lacks self-contained native archive guidance: {want}")
-    if re.search(r"`offline\.py\s+", root_readme):
-        fail("README.md contains bare offline.py command")
-    native_status_lines = [
-        line.strip() for line in root_readme.splitlines()
-        if re.match(r"^(?:\./)?hourwing status --url ", line.strip())
-    ]
-    if not native_status_lines:
-        fail("README.md lacks strict-mode ./hourwing status --url example")
-    for line in native_status_lines:
-        if not line.startswith("./hourwing status --url "):
-            fail(f"README.md native status command must use explicit ./hourwing: {line}")
-        if "--bearer-token-file" not in line:
-            fail(f"README.md strict-mode status example must include --bearer-token-file: {line}")
-
-# 5. Optional real native archive behavioral check (when HOURWING_NATIVE_ARCHIVE is set; no mock binary).
 native_archive = os.environ.get("HOURWING_NATIVE_ARCHIVE", "").strip()
 if native_archive:
     archive_path = Path(native_archive)
@@ -424,6 +458,7 @@ if native_archive:
                 continue
             m.name = str(Path(*parts[1:]))
             tf.extract(m, real_dir)
+    validate_native_readme("unpacked native archive README.md", real_dir / "README.md", real_dir)
     bin_path = real_dir / "hourwing"
     if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
         fail(f"real native archive missing executable ./hourwing: {bin_path}")
@@ -443,6 +478,23 @@ if native_archive:
         if flag not in st_text:
             fail(f"real unpacked ./hourwing status --help missing documented flag {flag}")
     run_backup_help_checks(real_dir, env)
+    check_native_commands(real_dir, env)
+else:
+    root_readme_path = repo_root / "README.md"
+    if root_readme_path.is_file():
+        validate_native_readme("README.md", root_readme_path, repo_root)
+        stage = pkg_tmp / "native-scripts-unpack"
+        (stage / "tools/backup").mkdir(parents=True)
+        (stage / "deploy/helm").mkdir(parents=True)
+        for rel, mode in (
+            ("tools/backup/online.py", 0o644),
+            ("tools/backup/offline.py", 0o644),
+            ("deploy/helm/create-peer-tls-secret.sh", 0o755),
+        ):
+            dst_file = stage / rel
+            shutil.copy2(repo_root / rel, dst_file)
+            dst_file.chmod(mode)
+        run_backup_help_checks(stage, env)
 PY
 
 echo "chart checks passed"
