@@ -1327,7 +1327,12 @@ async function runPromql() {
       throw new Error(activeLang === "en" ? `The query route for ${scope} is unavailable on this endpoint.`
         : `此入口未提供 ${scope} 的查询路由。`);
     }
-    const payload = await resp.json();
+    const payload = await resp.json().catch((err) => {
+      if (err.name !== "SyntaxError") throw err;
+      const en = activeLang === "en";
+      if (resp.status === 502) throw new Error(en ? "HTTP 502 (Bad Gateway)" : "HTTP 502（网关错误）");
+      throw new Error(en ? `HTTP ${resp.status}: Invalid server response.` : `HTTP ${resp.status}：服务器响应无效。`);
+    });
     if (request !== queryId) return;
     const dt = (performance.now() - t0).toFixed(1);
     if (!resp.ok || payload.status !== "success") {
