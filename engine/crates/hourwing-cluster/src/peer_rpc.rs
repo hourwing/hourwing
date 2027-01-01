@@ -43,7 +43,7 @@ use std::future::Future;
 use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -1789,13 +1789,12 @@ impl Outbox {
     /// Like [`Self::fill`], additionally reporting server reply messages whose
     /// final chunk was framed into `batch` along with their owned payloads and
     /// byte-budget permits.
-    fn fill_counting(&mut self, batch: &mut Vec<u8>) -> (usize, usize, usize, Vec<CompletedReply>) {
+    fn fill_counting(&mut self, batch: &mut Vec<u8>) -> (usize, usize, Vec<CompletedReply>) {
         while let Some((stream, kind)) = self.signals.pop_front() {
             put_frame(batch, stream, kind, &[], &[]);
         }
         let mut completed_data_msgs = 0usize;
         let mut completed_ctrl_msgs = 0usize;
-        let mut completed_ctrl_shared_bytes = 0usize;
         let mut completed_replies = Vec::new();
         while batch.len() < BATCH {
             let Some(mut message) = self.pop_next() else {
@@ -1829,10 +1828,7 @@ impl Outbox {
             } else if message.method.is_none() {
                 if let Some(permit) = message.permit.as_ref() {
                     match permit.bucket {
-                        OutboundBucket::ControlError => {
-                            completed_ctrl_msgs += 1;
-                            completed_ctrl_shared_bytes += permit.ctrl_shared_bytes;
-                        }
+                        OutboundBucket::ControlError => completed_ctrl_msgs += 1,
                         OutboundBucket::Data => completed_data_msgs += 1,
                     }
                 } else {
@@ -1844,12 +1840,7 @@ impl Outbox {
                 });
             }
         }
-        (
-            completed_data_msgs,
-            completed_ctrl_msgs,
-            completed_ctrl_shared_bytes,
-            completed_replies,
-        )
+        (completed_data_msgs, completed_ctrl_msgs, completed_replies)
     }
 }
 
@@ -1910,24 +1901,17 @@ const TRUNCATED_ERROR_FALLBACK: &[u8] = br#"{"Err":"peer error (message truncate
 /// Maximum size of a control-plane reply that uses the isolated control/error
 /// outbound bucket so full data outbound budgets never starve control or error replies.
 const SMALL_CONTROL_REPLY_MAX: usize = 64 << 10;
-/// Non-stealable per-connection Control/Error reserve. Replies <= this size allocate
-/// from this connection's private floor first, ensuring healthy connections always
-/// deliver Raft/heartbeat replies and BUSY/error frames even if other connections
-/// saturate the shared burst pool. Across `MAX_OPEN_SOCKETS` (512) connections,
-/// floor bytes are strictly bounded by `512 * 4 KiB = 2 MiB`.
-const CONN_CONTROL_FLOOR_BYTES: usize = 4 << 10;
-const SERVER_CONTROL_FLOOR_BYTES: usize = MAX_OPEN_SOCKETS * CONN_CONTROL_FLOOR_BYTES;
-/// Per-connection hard cap on total Control/Error outbound bytes (floor + shared).
+/// Per-connection hard cap on all queued and in-flight Control/Error outbound bytes.
 const CONN_CONTROL_OUTBOUND_BYTES: usize = 128 << 10;
-/// Server-wide shared Control/Error burst pool for replies exceeding a connection's
-/// private floor (e.g. up to 64 KiB `STATUS` replies or error bursts).
-/// Combined server-wide Control/Error outbound bytes are unconditionally capped at
-/// `SERVER_CONTROL_FLOOR_BYTES + SERVER_CONTROL_SHARED_BYTES = 3 MiB`.
-const SERVER_CONTROL_SHARED_BYTES: usize = 1 << 20;
+/// Server-wide Control/Error hard ceiling derived from
+/// `MAX_OPEN_SOCKETS (512) * CONN_CONTROL_OUTBOUND_BYTES (128 KiB) = 64 MiB`.
+/// Under any live server bounded by `MAX_OPEN_SOCKETS`, no connection can steal
+/// even 1 byte from another connection's independent 128 KiB control quota;
+/// the server-wide CAS guard additionally enforces this ceiling if a synthetic
+/// caller bypasses the socket semaphore.
+const SERVER_CONTROL_OUTBOUND_BYTES: usize = MAX_OPEN_SOCKETS * CONN_CONTROL_OUTBOUND_BYTES;
+/// Per-connection hard cap on queued Control/Error outbound messages.
 const CONN_CONTROL_OUTBOUND_MESSAGES: usize = 128;
-/// Duration an in-flight `write_all` holding shared control bytes may stall without
-/// progress before being classified as a stalled writer eligible for eviction.
-const STALLED_CTRL_WRITE_THRESHOLD: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OutboundBucket {
@@ -1935,47 +1919,11 @@ enum OutboundBucket {
     ControlError,
 }
 
-/// Acyclic weak registry of live server connections used to evict the heaviest
-/// stalled shared-control borrowers when healthy connections need burst capacity.
-/// Lock order: NEVER acquired while holding `Conn::running` or `ConnOutbound::state`.
-#[derive(Default)]
-struct ServerOutboundRegistry {
-    next_id: AtomicU64,
-    conns: Mutex<HashMap<u64, Weak<ConnOutbound>>>,
-}
-
-impl ServerOutboundRegistry {
-    fn alloc_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn register(&self, conn: &Arc<ConnOutbound>) {
-        self.conns.lock().insert(conn.id, Arc::downgrade(conn));
-    }
-
-    fn remove(&self, id: u64) {
-        self.conns.lock().remove(&id);
-    }
-
-    fn snapshot_others(&self, exclude_id: u64) -> Vec<Arc<ConnOutbound>> {
-        let mut conns = self.conns.lock();
-        let mut live = Vec::with_capacity(conns.len());
-        conns.retain(|&id, weak| match weak.upgrade() {
-            Some(conn) => {
-                if id != exclude_id {
-                    live.push(conn);
-                }
-                true
-            }
-            None => false,
-        });
-        live
-    }
-}
-
 /// Acyclic byte accounting shared between `ConnOutbound` and RAII `OutboundPermit`s.
 /// Holds no references back to `ConnOutbound` or `Outbox`, preventing reference cycles
 /// and lock re-entrancy on drop.
+/// Each bucket maintains exactly one per-connection atomic counter and one server-wide
+/// atomic counter updated via `fetch_update` (CAS), avoiding any secondary total counter race.
 struct OutboundAccounting {
     conn_data_used: AtomicUsize,
     conn_data_limit: usize,
@@ -1983,14 +1931,8 @@ struct OutboundAccounting {
     server_data_limit: usize,
     conn_ctrl_used: AtomicUsize,
     conn_ctrl_limit: usize,
-    conn_ctrl_floor_used: AtomicUsize,
-    conn_ctrl_floor_limit: usize,
-    conn_ctrl_shared_used: AtomicUsize,
-    server_ctrl_floor_used: Arc<AtomicUsize>,
-    server_ctrl_floor_limit: usize,
-    server_ctrl_shared_used: Arc<AtomicUsize>,
-    server_ctrl_shared_limit: usize,
-    server_ctrl_total_used: Arc<AtomicUsize>,
+    server_ctrl_used: Arc<AtomicUsize>,
+    server_ctrl_limit: usize,
     conn_space: tokio::sync::Notify,
 }
 
@@ -1998,46 +1940,14 @@ fn try_reserve_atomic(used: &AtomicUsize, limit: usize, bytes: usize) -> bool {
     if bytes > limit {
         return false;
     }
-    let mut cur = used.load(Ordering::Acquire);
-    loop {
-        if cur.saturating_add(bytes) > limit {
-            return false;
-        }
-        match used.compare_exchange_weak(
-            cur,
-            cur.saturating_add(bytes),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(actual) => cur = actual,
-        }
+    if bytes == 0 {
+        return true;
     }
-}
-
-/// Reserves as many bytes as currently fit up to `max_bytes` within `limit`,
-/// returning the exact number of bytes reserved (`0..=max_bytes`).
-fn reserve_up_to_atomic(used: &AtomicUsize, limit: usize, max_bytes: usize) -> usize {
-    if max_bytes == 0 {
-        return 0;
-    }
-    let mut cur = used.load(Ordering::Acquire);
-    loop {
-        let avail = limit.saturating_sub(cur);
-        let take = max_bytes.min(avail);
-        if take == 0 {
-            return 0;
-        }
-        match used.compare_exchange_weak(
-            cur,
-            cur.saturating_add(take),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return take,
-            Err(actual) => cur = actual,
-        }
-    }
+    used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let next = cur.checked_add(bytes)?;
+        (next <= limit).then_some(next)
+    })
+    .is_ok()
 }
 
 impl OutboundAccounting {
@@ -2055,80 +1965,23 @@ impl OutboundAccounting {
             accounting: Arc::clone(self),
             bucket: OutboundBucket::Data,
             bytes,
-            ctrl_floor_bytes: 0,
-            ctrl_shared_bytes: 0,
         })
     }
 
     fn try_reserve_ctrl(self: &Arc<Self>, bytes: usize) -> Option<OutboundPermit> {
-        // Only replies <= `conn_ctrl_floor_limit` draw from this connection's
-        // private floor so large control replies (e.g. 64 KiB STATUS) never
-        // deplete this connection's unstealable reserve for BUSY/errors/Raft.
-        let floor_bytes = if bytes <= self.conn_ctrl_floor_limit {
-            let local_take = reserve_up_to_atomic(
-                &self.conn_ctrl_floor_used,
-                self.conn_ctrl_floor_limit,
-                bytes,
-            );
-            if local_take > 0 {
-                let server_take = reserve_up_to_atomic(
-                    &self.server_ctrl_floor_used,
-                    self.server_ctrl_floor_limit,
-                    local_take,
-                );
-                if server_take < local_take {
-                    self.conn_ctrl_floor_used
-                        .fetch_sub(local_take - server_take, Ordering::AcqRel);
-                }
-                server_take
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        let shared_bytes = bytes - floor_bytes;
-        if shared_bytes > 0 {
-            if !try_reserve_atomic(
-                &self.conn_ctrl_shared_used,
-                self.conn_ctrl_limit,
-                shared_bytes,
-            ) {
-                if floor_bytes > 0 {
-                    self.server_ctrl_floor_used
-                        .fetch_sub(floor_bytes, Ordering::AcqRel);
-                    self.conn_ctrl_floor_used
-                        .fetch_sub(floor_bytes, Ordering::AcqRel);
-                }
-                return None;
-            }
-            if !try_reserve_atomic(
-                &self.server_ctrl_shared_used,
-                self.server_ctrl_shared_limit,
-                shared_bytes,
-            ) {
-                self.conn_ctrl_shared_used
-                    .fetch_sub(shared_bytes, Ordering::AcqRel);
-                if floor_bytes > 0 {
-                    self.server_ctrl_floor_used
-                        .fetch_sub(floor_bytes, Ordering::AcqRel);
-                    self.conn_ctrl_floor_used
-                        .fetch_sub(floor_bytes, Ordering::AcqRel);
-                }
-                return None;
-            }
+        if !try_reserve_atomic(&self.conn_ctrl_used, self.conn_ctrl_limit, bytes) {
+            return None;
         }
-        if bytes > 0 {
-            self.conn_ctrl_used.fetch_add(bytes, Ordering::AcqRel);
-            self.server_ctrl_total_used
-                .fetch_add(bytes, Ordering::AcqRel);
+        if !try_reserve_atomic(&self.server_ctrl_used, self.server_ctrl_limit, bytes) {
+            if bytes > 0 {
+                self.conn_ctrl_used.fetch_sub(bytes, Ordering::AcqRel);
+            }
+            return None;
         }
         Some(OutboundPermit {
             accounting: Arc::clone(self),
             bucket: OutboundBucket::ControlError,
             bytes,
-            ctrl_floor_bytes: floor_bytes,
-            ctrl_shared_bytes: shared_bytes,
         })
     }
 
@@ -2150,8 +2003,6 @@ struct OutboundPermit {
     accounting: Arc<OutboundAccounting>,
     bucket: OutboundBucket,
     bytes: usize,
-    ctrl_floor_bytes: usize,
-    ctrl_shared_bytes: usize,
 }
 
 impl Drop for OutboundPermit {
@@ -2162,34 +2013,18 @@ impl Drop for OutboundPermit {
         match self.bucket {
             OutboundBucket::Data => {
                 self.accounting
-                    .conn_data_used
+                    .server_data_used
                     .fetch_sub(self.bytes, Ordering::AcqRel);
                 self.accounting
-                    .server_data_used
+                    .conn_data_used
                     .fetch_sub(self.bytes, Ordering::AcqRel);
             }
             OutboundBucket::ControlError => {
-                if self.ctrl_floor_bytes > 0 {
-                    self.accounting
-                        .conn_ctrl_floor_used
-                        .fetch_sub(self.ctrl_floor_bytes, Ordering::AcqRel);
-                    self.accounting
-                        .server_ctrl_floor_used
-                        .fetch_sub(self.ctrl_floor_bytes, Ordering::AcqRel);
-                }
-                if self.ctrl_shared_bytes > 0 {
-                    self.accounting
-                        .conn_ctrl_shared_used
-                        .fetch_sub(self.ctrl_shared_bytes, Ordering::AcqRel);
-                    self.accounting
-                        .server_ctrl_shared_used
-                        .fetch_sub(self.ctrl_shared_bytes, Ordering::AcqRel);
-                }
                 self.accounting
-                    .conn_ctrl_used
+                    .server_ctrl_used
                     .fetch_sub(self.bytes, Ordering::AcqRel);
                 self.accounting
-                    .server_ctrl_total_used
+                    .conn_ctrl_used
                     .fetch_sub(self.bytes, Ordering::AcqRel);
             }
         }
@@ -2223,21 +2058,12 @@ struct ConnOutboundState {
     queued_data_messages: usize,
     /// Queued isolated control/error reply messages still inside `outbox`.
     queued_ctrl_messages: usize,
-    /// Shared control/error bytes currently queued inside `outbox` (immediately
-    /// reclaimable synchronously if this stalled borrower is evicted).
-    queued_ctrl_shared_bytes: usize,
-    /// Shared control/error bytes currently inside an active `wr.write_all(&batch)`.
-    in_flight_ctrl_shared_bytes: usize,
-    /// Start timestamp of the current `wr.write_all(&batch)` batch, if any.
-    in_flight_since: Option<Instant>,
     closed: bool,
     overloaded: bool,
 }
 
 /// Byte-bounded outbound reply queue for one server connection.
 struct ConnOutbound {
-    id: u64,
-    registry: Arc<ServerOutboundRegistry>,
     state: Mutex<ConnOutboundState>,
     accounting: Arc<OutboundAccounting>,
     msg_limit: usize,
@@ -2255,29 +2081,18 @@ impl ConnOutbound {
             server_data_limit: server.server_outbound_bytes,
             conn_ctrl_used: AtomicUsize::new(0),
             conn_ctrl_limit: CONN_CONTROL_OUTBOUND_BYTES,
-            conn_ctrl_floor_used: AtomicUsize::new(0),
-            conn_ctrl_floor_limit: CONN_CONTROL_FLOOR_BYTES,
-            conn_ctrl_shared_used: AtomicUsize::new(0),
-            server_ctrl_floor_used: Arc::clone(&server.control_floor_bytes),
-            server_ctrl_floor_limit: SERVER_CONTROL_FLOOR_BYTES,
-            server_ctrl_shared_used: Arc::clone(&server.control_shared_bytes),
-            server_ctrl_shared_limit: SERVER_CONTROL_SHARED_BYTES,
-            server_ctrl_total_used: Arc::clone(&server.control_outbound_bytes),
+            server_ctrl_used: Arc::clone(&server.control_outbound_bytes),
+            server_ctrl_limit: SERVER_CONTROL_OUTBOUND_BYTES,
             conn_space: tokio::sync::Notify::new(),
         });
-        let id = server.outbound_registry.alloc_id();
-        let conn = Arc::new(Self {
-            id,
-            registry: Arc::clone(&server.outbound_registry),
+        Arc::new(Self {
             state: Mutex::new(ConnOutboundState::default()),
             accounting,
             msg_limit: server.conn_outbound_messages,
             write_timeout: server.write_timeout,
             wake_writer: tokio::sync::Notify::new(),
             wake_closed: tokio::sync::Notify::new(),
-        });
-        server.outbound_registry.register(&conn);
-        conn
+        })
     }
 
     fn data_hard_cap(&self) -> usize {
@@ -2288,82 +2103,6 @@ impl ConnOutbound {
 
     fn try_reserve(&self, bucket: OutboundBucket, bytes: usize) -> Option<OutboundPermit> {
         self.accounting.try_reserve(bucket, bytes)
-    }
-
-    /// Reserves Control/Error budget for this connection. When the server-wide
-    /// shared burst pool is saturated by other slow connections, evicts the
-    /// heaviest stalled borrowers (never healthy active writers with empty queues)
-    /// to reclaim capacity deterministically.
-    /// Lock order: MUST NOT be called while holding `Conn::running` or `self.state`.
-    fn try_reserve_control_with_eviction(&self, bytes: usize) -> Option<OutboundPermit> {
-        if self.is_closed() || self.is_conn_ctrl_overloaded(bytes) {
-            return None;
-        }
-        if let Some(permit) = self.accounting.try_reserve_ctrl(bytes) {
-            return Some(permit);
-        }
-
-        let others = self.registry.snapshot_others(self.id);
-        let mut queued_victims: Vec<(usize, u64, Arc<ConnOutbound>)> = Vec::new();
-        let mut stalled_victims: Vec<(usize, u64, Arc<ConnOutbound>)> = Vec::new();
-        for conn in others {
-            let total_shared = conn
-                .accounting
-                .conn_ctrl_shared_used
-                .load(Ordering::Acquire);
-            if total_shared == 0 {
-                continue;
-            }
-            let (closed, queued_shared, queued_ctrl_msgs, in_flight_shared, in_flight_since) = {
-                let state = conn.state.lock();
-                (
-                    state.closed,
-                    state.queued_ctrl_shared_bytes,
-                    state.queued_ctrl_messages,
-                    state.in_flight_ctrl_shared_bytes,
-                    state.in_flight_since,
-                )
-            };
-            if closed {
-                continue;
-            }
-            if queued_shared > 0 {
-                queued_victims.push((queued_shared, conn.id, conn));
-            } else if queued_ctrl_msgs >= CONN_CONTROL_OUTBOUND_MESSAGES
-                || (in_flight_shared > 0
-                    && in_flight_since
-                        .is_some_and(|since| since.elapsed() >= STALLED_CTRL_WRITE_THRESHOLD))
-            {
-                stalled_victims.push((total_shared, conn.id, conn));
-            }
-        }
-
-        // First evict the heaviest connections with queued shared control bytes:
-        // `close(true)` drains their `outbox` synchronously inside this call.
-        queued_victims.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        for (_, _, victim) in queued_victims {
-            victim.close(true);
-            if let Some(permit) = self.accounting.try_reserve_ctrl(bytes) {
-                return Some(permit);
-            }
-        }
-
-        // Next tear down genuinely stalled writers / MsgFull-parked borrowers so
-        // their tasks wake on `wake_closed` and release their shared permits.
-        stalled_victims.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let mut evicted_bytes = 0usize;
-        for (shared, _, victim) in stalled_victims {
-            victim.close(true);
-            evicted_bytes = evicted_bytes.saturating_add(shared);
-            if let Some(permit) = self.accounting.try_reserve_ctrl(bytes) {
-                return Some(permit);
-            }
-            if evicted_bytes >= bytes {
-                break;
-            }
-        }
-
-        self.accounting.try_reserve_ctrl(bytes)
     }
 
     fn conn_space(&self) -> &tokio::sync::Notify {
@@ -2400,27 +2139,6 @@ impl ConnOutbound {
             || state.queued_data_messages >= self.msg_limit
     }
 
-    fn is_conn_ctrl_overloaded(&self, next_bytes: usize) -> bool {
-        let state = self.state.lock();
-        if state.closed || state.queued_ctrl_messages >= CONN_CONTROL_OUTBOUND_MESSAGES {
-            return true;
-        }
-        let shared_avail = self.accounting.conn_ctrl_limit.saturating_sub(
-            self.accounting
-                .conn_ctrl_shared_used
-                .load(Ordering::Acquire),
-        );
-        if next_bytes > self.accounting.conn_ctrl_floor_limit {
-            next_bytes > shared_avail
-        } else {
-            let floor_avail = self
-                .accounting
-                .conn_ctrl_floor_limit
-                .saturating_sub(self.accounting.conn_ctrl_floor_used.load(Ordering::Acquire));
-            next_bytes > floor_avail.saturating_add(shared_avail)
-        }
-    }
-
     fn is_server_overloaded(&self) -> bool {
         self.accounting.server_data_used.load(Ordering::Acquire)
             >= self.accounting.server_data_limit
@@ -2447,7 +2165,6 @@ impl ConnOutbound {
             return EnqueueOutcome::Closed(reserved);
         }
         let bucket = reserved.permit.bucket;
-        let ctrl_shared = reserved.permit.ctrl_shared_bytes;
         let msg_ok = match bucket {
             OutboundBucket::Data => state.queued_data_messages < self.msg_limit,
             OutboundBucket::ControlError => {
@@ -2466,10 +2183,7 @@ impl ConnOutbound {
         });
         match bucket {
             OutboundBucket::Data => state.queued_data_messages += 1,
-            OutboundBucket::ControlError => {
-                state.queued_ctrl_messages += 1;
-                state.queued_ctrl_shared_bytes += ctrl_shared;
-            }
+            OutboundBucket::ControlError => state.queued_ctrl_messages += 1,
         }
         drop(state);
         self.wake_writer.notify_one();
@@ -2483,11 +2197,7 @@ impl ConnOutbound {
         } else {
             OutboundBucket::Data
         };
-        let permit = match bucket {
-            OutboundBucket::Data => self.try_reserve(bucket, body.len()),
-            OutboundBucket::ControlError => self.try_reserve_control_with_eviction(body.len()),
-        };
-        let Some(permit) = permit else {
+        let Some(permit) = self.try_reserve(bucket, body.len()) else {
             return PushOutcome::Full;
         };
         match self.try_enqueue_reserved(stream, ReservedReply { body, permit }) {
@@ -2503,17 +2213,16 @@ impl ConnOutbound {
         }
     }
 
-    /// Bounded push for immediate admission rejection errors using the isolated
-    /// `ControlError` bucket. Healthy connections allocate from their own
-    /// non-stealable floor; if this connection itself is locally control-overloaded
-    /// (cannot enqueue even a bounded error), explicitly closes this connection
-    /// instead of silently dropping the terminal response.
+    /// Bounded push for immediate admission rejection errors using this connection's
+    /// independent `ControlError` quota. If this connection itself has exhausted its
+    /// local 128 KiB / 128-message control quota, explicitly closes this connection
+    /// instead of silently dropping the terminal error.
     fn try_push_error(&self, stream: u32, body: Bytes) {
         if self.is_closed() {
             drop(body);
             return;
         }
-        let Some(permit) = self.try_reserve_control_with_eviction(body.len()) else {
+        let Some(permit) = self.try_reserve(OutboundBucket::ControlError, body.len()) else {
             drop(body);
             if !self.is_closed() {
                 self.close(true);
@@ -2543,9 +2252,6 @@ impl ConnOutbound {
                 match permit.bucket {
                     OutboundBucket::ControlError => {
                         state.queued_ctrl_messages = state.queued_ctrl_messages.saturating_sub(1);
-                        state.queued_ctrl_shared_bytes = state
-                            .queued_ctrl_shared_bytes
-                            .saturating_sub(permit.ctrl_shared_bytes);
                     }
                     OutboundBucket::Data => {
                         state.queued_data_messages = state.queued_data_messages.saturating_sub(1);
@@ -2566,32 +2272,15 @@ impl ConnOutbound {
         if state.closed {
             return None;
         }
-        let (done_data_msgs, done_ctrl_msgs, done_ctrl_shared, done_replies) =
-            state.outbox.fill_counting(batch);
+        let (done_data_msgs, done_ctrl_msgs, done_replies) = state.outbox.fill_counting(batch);
         state.queued_data_messages = state.queued_data_messages.saturating_sub(done_data_msgs);
         state.queued_ctrl_messages = state.queued_ctrl_messages.saturating_sub(done_ctrl_msgs);
-        state.queued_ctrl_shared_bytes = state
-            .queued_ctrl_shared_bytes
-            .saturating_sub(done_ctrl_shared);
-        if !batch.is_empty() {
-            state.in_flight_ctrl_shared_bytes = done_ctrl_shared;
-            state.in_flight_since = Some(Instant::now());
-        } else {
-            state.in_flight_ctrl_shared_bytes = 0;
-            state.in_flight_since = None;
-        }
         let freed_slots = done_data_msgs + done_ctrl_msgs > 0;
         drop(state);
         if freed_slots {
             self.accounting.conn_space.notify_waiters();
         }
         Some(done_replies)
-    }
-
-    fn clear_in_flight_write(&self) {
-        let mut state = self.state.lock();
-        state.in_flight_ctrl_shared_bytes = 0;
-        state.in_flight_since = None;
     }
 
     fn close(&self, overloaded: bool) {
@@ -2605,12 +2294,8 @@ impl ConnOutbound {
             state.overloaded |= overloaded;
             state.queued_data_messages = 0;
             state.queued_ctrl_messages = 0;
-            state.queued_ctrl_shared_bytes = 0;
-            state.in_flight_ctrl_shared_bytes = 0;
-            state.in_flight_since = None;
             std::mem::take(&mut state.outbox)
         };
-        self.registry.remove(self.id);
         // Drops every queued `Outgoing` (body first, then permit) outside locks.
         drop(drained);
         self.wake_writer.notify_waiters();
@@ -2627,9 +2312,6 @@ impl ConnOutbound {
                 match permit.bucket {
                     OutboundBucket::ControlError => {
                         state.queued_ctrl_messages = state.queued_ctrl_messages.saturating_sub(1);
-                        state.queued_ctrl_shared_bytes = state
-                            .queued_ctrl_shared_bytes
-                            .saturating_sub(permit.ctrl_shared_bytes);
                     }
                     OutboundBucket::Data => {
                         state.queued_data_messages = state.queued_data_messages.saturating_sub(1);
@@ -2705,7 +2387,6 @@ async fn write_server_frames<W: AsyncWrite + Unpin>(
                 }
             };
             batch.clear();
-            outbound.clear_in_flight_write();
             // Drops `_body` (including any QueryMemory reservation) strictly
             // before `_permit` decrements byte counters and wakes waiters.
             drop(done_replies);
@@ -2817,9 +2498,6 @@ struct Server {
     data_bytes: Arc<Semaphore>,
     outbound_bytes: Arc<AtomicUsize>,
     control_outbound_bytes: Arc<AtomicUsize>,
-    control_floor_bytes: Arc<AtomicUsize>,
-    control_shared_bytes: Arc<AtomicUsize>,
-    outbound_registry: Arc<ServerOutboundRegistry>,
     read_cancelled_before_dispatch: Arc<AtomicU64>,
 }
 
@@ -2891,8 +2569,8 @@ impl Conn {
     }
 
     /// Delivers a bounded terminal error reply on `stream` if it is still
-    /// running and uncancelled; if even this connection's own control/error
-    /// floor or queue is exhausted (local overload), closes this connection
+    /// running and uncancelled; if this connection's independent control/error
+    /// quota (128 KiB / 128 messages) is exhausted, closes this connection
     /// explicitly so the caller never experiences a silent terminal drop.
     /// Lock order: reserves permit outside `self.running`, then locks
     /// `self.running` -> `self.outbound.state`, and closes outside `self.running`.
@@ -2902,7 +2580,9 @@ impl Conn {
         cancel: &Arc<StreamCancel>,
         error: Bytes,
     ) {
-        let permit = self.outbound.try_reserve_control_with_eviction(error.len());
+        let permit = self
+            .outbound
+            .try_reserve(OutboundBucket::ControlError, error.len());
         let (removed, should_close, leftover) = {
             let mut running = self.running.lock();
             if !running
@@ -2979,33 +2659,13 @@ impl Conn {
             EncodedReply::Payload(bytes) => (OutboundBucket::Data, bytes),
         };
 
-        let permit = match bucket {
-            OutboundBucket::Data => self.outbound.try_reserve(OutboundBucket::Data, body.len()),
-            OutboundBucket::ControlError => {
-                self.outbound.try_reserve_control_with_eviction(body.len())
-            }
-        };
-
-        let Some(permit) = permit else {
-            let needed = body.len();
+        let Some(permit) = self.outbound.try_reserve(bucket, body.len()) else {
             drop(body);
-            if bucket == OutboundBucket::Data
-                || (needed > CONN_CONTROL_FLOOR_BYTES
-                    && !self.outbound.is_conn_ctrl_overloaded(needed))
-            {
-                // Data congestion or transient shared-burst saturation by healthy
-                // active writers: deliver a bounded BUSY terminal reply via this
-                // connection's unstealable control floor (or close if locally overloaded).
-                self.deliver_terminal_error_or_close(stream, cancel, error_reply(BUSY.into()));
-            } else {
-                // Locally control-overloaded connection: explicitly close and release
-                // all permits instead of silently dropping the terminal reply.
-                let removed = self.remove_running(stream, cancel);
-                if removed.is_some() && !self.outbound.is_closed() {
-                    self.outbound.close(true);
-                }
-                drop(removed);
-            }
+            // Data congestion or local control byte exhaustion: if this connection
+            // still has local control headroom, deliver a bounded <= 1024 B BUSY;
+            // otherwise close this overloaded connection explicitly and release all
+            // permits without affecting any other connection.
+            self.deliver_terminal_error_or_close(stream, cancel, error_reply(BUSY.into()));
             return;
         };
 
@@ -3047,7 +2707,17 @@ impl Conn {
                         drop(r);
                         return;
                     }
-                    EnqueueOutcome::MsgFull(r) => r,
+                    EnqueueOutcome::MsgFull(r) => {
+                        if bucket == OutboundBucket::ControlError {
+                            let removed = running.remove(&stream);
+                            drop(running);
+                            drop(r);
+                            drop(removed);
+                            self.outbound.close(true);
+                            return;
+                        }
+                        r
+                    }
                 }
             };
             pending = Some(retry);
@@ -3198,9 +2868,6 @@ impl Server {
             data_bytes: semaphore(limits.data_bytes),
             outbound_bytes: Arc::new(AtomicUsize::new(0)),
             control_outbound_bytes: Arc::new(AtomicUsize::new(0)),
-            control_floor_bytes: Arc::new(AtomicUsize::new(0)),
-            control_shared_bytes: Arc::new(AtomicUsize::new(0)),
-            outbound_registry: Arc::new(ServerOutboundRegistry::default()),
             read_cancelled_before_dispatch,
         }
     }
@@ -6703,7 +6370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn w3e_slow_control_saturation_delivers_healthy_64k_status_vote_and_busy_via_eviction() {
+    async fn w3e_slow_control_saturation_delivers_healthy_64k_status_vote_and_busy() {
         let handler: Handler =
             Arc::new(|_, _, _| Box::pin(async { Ok(Bytes::from_static(b"ok")) }));
         let server = Arc::new(Server::new(
@@ -6730,16 +6397,18 @@ mod tests {
                 conn.finish(stream, STATUS, &cancel, Some(Ok(status_payload.clone())))
                     .await;
             }
+            assert_eq!(conn.outbound.conn_ctrl_used(), CONN_CONTROL_OUTBOUND_BYTES);
             slow_conns.push(conn);
         }
         assert_eq!(
-            server.control_shared_bytes.load(Ordering::Acquire),
-            SERVER_CONTROL_SHARED_BYTES
+            server.control_outbound_bytes.load(Ordering::Acquire),
+            8 * CONN_CONTROL_OUTBOUND_BYTES
         );
 
         let conn_b = Conn::new(&server);
 
-        // 1. Healthy B delivers 64 KiB STATUS by evicting a stalled slow borrower.
+        // Healthy B independently delivers 64 KiB STATUS, VOTE, and BUSY with zero
+        // cross-connection eviction or interference.
         let cancel_s = StreamCancel::new();
         let (tx_s, _rx_s) = oneshot::channel();
         conn_b.running.lock().insert(
@@ -6750,34 +6419,13 @@ mod tests {
             },
         );
         conn_b
-            .finish(1, STATUS, &cancel_s, Some(Ok(status_payload.clone())))
+            .finish(1, STATUS, &cancel_s, Some(Ok(status_payload)))
             .await;
-        assert!(!conn_b.outbound.is_closed());
-        assert!(
-            slow_conns.iter().any(|c| c.outbound.is_closed() && c.outbound.is_overloaded_closed()),
-            "at least one stalled slow borrower must have been evicted to free shared control burst"
-        );
-
-        // 2. Even while healthy B holds 2 * 64 KiB STATUS (128 KiB shared), its private
-        //    4 KiB floor still delivers VOTE and BUSY without closing B.
-        let cancel_s2 = StreamCancel::new();
-        let (tx_s2, _rx_s2) = oneshot::channel();
-        conn_b.running.lock().insert(
-            2,
-            Running {
-                _cancel: tx_s2,
-                stream_cancel: Arc::clone(&cancel_s2),
-            },
-        );
-        conn_b
-            .finish(2, STATUS, &cancel_s2, Some(Ok(status_payload.clone())))
-            .await;
-        assert!(!conn_b.outbound.is_closed());
 
         let cancel_v = StreamCancel::new();
         let (tx_v, _rx_v) = oneshot::channel();
         conn_b.running.lock().insert(
-            3,
+            2,
             Running {
                 _cancel: tx_v,
                 stream_cancel: Arc::clone(&cancel_v),
@@ -6785,14 +6433,21 @@ mod tests {
         );
         conn_b
             .finish(
-                3,
+                2,
                 VOTE,
                 &cancel_v,
                 Some(Ok(Bytes::from(reply(Ok(true)).unwrap()))),
             )
             .await;
-        conn_b.reply_error(4, BUSY.into());
+        conn_b.reply_error(3, BUSY.into());
+
         assert!(!conn_b.outbound.is_closed());
+        for (i, c) in slow_conns.iter().enumerate() {
+            assert!(
+                !c.outbound.is_closed(),
+                "slow conn {i} must not be cross-evicted by another connection"
+            );
+        }
 
         let mut received = HashMap::new();
         while let Some((s, b)) = conn_b.outbound.try_recv_test_reply() {
@@ -6802,12 +6457,8 @@ mod tests {
             received.get(&1).map(Bytes::len),
             Some(SMALL_CONTROL_REPLY_MAX)
         );
-        assert_eq!(
-            received.get(&2).map(Bytes::len),
-            Some(SMALL_CONTROL_REPLY_MAX)
-        );
-        assert!(decode_reply::<bool>(received.get(&3).unwrap().as_ref()).unwrap());
-        assert!(decode_reply::<()>(received.get(&4).unwrap().as_ref())
+        assert!(decode_reply::<bool>(received.get(&2).unwrap().as_ref()).unwrap());
+        assert!(decode_reply::<()>(received.get(&3).unwrap().as_ref())
             .unwrap_err()
             .to_string()
             .contains(BUSY));
@@ -6818,12 +6469,10 @@ mod tests {
         }
         assert_eq!(server.outbound_bytes.load(Ordering::Acquire), 0);
         assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
-        assert_eq!(server.control_floor_bytes.load(Ordering::Acquire), 0);
-        assert_eq!(server.control_shared_bytes.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
-    async fn w3e_active_healthy_writers_saturating_shared_control_never_deadlock_or_silently_drop()
+    async fn w3e_active_healthy_writers_never_block_or_interfere_with_healthy_conn_control_replies()
     {
         let handler: Handler =
             Arc::new(|_, _, _| Box::pin(async { Ok(Bytes::from_static(b"ok")) }));
@@ -6834,9 +6483,8 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
         ));
 
-        // 16 healthy active writers each move one 64 KiB STATUS from `outbox` into an
-        // active in-flight write batch (empty queue, fresh `in_flight_since`), transiently
-        // occupying 100% of the 1 MiB shared control burst pool.
+        // 16 healthy active writers each hold one 64 KiB STATUS in an active in-flight
+        // write batch (1 MiB total across the 16 connections).
         let status_payload = Bytes::from(ok_json_payload(SMALL_CONTROL_REPLY_MAX));
         let mut active_conns = Vec::with_capacity(16);
         let mut in_flight_batches = Vec::with_capacity(16);
@@ -6854,13 +6502,14 @@ mod tests {
             active_conns.push(conn);
         }
         assert_eq!(
-            server.control_shared_bytes.load(Ordering::Acquire),
-            SERVER_CONTROL_SHARED_BYTES
+            server.control_outbound_bytes.load(Ordering::Acquire),
+            16 * SMALL_CONTROL_REPLY_MAX
         );
 
         let conn_b = Conn::new(&server);
 
-        // 1. Small VOTE and BUSY on healthy B use B's private floor and succeed intact.
+        // VOTE, BUSY, and a full 64 KiB STATUS on healthy B all succeed intact from B's
+        // independent 128 KiB control quota without interfering with the 16 active writers.
         let cancel_v = StreamCancel::new();
         let (tx_v, _rx_v) = oneshot::channel();
         conn_b.running.lock().insert(
@@ -6880,8 +6529,6 @@ mod tests {
             .await;
         conn_b.reply_error(2, BUSY.into());
 
-        // 2. A 64 KiB STATUS on healthy B cannot evict active healthy writers, must NOT
-        //    close them or B, must NOT silently drop, and delivers a clean terminal BUSY.
         let cancel_s = StreamCancel::new();
         let (tx_s, _rx_s) = oneshot::channel();
         conn_b.running.lock().insert(
@@ -6897,12 +6544,12 @@ mod tests {
 
         assert!(
             !conn_b.outbound.is_closed(),
-            "healthy conn B must stay open when active writers transiently hold shared control pool"
+            "healthy conn B must stay open with its own independent 128 KiB control quota"
         );
         for (i, c) in active_conns.iter().enumerate() {
             assert!(
                 !c.outbound.is_closed(),
-                "healthy active writer {i} must not be evicted"
+                "healthy active writer {i} must not be closed"
             );
         }
 
@@ -6915,19 +6562,11 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains(BUSY));
-        assert!(decode_reply::<()>(
-            received
-                .get(&3)
-                .expect("stream 3 must not silently drop")
-                .as_ref()
-        )
-        .unwrap_err()
-        .to_string()
-        .contains(BUSY));
+        assert_eq!(
+            received.get(&3).map(Bytes::len),
+            Some(SMALL_CONTROL_REPLY_MAX)
+        );
 
-        for c in &active_conns {
-            c.outbound.clear_in_flight_write();
-        }
         drop(in_flight_batches);
         conn_b.outbound.close(false);
         for c in active_conns {
@@ -6935,8 +6574,6 @@ mod tests {
         }
         assert_eq!(server.outbound_bytes.load(Ordering::Acquire), 0);
         assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
-        assert_eq!(server.control_floor_bytes.load(Ordering::Acquire), 0);
-        assert_eq!(server.control_shared_bytes.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
@@ -6950,10 +6587,58 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
         ));
 
-        // 1. Exceeding per-conn 128 KiB control shared cap closes this slow connection immediately.
-        let slow_bytes = Conn::new(&server);
+        // 1. When a reply exceeds remaining local control bytes but local headroom
+        //    can still fit a bounded <= 1024 B BUSY, deliver BUSY and keep conn open.
+        let partial = Conn::new(&server);
         let status_payload = Bytes::from(ok_json_payload(SMALL_CONTROL_REPLY_MAX));
-        for stream in 1..=3u32 {
+        let medium_vote = Bytes::from(ok_json_payload(32 << 10));
+        for (stream, method, payload) in [
+            (1u32, STATUS, status_payload.clone()),
+            (2u32, VOTE, medium_vote),
+            (3u32, STATUS, status_payload.clone()),
+        ] {
+            let cancel = StreamCancel::new();
+            let (tx, _rx) = oneshot::channel();
+            partial.running.lock().insert(
+                stream,
+                Running {
+                    _cancel: tx,
+                    stream_cancel: Arc::clone(&cancel),
+                },
+            );
+            partial
+                .finish(stream, method, &cancel, Some(Ok(payload)))
+                .await;
+        }
+        assert!(
+            !partial.outbound.is_closed(),
+            "connection with 32 KiB local headroom should deliver bounded BUSY without closing"
+        );
+        let mut partial_received = HashMap::new();
+        while let Some((s, b)) = partial.outbound.try_recv_test_reply() {
+            partial_received.insert(s, b);
+        }
+        assert_eq!(
+            partial_received.get(&1).map(Bytes::len),
+            Some(SMALL_CONTROL_REPLY_MAX)
+        );
+        assert_eq!(partial_received.get(&2).map(Bytes::len), Some(32 << 10));
+        let busy_body = partial_received
+            .get(&3)
+            .expect("stream 3 must deliver bounded BUSY when local headroom exists");
+        assert!(busy_body.len() <= MAX_ERROR_REPLY_BYTES);
+        assert!(decode_reply::<()>(busy_body.as_ref())
+            .unwrap_err()
+            .to_string()
+            .contains(BUSY));
+        partial.outbound.close(false);
+        assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
+
+        // 2. Strict per-conn 128 KiB control hard cap (no 128+4=132 KiB ambiguity):
+        //    once 2 * 64 KiB = 128 KiB is held, zero headroom remains, so even a
+        //    small BUSY or a 3rd STATUS closes this overloaded connection immediately.
+        let slow_bytes = Conn::new(&server);
+        for stream in 1..=2u32 {
             let cancel = StreamCancel::new();
             let (tx, _rx) = oneshot::channel();
             slow_bytes.running.lock().insert(
@@ -6967,12 +6652,37 @@ mod tests {
                 .finish(stream, STATUS, &cancel, Some(Ok(status_payload.clone())))
                 .await;
         }
+        assert!(!slow_bytes.outbound.is_closed());
+        assert_eq!(
+            slow_bytes.outbound.conn_ctrl_used(),
+            CONN_CONTROL_OUTBOUND_BYTES
+        );
+        slow_bytes.reply_error(3, BUSY.into());
         assert!(slow_bytes.outbound.is_closed());
         assert!(slow_bytes.outbound.is_overloaded_closed());
         assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
-        assert_eq!(server.control_shared_bytes.load(Ordering::Acquire), 0);
 
-        // 2. Exceeding per-conn 128 queued control/error messages closes this slow connection.
+        let slow_status3 = Conn::new(&server);
+        for stream in 1..=3u32 {
+            let cancel = StreamCancel::new();
+            let (tx, _rx) = oneshot::channel();
+            slow_status3.running.lock().insert(
+                stream,
+                Running {
+                    _cancel: tx,
+                    stream_cancel: Arc::clone(&cancel),
+                },
+            );
+            slow_status3
+                .finish(stream, STATUS, &cancel, Some(Ok(status_payload.clone())))
+                .await;
+        }
+        assert!(slow_status3.outbound.is_closed());
+        assert!(slow_status3.outbound.is_overloaded_closed());
+        assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
+
+        // 3. Exceeding per-conn 128 queued control/error messages closes this slow connection
+        //    on both `reply_error` and `finish` paths and releases all permits.
         let slow_msgs = Conn::new(&server);
         for stream in 1..=(CONN_CONTROL_OUTBOUND_MESSAGES as u32) {
             slow_msgs.reply_error(stream, BUSY.into());
@@ -6982,8 +6692,65 @@ mod tests {
         assert!(slow_msgs.outbound.is_closed());
         assert!(slow_msgs.outbound.is_overloaded_closed());
         assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
-        assert_eq!(server.control_floor_bytes.load(Ordering::Acquire), 0);
-        assert_eq!(server.control_shared_bytes.load(Ordering::Acquire), 0);
+
+        let slow_finish_msgs = Conn::new(&server);
+        for stream in 1..=(CONN_CONTROL_OUTBOUND_MESSAGES as u32) {
+            slow_finish_msgs.reply_error(stream, BUSY.into());
+        }
+        assert!(!slow_finish_msgs.outbound.is_closed());
+        let cancel_129 = StreamCancel::new();
+        let (tx_129, _rx_129) = oneshot::channel();
+        let stream_129 = (CONN_CONTROL_OUTBOUND_MESSAGES as u32) + 1;
+        slow_finish_msgs.running.lock().insert(
+            stream_129,
+            Running {
+                _cancel: tx_129,
+                stream_cancel: Arc::clone(&cancel_129),
+            },
+        );
+        slow_finish_msgs
+            .finish(
+                stream_129,
+                VOTE,
+                &cancel_129,
+                Some(Ok(Bytes::from(reply(Ok(true)).unwrap()))),
+            )
+            .await;
+        assert!(slow_finish_msgs.outbound.is_closed());
+        assert!(slow_finish_msgs.outbound.is_overloaded_closed());
+        assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
+
+        // 4. Server-wide CAS safety guard caps total control bytes at
+        //    `MAX_OPEN_SOCKETS * CONN_CONTROL_OUTBOUND_BYTES` (64 MiB) even for
+        //    synthetic callers that bypass the `MAX_OPEN_SOCKETS` semaphore.
+        let mut full_conns = Vec::with_capacity(MAX_OPEN_SOCKETS);
+        for _ in 0..MAX_OPEN_SOCKETS {
+            let conn = Conn::new(&server);
+            for stream in 1..=2u32 {
+                assert!(matches!(
+                    conn.outbound
+                        .try_push_reply(stream, status_payload.clone(), true),
+                    PushOutcome::Pushed
+                ));
+            }
+            full_conns.push(conn);
+        }
+        assert_eq!(
+            server.control_outbound_bytes.load(Ordering::Acquire),
+            SERVER_CONTROL_OUTBOUND_BYTES
+        );
+        let extra = Conn::new(&server);
+        extra.reply_error(1, BUSY.into());
+        assert!(extra.outbound.is_closed());
+        assert!(extra.outbound.is_overloaded_closed());
+        assert_eq!(
+            server.control_outbound_bytes.load(Ordering::Acquire),
+            SERVER_CONTROL_OUTBOUND_BYTES
+        );
+        for conn in full_conns {
+            conn.outbound.close(false);
+        }
+        assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
@@ -7059,7 +6826,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn w3e_stalled_writer_aborts_immediately_on_eviction_close_and_releases_permits() {
+    async fn w3e_stalled_writer_aborts_immediately_on_close_and_releases_permits() {
         let handler: Handler =
             Arc::new(|_, _, _| Box::pin(async { Ok(Bytes::from_static(b"ok")) }));
         let server = Arc::new(Server::new(
@@ -7080,30 +6847,41 @@ mod tests {
 
         // 4 KiB duplex buffer with paused reader guarantees `wr.write_all` blocks mid-batch.
         let (_paused_rd, server_wr) = tokio::io::duplex(4 << 10);
+        let stalled = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let observed = ObservedDuplex {
+            inner: server_wr,
+            stalled: Arc::clone(&stalled),
+            notify: Arc::clone(&notify),
+        };
         let writer = tokio::spawn(write_server_frames(
-            server_wr,
+            observed,
             Arc::clone(&conn.outbound),
             Duration::from_secs(10),
         ));
 
-        // Wait until writer enters in-flight `write_all`.
+        // Wait until writer enters stalled `write_all`.
         timeout(Duration::from_millis(500), async {
             loop {
-                if conn.outbound.state.lock().in_flight_since.is_some() {
+                let wake = notify.notified();
+                tokio::pin!(wake);
+                wake.as_mut().enable();
+                if stalled.load(Ordering::Acquire) {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                wake.await;
             }
         })
         .await
         .expect("writer did not enter stalled write_all");
+        assert_eq!(conn.outbound.state.lock().queued_ctrl_messages, 0);
         assert_eq!(
-            server.control_shared_bytes.load(Ordering::Acquire),
+            server.control_outbound_bytes.load(Ordering::Acquire),
             SMALL_CONTROL_REPLY_MAX
         );
 
-        // Evicting/closing the stalled connection must abort `write_all` promptly (well
-        // before the 10s write_timeout) and release all held permits back to zero.
+        // Closing the stalled connection must abort `write_all` promptly (well before
+        // the 10s write_timeout) via `wake_closed` and release all held permits to zero.
         conn.outbound.close(true);
         let write_res = timeout(Duration::from_millis(500), writer)
             .await
@@ -7111,7 +6889,6 @@ mod tests {
             .unwrap();
         assert_eq!(write_res.unwrap_err().kind(), io::ErrorKind::WriteZero);
         assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
-        assert_eq!(server.control_shared_bytes.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7185,22 +6962,16 @@ mod tests {
                         _ => conn.reply_error(stream, BUSY.into()),
                     }
 
-                    // Global hard bounds must hold at every instant.
+                    // Per-connection and server-wide hard bounds must hold at every instant.
+                    assert!(conn.outbound.conn_data_used() <= server_c.conn_outbound_bytes);
                     assert!(
                         server_c.outbound_bytes.load(Ordering::Acquire)
                             <= server_c.server_outbound_bytes
                     );
-                    assert!(
-                        server_c.control_shared_bytes.load(Ordering::Acquire)
-                            <= SERVER_CONTROL_SHARED_BYTES
-                    );
-                    assert!(
-                        server_c.control_floor_bytes.load(Ordering::Acquire)
-                            <= SERVER_CONTROL_FLOOR_BYTES
-                    );
+                    assert!(conn.outbound.conn_ctrl_used() <= CONN_CONTROL_OUTBOUND_BYTES);
                     assert!(
                         server_c.control_outbound_bytes.load(Ordering::Acquire)
-                            <= SERVER_CONTROL_FLOOR_BYTES + SERVER_CONTROL_SHARED_BYTES
+                            <= SERVER_CONTROL_OUTBOUND_BYTES
                     );
 
                     if step % 3 == 0 {
@@ -7219,7 +6990,332 @@ mod tests {
         }
         assert_eq!(server.outbound_bytes.load(Ordering::Acquire), 0);
         assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
-        assert_eq!(server.control_floor_bytes.load(Ordering::Acquire), 0);
-        assert_eq!(server.control_shared_bytes.load(Ordering::Acquire), 0);
+    }
+
+    struct ObservedDuplex {
+        inner: tokio::io::DuplexStream,
+        stalled: Arc<AtomicBool>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl AsyncWrite for ObservedDuplex {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if poll.is_pending() && !self.stalled.swap(true, Ordering::AcqRel) {
+                self.notify.notify_waiters();
+            }
+            poll
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn w3e_repro_2a_concurrent_control_replies_on_healthy_conn_survive_saturated_writers() {
+        let handler: Handler =
+            Arc::new(|_, _, _| Box::pin(async { Ok(Bytes::from_static(b"ok")) }));
+        let server = Arc::new(Server::new(
+            handler,
+            PeerDirectory::default(),
+            Limits {
+                write_timeout: Duration::from_secs(10),
+                ..LIMITS
+            },
+            Arc::new(AtomicU64::new(0)),
+        ));
+
+        // 16 active healthy writers each hold a 64 KiB STATUS reply in flight inside
+        // `write_server_frames`/`write_all` (1 MiB total across the 16 connections).
+        let status_payload = Bytes::from(ok_json_payload(SMALL_CONTROL_REPLY_MAX));
+        let mut active_conns = Vec::with_capacity(16);
+        let mut paused_readers = Vec::with_capacity(16);
+        let mut writers = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let conn = Conn::new(&server);
+            assert!(matches!(
+                conn.outbound
+                    .try_push_reply(1, status_payload.clone(), true),
+                PushOutcome::Pushed
+            ));
+            let (paused_rd, server_wr) = tokio::io::duplex(4 << 10);
+            let stalled = Arc::new(AtomicBool::new(false));
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let observed = ObservedDuplex {
+                inner: server_wr,
+                stalled: Arc::clone(&stalled),
+                notify: Arc::clone(&notify),
+            };
+            let writer = tokio::spawn(write_server_frames(
+                observed,
+                Arc::clone(&conn.outbound),
+                Duration::from_secs(10),
+            ));
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    let wake = notify.notified();
+                    tokio::pin!(wake);
+                    wake.as_mut().enable();
+                    if stalled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    wake.await;
+                }
+            })
+            .await
+            .expect("active writer did not enter write_all");
+            assert_eq!(conn.outbound.state.lock().queued_ctrl_messages, 0);
+            assert_eq!(conn.outbound.conn_ctrl_used(), SMALL_CONTROL_REPLY_MAX);
+            paused_readers.push(paused_rd);
+            writers.push(writer);
+            active_conns.push(conn);
+        }
+
+        // Healthy connection B concurrently completes Stream 1 (3072 B control reply)
+        // and Stream 2 (2048 B control reply). B must remain open and deliver both.
+        let conn_b = Conn::new(&server);
+        let cancel_1 = StreamCancel::new();
+        let (tx_1, _rx_1) = oneshot::channel();
+        let cancel_2 = StreamCancel::new();
+        let (tx_2, _rx_2) = oneshot::channel();
+        {
+            let mut running = conn_b.running.lock();
+            running.insert(
+                1,
+                Running {
+                    _cancel: tx_1,
+                    stream_cancel: Arc::clone(&cancel_1),
+                },
+            );
+            running.insert(
+                2,
+                Running {
+                    _cancel: tx_2,
+                    stream_cancel: Arc::clone(&cancel_2),
+                },
+            );
+        }
+        let body_1 = Bytes::from(ok_json_payload(3072));
+        let body_2 = Bytes::from(ok_json_payload(2048));
+        tokio::join!(
+            conn_b.finish(1, VOTE, &cancel_1, Some(Ok(body_1))),
+            conn_b.finish(2, VOTE, &cancel_2, Some(Ok(body_2))),
+        );
+
+        assert!(
+            !conn_b.outbound.is_closed(),
+            "counterexample 2A: healthy connection B was closed while finishing 3072 B + 2048 B control replies"
+        );
+        let mut received = HashMap::new();
+        while let Some((s, b)) = conn_b.outbound.try_recv_test_reply() {
+            received.insert(s, b);
+        }
+        assert_eq!(
+            received.get(&1).map(Bytes::len),
+            Some(3072),
+            "counterexample 2A: stream 1 (3072 B) must be delivered"
+        );
+        assert_eq!(
+            received.get(&2).map(Bytes::len),
+            Some(2048),
+            "counterexample 2A: stream 2 (2048 B) must be delivered"
+        );
+        for (i, c) in active_conns.iter().enumerate() {
+            assert!(
+                !c.outbound.is_closed(),
+                "active healthy writer {i} must not be closed"
+            );
+        }
+
+        conn_b.outbound.close(false);
+        for c in &active_conns {
+            c.outbound.close(false);
+        }
+        for w in writers {
+            let _ = timeout(Duration::from_secs(1), w)
+                .await
+                .expect("writer did not exit on close");
+        }
+        drop(paused_readers);
+        assert_eq!(server.outbound_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn w3e_repro_2b_eight_stalled_writers_never_interfere_with_healthy_conn_control_replies()
+    {
+        let handler: Handler =
+            Arc::new(|_, _, _| Box::pin(async { Ok(Bytes::from_static(b"ok")) }));
+        let server = Arc::new(Server::new(
+            handler,
+            PeerDirectory::default(),
+            Limits {
+                write_timeout: Duration::from_secs(10),
+                ..LIMITS
+            },
+            Arc::new(AtomicU64::new(0)),
+        ));
+
+        // 8 slow connections run `write_server_frames` and stall inside `wr.write_all(&batch)`
+        // with 128 KiB (2 * 64 KiB STATUS) in flight and 0 queued control messages each.
+        let status_payload = Bytes::from(ok_json_payload(SMALL_CONTROL_REPLY_MAX));
+        let mut slow_conns = Vec::with_capacity(8);
+        let mut paused_readers = Vec::with_capacity(8);
+        let mut writers = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let conn = Conn::new(&server);
+            for stream in 1..=2u32 {
+                assert!(matches!(
+                    conn.outbound
+                        .try_push_reply(stream, status_payload.clone(), true),
+                    PushOutcome::Pushed
+                ));
+            }
+            let (paused_rd, server_wr) = tokio::io::duplex(4 << 10);
+            let stalled = Arc::new(AtomicBool::new(false));
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let observed = ObservedDuplex {
+                inner: server_wr,
+                stalled: Arc::clone(&stalled),
+                notify: Arc::clone(&notify),
+            };
+            let writer = tokio::spawn(write_server_frames(
+                observed,
+                Arc::clone(&conn.outbound),
+                Duration::from_secs(10),
+            ));
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    let wake = notify.notified();
+                    tokio::pin!(wake);
+                    wake.as_mut().enable();
+                    if stalled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    wake.await;
+                }
+            })
+            .await
+            .expect("slow writer did not enter stalled write_all");
+            assert_eq!(conn.outbound.state.lock().queued_ctrl_messages, 0);
+            assert_eq!(conn.outbound.conn_ctrl_used(), 2 * SMALL_CONTROL_REPLY_MAX);
+            paused_readers.push(paused_rd);
+            writers.push(writer);
+            slow_conns.push(conn);
+        }
+
+        // Healthy connection B concurrently sends 64 KiB STATUS, 3072 B + 2048 B VOTE, and BUSY.
+        // All four replies must be delivered intact with zero cross-connection interference.
+        let conn_b = Conn::new(&server);
+        let cancel_status = StreamCancel::new();
+        let (tx_status, _rx_status) = oneshot::channel();
+        let cancel_v1 = StreamCancel::new();
+        let (tx_v1, _rx_v1) = oneshot::channel();
+        let cancel_v2 = StreamCancel::new();
+        let (tx_v2, _rx_v2) = oneshot::channel();
+        {
+            let mut running = conn_b.running.lock();
+            running.insert(
+                1,
+                Running {
+                    _cancel: tx_status,
+                    stream_cancel: Arc::clone(&cancel_status),
+                },
+            );
+            running.insert(
+                2,
+                Running {
+                    _cancel: tx_v1,
+                    stream_cancel: Arc::clone(&cancel_v1),
+                },
+            );
+            running.insert(
+                3,
+                Running {
+                    _cancel: tx_v2,
+                    stream_cancel: Arc::clone(&cancel_v2),
+                },
+            );
+        }
+        let vote_3072 = Bytes::from(ok_json_payload(3072));
+        let vote_2048 = Bytes::from(ok_json_payload(2048));
+        tokio::join!(
+            conn_b.finish(1, STATUS, &cancel_status, Some(Ok(status_payload))),
+            conn_b.finish(2, VOTE, &cancel_v1, Some(Ok(vote_3072))),
+            conn_b.finish(3, VOTE, &cancel_v2, Some(Ok(vote_2048))),
+            async {
+                conn_b.reply_error(4, BUSY.into());
+            },
+        );
+
+        assert!(
+            !conn_b.outbound.is_closed(),
+            "counterexample 2B: healthy connection B must not be closed"
+        );
+        let mut received = HashMap::new();
+        while let Some((s, b)) = conn_b.outbound.try_recv_test_reply() {
+            received.insert(s, b);
+        }
+        assert_eq!(
+            received.get(&1).map(Bytes::len),
+            Some(SMALL_CONTROL_REPLY_MAX),
+            "counterexample 2B: healthy 64 KiB STATUS must be delivered intact"
+        );
+        assert_eq!(
+            received.get(&2).map(Bytes::len),
+            Some(3072),
+            "counterexample 2B: healthy 3072 B VOTE must be delivered intact"
+        );
+        assert_eq!(
+            received.get(&3).map(Bytes::len),
+            Some(2048),
+            "counterexample 2B: healthy 2048 B VOTE must be delivered intact"
+        );
+        assert!(
+            decode_reply::<()>(
+                received
+                    .get(&4)
+                    .expect("counterexample 2B: healthy BUSY must be delivered")
+                    .as_ref()
+            )
+            .unwrap_err()
+            .to_string()
+            .contains(BUSY),
+            "counterexample 2B: stream 4 must be a BUSY error reply"
+        );
+        for (i, c) in slow_conns.iter().enumerate() {
+            assert!(
+                !c.outbound.is_closed(),
+                "counterexample 2B: zero cross-connection eviction expected for slow conn {i}"
+            );
+        }
+
+        conn_b.outbound.close(false);
+        for c in &slow_conns {
+            c.outbound.close(false);
+        }
+        for w in writers {
+            let _ = timeout(Duration::from_secs(1), w)
+                .await
+                .expect("slow writer did not exit promptly on close");
+        }
+        drop(paused_readers);
+        assert_eq!(server.outbound_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
     }
 }
