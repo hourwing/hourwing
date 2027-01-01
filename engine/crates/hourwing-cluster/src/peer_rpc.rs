@@ -5221,6 +5221,14 @@ mod tests {
         })
     }
 
+    fn bind_listener_small_buf() -> TcpListener {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        let _ = socket.set_send_buffer_size(32 << 10);
+        let _ = socket.set_recv_buffer_size(32 << 10);
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        socket.listen(128).unwrap()
+    }
+
     async fn connect_raw_tls_small_buf(
         addr: SocketAddr,
         client_id: u64,
@@ -5252,7 +5260,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn w3e_slow_consumer_outbound_bytes_are_bounded_and_healthy_peer_stays_unblocked() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = bind_listener_small_buf();
         let addr = listener.local_addr().unwrap();
         let peers = Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)]));
         let server_rpc = PeerRpc::for_test(2, Arc::clone(&peers));
@@ -5347,35 +5355,37 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn w3e_cancel_drains_queued_unsent_reply_before_writer_unblocks_and_reuses_conn() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = bind_listener_small_buf();
         let addr = listener.local_addr().unwrap();
         let peers = Arc::new(BTreeMap::from([(1, addr), (2, addr)]));
         let server_rpc = PeerRpc::for_test(2, Arc::clone(&peers));
 
         let live_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let peak_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (blocker_done_tx, mut blocker_done_rx) = mpsc::unbounded_channel::<()>();
         let (s2_done_tx, s2_done_rx) = oneshot::channel::<()>();
-        let (s2_drop_tx, s2_drop_rx) = oneshot::channel::<()>();
+        let (s2_drop_tx, mut s2_drop_rx) = oneshot::channel::<()>();
         let s2_done_slot = Arc::new(Mutex::new(Some(s2_done_tx)));
         let s2_drop_slot = Arc::new(Mutex::new(Some(s2_drop_tx)));
-        let req_seq = Arc::new(AtomicU32::new(0));
 
         let live_h = Arc::clone(&live_bytes);
         let peak_h = Arc::clone(&peak_bytes);
         let server_task = tokio::spawn(server_rpc.serve_with(
             listener,
-            move |_, method, _| {
-                let n = req_seq.fetch_add(1, Ordering::SeqCst);
+            move |_, method, body| {
                 let live = Arc::clone(&live_h);
                 let peak = Arc::clone(&peak_h);
+                let blocker_done = blocker_done_tx.clone();
                 let s2_done = Arc::clone(&s2_done_slot);
                 let s2_drop = Arc::clone(&s2_drop_slot);
                 async move {
-                    if method == READ && n == 0 {
-                        // Stream 1: large reply to fill kernel TCP buffers and stall writer.
-                        Ok(tracked_reply_bytes(2 << 20, &live, &peak, None))
-                    } else if method == READ && n == 1 {
-                        // Stream 2: queued behind stream 1 without sending its reply header.
+                    if method == READ && body.as_ref() == b"blocker" {
+                        // Blocker reply: fill kernel TCP buffers until the writer stalls.
+                        let bytes = tracked_reply_bytes(2 << 20, &live, &peak, None);
+                        let _ = blocker_done.send(());
+                        Ok(bytes)
+                    } else if method == READ && body.as_ref() == b"cancel_me" {
+                        // Stream 2: queued behind the stalled blocker without sending its header.
                         let bytes =
                             tracked_reply_bytes(256 << 10, &live, &peak, s2_drop.lock().take());
                         if let Some(tx) = s2_done.lock().take() {
@@ -5387,20 +5397,45 @@ mod tests {
                     }
                 }
             },
-            TEST_LIMITS,
+            Limits {
+                conn_outbound_bytes: 16 << 20,
+                server_outbound_bytes: 32 << 20,
+                write_timeout: Duration::from_secs(5),
+                ..TEST_LIMITS
+            },
         ));
 
         let mut tls = connect_raw_tls_small_buf(addr, 1, 2).await;
 
-        // 1. Send stream 1 and pause reading so the server writer stalls mid-stream-1.
-        tls.write_all(&encode_request_frame(1, READ, b"1"))
-            .await
-            .unwrap();
-        tls.flush().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // 1. Send blocker stream(s) without reading until `live_bytes > 0` stays
+        //    pinned after a brief settle, proving the server writer is deterministically
+        //    stalled inside `write_all` on both macOS and large-buffer Linux kernels.
+        let mut expected_blockers: std::collections::BTreeSet<u32> =
+            std::collections::BTreeSet::new();
+        for blocker_stream in 10u32..16u32 {
+            tls.write_all(&encode_request_frame(blocker_stream, READ, b"blocker"))
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            expected_blockers.insert(blocker_stream);
+            timeout(Duration::from_secs(2), blocker_done_rx.recv())
+                .await
+                .expect("blocker handler did not complete")
+                .expect("blocker notification channel closed");
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            if live_bytes.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+        }
+        assert!(
+            live_bytes.load(Ordering::SeqCst) > 0,
+            "server writer did not stall after {} MiB of unread blocker replies",
+            expected_blockers.len() * 2
+        );
 
-        // 2. Send stream 2; wait until its handler has returned and enqueued its reply.
-        tls.write_all(&encode_request_frame(2, READ, b"2"))
+        // 2. Send stream 2; wait until its handler has returned and enqueued its reply
+        //    behind the stalled blocker, verifying it has not been flushed or dropped yet.
+        tls.write_all(&encode_request_frame(2, READ, b"cancel_me"))
             .await
             .unwrap();
         tls.flush().await.unwrap();
@@ -5409,32 +5444,37 @@ mod tests {
             .expect("stream 2 handler did not complete")
             .unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            s2_drop_rx.try_recv().is_err(),
+            "stream 2 reply was already drained before KIND_CANCEL was sent"
+        );
 
-        // 3. Cancel stream 2 while stream 1 is STILL blocking the writer.
+        // 3. Cancel stream 2 while the blocker is STILL stalling the writer.
         let mut cancel_frame = Vec::new();
         put_frame(&mut cancel_frame, 2, KIND_CANCEL, &[], &[]);
         tls.write_all(&cancel_frame).await.unwrap();
         tls.flush().await.unwrap();
 
         // Stream 2's queued unsent reply must be evicted & dropped immediately while
-        // the client has NOT yet resumed reading stream 1!
+        // the client has NOT yet resumed reading any blocker reply!
         timeout(Duration::from_millis(800), s2_drop_rx)
             .await
             .expect("cancelled queued unsent reply was not immediately evicted and dropped")
             .unwrap();
 
-        // 4. Resume reading stream 1 and send stream 3 on the SAME reused connection.
+        // 4. Resume reading all blocker replies and send stream 3 on the SAME reused connection.
         tls.write_all(&encode_request_frame(3, READ, b"3"))
             .await
             .unwrap();
         tls.flush().await.unwrap();
 
-        let mut got_stream_1 = false;
+        let mut received_blockers: std::collections::BTreeSet<u32> =
+            std::collections::BTreeSet::new();
         let mut got_stream_3 = false;
         let mut got_stream_2_reply = false;
         let mut incoming: HashMap<u32, (usize, Vec<u8>)> = HashMap::new();
-        timeout(Duration::from_secs(3), async {
-            while !(got_stream_1 && got_stream_3) {
+        timeout(Duration::from_secs(5), async {
+            while !(received_blockers == expected_blockers && got_stream_3) {
                 let (stream, kind, len) = read_header(&mut tls).await.unwrap();
                 match kind {
                     KIND_REPLY => {
@@ -5445,8 +5485,8 @@ mod tests {
                             got_stream_2_reply = true;
                         }
                         if buf.len() == total {
-                            if stream == 1 {
-                                got_stream_1 = true;
+                            if expected_blockers.contains(&stream) {
+                                received_blockers.insert(stream);
                             } else if stream == 3 {
                                 assert_eq!(decode_reply::<u8>(&buf).unwrap(), 33u8);
                                 got_stream_3 = true;
@@ -5462,8 +5502,8 @@ mod tests {
                             buf.extend_from_slice(&chunk);
                             if buf.len() == *total {
                                 let (_, done) = incoming.remove(&stream).unwrap();
-                                if stream == 1 {
-                                    got_stream_1 = true;
+                                if expected_blockers.contains(&stream) {
+                                    received_blockers.insert(stream);
                                 } else if stream == 3 {
                                     assert_eq!(decode_reply::<u8>(&done).unwrap(), 33u8);
                                     got_stream_3 = true;
@@ -5476,7 +5516,7 @@ mod tests {
             }
         })
         .await
-        .expect("reused connection did not deliver stream 1 and stream 3 replies");
+        .expect("reused connection did not deliver blocker and stream 3 replies");
         assert!(
             !got_stream_2_reply,
             "cancelled stream 2 reply must not be sent"
@@ -5487,14 +5527,14 @@ mod tests {
             }
         })
         .await
-        .expect("live_bytes did not return to zero after draining stream 1");
+        .expect("live_bytes did not return to zero after draining blocker replies");
         drop(tls);
         server_task.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn w3e_connection_close_drains_all_queued_replies_and_query_memory() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = bind_listener_small_buf();
         let addr = listener.local_addr().unwrap();
         let peers = Arc::new(BTreeMap::from([(1, addr), (2, addr)]));
         let server_rpc = PeerRpc::for_test(2, Arc::clone(&peers));
@@ -5541,7 +5581,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn w3e_slow_read_consumer_does_not_starve_healthy_peer_query_memory() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = bind_listener_small_buf();
         let addr = listener.local_addr().unwrap();
         let peers = Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)]));
         let server_rpc = PeerRpc::for_test(2, Arc::clone(&peers));
@@ -6144,7 +6184,7 @@ mod tests {
 
         // Phase 2: Saturate server-wide data outbound cap across two slow non-reading peers
         // and verify healthy peer B receives clean RPC BUSY (never closed/EOF) plus HEARTBEAT.
-        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener2 = bind_listener_small_buf();
         let addr2 = listener2.local_addr().unwrap();
         let peers2 = Arc::new(BTreeMap::from([(1, addr2), (2, addr2), (3, addr2)]));
         let server_rpc2 = PeerRpc::for_test(2, Arc::clone(&peers2));
