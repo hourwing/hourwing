@@ -289,6 +289,7 @@ function applyLang(lang, persist = false) {
   if (lastTsdbData) renderTsdb(lastTsdbData);
   if (lastGovData || govUnavailable) renderGovernance(lastGovData);
   if (lastQuerySummary) renderQuerySummary();
+  if (lastQueryError) renderQueryError();
   updateRefreshState();
 }
 
@@ -371,6 +372,7 @@ let lastRefreshError = "";
 let lastUpdated;
 let queryId = 0;
 let lastQuerySummary = null;
+let lastQueryError = null;
 const pageSize = 24;
 
 // Older cluster reports omit the factor. A missing secondary alone never implies RF=1.
@@ -1319,18 +1321,36 @@ function renderQuerySummary() {
   $("query-meta").textContent = [scope, resultType, rows, elapsed + " ms"].join(" · ") + limit;
 }
 
+function clearQueryError() {
+  lastQueryError = null;
+  $("query-error").hidden = true;
+}
+
+function renderQueryError() {
+  const el = $("query-error");
+  el.textContent = (activeLang === "en" ? "Query error: " : "查询失败：") + lastQueryError[activeLang];
+  el.hidden = false;
+}
+
 async function runPromql() {
   const scope = $("query-scope").value || "hourwing-internal";
   const expr = ($("query-input").value || "").trim();
-  const errEl = $("query-error");
   const tbody = $("query-tbody");
   const request = ++queryId;
   $("query-help").hidden = expr !== "hourwing_self_up" || scope !== "hourwing-internal";
-  errEl.hidden = true;
+  clearQueryError();
   tbody.replaceChildren();
   clearQuerySummary();
   if (!expr) return;
   $("query-meta").textContent = activeLang === "en" ? "Running…" : "正在查询…";
+
+  function fail(en, zh = en) {
+    if (request !== queryId) return;
+    lastQueryError = { en, zh };
+    renderQueryError();
+    clearQuerySummary();
+    tbody.replaceChildren();
+  }
 
   const base = scope === "default" ? "/api/v1/query" : `/r/${encodeRouteKeyPath(scope)}/api/v1/query`;
   const url = `${base}?query=${encodeURIComponent(expr)}`;
@@ -1338,21 +1358,21 @@ async function runPromql() {
   try {
     const resp = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(8000) });
     if (resp.status === 404 && scope !== "default" && scope !== "hourwing-internal") {
-      throw new Error(activeLang === "en" ? `The query route for ${scope} is unavailable on this endpoint.`
-        : `此入口未提供 ${scope} 的查询路由。`);
+      return fail(`The query route for ${scope} is unavailable on this endpoint.`, `此入口未提供 ${scope} 的查询路由。`);
     }
-    const payload = await resp.json().catch((err) => {
+    let payload;
+    try {
+      payload = await resp.json();
+    } catch (err) {
       if (err.name !== "SyntaxError") throw err;
-      const en = activeLang === "en";
-      if (resp.status === 502) throw new Error(en ? "HTTP 502 (Bad Gateway)" : "HTTP 502（网关错误）");
-      throw new Error(en ? `HTTP ${resp.status}: Invalid server response.` : `HTTP ${resp.status}：服务器响应无效。`);
-    });
+      if (resp.status === 502) return fail("HTTP 502 (Bad Gateway)", "HTTP 502（网关错误）");
+      return fail(`HTTP ${resp.status}: Invalid server response.`, `HTTP ${resp.status}：服务器响应无效。`);
+    }
     if (request !== queryId) return;
     const dt = (performance.now() - t0).toFixed(1);
     if (!resp.ok || payload.status !== "success") {
       throw new Error(payload.error || `HTTP ${resp.status}`);
     }
-    errEl.hidden = true;
     const result = queryRows(payload.data);
     lastQuerySummary = { scope, resultType: payload.data?.resultType || "vector", count: result.length, elapsed: dt };
     renderQuerySummary();
@@ -1381,11 +1401,7 @@ async function runPromql() {
       tbody.append(tr);
     }
   } catch (err) {
-    if (request !== queryId) return;
-    errEl.hidden = false;
-    errEl.textContent = (activeLang === "en" ? "Query error: " : "查询失败：") + err.message;
-    clearQuerySummary();
-    tbody.replaceChildren();
+    fail(err.message);
   }
 }
 
@@ -1424,7 +1440,7 @@ document.addEventListener("DOMContentLoaded", () => {
   function clearQuery() {
     ++queryId;
     $("query-tbody").replaceChildren();
-    $("query-error").hidden = true;
+    clearQueryError();
     $("query-help").hidden = true;
     clearQuerySummary();
   }
