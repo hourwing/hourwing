@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 
 PROBE_PATH = Path(__file__).with_name("slow-disk-probe.py")
@@ -120,8 +121,11 @@ def status(
     p_log = default_log if plan_applied_log_id is None else plan_applied_log_id
 
     return {
+        "replication_factor": 2,
         "raft": {
             "leader": leader,
+            "plan_source_node": leader,
+            "plan_history": [] if last_completed is None else [deepcopy(last_completed)],
             "term": term,
             "catalog_version": version,
             "routing_applied_log_id": deepcopy(r_log),
@@ -480,7 +484,7 @@ class SlowDiskHoldTest(unittest.TestCase):
         hold_forged_done = self.hold()
         hold_forged_done.observe(clear_forged_done, 31.0, 1.0)
         self.assertIsNotNone(hold_forged_done.first_violation)
-        self.assertEqual(hold_forged_done.first_violation["reason"], "unverified plan completion")
+        self.assertEqual(hold_forged_done.first_violation["reason"], "inconsistent plan/routing snapshot")
 
         # 4. Inverted admitted_log_id > completed_log_id on completed plan.
         inverted_done = deepcopy(self.tail_done)
@@ -500,6 +504,87 @@ class SlowDiskHoldTest(unittest.TestCase):
         bad_hist_st["raft"]["routing_applied_log_id"] = make_log_id(index=41)
         bad_hist_st["raft"]["plan_applied_log_id"] = make_log_id(index=41)
         self.assertFalse(probe.plan_snapshot_bound(bad_hist_st["raft"]))
+
+    def test_settled_record_matches_history_and_first_completion(self):
+        for tail in (True, False):
+            for drift in ("record", "history", "both", "missing"):
+                with self.subTest(tail=tail, drift=drift):
+                    hold = self.hold() if tail else probe.EvacuationHold([], self.clear, 30, 90, 4, 300)
+                    hold.observe(self.clear, 31, 1)
+                    self.assertIsNone(hold.first_violation)
+                    sample = deepcopy(self.clear)
+                    raft = sample["raft"]
+                    if drift in ("record", "both"):
+                        raft["last_completed_plan"]["admitted_log_id"]["index"] -= 1
+                    if drift in ("history", "both"):
+                        raft["plan_history"][-1]["admitted_log_id"]["index"] -= 1
+                    if drift == "missing":
+                        raft.pop("plan_history")
+                    hold.observe(sample, 330, 300, end=True)
+                    self.assertIsNotNone(hold.first_violation)
+
+    def test_snapshot_checks_source_term_and_log_id_domain(self):
+        for node in (0, True, 4, 2**64):
+            self.assertFalse(probe.valid_log_id(make_log_id(node_id=node)))
+            self.assertFalse(probe.valid_plan_nodes(dict(self.tail_done, source_nodes=[node])))
+        self.assertFalse(probe.valid_log_id(make_log_id(index=2**64)))
+        self.assertFalse(probe.valid_log_id(make_log_id(term=2**64)))
+        self.assertFalse(probe.log_id_le(make_log_id(node_id=2), make_log_id(index=41)))
+        for source, term, node in ((2, 1, 1), (True, 1, 1), (1, 2, 1), (1, 1, 2)):
+            with self.subTest(source=source, term=term, node=node):
+                raft = deepcopy(self.clear["raft"])
+                raft["plan_source_node"] = source
+                for key in ("plan_applied_log_id", "routing_applied_log_id"):
+                    raft[key] = make_log_id(term, node, index=126)
+                self.assertFalse(probe.plan_snapshot_bound(raft))
+
+    def test_recovery_requires_complete_rf2_and_on_time_observation(self):
+        good = deepcopy(self.clear)
+        good["raft"]["slow_disk"]["suspect_nodes"] = []
+        for t, p, s in zip(good["tablets"], (1, 2, 3, 1), (2, 3, 1, 3)):
+            t.update(primary_node=p, secondary_node=s)
+        baseline = probe.routing_keys(good, 4)
+        self.assertEqual(baseline, {16: 0, 22: 0, 28: 0, 9: 0})
+
+        def elapsed(first, final, received):
+            with patch.object(probe, "get_status", side_effect=[first, final]), patch.object(
+                probe.time, "monotonic", side_effect=[10, 129.5, 10 + received]
+            ):
+                return probe.wait_for_recovery(1, baseline, 120)[0]
+
+        self.assertEqual(elapsed(good, good, 120), 120)
+        self.assertIsNone(elapsed(good, good, 120.001))
+        self.assertIsNone(elapsed(good, good, 121))
+        for change in (
+            lambda st: st.update(tablets=[]),
+            lambda st: st.update(replication_factor=1),
+            lambda st: st["tablets"][0].update(tablet_id=22),
+            lambda st: st["tablets"][0].update(tablet_id=17),
+            lambda st: st["tablets"][0].update(scope_group=1),
+            lambda st: st["tablets"][0].update(primary_node=True),
+            lambda st: st["tablets"][0].update(primary_node=4),
+            lambda st: st["tablets"][0].update(secondary_node=1),
+            lambda st: st["tablets"][0].update(epoch=0),
+            lambda st: st["raft"].update(plan_source_node=2),
+            lambda st: st["raft"].update(plan_snapshot_consistent=False),
+            lambda st: st["raft"]["slow_disk"].pop("suspect_nodes"),
+        ):
+            with self.subTest(line=change.__code__.co_firstlineno):
+                bad = deepcopy(good)
+                change(bad)
+                self.assertIsNone(elapsed(bad, good, 10))
+                self.assertIsNone(elapsed(good, bad, 10))
+        for key in ("primary_caught_up", "secondary_caught_up"):
+            bad = deepcopy(good)
+            bad["tablets"][0][key] = 1
+            self.assertIsNone(elapsed(good, bad, 10))
+
+    def test_query_range_rejects_numeric_label_matching_string(self):
+        audit = probe.verify_query_range_multiset(
+            {"w": "0"}, [(1000, 0)], [{"metric": {"w": 0}, "values": [[1, "0"]]}]
+        )
+        self.assertEqual(audit["malformed"], 1)
+        self.assertEqual(audit["missing"], 1)
 
     def test_truncated_503_incomplete_read_fails_in_normal_and_optimized_mode(self):
         # Reproduce a real http.client.HTTPResponse decoding a truncated 503 (`IncompleteRead`,
@@ -539,11 +624,13 @@ def mk_tab(tid, p, s, epoch=2):
         "epoch": epoch, "primary_caught_up": True, "secondary_caught_up": True,
         "secondary_backfill_started": False,
     }
-balanced = [mk_tab(0, 1, 2), mk_tab(1, 2, 3), mk_tab(2, 3, 1)]
-evacuated = [mk_tab(0, 2, 3, 3), mk_tab(1, 2, 3, 3), mk_tab(2, 3, 2, 3)]
+balanced = [mk_tab(3, 1, 2), mk_tab(1, 2, 3), mk_tab(2, 3, 1)]
+evacuated = [mk_tab(3, 2, 3, 3), mk_tab(1, 2, 3, 3), mk_tab(2, 3, 2, 3)]
 def mk_st(tabs, suspects):
     return {
+        "replication_factor": 2,
         "raft": {
+            "plan_source_node": 1, "plan_history": [done],
             "leader": 1, "term": 1, "catalog_version": 125,
             "routing_applied_log_id": log_id, "plan_metadata_present": True,
             "plan_catalog_version": 125, "plan_applied_log_id": log_id,

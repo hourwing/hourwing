@@ -15,6 +15,7 @@ Verifies W6 slow-disk F1/F2 guarantees end-to-end against a compiled `hourwing` 
 
 import argparse
 from collections import Counter
+from copy import deepcopy
 import importlib.util
 import json
 import math
@@ -79,11 +80,23 @@ def placement(st):
 
 
 def caught_up(st):
-    return all(t["primary_caught_up"] and t["secondary_caught_up"] for t in st["tablets"])
+    return bool(st["tablets"]) and all(
+        t.get("primary_caught_up") is True and t.get("secondary_caught_up") is True
+        for t in st["tablets"]
+    )
 
 
 def is_pos_int(value):
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+    return type(value) is int and 0 < value < 2**64
+
+
+def valid_node(value):
+    return type(value) is int and value in (1, 2, 3)
+
+
+def valid_plan_nodes(plan):
+    sources = plan.get("source_nodes")
+    return valid_node(plan.get("node")) and isinstance(sources, list) and all(map(valid_node, sources))
 
 
 def is_nonneg_int(value):
@@ -97,7 +110,7 @@ def valid_log_id(value):
     return (
         isinstance(leader_id, dict)
         and is_pos_int(leader_id.get("term"))
-        and is_pos_int(leader_id.get("node_id"))
+        and valid_node(leader_id.get("node_id"))
         and is_pos_int(value.get("index"))
     )
 
@@ -108,7 +121,7 @@ def log_id_le(lhs, rhs):
         return False
     lt, rt = lhs["leader_id"]["term"], rhs["leader_id"]["term"]
     li, ri = lhs["index"], rhs["index"]
-    if li > ri or lt > rt:
+    if li > ri or lt > rt or (lt == rt and lhs["leader_id"] != rhs["leader_id"]):
         return False
     if li == ri:
         return lhs == rhs
@@ -123,6 +136,8 @@ def plan_snapshot_bound(raft):
     metadata_present = raft.get("plan_metadata_present")
     routing_log_id = raft.get("routing_applied_log_id")
     plan_log_id = raft.get("plan_applied_log_id")
+    leader = raft.get("leader")
+    term = raft.get("term")
     if not (
         is_pos_int(version)
         and is_pos_int(plan_version)
@@ -132,23 +147,23 @@ def plan_snapshot_bound(raft):
         and valid_log_id(routing_log_id)
         and valid_log_id(plan_log_id)
         and routing_log_id == plan_log_id
+        and valid_node(leader)
+        and is_pos_int(term)
+        and valid_node(raft.get("plan_source_node"))
+        and raft["plan_source_node"] == leader
+        and plan_log_id["leader_id"] == {"term": term, "node_id": leader}
     ):
         return False
     history = raft.get("plan_history")
-    if history is not None:
-        if not isinstance(history, list):
-            return False
-        for item in history:
-            if not isinstance(item, dict):
-                return False
-            adm_log = item.get("admitted_log_id")
-            done_log = item.get("completed_log_id")
-            if not (
-                log_id_le(adm_log, done_log)
-                and log_id_le(done_log, plan_log_id)
-            ):
-                return False
-    return True
+    if not isinstance(history, list) or (history[-1] if history else None) != raft.get("last_completed_plan"):
+        return False
+    return all(
+        isinstance(item, dict)
+        and valid_plan_nodes(item)
+        and log_id_le(item.get("admitted_log_id"), item.get("completed_log_id"))
+        and log_id_le(item.get("completed_log_id"), plan_log_id)
+        for item in history
+    )
 
 
 def valid_active_plan(plan, raft):
@@ -174,8 +189,7 @@ def valid_active_plan(plan, raft):
         and log_id_le(admitted_log_id, applied_log_id)
         and plan.get("status") == "active"
         and plan.get("kind") in ("rebalance", "expansion")
-        and isinstance(plan.get("node"), int)
-        and not isinstance(plan.get("node"), bool)
+        and valid_plan_nodes(plan)
         and isinstance(plan.get("primaries"), list)
         and isinstance(plan.get("secondaries"), list)
     )
@@ -203,6 +217,7 @@ def valid_completed_plan(
         or not is_pos_int(admitted)
         or plan_id != admitted
         or plan_id != expected_plan_id
+        or not valid_plan_nodes(record)
         or record.get("outcome") != "completed"
         or not is_pos_int(completed_ver)
         or completed_ver <= admitted
@@ -215,14 +230,7 @@ def valid_completed_plan(
     ):
         return False
     if expected_plan is not None:
-        return (
-            record.get("kind") == expected_plan.get("kind")
-            and record.get("node") == expected_plan.get("node")
-            and record.get("primaries") == expected_plan.get("primaries")
-            and record.get("secondaries") == expected_plan.get("secondaries")
-            and admitted == expected_plan.get("admitted_catalog_version")
-            and admitted_log_id == expected_plan.get("admitted_log_id")
-        )
+        return same_plan_identity(record, expected_plan)
     return True
 
 
@@ -234,7 +242,7 @@ def verify_write_ledger(records):
 
 def verify_query_range_multiset(expected_metric, expected_points, result):
     """Verify strict response shape and full `(series, timestamp_ms, value)` multiset equality."""
-    expected_key = tuple(sorted((str(k), str(v)) for k, v in expected_metric.items()))
+    expected_key = tuple(sorted(expected_metric.items()))
     expected_counter = Counter()
     for ts_ms, val in expected_points:
         expected_counter[(expected_key, int(ts_ms), float(val))] += 1
@@ -257,11 +265,12 @@ def verify_query_range_multiset(expected_metric, expected_points, result):
         if (
             not isinstance(series, dict)
             or not isinstance(series.get("metric"), dict)
+            or not all(isinstance(v, str) for v in series["metric"].values())
             or not isinstance(series.get("values"), list)
         ):
             malformed += 1
             continue
-        series_key = tuple(sorted((str(k), str(v)) for k, v in series["metric"].items()))
+        series_key = tuple(sorted(series["metric"].items()))
         if series_key != expected_key:
             unexpected_series += 1
             malformed += 1
@@ -311,6 +320,8 @@ def same_plan_identity(lhs, rhs):
         and lhs.get("admitted_catalog_version") == rhs.get("admitted_catalog_version")
         and lhs.get("admitted_log_id") == rhs.get("admitted_log_id")
         and lhs.get("kind") == rhs.get("kind")
+        and lhs.get("reason") == rhs.get("reason")
+        and lhs.get("source_nodes") == rhs.get("source_nodes")
         and lhs.get("node") == rhs.get("node")
         and lhs.get("primaries") == rhs.get("primaries")
         and lhs.get("secondaries") == rhs.get("secondaries")
@@ -421,7 +432,7 @@ class EvacuationHold:
         self.pending = None
         self.pending_plan_id = None
         self.baseline_plan_id = None
-        self.completed_catalog_version = None
+        self.completed_plan = None
         self.settled_catalog_version = None
         self.deadline = deadline
         self.target_seconds = target_seconds
@@ -446,7 +457,7 @@ class EvacuationHold:
                     max_ver=self.version,
                     applied_log_id=raft.get("plan_applied_log_id"),
                 ):
-                    self.completed_catalog_version = last_done["completed_catalog_version"]
+                    self.completed_plan = deepcopy(last_done)
                     self.settled_catalog_version = self.version
         self.observe(evac, now)
 
@@ -496,7 +507,7 @@ class EvacuationHold:
                 applied_log_id=applied_log_id,
             ):
                 return "unverified plan completion"
-            self.completed_catalog_version = last_done["completed_catalog_version"]
+            self.completed_plan = deepcopy(last_done)
             self.settled_catalog_version = version
             self.pending = None
             self.pending_plan_id = None
@@ -510,12 +521,12 @@ class EvacuationHold:
         if plan is not None:
             return "new or unproven plan"
         if (
-            self.completed_catalog_version is None
+            self.completed_plan is None
+            or last_done != self.completed_plan
             or not valid_completed_plan(
                 last_done,
                 self.baseline_plan_id,
-                min_ver=self.completed_catalog_version,
-                max_ver=self.completed_catalog_version,
+                max_ver=version,
                 applied_log_id=applied_log_id,
             )
         ):
@@ -575,6 +586,65 @@ class EvacuationHold:
             reason = "incomplete sustained hold"
         if reason and self.first_violation is None:
             self.first_violation = {**sample, "reason": reason, "catalog_version": raft["catalog_version"]}
+
+
+def routing_keys(st, count):
+    """Return the complete RF2 tablet identity set, or None for invalid routing evidence."""
+    tabs = st.get("tablets")
+    if not isinstance(tabs, list) or not tabs or len(tabs) != count or st.get("replication_factor") != 2:
+        return None
+    keys = {}
+    for t in tabs:
+        if not isinstance(t, dict):
+            return None
+        tid, scope = t.get("tablet_id"), t.get("scope_group")
+        p, s = t.get("primary_node"), t.get("secondary_node")
+        if not (
+            is_pos_int(tid) and tid not in keys and is_nonneg_int(scope)
+            and is_pos_int(t.get("epoch")) and valid_node(p) and valid_node(s) and p != s
+        ):
+            return None
+        keys[tid] = scope
+    return keys
+
+
+def recovery_state(st, baseline):
+    """None means invalid evidence. False means a valid snapshot is still converging."""
+    raft = st.get("raft")
+    if not isinstance(raft, dict) or not isinstance(raft.get("slow_disk"), dict):
+        return None
+    suspects = raft["slow_disk"].get("suspect_nodes")
+    if not (
+        baseline
+        and routing_keys(st, len(baseline)) == baseline
+        and plan_snapshot_bound(raft)
+        and isinstance(suspects, list)
+    ):
+        return None
+    if suspects or not caught_up(st):
+        return False
+    _, _, p, s = tablet_counts(st)
+    return max(p) - min(p) <= 1 and max(s) - min(s) <= 1
+
+
+def wait_for_recovery(port, baseline, timeout):
+    started = time.monotonic()
+    deadline = started + timeout
+    elapsed = None
+    while time.monotonic() < deadline:
+        st = get_status(port)
+        received = time.monotonic()
+        if received > deadline:
+            break
+        state = recovery_state(st, baseline)
+        if state is None:
+            break
+        if state:
+            elapsed = round(received - started, 2)
+            break
+        time.sleep(0.5)
+    final = get_status(port)
+    return (elapsed if recovery_state(final, baseline) else None), final
 
 
 def run(args, work):
@@ -692,6 +762,9 @@ def run(args, work):
         time.sleep(args.baseline_seconds)
         t_inject = time.monotonic() - origin
         st_before = get_status(status_port)
+        baseline = routing_keys(st_before, args.tablets)
+        if not baseline or not plan_snapshot_bound(st_before["raft"]):
+            raise RuntimeError("invalid baseline routing or plan snapshot")
 
         # Phase 2: inject sustained slow-disk delay on node 1 and wait for full evacuation
         delay_file.write_text(str(args.delay_ms))
@@ -744,22 +817,7 @@ def run(args, work):
 
         # Phase 3: clear slow disk -> verify local recovery probes clear suspicion & rebalance
         delay_file.write_text("0")
-        t_rebalanced = None
-        deadline = time.monotonic() + args.rebalance_timeout
-        while time.monotonic() < deadline:
-            st = get_status(status_port)
-            _, _, p, s = tablet_counts(st)
-            suspects = st["raft"].get("slow_disk", {}).get("suspect_nodes", [])
-            if (
-                caught_up(st)
-                and (1 not in suspects)
-                and (max(p) - min(p) <= 1)
-                and (max(s) - min(s) <= 1)
-            ):
-                t_rebalanced = round((time.monotonic() - origin) - t_heal, 2)
-                break
-            time.sleep(0.5)
-        st_after = get_status(status_port)
+        t_rebalanced, st_after = wait_for_recovery(status_port, baseline, args.rebalance_timeout)
 
         stop.set()
         for th in threads:
