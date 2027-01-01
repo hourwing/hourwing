@@ -514,10 +514,11 @@ impl ProductNode {
         let expansion = self.expansion.clone();
         let control = self.control.clone();
         let runtime = self.runtime.clone();
-        let read_slots = runtime.config().memory.read_slots();
+        let memory = runtime.config().memory;
         let server = tokio::spawn(self.rpc.clone().serve_budgeted(
             listener,
-            read_slots,
+            memory.read_slots(),
+            memory.query_bytes(),
             move |peer, method, body| {
                 let control = control.clone();
                 let runtime = runtime.clone();

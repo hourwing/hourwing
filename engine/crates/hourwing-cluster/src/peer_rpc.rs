@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::io::{self, Write};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -167,6 +167,14 @@ struct Limits {
     replica_bytes: usize,
     data_bytes: usize,
     streams_per_connection: usize,
+    /// Per-connection cap on queued outbound reply bytes.
+    conn_outbound_bytes: usize,
+    /// Server-wide cap on queued outbound reply bytes across all connections.
+    server_outbound_bytes: usize,
+    /// Per-connection cap on queued outbound reply messages.
+    conn_outbound_messages: usize,
+    /// Maximum time a server connection writer may stall without write progress.
+    write_timeout: Duration,
     /// A connection closes when a whole frame, even a ping, takes longer than this.
     idle: Duration,
 }
@@ -185,6 +193,10 @@ const LIMITS: Limits = Limits {
     replica_bytes: 128 << 20,
     data_bytes: 512 << 20,
     streams_per_connection: 256,
+    conn_outbound_bytes: 32 << 20,
+    server_outbound_bytes: 128 << 20,
+    conn_outbound_messages: 512,
+    write_timeout: DATA_TIMEOUT,
     idle: Duration::from_secs(30),
 };
 
@@ -972,6 +984,7 @@ impl PeerRpc {
         self,
         listener: TcpListener,
         read_slots: usize,
+        query_bytes: usize,
         handle: F,
     ) where
         F: Fn(u64, u8, PeerBody) -> Fut + Clone + Send + Sync + 'static,
@@ -981,11 +994,17 @@ impl PeerRpc {
         // Admit read_slots + read_waiters at transport level so the storage
         // scheduler's per-ScopeId weighted fair queue enforces `read_slots`
         // fairly instead of blocking blindly FIFO before decoding the scope.
+        // Also scale outbound reply budgets with the node's query memory budget
+        // so one slow consumer cannot pin all node query memory.
+        let conn_outbound_bytes = (query_bytes / 4).clamp(2 << 20, LIMITS.conn_outbound_bytes);
+        let server_outbound_bytes = (query_bytes / 2).clamp(4 << 20, LIMITS.server_outbound_bytes);
         let limits = Limits {
             reads: read_slots
                 .saturating_add(LIMITS.read_waiters)
                 .clamp(1, LIMITS.reads + LIMITS.read_waiters),
             read_waiters: 0,
+            conn_outbound_bytes,
+            server_outbound_bytes,
             ..LIMITS
         };
         self.serve_with(listener, handle, limits).await
@@ -1713,6 +1732,27 @@ impl Outbox {
         }
     }
 
+    /// Removes a queued server reply for `stream` if its `KIND_REPLY` header
+    /// has not been framed yet, returning its payload so callers can drop it
+    /// outside locks without breaking wire frame framing.
+    fn cancel_unsent_reply(&mut self, stream: u32) -> Option<Bytes> {
+        if let Some(i) = self
+            .small
+            .iter()
+            .position(|m| m.stream == stream && m.method.is_none() && !m.head_sent)
+        {
+            return self.small.remove(i).map(|m| m.body);
+        }
+        if let Some(i) = self
+            .active
+            .iter()
+            .position(|m| m.stream == stream && m.method.is_none() && !m.head_sent)
+        {
+            return self.active.remove(i).map(|m| m.body);
+        }
+        None
+    }
+
     fn pop_next(&mut self) -> Option<Outgoing> {
         if !self.small.is_empty() && (self.active.is_empty() || self.small_streak < SMALL_BURST) {
             self.small_streak += 1;
@@ -1724,9 +1764,18 @@ impl Outbox {
 
     /// Appends control frames, then one chunk per message in turn until `batch` is full.
     fn fill(&mut self, batch: &mut Vec<u8>) {
+        let _ = self.fill_counting(batch);
+    }
+
+    /// Like [`Self::fill`], additionally reporting server reply messages whose
+    /// final chunk was framed into `batch` along with their owned payloads.
+    fn fill_counting(&mut self, batch: &mut Vec<u8>) -> (usize, usize, Vec<Bytes>) {
         while let Some((stream, kind)) = self.signals.pop_front() {
             put_frame(batch, stream, kind, &[], &[]);
         }
+        let mut completed_msgs = 0usize;
+        let mut completed_bytes = 0usize;
+        let mut completed_bodies = Vec::new();
         while batch.len() < BATCH {
             let Some(mut message) = self.pop_next() else {
                 break;
@@ -1756,8 +1805,13 @@ impl Outbox {
             message.offset = end;
             if message.offset < message.body.len() {
                 self.active.push_back(message);
+            } else if message.method.is_none() {
+                completed_msgs += 1;
+                completed_bytes += message.body.len();
+                completed_bodies.push(message.body);
             }
         }
+        (completed_msgs, completed_bytes, completed_bodies)
     }
 }
 
@@ -1810,6 +1864,367 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     }
 }
 
+const MAX_PENDING_SIGNALS: usize = 1024;
+const ERROR_REPLY_HEADROOM: usize = 64 << 10;
+const CONTROL_REPLY_HEADROOM: usize = 1 << 20;
+
+enum PushOutcome {
+    Pushed,
+    Full(Bytes),
+    Closed(Bytes),
+}
+
+#[derive(Default)]
+struct ConnOutboundState {
+    outbox: Outbox,
+    /// Total reply bytes queued in `outbox` plus `writing_bytes` currently in flight in the writer.
+    queued_bytes: usize,
+    /// Reply bytes currently inside an in-progress `wr.write_all(&batch)`.
+    writing_bytes: usize,
+    /// Queued reply messages still inside `outbox`.
+    queued_messages: usize,
+    closed: bool,
+    overloaded: bool,
+}
+
+/// Byte-bounded outbound reply queue for one server connection.
+struct ConnOutbound {
+    state: Mutex<ConnOutboundState>,
+    conn_limit: usize,
+    msg_limit: usize,
+    server_used: Arc<AtomicUsize>,
+    server_limit: usize,
+    server_space: Arc<tokio::sync::Notify>,
+    write_timeout: Duration,
+    wake_writer: tokio::sync::Notify,
+    conn_space: tokio::sync::Notify,
+    wake_closed: tokio::sync::Notify,
+}
+
+impl ConnOutbound {
+    fn new(server: &Server) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ConnOutboundState::default()),
+            conn_limit: server.conn_outbound_bytes,
+            msg_limit: server.conn_outbound_messages,
+            server_used: Arc::clone(&server.outbound_bytes),
+            server_limit: server.server_outbound_bytes,
+            server_space: Arc::clone(&server.outbound_space),
+            write_timeout: server.write_timeout,
+            wake_writer: tokio::sync::Notify::new(),
+            conn_space: tokio::sync::Notify::new(),
+            wake_closed: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn try_reserve_server(&self, bytes: usize, headroom: usize) -> bool {
+        let cap = self.server_limit.saturating_add(headroom);
+        let mut cur = self.server_used.load(Ordering::Acquire);
+        loop {
+            if cur != 0 && cur.saturating_add(bytes) > cap {
+                return false;
+            }
+            match self.server_used.compare_exchange_weak(
+                cur,
+                cur.saturating_add(bytes),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release_server(&self, bytes: usize) {
+        if bytes > 0 {
+            self.server_used.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+
+    fn wake_space(&self) {
+        self.conn_space.notify_waiters();
+        self.server_space.notify_waiters();
+    }
+
+    #[cfg(test)]
+    fn is_closed(&self) -> bool {
+        self.state.lock().closed
+    }
+
+    fn is_overloaded_closed(&self) -> bool {
+        self.state.lock().overloaded
+    }
+
+    fn is_conn_overloaded(&self) -> bool {
+        let state = self.state.lock();
+        state.closed
+            || state.queued_bytes >= self.conn_limit
+            || state.queued_messages >= self.msg_limit
+    }
+
+    fn is_server_overloaded(&self) -> bool {
+        self.server_used.load(Ordering::Acquire) >= self.server_limit
+    }
+
+    fn push_signal(&self, stream: u32, kind: u8) {
+        let mut state = self.state.lock();
+        if state.closed {
+            return;
+        }
+        if state.outbox.signals.len() >= MAX_PENDING_SIGNALS {
+            drop(state);
+            self.close(true);
+            return;
+        }
+        state.outbox.push(Out::Signal { stream, kind });
+        drop(state);
+        self.wake_writer.notify_one();
+    }
+
+    fn try_push_reply(&self, stream: u32, body: Bytes, is_control: bool) -> PushOutcome {
+        let len = body.len();
+        let mut state = self.state.lock();
+        if state.closed {
+            return PushOutcome::Closed(body);
+        }
+        let conn_ok = state.queued_bytes == 0
+            || (state.queued_bytes.saturating_add(len) <= self.conn_limit
+                && state.queued_messages < self.msg_limit);
+        if !conn_ok {
+            return PushOutcome::Full(body);
+        }
+        let server_headroom = if is_control {
+            CONTROL_REPLY_HEADROOM
+        } else {
+            0
+        };
+        if !self.try_reserve_server(len, server_headroom) {
+            return PushOutcome::Full(body);
+        }
+        state.outbox.push(Out::Message {
+            stream,
+            method: None,
+            body,
+            grant: false,
+        });
+        state.queued_bytes = state.queued_bytes.saturating_add(len);
+        state.queued_messages += 1;
+        drop(state);
+        self.wake_writer.notify_one();
+        PushOutcome::Pushed
+    }
+
+    /// Best-effort bounded push for immediate admission rejection errors.
+    /// Closes the connection if even bounded error headroom is exhausted.
+    fn try_push_error(&self, stream: u32, body: Bytes) {
+        let len = body.len();
+        let mut state = self.state.lock();
+        if state.closed {
+            drop(state);
+            drop(body);
+            return;
+        }
+        let cap = self.conn_limit.saturating_add(ERROR_REPLY_HEADROOM);
+        let conn_ok = state.queued_bytes == 0
+            || (state.queued_bytes.saturating_add(len) <= cap
+                && state.queued_messages < self.msg_limit);
+        if !conn_ok || !self.try_reserve_server(len, ERROR_REPLY_HEADROOM) {
+            drop(state);
+            drop(body);
+            self.close(true);
+            return;
+        }
+        state.outbox.push(Out::Message {
+            stream,
+            method: None,
+            body,
+            grant: false,
+        });
+        state.queued_bytes = state.queued_bytes.saturating_add(len);
+        state.queued_messages += 1;
+        drop(state);
+        self.wake_writer.notify_one();
+    }
+
+    fn cancel_unsent_reply(&self, stream: u32) {
+        let removed = {
+            let mut state = self.state.lock();
+            if state.closed {
+                return;
+            }
+            let Some(body) = state.outbox.cancel_unsent_reply(stream) else {
+                return;
+            };
+            let len = body.len();
+            state.queued_bytes -= len;
+            state.queued_messages -= 1;
+            self.release_server(len);
+            body
+        };
+        drop(removed);
+        self.wake_space();
+    }
+
+    fn fill_batch(&self, batch: &mut Vec<u8>) -> Option<(usize, Vec<Bytes>)> {
+        let mut state = self.state.lock();
+        if state.closed {
+            return None;
+        }
+        let (done_msgs, done_bytes, done_bodies) = state.outbox.fill_counting(batch);
+        state.queued_messages -= done_msgs;
+        state.writing_bytes = state.writing_bytes.saturating_add(done_bytes);
+        Some((done_bytes, done_bodies))
+    }
+
+    fn finish_batch(&self, done_bytes: usize) {
+        if done_bytes == 0 {
+            return;
+        }
+        {
+            let mut state = self.state.lock();
+            if state.closed {
+                return;
+            }
+            state.writing_bytes -= done_bytes;
+            state.queued_bytes -= done_bytes;
+            self.release_server(done_bytes);
+        }
+        self.wake_space();
+    }
+
+    fn close(&self, overloaded: bool) {
+        let drained = {
+            let mut state = self.state.lock();
+            if state.closed {
+                state.overloaded |= overloaded;
+                return;
+            }
+            state.closed = true;
+            state.overloaded |= overloaded;
+            let leaked = state.queued_bytes;
+            state.queued_bytes = 0;
+            state.writing_bytes = 0;
+            state.queued_messages = 0;
+            let outbox = std::mem::take(&mut state.outbox);
+            self.release_server(leaked);
+            outbox
+        };
+        drop(drained);
+        self.wake_writer.notify_waiters();
+        self.wake_closed.notify_waiters();
+        self.wake_space();
+    }
+
+    #[cfg(test)]
+    fn try_recv_test_reply(&self) -> Option<(u32, Bytes)> {
+        let (stream, body) = {
+            let mut state = self.state.lock();
+            let msg = state.outbox.pop_next()?;
+            let len = msg.body.len();
+            state.queued_bytes -= len;
+            state.queued_messages -= 1;
+            self.release_server(len);
+            (msg.stream, msg.body)
+        };
+        self.wake_space();
+        Some((stream, body))
+    }
+
+    #[cfg(test)]
+    async fn recv_test_reply(&self) -> Option<(u32, Bytes)> {
+        loop {
+            let wake = self.wake_writer.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            if let Some(reply) = self.try_recv_test_reply() {
+                return Some(reply);
+            }
+            if self.is_closed() {
+                return None;
+            }
+            wake.await;
+        }
+    }
+}
+
+impl Drop for ConnOutbound {
+    fn drop(&mut self) {
+        self.close(false);
+    }
+}
+
+async fn write_server_frames<W: AsyncWrite + Unpin>(
+    mut wr: W,
+    outbound: Arc<ConnOutbound>,
+    write_timeout: Duration,
+) -> io::Result<()> {
+    let mut batch = Vec::with_capacity(BATCH + FRAME_HEADER_LEN + MAX_FRAME);
+    let mut unflushed = false;
+    loop {
+        let wake = outbound.wake_writer.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+
+        let Some((done_bytes, done_bodies)) = outbound.fill_batch(&mut batch) else {
+            return if outbound.is_overloaded_closed() {
+                Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "peer outbound queue overloaded",
+                ))
+            } else {
+                Ok(())
+            };
+        };
+
+        if !batch.is_empty() {
+            let res = tokio::time::timeout(write_timeout, wr.write_all(&batch)).await;
+            batch.clear();
+            drop(done_bodies);
+            match res {
+                Ok(Ok(())) => {
+                    outbound.finish_batch(done_bytes);
+                    unflushed = true;
+                    continue;
+                }
+                Ok(Err(err)) => {
+                    outbound.close(false);
+                    return Err(err);
+                }
+                Err(_) => {
+                    outbound.close(true);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "peer connection write timed out",
+                    ));
+                }
+            }
+        }
+
+        if unflushed {
+            match tokio::time::timeout(write_timeout, wr.flush()).await {
+                Ok(Ok(())) => {
+                    unflushed = false;
+                    continue;
+                }
+                Ok(Err(err)) => {
+                    outbound.close(false);
+                    return Err(err);
+                }
+                Err(_) => {
+                    outbound.close(true);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "peer connection flush timed out",
+                    ));
+                }
+            }
+        }
+
+        wake.await;
+    }
+}
+
 type Reply = Result<Bytes, String>;
 type Handler =
     Arc<dyn Fn(u64, u8, PeerBody) -> Pin<Box<dyn Future<Output = Reply> + Send>> + Send + Sync>;
@@ -1820,6 +2235,10 @@ struct Server {
     nodes: PeerDirectory,
     refusals: Refusals,
     streams_per_connection: usize,
+    conn_outbound_bytes: usize,
+    server_outbound_bytes: usize,
+    conn_outbound_messages: usize,
+    write_timeout: Duration,
     idle: Duration,
     control: Arc<Semaphore>,
     data: Arc<Semaphore>,
@@ -1837,6 +2256,8 @@ struct Server {
     control_bytes: Arc<Semaphore>,
     replica_bytes: Arc<Semaphore>,
     data_bytes: Arc<Semaphore>,
+    outbound_bytes: Arc<AtomicUsize>,
+    outbound_space: Arc<tokio::sync::Notify>,
     read_cancelled_before_dispatch: Arc<AtomicU64>,
 }
 
@@ -1859,48 +2280,128 @@ impl Drop for Running {
     }
 }
 
-/// One accepted connection: its writer and the streams whose handlers run.
+/// One accepted connection: its byte-bounded writer queue and the streams whose handlers run.
 struct Conn {
-    out: mpsc::UnboundedSender<Out>,
+    outbound: Arc<ConnOutbound>,
     /// Dropping a `Running` entry cancels its stream: primary writes abort,
     /// cancellable reads observe `StreamCancel`, and other streams lose their reply.
     running: Mutex<HashMap<u32, Running>>,
 }
 
 impl Conn {
-    fn reply(&self, stream: u32, method: u8, result: Reply) {
-        let body = match result {
+    fn new(server: &Server) -> Arc<Self> {
+        Arc::new(Self {
+            outbound: ConnOutbound::new(server),
+            running: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn encode_reply_body(method: u8, result: Reply) -> Bytes {
+        match result {
             Ok(bytes) if bytes.is_empty() => error_reply("empty peer response".into()),
             Ok(bytes) if bytes.len() <= reply_limit(method) => bytes,
             Ok(_) => error_reply("peer response exceeds frame limit".into()),
             Err(error) => error_reply(error),
-        };
-        let _ = self.out.send(Out::Message {
-            stream,
-            method: None,
-            body,
-            grant: false,
-        });
+        }
     }
 
-    /// Answers a stream that its client has not cancelled. Checks `Arc::ptr_eq`
-    /// so an old cancelled task cannot remove or answer a reused stream ID.
-    fn finish(&self, stream: u32, method: u8, cancel: &Arc<StreamCancel>, outcome: Option<Reply>) {
-        let removed = {
-            let mut running = self.running.lock();
-            if running
-                .get(&stream)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.stream_cancel, cancel))
-            {
-                running.remove(&stream)
-            } else {
-                None
-            }
+    fn reply_error(&self, stream: u32, error: String) {
+        self.outbound.try_push_error(stream, error_reply(error));
+    }
+
+    fn remove_running(&self, stream: u32, cancel: &Arc<StreamCancel>) -> Option<Running> {
+        let mut running = self.running.lock();
+        if running
+            .get(&stream)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.stream_cancel, cancel))
+        {
+            running.remove(&stream)
+        } else {
+            None
+        }
+    }
+
+    /// Answers a stream that its client has not cancelled, applying bounded
+    /// outbound backpressure and dropping the payload immediately on cancel,
+    /// close, or backpressure timeout. Checks `Arc::ptr_eq` so an old cancelled
+    /// task cannot remove or answer a reused stream ID.
+    async fn finish(
+        &self,
+        stream: u32,
+        method: u8,
+        cancel: &Arc<StreamCancel>,
+        outcome: Option<Reply>,
+    ) {
+        let Some(result) = outcome else {
+            drop(self.remove_running(stream, cancel));
+            return;
         };
-        let live = removed.is_some();
-        drop(removed);
-        if let (true, Some(result)) = (live, outcome) {
-            self.reply(stream, method, result);
+
+        let mut body = Self::encode_reply_body(method, result);
+        let is_control = is_control_method(method);
+        let backpressure_deadline = tokio::time::Instant::now() + self.outbound.write_timeout;
+
+        loop {
+            let conn_space = self.outbound.conn_space.notified();
+            let server_space = self.outbound.server_space.notified();
+            let closed = self.outbound.wake_closed.notified();
+            tokio::pin!(conn_space);
+            tokio::pin!(server_space);
+            tokio::pin!(closed);
+            conn_space.as_mut().enable();
+            server_space.as_mut().enable();
+            closed.as_mut().enable();
+
+            // Lock order is strictly `running` -> `outbound` to prevent ABBA
+            // deadlocks and close any race between `finish` and `KIND_CANCEL`.
+            let retry_body = {
+                let mut running = self.running.lock();
+                if !running
+                    .get(&stream)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.stream_cancel, cancel))
+                {
+                    drop(running);
+                    drop(body);
+                    return;
+                }
+                match self.outbound.try_push_reply(stream, body, is_control) {
+                    PushOutcome::Pushed => {
+                        let removed = running.remove(&stream);
+                        drop(running);
+                        drop(removed);
+                        return;
+                    }
+                    PushOutcome::Closed(b) => {
+                        let removed = running.remove(&stream);
+                        drop(running);
+                        drop(removed);
+                        drop(b);
+                        return;
+                    }
+                    PushOutcome::Full(b) => b,
+                }
+            };
+            body = retry_body;
+
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    drop(self.remove_running(stream, cancel));
+                    drop(body);
+                    return;
+                }
+                () = closed => {
+                    drop(body);
+                    return;
+                }
+                () = tokio::time::sleep_until(backpressure_deadline) => {
+                    self.outbound.close(true);
+                    drop(body);
+                    return;
+                }
+                () = conn_space => {}
+                () = server_space => {}
+            }
         }
     }
 }
@@ -1974,6 +2475,10 @@ impl Server {
             nodes,
             refusals: Refusals::default(),
             streams_per_connection: limits.streams_per_connection,
+            conn_outbound_bytes: limits.conn_outbound_bytes,
+            server_outbound_bytes: limits.server_outbound_bytes,
+            conn_outbound_messages: limits.conn_outbound_messages,
+            write_timeout: limits.write_timeout,
             idle: limits.idle,
             control: semaphore(limits.control),
             data: semaphore(limits.data),
@@ -1991,6 +2496,8 @@ impl Server {
             control_bytes: semaphore(limits.control_bytes),
             replica_bytes: semaphore(limits.replica_bytes),
             data_bytes: semaphore(limits.data_bytes),
+            outbound_bytes: Arc::new(AtomicUsize::new(0)),
+            outbound_space: Arc::new(tokio::sync::Notify::new()),
             read_cancelled_before_dispatch,
         }
     }
@@ -2002,12 +2509,12 @@ impl Server {
         mut revocation: RevocationWatch,
     ) -> io::Result<()> {
         let (rd, wr) = tokio::io::split(tls);
-        let (out, rx) = mpsc::unbounded_channel();
-        let conn = Arc::new(Conn {
-            out,
-            running: Mutex::new(HashMap::new()),
-        });
-        let mut writer = AbortOnDrop(tokio::spawn(write_frames(wr, rx)));
+        let conn = Conn::new(&self);
+        let mut writer = AbortOnDrop(tokio::spawn(write_server_frames(
+            wr,
+            Arc::clone(&conn.outbound),
+            self.write_timeout,
+        )));
         let result = tokio::select! {
             result = Arc::clone(&self).read_requests(rd, sender, Arc::clone(&conn)) => result,
             joined = &mut writer.0 => joined.map_err(io::Error::other).and_then(|r| r),
@@ -2020,7 +2527,8 @@ impl Server {
                 Err(revoked_peer())
             }
         };
-        // Cancels every running stream of the connection outside the lock.
+        // Immediately drain queued outbound buffers and cancel every running stream outside locks.
+        conn.outbound.close(false);
         let drained = std::mem::take(&mut *conn.running.lock());
         drop(drained);
         result
@@ -2102,12 +2610,10 @@ impl Server {
                 receiving.remove(&stream);
                 let removed = conn.running.lock().remove(&stream);
                 drop(removed);
+                conn.outbound.cancel_unsent_reply(stream);
             }
             KIND_PING if len == 0 => {
-                let _ = conn.out.send(Out::Signal {
-                    stream,
-                    kind: KIND_PONG,
-                });
+                conn.outbound.push_signal(stream, KIND_PONG);
             }
             _ => return Err(invalid("unexpected peer frame")),
         }
@@ -2128,7 +2634,7 @@ impl Server {
         let (gate, credit) = match self.gate(conn, sender, method, total) {
             Ok(admitted) => admitted,
             Err(error) => {
-                conn.reply(stream, method, Err(error));
+                conn.reply_error(stream, error);
                 return (!needs_grant(method)).then_some(Receiving {
                     inbound: Inbound::Discard { remaining: total },
                     deliver: None,
@@ -2188,6 +2694,12 @@ impl Server {
             return Err("peer RPC method is not allowed for gateways".into());
         }
         if conn.running.lock().len() >= self.streams_per_connection {
+            return Err(BUSY.into());
+        }
+        if !is_raft_method(method)
+            && (conn.outbound.is_conn_overloaded()
+                || (!is_control_method(method) && conn.outbound.is_server_overloaded()))
+        {
             return Err(BUSY.into());
         }
         let try_permit = |semaphore: &Arc<Semaphore>| {
@@ -2280,7 +2792,7 @@ impl StreamTask {
         } else {
             self.data().await
         };
-        conn.finish(stream, method, &stream_cancel, outcome);
+        conn.finish(stream, method, &stream_cancel, outcome).await;
     }
 
     async fn control(self) -> Option<Reply> {
@@ -2567,10 +3079,7 @@ impl StreamTask {
             if let Some(granted) = &granted {
                 granted.store(true, Ordering::Release);
             }
-            let _ = conn.out.send(Out::Signal {
-                stream,
-                kind: KIND_GRANT,
-            });
+            conn.outbound.push_signal(stream, KIND_GRANT);
             let bytes = body.await.ok()?;
             let decoder = Arc::clone(&server.decoders).acquire_owned().await.ok()?;
             Some(PeerBody {
@@ -2698,6 +3207,10 @@ mod tests {
         replica_bytes: 64 << 20,
         data_bytes: 64 << 20,
         streams_per_connection: 64,
+        conn_outbound_bytes: 3 << 20,
+        server_outbound_bytes: 6 << 20,
+        conn_outbound_messages: 128,
+        write_timeout: Duration::from_millis(1500),
         idle: Duration::from_secs(30),
     };
 
@@ -3083,11 +3596,7 @@ mod tests {
             },
             Arc::new(AtomicU64::new(0)),
         ));
-        let (out, mut replies) = mpsc::unbounded_channel();
-        let conn = Arc::new(Conn {
-            out,
-            running: Mutex::default(),
-        });
+        let conn = Conn::new(&server);
         let send = |stream, method| {
             let incoming = server
                 .admit(&conn, stream, 1, method, 1, tokio::time::Instant::now())
@@ -3096,8 +3605,11 @@ mod tests {
                 deliver.send(vec![0]).unwrap();
             }
         };
-        async fn next(rx: &mut mpsc::UnboundedReceiver<Out>) -> io::Result<u8> {
-            let Some(Out::Message { body, .. }) = timeout(TIMEOUT, rx.recv()).await.unwrap() else {
+        async fn next(conn: &Conn) -> io::Result<u8> {
+            let Some((_, body)) = timeout(TIMEOUT, conn.outbound.recv_test_reply())
+                .await
+                .unwrap()
+            else {
                 panic!("expected a peer reply");
             };
             decode_reply(&body)
@@ -3108,17 +3620,17 @@ mod tests {
         let first = timeout(TIMEOUT, entered.recv()).await.unwrap().unwrap();
         let second = timeout(TIMEOUT, entered.recv()).await.unwrap().unwrap();
         for _ in 0..2 {
-            let error = next(&mut replies).await.unwrap_err();
+            let error = next(&conn).await.unwrap_err();
             assert!(error.to_string().contains("deadline"), "{error}");
         }
         // Both handlers are still blocked after the server answered. A third
         // probe gets no queue entry, and both regular data slots remain free.
         send(3, KNOWN_SERIES);
-        assert_eq!(next(&mut replies).await.unwrap_err().to_string(), BUSY);
+        assert_eq!(next(&conn).await.unwrap_err().to_string(), BUSY);
         assert_eq!(server.data.available_permits(), 2);
         for (stream, method) in [(4, REPLICATE), (5, READ)] {
             send(stream, method);
-            assert_eq!(next(&mut replies).await.unwrap(), method);
+            assert_eq!(next(&conn).await.unwrap(), method);
         }
         first.send(()).unwrap();
         second.send(()).unwrap();
@@ -3135,7 +3647,7 @@ mod tests {
             .unwrap()
             .send(())
             .unwrap();
-        assert_eq!(next(&mut replies).await.unwrap(), KNOWN_SERIES);
+        assert_eq!(next(&conn).await.unwrap(), KNOWN_SERIES);
     }
 
     #[tokio::test]
@@ -3152,11 +3664,7 @@ mod tests {
             TEST_LIMITS,
             Arc::new(AtomicU64::new(0)),
         ));
-        let (out, mut replies) = mpsc::unbounded_channel();
-        let conn = Arc::new(Conn {
-            out,
-            running: Mutex::default(),
-        });
+        let conn = Conn::new(&server);
         // Queue both complete bodies before the single-thread runtime can
         // poll either stream. One expired in the queue and one was cancelled.
         let now = tokio::time::Instant::now();
@@ -3167,9 +3675,9 @@ mod tests {
             incoming.deliver.unwrap().send(vec![0]).unwrap();
         }
         conn.running.lock().remove(&2);
-        let Some(Out::Message {
-            stream: 1, body, ..
-        }) = timeout(TIMEOUT, replies.recv()).await.unwrap()
+        let Some((1, body)) = timeout(TIMEOUT, conn.outbound.recv_test_reply())
+            .await
+            .unwrap()
         else {
             panic!("expected an expired membership reply");
         };
@@ -3184,7 +3692,7 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(calls.load(Ordering::Relaxed), 0);
-        assert!(replies.try_recv().is_err());
+        assert!(conn.outbound.try_recv_test_reply().is_none());
     }
 
     #[tokio::test]
@@ -3200,11 +3708,7 @@ mod tests {
             TEST_LIMITS,
             Arc::new(AtomicU64::new(0)),
         ));
-        let (out, mut replies) = mpsc::unbounded_channel();
-        let conn = Arc::new(Conn {
-            out,
-            running: Mutex::default(),
-        });
+        let conn = Conn::new(&server);
         let now = tokio::time::Instant::now();
         for (stream, accepted) in [(1, now - TIMEOUT), (2, now), (3, now)] {
             let incoming = server
@@ -3214,9 +3718,9 @@ mod tests {
         }
         // No task has polled on this single-thread runtime yet.
         conn.running.lock().remove(&2);
-        let Some(Out::Message {
-            stream: 1, body, ..
-        }) = timeout(TIMEOUT, replies.recv()).await.unwrap()
+        let Some((1, body)) = timeout(TIMEOUT, conn.outbound.recv_test_reply())
+            .await
+            .unwrap()
         else {
             panic!("expected the expired admin request to fail");
         };
@@ -3931,11 +4435,7 @@ mod tests {
             },
             Arc::clone(&pre_cancel),
         ));
-        let (out, mut replies) = mpsc::unbounded_channel();
-        let conn = Arc::new(Conn {
-            out,
-            running: Mutex::default(),
-        });
+        let conn = Conn::new(&server);
 
         let now = tokio::time::Instant::now();
         let first = server.admit(&conn, 1, 1, READ, 1, now).unwrap();
@@ -3954,7 +4454,9 @@ mod tests {
         assert_eq!(pre_cancel.load(Ordering::Relaxed), 1);
 
         let _ = release_tx.send(());
-        let Some(Out::Message { stream: 1, .. }) = timeout(TIMEOUT, replies.recv()).await.unwrap()
+        let Some((1, _)) = timeout(TIMEOUT, conn.outbound.recv_test_reply())
+            .await
+            .unwrap()
         else {
             panic!("expected reply for stream 1");
         };
@@ -3965,7 +4467,7 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert!(replies.try_recv().is_err());
+        assert!(conn.outbound.try_recv_test_reply().is_none());
     }
 
     #[tokio::test]
@@ -3995,11 +4497,7 @@ mod tests {
             },
             Arc::new(AtomicU64::new(0)),
         ));
-        let (out, _replies) = mpsc::unbounded_channel();
-        let conn = Arc::new(Conn {
-            out,
-            running: Mutex::default(),
-        });
+        let conn = Conn::new(&server);
 
         // Admit with an already-expired timestamp so DATA_TIMEOUT triggers immediately
         // after dispatch while the handler is still blocked.
@@ -4065,11 +4563,7 @@ mod tests {
             TEST_LIMITS,
             Arc::new(AtomicU64::new(0)),
         ));
-        let (out, mut replies) = mpsc::unbounded_channel();
-        let conn = Arc::new(Conn {
-            out,
-            running: Mutex::default(),
-        });
+        let conn = Conn::new(&server);
 
         let now = tokio::time::Instant::now();
         let s1 = server.admit(&conn, 7, 1, READ, 1, now).unwrap();
@@ -4087,14 +4581,14 @@ mod tests {
 
         // Let the stale first task finish BEFORE the second task finishes.
         let _ = old_release_tx.send(());
-        let Some(Out::Message {
-            stream: 7, body, ..
-        }) = timeout(TIMEOUT, replies.recv()).await.unwrap()
+        let Some((7, body)) = timeout(TIMEOUT, conn.outbound.recv_test_reply())
+            .await
+            .unwrap()
         else {
             panic!("expected reply for reopened stream 7");
         };
         assert_eq!(decode_reply::<u8>(&body).unwrap(), 22u8);
-        assert!(replies.try_recv().is_err());
+        assert!(conn.outbound.try_recv_test_reply().is_none());
     }
 
     #[tokio::test]
@@ -4118,11 +4612,7 @@ mod tests {
             TEST_LIMITS,
             Arc::new(AtomicU64::new(0)),
         ));
-        let (out, _replies) = mpsc::unbounded_channel();
-        let conn = Arc::new(Conn {
-            out,
-            running: Mutex::default(),
-        });
+        let conn = Conn::new(&server);
 
         let now = tokio::time::Instant::now();
         for (stream, method) in [(1, REPLICATE), (2, BACKFILL)] {
@@ -4222,11 +4712,7 @@ mod tests {
             TEST_LIMITS,
             Arc::new(AtomicU64::new(0)),
         ));
-        let (out, mut replies) = mpsc::unbounded_channel();
-        let conn = Arc::new(Conn {
-            out,
-            running: Mutex::default(),
-        });
+        let conn = Conn::new(&server);
         let now = tokio::time::Instant::now();
 
         // 1. Saturate all GOVERNANCE_SLOTS with blocked RPC 34 requests.
@@ -4250,9 +4736,9 @@ mod tests {
             extra.and_then(|r| r.deliver).is_none(),
             "5th governance RPC must be rejected busy"
         );
-        let Some(Out::Message {
-            stream: 100, body, ..
-        }) = timeout(TIMEOUT, replies.recv()).await.unwrap()
+        let Some((100, body)) = timeout(TIMEOUT, conn.outbound.recv_test_reply())
+            .await
+            .unwrap()
         else {
             panic!("expected busy reply for stream 100");
         };
@@ -4267,13 +4753,10 @@ mod tests {
                 .admit(&conn, stream, 1, method, 2, now)
                 .expect("control method must admit while governance is saturated");
             r.deliver.unwrap().send(vec![b'{', b'}']).unwrap();
-            let Some(Out::Message {
-                stream: got_s,
-                body,
-                ..
-            }) = timeout(Duration::from_millis(500), replies.recv())
-                .await
-                .unwrap()
+            let Some((got_s, body)) =
+                timeout(Duration::from_millis(500), conn.outbound.recv_test_reply())
+                    .await
+                    .unwrap()
             else {
                 panic!("expected reply for control stream {stream}");
             };
@@ -4296,7 +4779,9 @@ mod tests {
         release.notify_waiters();
         let mut completed = 0usize;
         while completed < GOVERNANCE_SLOTS - 1 {
-            let Some(Out::Message { body, .. }) = timeout(TIMEOUT, replies.recv()).await.unwrap()
+            let Some((_, body)) = timeout(TIMEOUT, conn.outbound.recv_test_reply())
+                .await
+                .unwrap()
             else {
                 panic!("expected governance completion reply");
             };
@@ -4304,5 +4789,612 @@ mod tests {
             completed += 1;
         }
         assert_eq!(server.governance.available_permits(), GOVERNANCE_SLOTS);
+    }
+
+    struct TrackedBytes {
+        data: Vec<u8>,
+        live: Arc<std::sync::atomic::AtomicUsize>,
+        dropped: Option<oneshot::Sender<()>>,
+    }
+
+    impl AsRef<[u8]> for TrackedBytes {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl Drop for TrackedBytes {
+        fn drop(&mut self) {
+            self.live.fetch_sub(self.data.len(), Ordering::SeqCst);
+            if let Some(tx) = self.dropped.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    fn ok_json_payload(len: usize) -> Vec<u8> {
+        let mut data = vec![b'a'; len];
+        let (prefix, suffix) = (br#"{"Ok":""#, br#""}"#);
+        data[..prefix.len()].copy_from_slice(prefix);
+        data[len - suffix.len()..].copy_from_slice(suffix);
+        data
+    }
+
+    fn bound_query_reply(qmem: &Arc<QueryMemory>, len: usize) -> Result<Bytes, String> {
+        let data = ok_json_payload(len);
+        let mut res = qmem.reservation();
+        res.add(data.capacity())
+            .map_err(|_| QUERY_BUSY.to_owned())?;
+        res.bind(data).map_err(|_| QUERY_BUSY.to_owned())
+    }
+
+    fn tracked_reply_bytes(
+        len: usize,
+        live: &Arc<std::sync::atomic::AtomicUsize>,
+        peak: &Arc<std::sync::atomic::AtomicUsize>,
+        dropped: Option<oneshot::Sender<()>>,
+    ) -> Bytes {
+        let data = ok_json_payload(len);
+        let after = live.fetch_add(len, Ordering::SeqCst) + len;
+        peak.fetch_max(after, Ordering::SeqCst);
+        Bytes::from_owner(TrackedBytes {
+            data,
+            live: Arc::clone(live),
+            dropped,
+        })
+    }
+
+    async fn connect_raw_tls_small_buf(
+        addr: SocketAddr,
+        client_id: u64,
+        target_id: u64,
+    ) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        let _ = socket.set_recv_buffer_size(32 << 10);
+        let _ = socket.set_send_buffer_size(32 << 10);
+        let tcp = socket.connect(addr).await.unwrap();
+        let _ = tcp.set_nodelay(true);
+        let tls_cfg = peer_tls::test_tls(PeerIdentity::Node(client_id)).client();
+        let mut tls = tokio_rustls::TlsConnector::from(tls_cfg)
+            .connect(PeerIdentity::Node(target_id).server_name().unwrap(), tcp)
+            .await
+            .unwrap();
+        offer_versions(&mut tls, target_id, peer_protocol())
+            .await
+            .unwrap();
+        tls
+    }
+
+    fn encode_request_frame(stream: u32, method: u8, body: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        let total = (body.len() as u32).to_be_bytes();
+        let prefix = [method, total[0], total[1], total[2], total[3]];
+        put_frame(&mut frame, stream, KIND_REQUEST, &prefix, body);
+        frame
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w3e_slow_consumer_outbound_bytes_are_bounded_and_healthy_peer_stays_unblocked() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peers = Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)]));
+        let server_rpc = PeerRpc::for_test(2, Arc::clone(&peers));
+        let healthy_client = PeerRpc::for_test(3, Arc::clone(&peers));
+
+        let live_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_query_mem = QueryMemory::new(2 << 20);
+        let live_h = Arc::clone(&live_bytes);
+        let peak_h = Arc::clone(&peak_bytes);
+        let qmem_h = Arc::clone(&server_query_mem);
+
+        let reply_size = 256 << 10;
+        let server_task = tokio::spawn(server_rpc.serve_with(
+            listener,
+            move |_, method, _| {
+                let live = Arc::clone(&live_h);
+                let peak = Arc::clone(&peak_h);
+                let qmem = Arc::clone(&qmem_h);
+                async move {
+                    match method {
+                        METADATA_READ => Ok(tracked_reply_bytes(reply_size, &live, &peak, None)),
+                        READ => bound_query_reply(&qmem, 64 << 10),
+                        HEARTBEAT => Ok(Bytes::from(reply(Ok(HEARTBEAT)).unwrap())),
+                        _ => Ok(Bytes::from(reply(Ok(method)).unwrap())),
+                    }
+                }
+            },
+            TEST_LIMITS,
+        ));
+
+        // Slow peer (node-1) completes handshake and NEVER reads replies, while
+        // continuously sending requests + pings so the reader idle timer never trips.
+        let mut slow = connect_raw_tls_small_buf(addr, 1, 2).await;
+        let total_requests = 48u32; // 48 * 256 KiB = 12 MiB if unbounded
+        let mut closed_early = false;
+        for stream in 1..=total_requests {
+            let mut req = encode_request_frame(stream, METADATA_READ, b"null");
+            put_frame(&mut req, 0, KIND_PING, &[], &[]);
+            if slow.write_all(&req).await.is_err() || slow.flush().await.is_err() {
+                closed_early = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Healthy peer (node-3) must remain completely unblocked while slow peer is stalled.
+        for _ in 0..4 {
+            let hb: u8 = timeout(
+                Duration::from_secs(1),
+                healthy_client.call_async(2, HEARTBEAT, &(), Duration::from_secs(1)),
+            )
+            .await
+            .expect("healthy heartbeat timed out")
+            .expect("healthy heartbeat failed");
+            assert_eq!(hb, HEARTBEAT);
+            let body: String = timeout(
+                Duration::from_secs(1),
+                healthy_client.call_async(2, READ, &(), Duration::from_secs(1)),
+            )
+            .await
+            .expect("healthy read timed out")
+            .expect("healthy read failed");
+            assert!(!body.is_empty());
+        }
+
+        // Even while slow peer keeps pinging without reading, the server must bound
+        // retained outbound bytes well below the 12 MiB total and drain them promptly.
+        let peak = peak_bytes.load(Ordering::SeqCst);
+        assert!(
+            peak <= 6 << 20,
+            "unbounded outbound reply queue: peak retained bytes = {peak} (expected <= 6 MiB, closed_early={closed_early})"
+        );
+
+        let drain_deadline = Instant::now() + Duration::from_secs(4);
+        while live_bytes.load(Ordering::SeqCst) > 0 && Instant::now() < drain_deadline {
+            let mut ping = Vec::new();
+            put_frame(&mut ping, 0, KIND_PING, &[], &[]);
+            let _ = slow.write_all(&ping).await;
+            let _ = slow.flush().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            live_bytes.load(Ordering::SeqCst),
+            0,
+            "stalled slow consumer outbound buffers were not drained after write timeout / cap"
+        );
+        assert_eq!(server_query_mem.used(), 0);
+        drop(slow);
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w3e_cancel_drains_queued_unsent_reply_before_writer_unblocks_and_reuses_conn() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peers = Arc::new(BTreeMap::from([(1, addr), (2, addr)]));
+        let server_rpc = PeerRpc::for_test(2, Arc::clone(&peers));
+
+        let live_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (s2_done_tx, s2_done_rx) = oneshot::channel::<()>();
+        let (s2_drop_tx, s2_drop_rx) = oneshot::channel::<()>();
+        let s2_done_slot = Arc::new(Mutex::new(Some(s2_done_tx)));
+        let s2_drop_slot = Arc::new(Mutex::new(Some(s2_drop_tx)));
+        let req_seq = Arc::new(AtomicU32::new(0));
+
+        let live_h = Arc::clone(&live_bytes);
+        let peak_h = Arc::clone(&peak_bytes);
+        let server_task = tokio::spawn(server_rpc.serve_with(
+            listener,
+            move |_, method, _| {
+                let n = req_seq.fetch_add(1, Ordering::SeqCst);
+                let live = Arc::clone(&live_h);
+                let peak = Arc::clone(&peak_h);
+                let s2_done = Arc::clone(&s2_done_slot);
+                let s2_drop = Arc::clone(&s2_drop_slot);
+                async move {
+                    if method == READ && n == 0 {
+                        // Stream 1: large reply to fill kernel TCP buffers and stall writer.
+                        Ok(tracked_reply_bytes(2 << 20, &live, &peak, None))
+                    } else if method == READ && n == 1 {
+                        // Stream 2: queued behind stream 1 without sending its reply header.
+                        let bytes =
+                            tracked_reply_bytes(256 << 10, &live, &peak, s2_drop.lock().take());
+                        if let Some(tx) = s2_done.lock().take() {
+                            let _ = tx.send(());
+                        }
+                        Ok(bytes)
+                    } else {
+                        Ok(Bytes::from(reply(Ok(33u8)).unwrap()))
+                    }
+                }
+            },
+            TEST_LIMITS,
+        ));
+
+        let mut tls = connect_raw_tls_small_buf(addr, 1, 2).await;
+
+        // 1. Send stream 1 and pause reading so the server writer stalls mid-stream-1.
+        tls.write_all(&encode_request_frame(1, READ, b"1"))
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // 2. Send stream 2; wait until its handler has returned and enqueued its reply.
+        tls.write_all(&encode_request_frame(2, READ, b"2"))
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+        timeout(Duration::from_secs(2), s2_done_rx)
+            .await
+            .expect("stream 2 handler did not complete")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // 3. Cancel stream 2 while stream 1 is STILL blocking the writer.
+        let mut cancel_frame = Vec::new();
+        put_frame(&mut cancel_frame, 2, KIND_CANCEL, &[], &[]);
+        tls.write_all(&cancel_frame).await.unwrap();
+        tls.flush().await.unwrap();
+
+        // Stream 2's queued unsent reply must be evicted & dropped immediately while
+        // the client has NOT yet resumed reading stream 1!
+        timeout(Duration::from_millis(800), s2_drop_rx)
+            .await
+            .expect("cancelled queued unsent reply was not immediately evicted and dropped")
+            .unwrap();
+
+        // 4. Resume reading stream 1 and send stream 3 on the SAME reused connection.
+        tls.write_all(&encode_request_frame(3, READ, b"3"))
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+
+        let mut got_stream_1 = false;
+        let mut got_stream_3 = false;
+        let mut got_stream_2_reply = false;
+        let mut incoming: HashMap<u32, (usize, Vec<u8>)> = HashMap::new();
+        timeout(Duration::from_secs(3), async {
+            while !(got_stream_1 && got_stream_3) {
+                let (stream, kind, len) = read_header(&mut tls).await.unwrap();
+                match kind {
+                    KIND_REPLY => {
+                        let total = tls.read_u32().await.unwrap() as usize;
+                        let mut buf = vec![0u8; len - REPLY_PREFIX_LEN];
+                        tls.read_exact(&mut buf).await.unwrap();
+                        if stream == 2 {
+                            got_stream_2_reply = true;
+                        }
+                        if buf.len() == total {
+                            if stream == 1 {
+                                got_stream_1 = true;
+                            } else if stream == 3 {
+                                assert_eq!(decode_reply::<u8>(&buf).unwrap(), 33u8);
+                                got_stream_3 = true;
+                            }
+                        } else {
+                            incoming.insert(stream, (total, buf));
+                        }
+                    }
+                    KIND_DATA => {
+                        let mut chunk = vec![0u8; len];
+                        tls.read_exact(&mut chunk).await.unwrap();
+                        if let Some((total, buf)) = incoming.get_mut(&stream) {
+                            buf.extend_from_slice(&chunk);
+                            if buf.len() == *total {
+                                let (_, done) = incoming.remove(&stream).unwrap();
+                                if stream == 1 {
+                                    got_stream_1 = true;
+                                } else if stream == 3 {
+                                    assert_eq!(decode_reply::<u8>(&done).unwrap(), 33u8);
+                                    got_stream_3 = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("reused connection did not deliver stream 1 and stream 3 replies");
+        assert!(
+            !got_stream_2_reply,
+            "cancelled stream 2 reply must not be sent"
+        );
+        timeout(Duration::from_secs(1), async {
+            while live_bytes.load(Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("live_bytes did not return to zero after draining stream 1");
+        drop(tls);
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w3e_connection_close_drains_all_queued_replies_and_query_memory() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peers = Arc::new(BTreeMap::from([(1, addr), (2, addr)]));
+        let server_rpc = PeerRpc::for_test(2, Arc::clone(&peers));
+
+        let server_query_mem = QueryMemory::new(8 << 20);
+        let qmem_h = Arc::clone(&server_query_mem);
+        let (enqueued_tx, mut enqueued_rx) = mpsc::unbounded_channel::<u32>();
+        let server_task = tokio::spawn(server_rpc.serve_with(
+            listener,
+            move |_, _method, _| {
+                let qmem = Arc::clone(&qmem_h);
+                let tx = enqueued_tx.clone();
+                async move {
+                    let bound = bound_query_reply(&qmem, 512 << 10)?;
+                    let _ = tx.send(1);
+                    Ok(bound)
+                }
+            },
+            TEST_LIMITS,
+        ));
+
+        let mut slow = connect_raw_tls_small_buf(addr, 1, 2).await;
+        for stream in 1..=6u32 {
+            slow.write_all(&encode_request_frame(stream, READ, b"null"))
+                .await
+                .unwrap();
+        }
+        slow.flush().await.unwrap();
+        for _ in 0..4 {
+            let _ = timeout(Duration::from_secs(2), enqueued_rx.recv()).await;
+        }
+        // Abruptly close the client connection without reading any replies.
+        drop(slow);
+
+        timeout(Duration::from_secs(2), async {
+            while server_query_mem.used() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("server query memory did not drain to zero after connection close");
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w3e_slow_read_consumer_does_not_starve_healthy_peer_query_memory() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peers = Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)]));
+        let server_rpc = PeerRpc::for_test(2, Arc::clone(&peers));
+        let healthy_client = PeerRpc::for_test(3, Arc::clone(&peers));
+
+        // 8 MiB node QueryMemory; `serve_budgeted` scales single-connection
+        // outbound budget to query_bytes / 4 = 2 MiB so one slow peer cannot
+        // pin all node QueryMemory.
+        let query_budget = 8 << 20;
+        let server_query_mem = QueryMemory::new(query_budget);
+        let qmem_h = Arc::clone(&server_query_mem);
+        let server_task = tokio::spawn(server_rpc.serve_budgeted(
+            listener,
+            4,
+            query_budget,
+            move |_, method, _| {
+                let qmem = Arc::clone(&qmem_h);
+                async move {
+                    if method == READ {
+                        bound_query_reply(&qmem, 512 << 10)
+                    } else {
+                        Ok(Bytes::from(reply(Ok(method)).unwrap()))
+                    }
+                }
+            },
+        ));
+
+        // Slow peer (node-1) sends 20 READ requests (10 MiB > 8 MiB QueryMemory) without reading.
+        let mut slow = connect_raw_tls_small_buf(addr, 1, 2).await;
+        for stream in 1..=20u32 {
+            if slow
+                .write_all(&encode_request_frame(stream, READ, b"null"))
+                .await
+                .is_err()
+                || slow.flush().await.is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Healthy peer (node-3) must NOT suffer QUERY_BUSY (503) starvation.
+        for _ in 0..4 {
+            let body: String = timeout(
+                Duration::from_secs(2),
+                healthy_client.call_async(2, READ, &(), Duration::from_secs(2)),
+            )
+            .await
+            .expect("healthy read timed out")
+            .expect("healthy read starved by slow consumer");
+            assert!(body.len() > 400_000);
+        }
+
+        drop(slow);
+        timeout(Duration::from_secs(2), async {
+            while server_query_mem.used() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("server query memory did not return to zero");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn w3e_server_wide_outbound_budget_caps_multiple_slow_connections_and_drains_cleanly() {
+        let handler: Handler =
+            Arc::new(|_, _, _| Box::pin(async move { Ok(Bytes::from(vec![b'x'; 256 << 10])) }));
+        let server = Arc::new(Server::new(
+            handler,
+            PeerDirectory::default(),
+            Limits {
+                conn_outbound_bytes: 512 << 10,
+                server_outbound_bytes: 768 << 10,
+                conn_outbound_messages: 16,
+                write_timeout: Duration::from_millis(250),
+                ..TEST_LIMITS
+            },
+            Arc::new(AtomicU64::new(0)),
+        ));
+
+        let conn_a = Conn::new(&server);
+        let conn_b = Conn::new(&server);
+        let payload = Bytes::from(vec![b'a'; 256 << 10]);
+
+        // Conn A queues 2 * 256 KiB = 512 KiB (hits conn A limit).
+        assert!(matches!(
+            conn_a.outbound.try_push_reply(1, payload.clone(), false),
+            PushOutcome::Pushed
+        ));
+        assert!(matches!(
+            conn_a.outbound.try_push_reply(2, payload.clone(), false),
+            PushOutcome::Pushed
+        ));
+        assert!(matches!(
+            conn_a.outbound.try_push_reply(3, payload.clone(), false),
+            PushOutcome::Full(_)
+        ));
+        assert_eq!(server.outbound_bytes.load(Ordering::Acquire), 512 << 10);
+
+        // Conn B queues 1 * 256 KiB -> total 768 KiB (hits server-wide limit).
+        assert!(matches!(
+            conn_b.outbound.try_push_reply(1, payload.clone(), false),
+            PushOutcome::Pushed
+        ));
+        assert_eq!(server.outbound_bytes.load(Ordering::Acquire), 768 << 10);
+        // Conn B's 2nd 256 KiB must be rejected by server-wide cap even though conn B < 512 KiB.
+        assert!(matches!(
+            conn_b.outbound.try_push_reply(2, payload.clone(), false),
+            PushOutcome::Full(_)
+        ));
+        // Control-plane small reply still passes through headroom without starvation.
+        let small_control = Bytes::from(reply(Ok(HEARTBEAT)).unwrap());
+        assert!(matches!(
+            conn_b.outbound.try_push_reply(99, small_control, true),
+            PushOutcome::Pushed
+        ));
+        // Drain the small control reply (prioritized ahead of bulk active replies)
+        // before verifying the exact byte boundary on Conn B.
+        assert_eq!(
+            conn_b.outbound.try_recv_test_reply().map(|(s, _)| s),
+            Some(99)
+        );
+
+        // Cancelling stream 2 on Conn A immediately frees 256 KiB globally so Conn B can proceed.
+        conn_a.outbound.cancel_unsent_reply(2);
+        assert!(matches!(
+            conn_b.outbound.try_push_reply(2, payload, false),
+            PushOutcome::Pushed
+        ));
+
+        // Closing both connections drains server-wide counter back to exact zero.
+        conn_a.outbound.close(false);
+        conn_b.outbound.close(false);
+        assert_eq!(server.outbound_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn w3e_backpressure_wait_unblocks_on_drain_and_drops_immediately_on_cancel() {
+        let handler: Handler =
+            Arc::new(|_, _, _| Box::pin(async { Ok(Bytes::from_static(b"ok")) }));
+        let server = Arc::new(Server::new(
+            handler,
+            PeerDirectory::default(),
+            Limits {
+                conn_outbound_bytes: 256 << 10,
+                server_outbound_bytes: 512 << 10,
+                conn_outbound_messages: 16,
+                write_timeout: Duration::from_secs(2),
+                ..TEST_LIMITS
+            },
+            Arc::new(AtomicU64::new(0)),
+        ));
+        let conn = Conn::new(&server);
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Fill conn to its 256 KiB cap with stream 1.
+        assert!(matches!(
+            conn.outbound.try_push_reply(
+                1,
+                tracked_reply_bytes(256 << 10, &live, &peak, None),
+                false
+            ),
+            PushOutcome::Pushed
+        ));
+
+        // Stream 2 enters backpressure wait inside `conn.finish(...)`.
+        let cancel2 = StreamCancel::new();
+        let (tx2, _rx2) = oneshot::channel();
+        conn.running.lock().insert(
+            2,
+            Running {
+                _cancel: tx2,
+                stream_cancel: Arc::clone(&cancel2),
+            },
+        );
+        let (drop2_tx, drop2_rx) = oneshot::channel();
+        let body2 = tracked_reply_bytes(256 << 10, &live, &peak, Some(drop2_tx));
+        let conn2 = Arc::clone(&conn);
+        let c2 = Arc::clone(&cancel2);
+        let finish2 = tokio::spawn(async move {
+            conn2.finish(2, READ, &c2, Some(Ok(body2))).await;
+        });
+
+        // Stream 3 also enters backpressure wait and will be unblocked once stream 1 drains.
+        let cancel3 = StreamCancel::new();
+        let (tx3, _rx3) = oneshot::channel();
+        conn.running.lock().insert(
+            3,
+            Running {
+                _cancel: tx3,
+                stream_cancel: Arc::clone(&cancel3),
+            },
+        );
+        let body3 = tracked_reply_bytes(256 << 10, &live, &peak, None);
+        let conn3 = Arc::clone(&conn);
+        let c3 = Arc::clone(&cancel3);
+        let finish3 = tokio::spawn(async move {
+            conn3.finish(3, READ, &c3, Some(Ok(body3))).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!finish2.is_finished());
+        assert!(!finish3.is_finished());
+
+        // Cancelling stream 2 wakes it immediately and drops its payload without sending.
+        let removed2 = conn.running.lock().remove(&2);
+        drop(removed2);
+        timeout(Duration::from_millis(500), drop2_rx)
+            .await
+            .expect("cancelled backpressured reply was not dropped promptly")
+            .unwrap();
+        timeout(Duration::from_millis(500), finish2)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Draining stream 1 wakes stream 3 so it completes and enqueues cleanly.
+        let (s1, _b1) = conn.outbound.try_recv_test_reply().unwrap();
+        assert_eq!(s1, 1);
+        timeout(Duration::from_millis(500), finish3)
+            .await
+            .unwrap()
+            .unwrap();
+        let (s3, b3) = conn.outbound.try_recv_test_reply().unwrap();
+        assert_eq!(s3, 3);
+        drop(b3);
+        drop(_b1);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+        assert_eq!(server.outbound_bytes.load(Ordering::Acquire), 0);
     }
 }
