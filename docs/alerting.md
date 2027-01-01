@@ -66,7 +66,7 @@ groups:
 Split alert rules by datasource so queries against `/r/hourwing-internal` alone do not silently miss node `/metrics` alerts:
 
 - **`hourwing-internal-alerts.yml` (datasource: `http://<gateway>:9201/r/hourwing-internal`)**: evaluates `hourwing_self_*` series emitted by built-in self-monitoring (`availability`, `disk_and_membership`, `ingestion_and_queries`, and `wal_backlog`).
-- **`hourwing-scraped-alerts.yml` (datasource: external Prometheus / `vmagent` scraping `http://<node>:9201/metrics`)**: evaluates raw node counters (`hourwing_memory_*`, `hourwing_promql_*`, `hourwing_governance_*`, `hourwing_identity_*`, `hourwing_peer_*`). Note that `HTTP 429` cardinality refusal bodies attribute contributors within the rejecting node's primary shards for that product over the last 15 minutes; use `GET /api/v1/status/cardinality` for cluster-wide rankings.
+- **`hourwing-scraped-alerts.yml` (datasource: external Prometheus / `vmagent` scraping `http://<node>:9201/metrics`)**: evaluates raw node counters (`hourwing_memory_*`, `hourwing_promql_*`, `hourwing_governance_*`, `hourwing_identity_*`, `hourwing_peer_*`). Note that `HTTP 429` cardinality refusal bodies attribute contributors within the rejecting node's primary shards for that product over the last 15 whole-minute buckets (including the current in-progress minute, covering at most 899 whole seconds); use `GET /api/v1/status/cardinality` for cluster-wide rankings.
 
 ```yaml
 # --- hourwing-internal-alerts.yml (evaluate against /r/hourwing-internal) ---
