@@ -368,7 +368,7 @@ function repairSummary(node) {
 let selectedPage = 0;
 let showMemory = false;
 let loading = false;
-let lastRefreshError = "";
+let lastRefreshError = null;
 let lastUpdated;
 let queryId = 0;
 let lastQuerySummary = null;
@@ -1236,7 +1236,7 @@ function updateRefreshState() {
   const errEl = $("console-error");
   errEl.hidden = !lastRefreshError;
   if (lastRefreshError) {
-    errEl.textContent = (en ? "Could not refresh cluster status. " : "无法刷新集群状态。") + lastRefreshError;
+    errEl.textContent = (en ? "Could not refresh cluster status. " : "无法刷新集群状态。") + lastRefreshError[activeLang];
     const pill = $("health-pill");
     pill.textContent = lastClusterData ? (en ? "Stale" : "数据已过期") : (en ? "Error" : "获取失败");
     pill.className = "status-pill " + (lastClusterData ? "pill-warn" : "pill-err");
@@ -1251,7 +1251,13 @@ async function fetchStatus() {
   $("refresh-btn").disabled = true;
   try {
     const cResp = await fetch("/api/v1/status/cluster", { cache: "no-store", signal: AbortSignal.timeout(12000) });
-    if (!cResp.ok) throw new Error(`HTTP ${cResp.status} from /api/v1/status/cluster`);
+    if (!cResp.ok) {
+      lastRefreshError = {
+        en: `HTTP ${cResp.status} from /api/v1/status/cluster`,
+        zh: `HTTP ${cResp.status}（来自 /api/v1/status/cluster）`,
+      };
+      return;
+    }
     const cJson = await cResp.json();
     if (cJson.status !== "success" || !cJson.data) throw new Error("Invalid cluster status payload");
     lastClusterData = cJson.data;
@@ -1274,10 +1280,10 @@ async function fetchStatus() {
     if (location.hash === "#governance") {
       await fetchGovernance();
     }
-    lastRefreshError = "";
+    lastRefreshError = null;
     lastUpdated = new Date();
   } catch (err) {
-    lastRefreshError = err.message;
+    lastRefreshError = err.message ? { en: err.message, zh: err.message } : null;
   } finally {
     loading = false;
     $("refresh-btn").disabled = false;
