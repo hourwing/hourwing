@@ -3685,12 +3685,14 @@ mod paging_tests {
         assert_eq!(column.get(2048).unwrap().origin_ordinal, 0);
     }
 
+    type SealedAllocatorKey = (ScopeId, SeriesId, Vec<u8>);
+
     fn build_sealed_allocator_keys(
         count: u64,
     ) -> (
         Arc<ReplicaSeriesDirectory>,
         Arc<PrimarySeriesAllocator>,
-        Vec<(ScopeId, SeriesId, Vec<u8>)>,
+        Vec<SealedAllocatorKey>,
     ) {
         let (mut dir, mut alloc) = indexes();
         let mut keys = Vec::with_capacity(count as usize);
