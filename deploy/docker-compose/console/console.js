@@ -288,6 +288,7 @@ function applyLang(lang, persist = false) {
   if (lastClusterData) renderCluster(lastClusterData);
   if (lastTsdbData) renderTsdb(lastTsdbData);
   if (lastGovData || govUnavailable) renderGovernance(lastGovData);
+  if (lastQuerySummary) renderQuerySummary();
   updateRefreshState();
 }
 
@@ -369,6 +370,7 @@ let loading = false;
 let lastRefreshError = "";
 let lastUpdated;
 let queryId = 0;
+let lastQuerySummary = null;
 const pageSize = 24;
 
 // Older cluster reports omit the factor. A missing secondary alone never implies RF=1.
@@ -1304,19 +1306,31 @@ function encodeRouteKeyPath(scope) {
   return encodeURIComponent(raw);
 }
 
+function clearQuerySummary() {
+  lastQuerySummary = null;
+  $("query-meta").textContent = "";
+}
+
+function renderQuerySummary() {
+  const { scope, resultType, count, elapsed } = lastQuerySummary;
+  const en = activeLang === "en";
+  const rows = count.toLocaleString("en-US") + (en ? " results" : " 条结果");
+  const limit = count > 50 ? (en ? " · first 50 shown" : " · 仅展示前 50 条") : "";
+  $("query-meta").textContent = [scope, resultType, rows, elapsed + " ms"].join(" · ") + limit;
+}
+
 async function runPromql() {
   const scope = $("query-scope").value || "hourwing-internal";
   const expr = ($("query-input").value || "").trim();
   const errEl = $("query-error");
-  const metaEl = $("query-meta");
   const tbody = $("query-tbody");
   const request = ++queryId;
   $("query-help").hidden = expr !== "hourwing_self_up" || scope !== "hourwing-internal";
   errEl.hidden = true;
   tbody.replaceChildren();
-  metaEl.textContent = "";
+  clearQuerySummary();
   if (!expr) return;
-  metaEl.textContent = activeLang === "en" ? "Running…" : "正在查询…";
+  $("query-meta").textContent = activeLang === "en" ? "Running…" : "正在查询…";
 
   const base = scope === "default" ? "/api/v1/query" : `/r/${encodeRouteKeyPath(scope)}/api/v1/query`;
   const url = `${base}?query=${encodeURIComponent(expr)}`;
@@ -1339,12 +1353,9 @@ async function runPromql() {
       throw new Error(payload.error || `HTTP ${resp.status}`);
     }
     errEl.hidden = true;
-    const rType = payload.data?.resultType || "vector";
     const result = queryRows(payload.data);
-    const count = result.length.toLocaleString("en-US");
-    const limit = result.length > 50 ? (activeLang === "en" ? " · first 50 shown" : " · 仅展示前 50 条") : "";
-    const rows = activeLang === "en" ? count + " results" : count + " 条结果";
-    metaEl.textContent = [scope, rType, rows, dt + " ms"].join(" · ") + limit;
+    lastQuerySummary = { scope, resultType: payload.data?.resultType || "vector", count: result.length, elapsed: dt };
+    renderQuerySummary();
     tbody.replaceChildren();
     if (result.length === 0) {
       const tr = el("tr");
@@ -1373,7 +1384,7 @@ async function runPromql() {
     if (request !== queryId) return;
     errEl.hidden = false;
     errEl.textContent = (activeLang === "en" ? "Query error: " : "查询失败：") + err.message;
-    metaEl.textContent = "";
+    clearQuerySummary();
     tbody.replaceChildren();
   }
 }
@@ -1415,7 +1426,7 @@ document.addEventListener("DOMContentLoaded", () => {
     $("query-tbody").replaceChildren();
     $("query-error").hidden = true;
     $("query-help").hidden = true;
-    $("query-meta").textContent = "";
+    clearQuerySummary();
   }
   $("query-input").addEventListener("input", clearQuery);
   $("query-scope").addEventListener("change", clearQuery);
