@@ -36,6 +36,9 @@ jobs:
         run: python3 -B bench/product-path/backfill-probe.py engine/target/debug/hourwing
       - name: Check backup validation, sample accounting and replica reuse
         run: |
+          python3 -B tools/check_capture_scripts.py tests/functional bench/product-path tools
+          python3 -B tools/test_check_capture_scripts.py
+          python3 -B -m unittest discover -s tests/functional -p 'test_*.py'
           python3 -B -m unittest discover -s tools/backup
           python3 -B -m unittest discover -s bench/product-path -p 'test_*.py'
           python3 -B tools/test_release_notes.py
