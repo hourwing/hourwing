@@ -42,8 +42,8 @@ def save(path, data):
         stream.write('\n')
 
 
-def event(path, **data):
-    with path.open('a') as stream:
+def event(log_file, /, **data):
+    with log_file.open('a') as stream:
         stream.write(json.dumps({'at_unix_ms': utc_ms(), **data}, allow_nan=False) + '\n')
 
 
