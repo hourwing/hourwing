@@ -2293,7 +2293,9 @@ impl ClusterRuntime {
     fn best_raft_status_peer(
         peer_statuses: &BTreeMap<u64, Option<serde_json::Value>>,
     ) -> Option<(u64, u64, u64, &serde_json::Value)> {
-        let mut best: Option<((u64, bool, u64), u64, u64, u64, &serde_json::Value)> = None;
+        type RaftStatusRank = (u64, bool, u64);
+        type BestRaftPeer<'a> = (RaftStatusRank, u64, u64, u64, &'a serde_json::Value);
+        let mut best: Option<BestRaftPeer<'_>> = None;
         for (&peer_id, st_opt) in peer_statuses {
             let Some(raft) = st_opt.as_ref().and_then(|st| st.get("raft")) else {
                 continue;

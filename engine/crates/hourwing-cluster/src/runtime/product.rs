@@ -43,6 +43,11 @@ pub(crate) type BackupBeginBarrierFn = Box<
         + Send
         + Sync,
 >;
+
+pub(super) type PeerRoutingSnapshot = (
+    Arc<RoutingTableSnapshot>,
+    Option<crate::control_plane::CpLogId>,
+);
 pub(crate) type BackupVerifyBarrierFn = Box<
     dyn Fn(
             &str,
@@ -3278,13 +3283,7 @@ impl ClusterRuntime {
         &self,
         product: &ProductRuntime,
         peer_id: u64,
-    ) -> Option<(
-        serde_json::Value,
-        Option<(
-            Arc<RoutingTableSnapshot>,
-            Option<crate::control_plane::CpLogId>,
-        )>,
-    )> {
+    ) -> Option<(serde_json::Value, Option<PeerRoutingSnapshot>)> {
         if self.node_role.has_storage() && peer_id == product.rpc.id {
             if let Some((snap, applied_log_id, raft)) = self
                 .control_plane
