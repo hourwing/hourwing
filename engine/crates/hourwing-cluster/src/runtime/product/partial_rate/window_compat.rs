@@ -40,6 +40,7 @@ use tokio::net::TcpListener;
 use tokio::task::AbortHandle;
 
 mod export_coverage;
+mod q9_state_lag;
 
 const HWNW_MAGIC: &[u8] = b"HWNW\x01";
 
@@ -47,9 +48,61 @@ const HWNW_MAGIC: &[u8] = b"HWNW\x01";
 struct RecordedRpc {
     method: u8,
     tablets: Vec<TabletId>,
+    read_minimum: Option<ReadWatermark>,
+    verify_tickets: Vec<(TabletId, ReadWatermark)>,
 }
 
 type RpcLog = Arc<Mutex<BTreeMap<u64, Vec<RecordedRpc>>>>;
+
+#[derive(Default)]
+struct ReadTraceVisitor(serde_json::Map<String, serde_json::Value>);
+
+impl tracing::field::Visit for ReadTraceVisitor {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name().to_owned(), value.into());
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.0.insert(field.name().to_owned(), value.into());
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.0.insert(field.name().to_owned(), value.into());
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().to_owned(), value.into());
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .insert(field.name().to_owned(), format!("{value:?}").into());
+    }
+}
+
+struct ReadTraceLayer(Arc<Mutex<Vec<serde_json::Value>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ReadTraceLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == READ_TRACE {
+            let mut visitor = ReadTraceVisitor::default();
+            event.record(&mut visitor);
+            self.0.lock().push(serde_json::Value::Object(visitor.0));
+        }
+    }
+}
+
+fn with_read_trace<T>(sink: &Arc<Mutex<Vec<serde_json::Value>>>, run: impl FnOnce() -> T) -> T {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let _off = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let subscriber = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::filter::Targets::new()
+                .with_target(READ_TRACE, tracing::Level::DEBUG),
+        )
+        .with(ReadTraceLayer(Arc::clone(sink)));
+    tracing::subscriber::with_default(subscriber, run)
+}
 
 #[derive(Clone, Debug)]
 enum PeerBehavior {
@@ -92,6 +145,19 @@ enum PeerBehavior {
     Reject33Accept12ThenFailVerifyOnTablet { fail_tablet: TabletId },
     /// Serves real RPC 33 cleanly, then fails `VERIFY_BATCH` if it includes `fail_tablet`.
     NewNodeFailVerifyOnTablet { fail_tablet: TabletId },
+    /// Fails ordinary `READ` only for `fail_tablet` (leaves other tablets and RPC methods intact).
+    FailReadOnTablet {
+        fail_tablet: TabletId,
+        error: &'static str,
+    },
+    /// Signals `entered` as soon as ordinary `READ` for `tablet` arrives, then forwards to the real engine.
+    NotifyReadOnTablet {
+        tablet: TabletId,
+        entered: tokio::sync::mpsc::Sender<()>,
+    },
+    /// Serves `READ` cleanly, then revokes the real local `PrimaryLease` on `tablet` right before
+    /// forwarding `VERIFY_BATCH` to the real engine (`receive_verify_batch`).
+    RevokeRealLeaseBeforeVerify { tablet: TabletId, epoch: Epoch },
 }
 
 #[derive(Deserialize)]
@@ -105,7 +171,14 @@ struct WireNodeWindow {
     more: Vec<(ScopeGroupId, TabletId, ReadWatermark)>,
 }
 
-fn extract_rpc_tablets(method: u8, body: &[u8]) -> Vec<TabletId> {
+fn extract_rpc_metadata(
+    method: u8,
+    body: &[u8],
+) -> (
+    Vec<TabletId>,
+    Option<ReadWatermark>,
+    Vec<(TabletId, ReadWatermark)>,
+) {
     match method {
         peer_rpc::READ_WINDOW_NODE => {
             let req: WireNodeWindow =
@@ -113,28 +186,37 @@ fn extract_rpc_tablets(method: u8, body: &[u8]) -> Vec<TabletId> {
             let mut out = Vec::with_capacity(1 + req.more.len());
             out.push(req.plan.tablet);
             out.extend(req.more.into_iter().map(|(_, tablet, _)| tablet));
-            out
+            (out, None, Vec::new())
         }
         peer_rpc::READ_PARTIAL_RATE => {
             let req: RateRequest =
                 serde_json::from_slice(body).expect("valid READ_PARTIAL_RATE payload");
-            vec![req.tablet]
+            (vec![req.tablet], Some(req.minimum), Vec::new())
         }
         peer_rpc::READ => {
             let req: ReadRequest = serde_json::from_slice(body).expect("valid READ payload");
-            vec![req.tablet]
+            (vec![req.tablet], Some(req.minimum), Vec::new())
         }
         peer_rpc::VERIFY_BATCH => {
             let tickets: Vec<ProductReadTicket> =
                 serde_json::from_slice(body).expect("valid VERIFY_BATCH payload");
-            tickets.into_iter().map(|t| t.ticket.tablet_id).collect()
+            let tablets = tickets.iter().map(|t| t.ticket.tablet_id).collect();
+            let verify_tickets = tickets
+                .into_iter()
+                .map(|t| (t.ticket.tablet_id, t.ticket.watermark))
+                .collect();
+            (tablets, None, verify_tickets)
         }
         peer_rpc::VERIFY => {
             let ticket: ProductReadTicket =
                 serde_json::from_slice(body).expect("valid VERIFY payload");
-            vec![ticket.ticket.tablet_id]
+            (
+                vec![ticket.ticket.tablet_id],
+                None,
+                vec![(ticket.ticket.tablet_id, ticket.ticket.watermark)],
+            )
         }
-        _ => Vec::new(),
+        _ => (Vec::new(), None, Vec::new()),
     }
 }
 
@@ -376,6 +458,7 @@ struct MixedWindowCluster {
     node1_behavior: Arc<RwLock<PeerBehavior>>,
     node2_behavior: Arc<RwLock<PeerBehavior>>,
     log: RpcLog,
+    read_trace: Arc<Mutex<Vec<serde_json::Value>>>,
     tasks: Vec<AbortHandle>,
 }
 
@@ -434,6 +517,7 @@ impl MixedWindowCluster {
         let node1_behavior = Arc::new(RwLock::new(PeerBehavior::NewNode));
         let node2_behavior = Arc::new(RwLock::new(PeerBehavior::NewNode));
         let log: RpcLog = Arc::new(Mutex::new(BTreeMap::new()));
+        let read_trace: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
 
         let spawn_server = |node_id: u64,
                             listener: TcpListener,
@@ -441,14 +525,17 @@ impl MixedWindowCluster {
                             behavior: Arc<RwLock<PeerBehavior>>| {
             let server_rpc = PeerRpc::for_test(node_id, Arc::clone(&peers));
             let node_log = Arc::clone(&log);
+            let node_trace = Arc::clone(&read_trace);
             tokio::spawn(server_rpc.serve(
                 listener,
                 move |peer: u64, method: u8, body: PeerBody| {
                     let runtime = Arc::clone(&runtime);
                     let behavior = Arc::clone(&behavior);
                     let node_log = Arc::clone(&node_log);
+                    let node_trace = Arc::clone(&node_trace);
                     async move {
-                        let tablets = extract_rpc_tablets(method, &body);
+                        let (tablets, read_minimum, verify_tickets) =
+                            extract_rpc_metadata(method, &body);
                         node_log
                             .lock()
                             .entry(node_id)
@@ -456,6 +543,8 @@ impl MixedWindowCluster {
                             .push(RecordedRpc {
                                 method,
                                 tablets: tablets.clone(),
+                                read_minimum,
+                                verify_tickets,
                             });
 
                         if method == peer_rpc::PRIMARY_WRITE {
@@ -586,7 +675,8 @@ impl MixedWindowCluster {
                                 PeerBehavior::Reject33And12ThenFailReadOnTablet {
                                     fail_tablet,
                                     error,
-                                },
+                                }
+                                | PeerBehavior::FailReadOnTablet { fail_tablet, error },
                             ) if tablets.contains(&fail_tablet) => Err(error.to_owned()),
                             (
                                 peer_rpc::VERIFY_BATCH,
@@ -599,16 +689,41 @@ impl MixedWindowCluster {
                                 Err("primary lease expired on shard".to_owned())
                             }
                             (_, mode) => {
+                                if let (
+                                    peer_rpc::READ,
+                                    PeerBehavior::NotifyReadOnTablet { tablet, entered },
+                                ) = (method, &mode)
+                                {
+                                    if tablets.contains(tablet) {
+                                        let _ = entered.send(()).await;
+                                    }
+                                }
+                                if let (
+                                    peer_rpc::VERIFY_BATCH,
+                                    PeerBehavior::RevokeRealLeaseBeforeVerify { tablet, epoch },
+                                ) = (method, &mode)
+                                {
+                                    if tablets.contains(tablet) {
+                                        let (_, node) = runtime.product_node().unwrap();
+                                        node.leases
+                                            .write()
+                                            .get_mut(tablet)
+                                            .expect("primary lease for tablet")
+                                            .revoke(*epoch);
+                                    }
+                                }
                                 let cancel = body.cancel();
                                 let reply = tokio::task::spawn_blocking(move || {
-                                    runtime
-                                        .product_rpc_response_with_cancel(
-                                            peer,
-                                            method,
-                                            &body,
-                                            cancel.as_deref(),
-                                        )
-                                        .map(|b| b.to_vec())
+                                    with_read_trace(&node_trace, || {
+                                        runtime
+                                            .product_rpc_response_with_cancel(
+                                                peer,
+                                                method,
+                                                &body,
+                                                cancel.as_deref(),
+                                            )
+                                            .map(|b| b.to_vec())
+                                    })
                                 })
                                 .await
                                 .map_err(|e| format!("rpc join: {e}"))??;
@@ -653,6 +768,7 @@ impl MixedWindowCluster {
             node1_behavior,
             node2_behavior,
             log,
+            read_trace,
             tasks: vec![task1, task2],
         };
         cluster.heartbeat().await;
@@ -660,6 +776,15 @@ impl MixedWindowCluster {
     }
 
     fn open_fresh_gateway(&self) -> Arc<ClusterRuntime> {
+        self.open_gateway_with_control_plane(
+            Arc::clone(&self.control) as Arc<dyn ControlPlaneService>
+        )
+    }
+
+    fn open_gateway_with_control_plane(
+        &self,
+        control_plane: Arc<dyn ControlPlaneService>,
+    ) -> Arc<ClusterRuntime> {
         let mut cfg = ClusterRuntimeConfig::new(PathBuf::new());
         cfg.node_count = 2;
         cfg.tablet_count = 4;
@@ -668,12 +793,20 @@ impl MixedWindowCluster {
         let product = make_product_runtime("window-compat", rpc, "gw-window-compat", &cfg);
         ClusterRuntime::open_gateway(
             cfg,
-            Arc::clone(&self.control) as Arc<dyn ControlPlaneService>,
+            control_plane,
             Arc::clone(&self.clock),
             product,
             &self.specs,
         )
         .expect("open stateless gateway")
+    }
+
+    fn clear_read_trace(&self) {
+        self.read_trace.lock().clear();
+    }
+
+    fn take_read_trace(&self) -> Vec<serde_json::Value> {
+        std::mem::take(&mut *self.read_trace.lock())
     }
 
     async fn heartbeat(&self) {
