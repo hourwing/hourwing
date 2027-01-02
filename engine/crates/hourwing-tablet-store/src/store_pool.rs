@@ -101,6 +101,28 @@ pub use repair::{
 pub use selected_read::{ExemplarReadView, InspectionRead, SelectedReadView};
 use staging::StagingRows;
 
+/// Cold-reopen per-tablet label generation budget share aligned with
+/// `OnlineMaintenance::residency` (`max(16 MiB, active * 128) / tablets`, never
+/// expanding `config.label_cache_bytes`). Estimating active series from a
+/// 10x churn divisor keeps 32/64-tablet cold reopens at 8,192-row generations
+/// while preserving 1-tablet 65,536-row behavior under the 16 MiB floor.
+const COLD_REOPEN_WAVE_DIVISOR: usize = 10;
+
+fn cold_reopen_label_share(
+    config_label_cache_bytes: usize,
+    tablet_count: usize,
+    tablet_series: usize,
+) -> usize {
+    let tablets = tablet_count.max(1);
+    let config_share = config_label_cache_bytes / tablets;
+    let floor_share = OnlineMaintenance::RESIDENT_INDEX_FLOOR_BYTES / tablets;
+    let active_est = tablet_series / COLD_REOPEN_WAVE_DIVISOR;
+    let wave_share = active_est
+        .saturating_mul(OnlineMaintenance::RESIDENT_BYTES_PER_ACTIVE_SERIES)
+        .max(floor_share);
+    config_share.min(wave_share)
+}
+
 /// Published on-disk file belonging to an online consistent snapshot of a tablet pool
 /// (`MANIFEST`, active/closed WAL segments including empty WALs, `l0-*.part`, `l1-*.part`,
 /// and live V2 `catalog-*.hwc` packs).
@@ -3495,10 +3517,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let mut manifest_bounds: BTreeMap<TabletId, (TabletSeq, TabletSeq)> = BTreeMap::new();
         let mut expected_wal_seq: BTreeMap<TabletId, u64> = BTreeMap::new();
 
+        let tablet_count = snapshot.tablets.len().max(1);
         let identity_threshold = identity::threshold(&config, snapshot.tablets.len());
-        let label_share = config
-            .label_cache_bytes
-            .map(|bytes| bytes / snapshot.tablets.len().max(1));
         let mut fs_supports_label_paging = label_cache.is_some();
         let mut origin_order: Vec<(u64, u64, u32, SeriesId)> = Vec::new();
         let mut identity_page_failures = 0;
@@ -3518,9 +3538,6 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 slot_range,
                 label_cache.clone(),
             ));
-            if let Some(share) = label_share {
-                directory.tune_label_generation_for_tablet(share, tid);
-            }
             let mut rebuild = identity::Rebuild::new(
                 fs.as_ref(),
                 &root,
@@ -3580,6 +3597,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         }
                     }
                 }
+            }
+            if let Some(bytes) = config.label_cache_bytes {
+                let share = cold_reopen_label_share(bytes, tablet_count, origin_order.len());
+                directory.tune_label_generation_for_tablet(share, tid);
             }
             if collect_for_label_index
                 && !origin_order.is_empty()

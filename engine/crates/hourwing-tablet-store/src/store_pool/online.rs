@@ -761,9 +761,17 @@ impl OnlineMaintenance {
         self.scope_windows.mean(tablet, scope)
     }
 
+    /// Shared scheduling constants for resident index sizing (used by both
+    /// online residency tuning and cold-reopen rollover alignment).
+    pub(super) const RESIDENT_INDEX_FLOOR_BYTES: usize = 16 << 20;
+    pub(super) const RESIDENT_BYTES_PER_ACTIVE_SERIES: usize = 128;
+
     fn set_resident_limit(&mut self, active: u64) {
         let n = usize::try_from(active).unwrap_or(usize::MAX);
-        self.resident_index_limit = Some(n.saturating_mul(128).max(16 << 20));
+        self.resident_index_limit = Some(
+            n.saturating_mul(Self::RESIDENT_BYTES_PER_ACTIVE_SERIES)
+                .max(Self::RESIDENT_INDEX_FLOOR_BYTES),
+        );
     }
 
     // This copy is used only to schedule online paging. Keep the original
