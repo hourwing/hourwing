@@ -55,7 +55,7 @@ const I18N = {
     "gov_by_product_label": "按产品 × 标签",
     "gov_window": "窗口",
     "gov_churn_note": "将窗口内的新增序列归因到发生变化的标签键；未变化的静态标签归因占比为 0%。",
-    "gov_distinct_note": "不同标签值数可能为估算值（含变化标签摘要、归因与来源标签榜）。",
+    "gov_distinct_note": "窗口按整分钟桶对齐（含当前进行中分钟，如 15m 为 15 个整分钟桶、最多覆盖 899 秒）；新增速率/秒（New / s）以请求窗口时长（window_seconds）为分母。不同标签值数可能为估算值（含变化标签摘要、归因与来源标签榜）。",
     "gov_col_driver": "变化标签",
     "gov_col_distinct": "新增唯一值",
     "gov_col_attributed": "归因新序列",
@@ -167,7 +167,7 @@ const I18N = {
     "gov_by_product_label": "Product × label",
     "gov_window": "Window",
     "gov_churn_note": "Attributes new series in the selected window to changing label keys. Invariant labels receive 0%.",
-    "gov_distinct_note": "Distinct label value counts (summary, attribution, and label sources) may be estimated.",
+    "gov_distinct_note": "Windows align to whole-minute buckets including the current in-progress minute (e.g., 15m uses 15 buckets covering at most 899s); New / s rates divide by the requested window_seconds. Distinct label value counts (summary, attribution, and label sources) may be estimated.",
     "gov_col_driver": "Changing label",
     "gov_col_distinct": "Distinct values",
     "gov_col_attributed": "Attributed new",
@@ -681,7 +681,9 @@ function renderGovernance(data) {
     const covS = covSecs % 60;
     const reqMin = Math.max(1, Math.round(Number(coverage.requested_window_seconds || data.window_seconds || 900) / 60));
     const ratioPct = Math.round(Math.min(1, Math.max(0, Number(coverage.coverage_ratio || 0))) * 100);
-    const asOf = Number(coverage.as_of_ms || 0) > 0 ? new Date(Number(coverage.as_of_ms)).toLocaleTimeString() : "";
+    const asOf = Number(coverage.as_of_ms || 0) > 0
+      ? new Date(Number(coverage.as_of_ms)).toLocaleTimeString(en ? "en-US" : "zh-CN", { hour12: false })
+      : "";
     const spanZh = `${covM}分${String(covS).padStart(2, "0")}秒`;
     const spanEn = `${covM}m ${String(covS).padStart(2, "0")}s`;
     notices.push(
@@ -699,7 +701,9 @@ function renderGovernance(data) {
     const covMin = Math.floor(Number(coverage.covered_seconds || 0) / 60);
     const reqMin = Math.max(1, Math.round(Number(coverage.requested_window_seconds || data.window_seconds || 900) / 60));
     const ratioPct = Math.round(Math.min(1, Math.max(0, Number(coverage.coverage_ratio || 0))) * 100);
-    const asOf = Number(coverage.as_of_ms || 0) > 0 ? new Date(Number(coverage.as_of_ms)).toLocaleTimeString() : "";
+    const asOf = Number(coverage.as_of_ms || 0) > 0
+      ? new Date(Number(coverage.as_of_ms)).toLocaleTimeString(en ? "en-US" : "zh-CN", { hour12: false })
+      : "";
     notices.push(
       en
         ? `Covered ${covMin}/${reqMin} min (${ratioPct}%${asOf ? ` as of ${asOf}` : ""}) — pre-restart, handoff, or startup history missing`
@@ -708,7 +712,9 @@ function renderGovernance(data) {
   } else if (coverage && covStatus === "unknown") {
     const hasRatio = typeof coverage.coverage_ratio === "number" && Number.isFinite(coverage.coverage_ratio);
     const ratioPct = hasRatio ? Math.round(Math.min(1, Math.max(0, coverage.coverage_ratio)) * 100) : null;
-    const asOf = Number(coverage.as_of_ms || 0) > 0 ? new Date(Number(coverage.as_of_ms)).toLocaleTimeString() : "";
+    const asOf = Number(coverage.as_of_ms || 0) > 0
+      ? new Date(Number(coverage.as_of_ms)).toLocaleTimeString(en ? "en-US" : "zh-CN", { hour12: false })
+      : "";
     const detailEn = ratioPct !== null ? ` (${ratioPct}%${asOf ? ` as of ${asOf}` : ""})` : "";
     const detailZh = ratioPct !== null ? `（${ratioPct}%${asOf ? `，截止 ${asOf}` : ""}）` : "";
     notices.push(
