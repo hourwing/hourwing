@@ -2629,7 +2629,9 @@ impl ClusterRuntime {
 
     /// A departing secondary can report a higher cut before the incumbent
     /// syncs its commit. Enrollment exports only the committed prefix, so
-    /// history copying cannot supply this tail. Replay only up to the cut.
+    /// history copying cannot supply this tail. Replay only up to the cut
+    /// while unverified; on a verified, dual-covered pair without handoff,
+    /// also replay any stranded uncommitted WAL tail (`durable_seq > committed_seq`).
     pub(super) fn repair_primary_prefix(
         &self,
         a: &crate::control_plane::repair::TabletAssignment,
@@ -2642,7 +2644,8 @@ impl ClusterRuntime {
             .control_plane
             .current_routing_snapshot(self.clock.now())
             .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
-        let ticket = {
+        let recover_tail = a.verified && a.pair_covered && !a.handoff;
+        let (ticket, through, target_seq) = {
             let pool = node.pool.read();
             check_product_storage_health(&pool)?;
             let fence = pool.tablet_fence_state(a.tablet).map_err(storage_error)?;
@@ -2656,15 +2659,25 @@ impl ClusterRuntime {
                 ));
             }
             check_route(id, &snapshot, fence, a.group, a.epoch, a.secondary, false)?;
-            if fence.committed_seq >= a.required {
-                return Ok(false);
-            }
-            node.leases
+            let (through, target_seq) = if recover_tail {
+                if fence.committed_seq < a.required || fence.durable_seq <= fence.committed_seq {
+                    return Ok(false);
+                }
+                (None, fence.durable_seq)
+            } else {
+                if fence.committed_seq >= a.required {
+                    return Ok(false);
+                }
+                (Some(a.required), a.required)
+            };
+            let ticket = node
+                .leases
                 .read()
                 .get(&a.tablet)
                 .ok_or_else(|| ClusterHttpError::unavailable("primary lease missing"))?
                 .check_before_read(a.epoch, fence.committed_seq, None, self.clock.as_ref())
-                .map_err(storage_error)?
+                .map_err(storage_error)?;
+            (ticket, through, target_seq)
         };
         #[cfg(test)]
         commit_skew_tests::maybe_pause_in_prefix_repair(&self.product()?.cluster_name, a.tablet);
@@ -2675,7 +2688,7 @@ impl ClusterRuntime {
             node,
             &WriteTickets::from([((id, a.tablet), ticket)]),
             &PrimaryTargets::from([(a.tablet, (a.group, a.epoch, a.secondary))]),
-            Some(a.required),
+            through,
             &trace,
         )?;
         if let Some(error) = failed.remove(&a.tablet) {
@@ -2688,7 +2701,7 @@ impl ClusterRuntime {
         let fence =
             node.check_primary_ticket_snapshot(&ticket, self.clock.as_ref(), RejectPhase::Verify)?;
         check_route_snapshot(id, &snapshot, &fence, a.group, a.epoch, a.secondary, false)?;
-        if fence.committed_seq < a.required {
+        if fence.committed_seq < target_seq {
             return Err(ClusterHttpError::unavailable(
                 "primary repair prefix uncommitted",
             ));

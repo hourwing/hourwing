@@ -1525,20 +1525,27 @@ impl ClusterRuntime {
         if budget.retry_prefix_at.is_some_and(|at| Instant::now() < at) {
             return Outcome::Idle;
         }
-        let candidate = assignments
-            .iter()
-            .filter(|a| {
-                a.assignment == Assignment::Primary
-                    && a.secondary.is_some()
-                    && !a.verified
-                    && node.fences.get(a.tablet).is_some_and(|f| {
-                        f.role == TabletRole::Primary
-                            && f.installed_epoch == a.epoch
-                            && f.fenced_epoch == a.epoch
-                            && f.committed_seq < a.required
-                    })
-            })
-            .min_by_key(|a| (Some(a.tablet) <= budget.last_prefix, a.tablet));
+        let candidate = {
+            let pool = node.pool.read();
+            assignments
+                .iter()
+                .filter(|a| {
+                    a.assignment == Assignment::Primary
+                        && a.secondary.is_some()
+                        && pool.tablet_fence_state(a.tablet).is_ok_and(|f| {
+                            f.role == TabletRole::Primary
+                                && f.installed_epoch == a.epoch
+                                && f.fenced_epoch == a.epoch
+                                && ((!a.verified && f.committed_seq < a.required)
+                                    || (a.verified
+                                        && a.pair_covered
+                                        && !a.handoff
+                                        && f.committed_seq >= a.required
+                                        && f.durable_seq > f.committed_seq))
+                        })
+                })
+                .min_by_key(|a| (a.verified, Some(a.tablet) <= budget.last_prefix, a.tablet))
+        };
         let Some(a) = candidate else {
             return Outcome::Idle;
         };
@@ -3164,5 +3171,357 @@ mod budget_tests {
             budget.charge(64, now + Duration::from_secs(3), initial + 2),
             128
         );
+    }
+}
+
+#[cfg(test)]
+mod stranded_tail_tests {
+    use super::*;
+    use crate::runtime::LocalControlPlane;
+    use hourwing_faultfs::Fs;
+    use tokio::net::TcpListener;
+
+    fn open_test_node(
+        root: &Path,
+        rpc: PeerRpc,
+        control: Arc<LocalControlPlane>,
+        clock: Arc<SystemMonoClock>,
+        specs: &[InitialTabletSpec],
+        enrolled: bool,
+    ) -> Arc<ClusterRuntime> {
+        std::fs::create_dir_all(root).unwrap();
+        let lock = RealFs::default()
+            .lock_exclusive(&root.join("test.lock"))
+            .unwrap();
+        let mut config = ClusterRuntimeConfig::new(root);
+        config.node_count = 3;
+        config.tablet_count = specs.len() as u16;
+        let cardinality = cardinality::PrimaryCardinality::new(
+            config.quota_limits,
+            Default::default(),
+            enrolled.then(|| clock.now_millis()),
+        );
+        ClusterRuntime::open_product(
+            config,
+            NodeRole::All,
+            control,
+            clock,
+            ProductRuntime {
+                cluster_name: "stranded-tail-test".into(),
+                rpc,
+                generation: if enrolled { "reopened" } else { "first" }.into(),
+                writes: Default::default(),
+                fanout: Default::default(),
+                scheduler: Default::default(),
+                cardinality: RwLock::new(cardinality),
+                governance_snapshot_cache: Mutex::default(),
+                local_429_cache: Mutex::default(),
+                quota_explain: Default::default(),
+                maintenance: Default::default(),
+                maintenance_backlog: Default::default(),
+                maintenance_gate: Default::default(),
+                repair: Default::default(),
+                backup_op_lock: Mutex::new(()),
+                backup_v2: Mutex::default(),
+                backup_control: None,
+                local_disk: None,
+                local_draining: None,
+                node_admin: None,
+                raft_status: None,
+                _dir_lock: Some(Arc::new(lock)),
+            },
+            specs,
+            enrolled,
+        )
+        .unwrap()
+    }
+
+    fn sample_sub(id: u8, ts_ms: i64, value: f64) -> RoutedTabletWrite {
+        let mut batch = RoutedTabletWrite {
+            scope_group: ScopeGroupId::SHARED,
+            tablet_id: TabletId(1),
+            epoch: Epoch(1),
+            primary_node: NodeId(1),
+            secondary_node: Some(NodeId(2)),
+            scope_id: ScopeId::DEFAULT,
+            sub_batch_id: SubBatchId(u128::from(id)),
+            payload_sha256: [id; 32],
+            label_arena: Vec::new(),
+            series: Vec::new(),
+            exemplars: Vec::new(),
+        };
+        batch.push_canonical_series(
+            SlotId(0),
+            &[CanonicalLabel::new("__name__", "stranded_tail_metric").unwrap()],
+            vec![RoutedSampleItem {
+                timestamp_ms: ts_ms,
+                start_timestamp_ms: ts_ms - 1,
+                value: SampleValue::Float(value),
+            }],
+        );
+        batch
+    }
+
+    fn watermarks(runtime: &ClusterRuntime) -> (TabletSeq, TabletSeq) {
+        let pool = runtime.product_node().unwrap().1.pool.read();
+        let fence = pool.tablet_fence_state(TabletId(1)).unwrap();
+        (fence.durable_seq, fence.committed_seq)
+    }
+
+    fn committed_timestamps(runtime: &ClusterRuntime) -> Vec<i64> {
+        let pool = runtime.product_node().unwrap().1.pool.read();
+        let fence = pool.tablet_fence_state(TabletId(1)).unwrap();
+        let series_id = SeriesId::encode(SlotId(0), 1).unwrap();
+        let view = pool
+            .open_read_view(
+                TabletId(1),
+                ScopeId::DEFAULT,
+                ReadWatermark::new(fence.installed_epoch, fence.committed_seq),
+            )
+            .unwrap();
+        let mut rows = view
+            .query_series_samples(series_id, TimeRange::inclusive(0, 10_000).unwrap())
+            .unwrap();
+        rows.sort_by_key(|s| s.timestamp_ms);
+        rows.into_iter().map(|s| s.timestamp_ms).collect()
+    }
+
+    fn verified_assignment(specs: &[InitialTabletSpec], required: TabletSeq) -> TabletAssignment {
+        TabletAssignment {
+            group: ScopeGroupId::SHARED,
+            tablet: TabletId(1),
+            slot_start: 0,
+            slot_end_inclusive: specs[0].slot_range.end_inclusive,
+            epoch: Epoch(1),
+            assignment: Assignment::Primary,
+            primary: NodeId(1),
+            secondary: Some(NodeId(2)),
+            required,
+            verified: true,
+            backfill: true,
+            sources: vec![],
+            pair_covered: true,
+            handoff: false,
+            expansion_copy: false,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repair_recovers_stranded_uncommitted_tail_without_foreground_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rpc = PeerRpc::for_test(
+            1,
+            Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)])),
+        );
+        let specs = build_uniform_shared_specs(3, 1).unwrap();
+        let control = Arc::new(
+            LocalControlPlane::new(
+                &[NodeId(1), NodeId(2), NodeId(3)],
+                &specs,
+                &[],
+                LeaseTimingConfig::default(),
+            )
+            .unwrap(),
+        );
+        let clock = Arc::new(SystemMonoClock::new());
+        let open = |id, enrolled| {
+            open_test_node(
+                &root.path().join(format!("{id}")),
+                rpc.with_id(id),
+                control.clone(),
+                clock.clone(),
+                &specs,
+                enrolled,
+            )
+        };
+        let primary = open(1, false);
+        let secondary = open(2, false);
+        let server = tokio::spawn(rpc.with_id(2).serve(listener, {
+            let secondary = secondary.clone();
+            move |peer, method, body| {
+                let secondary = secondary.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        secondary.receive_product_rpc(peer, method, &body)
+                    })
+                    .await
+                    .unwrap()
+                }
+            }
+        }));
+
+        // Step 1: Append seq 1 (committed through initial prefix repair) and seq 2 (durable-only
+        // uncommitted tail on primary, e.g., left by simultaneous shutdown / self_monitoring write).
+        let unverified_cut_1 = TabletAssignment {
+            verified: false,
+            pair_covered: false,
+            ..verified_assignment(&specs, TabletSeq(1))
+        };
+        tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || {
+                let items = vec![sample_sub(1, 1000, 10.0), sample_sub(2, 2000, 20.0)];
+                let tickets = primary.pin_write_tickets(NodeId(1), &items).unwrap();
+                let measured = items.into_iter().map(PrimaryWriteInput::measure).collect();
+                let results = primary
+                    .append_primary_by_sub(
+                        NodeId(1),
+                        measured,
+                        &tickets,
+                        &BTreeSet::new(),
+                        None,
+                        || None,
+                    )
+                    .unwrap();
+                assert!(results.iter().all(Result::is_ok));
+                primary.product_heartbeat();
+                assert!(primary.repair_primary_prefix(&unverified_cut_1).unwrap());
+                assert_eq!(watermarks(&primary), (TabletSeq(2), TabletSeq(1)));
+            }
+        })
+        .await
+        .unwrap();
+        drop(primary);
+
+        // Step 2: Reopen primary (simulating restore/restart with durable=2 > committed=1 == required=1).
+        let reopened = open(1, true);
+        let verified_cut_1 = verified_assignment(&specs, TabletSeq(1));
+        tokio::task::spawn_blocking({
+            let reopened = reopened.clone();
+            let secondary = secondary.clone();
+            move || {
+                assert_eq!(watermarks(&reopened), (TabletSeq(2), TabletSeq(1)));
+                assert_eq!(watermarks(&secondary), (TabletSeq(1), TabletSeq(1)));
+                assert_eq!(committed_timestamps(&reopened), vec![1000]);
+
+                reopened.product_heartbeat();
+                let (_, node) = reopened.product_node().unwrap();
+                let mut budget = CopyBudget::new(BACKFILL_BYTES_PER_SEC);
+                let mut errors = ErrorLog::default();
+                // Background repair pass with ZERO foreground writes must recover the stranded tail.
+                let outcome =
+                    reopened.repair_one_prefix(node, &[verified_cut_1.clone()], &mut budget, &mut errors);
+                assert_eq!(
+                    outcome,
+                    Outcome::More,
+                    "repair_one_prefix must recover stranded durable>committed tail on verified primary"
+                );
+                assert_eq!(watermarks(&reopened), (TabletSeq(2), TabletSeq(2)));
+                assert_eq!(watermarks(&secondary), (TabletSeq(2), TabletSeq(2)));
+                assert_eq!(committed_timestamps(&reopened), vec![1000, 2000]);
+                assert_eq!(committed_timestamps(&secondary), vec![1000, 2000]);
+
+                // Subsequent pass is a clean no-op once converged.
+                let second =
+                    reopened.repair_one_prefix(node, &[verified_cut_1], &mut budget, &mut errors);
+                assert_eq!(second, Outcome::Idle);
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repair_keeps_stranded_tail_uncommitted_and_invisible_when_secondary_offline() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rpc = PeerRpc::for_test(
+            1,
+            Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)])),
+        );
+        let specs = build_uniform_shared_specs(3, 1).unwrap();
+        let control = Arc::new(
+            LocalControlPlane::new(
+                &[NodeId(1), NodeId(2), NodeId(3)],
+                &specs,
+                &[],
+                LeaseTimingConfig::default(),
+            )
+            .unwrap(),
+        );
+        let clock = Arc::new(SystemMonoClock::new());
+        let open = |id, enrolled| {
+            open_test_node(
+                &root.path().join(format!("{id}")),
+                rpc.with_id(id),
+                control.clone(),
+                clock.clone(),
+                &specs,
+                enrolled,
+            )
+        };
+        let primary = open(1, false);
+        let secondary = open(2, false);
+        let server = tokio::spawn(rpc.with_id(2).serve(listener, {
+            let secondary = secondary.clone();
+            move |peer, method, body| {
+                let secondary = secondary.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        secondary.receive_product_rpc(peer, method, &body)
+                    })
+                    .await
+                    .unwrap()
+                }
+            }
+        }));
+
+        let unverified_cut_1 = TabletAssignment {
+            verified: false,
+            pair_covered: false,
+            ..verified_assignment(&specs, TabletSeq(1))
+        };
+        tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || {
+                let items = vec![sample_sub(1, 1000, 10.0), sample_sub(2, 2000, 20.0)];
+                let tickets = primary.pin_write_tickets(NodeId(1), &items).unwrap();
+                let measured = items.into_iter().map(PrimaryWriteInput::measure).collect();
+                let results = primary
+                    .append_primary_by_sub(
+                        NodeId(1),
+                        measured,
+                        &tickets,
+                        &BTreeSet::new(),
+                        None,
+                        || None,
+                    )
+                    .unwrap();
+                assert!(results.iter().all(Result::is_ok));
+                primary.product_heartbeat();
+                assert!(primary.repair_primary_prefix(&unverified_cut_1).unwrap());
+                assert_eq!(watermarks(&primary), (TabletSeq(2), TabletSeq(1)));
+            }
+        })
+        .await
+        .unwrap();
+
+        // Take secondary offline before background tail recovery runs.
+        server.abort();
+        let _ = server.await;
+        let verified_cut_1 = verified_assignment(&specs, TabletSeq(1));
+        tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            let secondary = secondary.clone();
+            move || {
+                primary.product_heartbeat();
+                let (_, node) = primary.product_node().unwrap();
+                let mut budget = CopyBudget::new(BACKFILL_BYTES_PER_SEC);
+                let mut errors = ErrorLog::default();
+                let outcome =
+                    primary.repair_one_prefix(node, &[verified_cut_1], &mut budget, &mut errors);
+                assert_eq!(outcome, Outcome::Retry);
+                // Stranded tail must remain uncommitted and strictly invisible without secondary ack.
+                assert_eq!(watermarks(&primary), (TabletSeq(2), TabletSeq(1)));
+                assert_eq!(watermarks(&secondary), (TabletSeq(1), TabletSeq(1)));
+                assert_eq!(committed_timestamps(&primary), vec![1000]);
+            }
+        })
+        .await
+        .unwrap();
     }
 }
