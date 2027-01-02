@@ -15,7 +15,9 @@ use crate::control_plane::repair::{
 use crate::control_plane::socket::{parse, SocketControlPlane};
 use hourwing_encoding::varint::{put_uvarint, Reader};
 use hourwing_tablet_contract::coverage::BackfillCursor;
-use hourwing_tablet_contract::{LogicalSliceSelector, SeqRange};
+use hourwing_tablet_contract::{
+    LogicalSliceChunk, LogicalSliceHeader, LogicalSliceSelector, OriginSeq, SeqRange,
+};
 use hourwing_tablet_store::{
     encode_logical_slice, CatalogChange, Enrollment, Rejoin, RoleChange, SliceExport,
 };
@@ -1703,24 +1705,15 @@ impl ClusterRuntime {
             .call_reply_bytes(source.0, peer_rpc::BACKFILL, request)
             .map_err(|error| ("rpc", error.to_string()))?;
         let stats = &product.repair;
-        RepairStats::bump(&stats.backfill_received_bytes, reply.len() as u64);
         let mut measured = Page {
             tablet: a.tablet.0,
             epoch: a.epoch.0,
             reply_bytes: reply.len() as u64,
             ..Default::default()
         };
-        let page = reply.strip_prefix(MORE_PAGES);
-        let (header, chunks) =
-            SliceExport::<RealFs>::decode_page(page.unwrap_or(&reply), |origin, bytes| {
-                measured.observe(context, origin.tablet_seq, bytes);
-            })
-            .map_err(|_| {
-                let error = peer_rpc::decode_reply::<()>(&reply)
-                    .err()
-                    .map_or("invalid backfill reply".into(), |error| error.to_string());
-                ("export", error)
-            })?;
+        let (header, chunks, has_more) = decode_backfill_reply(stats, &reply, |origin, bytes| {
+            measured.observe(context, origin.tablet_seq, bytes);
+        })?;
         let got = header.selector.time_range;
         if header.selector.seq_range.start != request.seq_start
             || header.selector.seq_range.end_inclusive != request.seq_end
@@ -1743,7 +1736,7 @@ impl ClusterRuntime {
             .slice_part_writer(a.tablet, a.epoch, &chunks)
             .map_err(|error| ("prepare", error.to_string()))?;
         let staged = writer
-            .write_backfill_page(&header, &chunks, request.cursor, page.is_some())
+            .write_backfill_page(&header, &chunks, request.cursor, has_more)
             .map_err(|error| ("write", error.to_string()))?;
         let mut pool = match self.exclusive_pool(node) {
             Ok(pool) => pool,
@@ -1761,7 +1754,7 @@ impl ClusterRuntime {
         }
         let _publish = crate::latency::PAGE_INSTALL.timer();
         if pool
-            .try_install_backfill_page(&header, &chunks, staged, request.cursor, page.is_some())
+            .try_install_backfill_page(&header, &chunks, staged, request.cursor, has_more)
             .map_err(|error| ("publish", error.to_string()))?
             .is_none()
         {
@@ -3042,9 +3035,116 @@ mod prefix_tests {
     }
 }
 
+fn is_backfill_transport_error(error: &str) -> bool {
+    error.contains("peer busy:")
+        || error.contains("peer response exceeds outbound budget")
+        || error.contains("peer RPC deadline exceeded")
+        || error.contains("peer RPC handler failed")
+}
+
+fn decode_backfill_reply(
+    stats: &RepairStats,
+    reply: &[u8],
+    observe: impl FnMut(OriginSeq, usize),
+) -> Result<(LogicalSliceHeader, Vec<LogicalSliceChunk>, bool), (&'static str, String)> {
+    let page = reply.strip_prefix(MORE_PAGES);
+    match SliceExport::<RealFs>::decode_page(page.unwrap_or(reply), observe) {
+        Ok((header, chunks)) => {
+            RepairStats::bump(&stats.backfill_received_bytes, reply.len() as u64);
+            Ok((header, chunks, page.is_some()))
+        }
+        Err(_) => {
+            let error = peer_rpc::decode_reply::<()>(reply)
+                .err()
+                .map_or("invalid backfill reply".into(), |error| error.to_string());
+            let stage = if is_backfill_transport_error(&error) {
+                "rpc"
+            } else {
+                "export"
+            };
+            Err((stage, error))
+        }
+    }
+}
+
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn backfill_error_reply_does_not_bump_received_bytes_and_classifies_transport_overload() {
+        let stats = RepairStats::default();
+        let mut budget = CopyBudget::new(BACKFILL_BYTES_PER_SEC);
+        let now = Instant::now();
+        let source = NodeId(1);
+
+        // Transport overload / outbound budget errors are classified as `"rpc"` (triggering
+        // brief source backoff) and must not inflate `backfill_received_bytes`.
+        for msg in [
+            "peer response exceeds outbound budget",
+            "peer busy: lane is full",
+            "peer RPC deadline exceeded",
+        ] {
+            let err_bytes = peer_rpc::reply::<()>(Err(msg.into())).unwrap();
+            let (stage, err) = decode_backfill_reply(&stats, &err_bytes, |_, _| {}).unwrap_err();
+            assert_eq!(stage, "rpc", "expected rpc stage for {msg}");
+            assert_eq!(err, msg);
+            assert_eq!(stats.backfill_received_bytes.load(Ordering::Relaxed), 0);
+        }
+
+        // Source-side export error stays in `"export"` stage and still does not inflate bytes.
+        let export_err =
+            peer_rpc::reply::<()>(Err("source moved to a newer epoch".into())).unwrap();
+        let (stage, err) = decode_backfill_reply(&stats, &export_err, |_, _| {}).unwrap_err();
+        assert_eq!(stage, "export");
+        assert_eq!(err, "source moved to a newer epoch");
+        assert_eq!(stats.backfill_received_bytes.load(Ordering::Relaxed), 0);
+
+        // Transport `"rpc"` error triggers CopyBudget source deferral, while `"export"` does not.
+        budget.source_failed(source, "export", now);
+        assert!(!budget.defer_unavailable(&mut vec![source], now));
+        budget.source_failed(source, "rpc", now);
+        assert!(budget.defer_unavailable(&mut vec![source], now + RETRY_FIRST));
+
+        // Valid encoded backfill pages (with and without MORE_PAGES) bump
+        // `backfill_received_bytes` by their exact wire length.
+        let selector = LogicalSliceSelector {
+            scope_group: ScopeGroupId(0),
+            tablet_id: TabletId(1),
+            slot_range: SlotRange::new(0, 63).unwrap(),
+            scope_filter: None,
+            seq_range: SeqRange::new(TabletSeq(1), TabletSeq(1)).unwrap(),
+            time_range: TimeRange::inclusive(100, 100).unwrap(),
+        };
+        let header = LogicalSliceHeader {
+            selector,
+            source_epoch: Epoch(1),
+            max_local_by_slot: BTreeMap::new(),
+            retry_ledger_entries: Vec::new(),
+            chunk_count: 0,
+            content_sha256: [0; 32],
+        };
+        let single_page = encode_logical_slice(&header, &[]);
+        let (decoded_h, decoded_chunks, has_more) =
+            decode_backfill_reply(&stats, &single_page, |_, _| {}).unwrap();
+        assert_eq!(decoded_h.selector.tablet_id, TabletId(1));
+        assert!(decoded_chunks.is_empty());
+        assert!(!has_more);
+        assert_eq!(
+            stats.backfill_received_bytes.load(Ordering::Relaxed),
+            single_page.len() as u64
+        );
+
+        let mut paged = MORE_PAGES.to_vec();
+        paged.extend_from_slice(&single_page);
+        let (_, _, has_more_paged) = decode_backfill_reply(&stats, &paged, |_, _| {}).unwrap();
+        assert!(has_more_paged);
+        assert_eq!(
+            stats.backfill_received_bytes.load(Ordering::Relaxed),
+            (single_page.len() + paged.len()) as u64
+        );
+    }
+
     #[test]
     fn slow_disk_only_reduces_new_backfill_work_until_the_quiet_period_ends() {
         let mut budget = CopyBudget::new(BACKFILL_BYTES_PER_SEC);

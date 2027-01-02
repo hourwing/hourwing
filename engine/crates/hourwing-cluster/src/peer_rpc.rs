@@ -1677,6 +1677,13 @@ struct CompletedReply {
 /// writes) are prioritized ahead of multi-chunk bulk scan replies with bounded
 /// anti-starvation (at most `SMALL_BURST` small messages per bulk chunk).
 #[derive(Default)]
+struct CompletedCounts {
+    data: usize,
+    ctrl: usize,
+    backfill: usize,
+}
+
+#[derive(Default)]
 struct Outbox {
     signals: VecDeque<(u32, u8)>,
     small: VecDeque<Outgoing>,
@@ -1789,12 +1796,11 @@ impl Outbox {
     /// Like [`Self::fill`], additionally reporting server reply messages whose
     /// final chunk was framed into `batch` along with their owned payloads and
     /// byte-budget permits.
-    fn fill_counting(&mut self, batch: &mut Vec<u8>) -> (usize, usize, Vec<CompletedReply>) {
+    fn fill_counting(&mut self, batch: &mut Vec<u8>) -> (CompletedCounts, Vec<CompletedReply>) {
         while let Some((stream, kind)) = self.signals.pop_front() {
             put_frame(batch, stream, kind, &[], &[]);
         }
-        let mut completed_data_msgs = 0usize;
-        let mut completed_ctrl_msgs = 0usize;
+        let mut completed = CompletedCounts::default();
         let mut completed_replies = Vec::new();
         while batch.len() < BATCH {
             let Some(mut message) = self.pop_next() else {
@@ -1828,11 +1834,12 @@ impl Outbox {
             } else if message.method.is_none() {
                 if let Some(permit) = message.permit.as_ref() {
                     match permit.bucket {
-                        OutboundBucket::ControlError => completed_ctrl_msgs += 1,
-                        OutboundBucket::Data => completed_data_msgs += 1,
+                        OutboundBucket::ControlError => completed.ctrl += 1,
+                        OutboundBucket::Data => completed.data += 1,
+                        OutboundBucket::Backfill => completed.backfill += 1,
                     }
                 } else {
-                    completed_data_msgs += 1;
+                    completed.data += 1;
                 }
                 completed_replies.push(CompletedReply {
                     _body: message.body,
@@ -1840,7 +1847,7 @@ impl Outbox {
                 });
             }
         }
-        (completed_data_msgs, completed_ctrl_msgs, completed_replies)
+        (completed, completed_replies)
     }
 }
 
@@ -1912,11 +1919,27 @@ const CONN_CONTROL_OUTBOUND_BYTES: usize = 128 << 10;
 const SERVER_CONTROL_OUTBOUND_BYTES: usize = MAX_OPEN_SOCKETS * CONN_CONTROL_OUTBOUND_BYTES;
 /// Per-connection hard cap on queued Control/Error outbound messages.
 const CONN_CONTROL_OUTBOUND_MESSAGES: usize = 128;
+/// Maximum concurrent `BACKFILL` handlers admitted on one storage server.
+const BACKFILL_SLOTS: usize = 2;
+/// Per-connection hard cap on queued and in-flight `BACKFILL` outbound bytes
+/// (`MAX_BODY = 96 MiB`, matching the single-page backfill wire limit).
+const CONN_BACKFILL_OUTBOUND_BYTES: usize = MAX_BODY;
+/// Server-wide hard cap on queued and in-flight `BACKFILL` outbound bytes
+/// (`BACKFILL_SLOTS * MAX_BODY = 192 MiB`), aligned with `Server::backfills`.
+const SERVER_BACKFILL_OUTBOUND_BYTES: usize = BACKFILL_SLOTS * MAX_BODY;
+/// Per-connection hard cap on queued `BACKFILL` outbound messages.
+const CONN_BACKFILL_OUTBOUND_MESSAGES: usize = 4;
+
+const _: () = {
+    assert!(CONN_BACKFILL_OUTBOUND_BYTES >= MAX_BODY);
+    assert!(CONN_BACKFILL_OUTBOUND_BYTES <= SERVER_BACKFILL_OUTBOUND_BYTES);
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OutboundBucket {
     Data,
     ControlError,
+    Backfill,
 }
 
 /// Acyclic byte accounting shared between `ConnOutbound` and RAII `OutboundPermit`s.
@@ -1933,6 +1956,10 @@ struct OutboundAccounting {
     conn_ctrl_limit: usize,
     server_ctrl_used: Arc<AtomicUsize>,
     server_ctrl_limit: usize,
+    conn_backfill_used: AtomicUsize,
+    conn_backfill_limit: usize,
+    server_backfill_used: Arc<AtomicUsize>,
+    server_backfill_limit: usize,
     conn_space: tokio::sync::Notify,
 }
 
@@ -1985,6 +2012,27 @@ impl OutboundAccounting {
         })
     }
 
+    fn try_reserve_backfill(self: &Arc<Self>, bytes: usize) -> Option<OutboundPermit> {
+        if !try_reserve_atomic(&self.conn_backfill_used, self.conn_backfill_limit, bytes) {
+            return None;
+        }
+        if !try_reserve_atomic(
+            &self.server_backfill_used,
+            self.server_backfill_limit,
+            bytes,
+        ) {
+            if bytes > 0 {
+                self.conn_backfill_used.fetch_sub(bytes, Ordering::AcqRel);
+            }
+            return None;
+        }
+        Some(OutboundPermit {
+            accounting: Arc::clone(self),
+            bucket: OutboundBucket::Backfill,
+            bytes,
+        })
+    }
+
     fn try_reserve(
         self: &Arc<Self>,
         bucket: OutboundBucket,
@@ -1993,6 +2041,7 @@ impl OutboundAccounting {
         match bucket {
             OutboundBucket::Data => self.try_reserve_data(bytes),
             OutboundBucket::ControlError => self.try_reserve_ctrl(bytes),
+            OutboundBucket::Backfill => self.try_reserve_backfill(bytes),
         }
     }
 }
@@ -2027,6 +2076,14 @@ impl Drop for OutboundPermit {
                     .conn_ctrl_used
                     .fetch_sub(self.bytes, Ordering::AcqRel);
             }
+            OutboundBucket::Backfill => {
+                self.accounting
+                    .server_backfill_used
+                    .fetch_sub(self.bytes, Ordering::AcqRel);
+                self.accounting
+                    .conn_backfill_used
+                    .fetch_sub(self.bytes, Ordering::AcqRel);
+            }
         }
         self.accounting.conn_space.notify_waiters();
     }
@@ -2058,6 +2115,8 @@ struct ConnOutboundState {
     queued_data_messages: usize,
     /// Queued isolated control/error reply messages still inside `outbox`.
     queued_ctrl_messages: usize,
+    /// Queued isolated backfill reply messages still inside `outbox`.
+    queued_backfill_messages: usize,
     closed: bool,
     overloaded: bool,
 }
@@ -2083,6 +2142,10 @@ impl ConnOutbound {
             conn_ctrl_limit: CONN_CONTROL_OUTBOUND_BYTES,
             server_ctrl_used: Arc::clone(&server.control_outbound_bytes),
             server_ctrl_limit: SERVER_CONTROL_OUTBOUND_BYTES,
+            conn_backfill_used: AtomicUsize::new(0),
+            conn_backfill_limit: CONN_BACKFILL_OUTBOUND_BYTES,
+            server_backfill_used: Arc::clone(&server.backfill_outbound_bytes),
+            server_backfill_limit: SERVER_BACKFILL_OUTBOUND_BYTES,
             conn_space: tokio::sync::Notify::new(),
         });
         Arc::new(Self {
@@ -2099,6 +2162,12 @@ impl ConnOutbound {
         self.accounting
             .conn_data_limit
             .min(self.accounting.server_data_limit)
+    }
+
+    fn backfill_hard_cap(&self) -> usize {
+        self.accounting
+            .conn_backfill_limit
+            .min(self.accounting.server_backfill_limit)
     }
 
     fn try_reserve(&self, bucket: OutboundBucket, bytes: usize) -> Option<OutboundPermit> {
@@ -2127,6 +2196,11 @@ impl ConnOutbound {
         self.accounting.conn_ctrl_used.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    fn conn_backfill_used(&self) -> usize {
+        self.accounting.conn_backfill_used.load(Ordering::Acquire)
+    }
+
     fn is_overloaded_closed(&self) -> bool {
         self.state.lock().overloaded
     }
@@ -2142,6 +2216,16 @@ impl ConnOutbound {
     fn is_server_overloaded(&self) -> bool {
         self.accounting.server_data_used.load(Ordering::Acquire)
             >= self.accounting.server_data_limit
+    }
+
+    fn is_backfill_overloaded(&self) -> bool {
+        let state = self.state.lock();
+        state.closed
+            || self.accounting.conn_backfill_used.load(Ordering::Acquire)
+                >= self.accounting.conn_backfill_limit
+            || state.queued_backfill_messages >= CONN_BACKFILL_OUTBOUND_MESSAGES
+            || self.accounting.server_backfill_used.load(Ordering::Acquire)
+                >= self.accounting.server_backfill_limit
     }
 
     fn push_signal(&self, stream: u32, kind: u8) {
@@ -2170,6 +2254,9 @@ impl ConnOutbound {
             OutboundBucket::ControlError => {
                 state.queued_ctrl_messages < CONN_CONTROL_OUTBOUND_MESSAGES
             }
+            OutboundBucket::Backfill => {
+                state.queued_backfill_messages < CONN_BACKFILL_OUTBOUND_MESSAGES
+            }
         };
         if !msg_ok {
             return EnqueueOutcome::MsgFull(reserved);
@@ -2184,6 +2271,7 @@ impl ConnOutbound {
         match bucket {
             OutboundBucket::Data => state.queued_data_messages += 1,
             OutboundBucket::ControlError => state.queued_ctrl_messages += 1,
+            OutboundBucket::Backfill => state.queued_backfill_messages += 1,
         }
         drop(state);
         self.wake_writer.notify_one();
@@ -2256,6 +2344,10 @@ impl ConnOutbound {
                     OutboundBucket::Data => {
                         state.queued_data_messages = state.queued_data_messages.saturating_sub(1);
                     }
+                    OutboundBucket::Backfill => {
+                        state.queued_backfill_messages =
+                            state.queued_backfill_messages.saturating_sub(1);
+                    }
                 }
             } else {
                 state.queued_data_messages = state.queued_data_messages.saturating_sub(1);
@@ -2272,10 +2364,12 @@ impl ConnOutbound {
         if state.closed {
             return None;
         }
-        let (done_data_msgs, done_ctrl_msgs, done_replies) = state.outbox.fill_counting(batch);
-        state.queued_data_messages = state.queued_data_messages.saturating_sub(done_data_msgs);
-        state.queued_ctrl_messages = state.queued_ctrl_messages.saturating_sub(done_ctrl_msgs);
-        let freed_slots = done_data_msgs + done_ctrl_msgs > 0;
+        let (done, done_replies) = state.outbox.fill_counting(batch);
+        state.queued_data_messages = state.queued_data_messages.saturating_sub(done.data);
+        state.queued_ctrl_messages = state.queued_ctrl_messages.saturating_sub(done.ctrl);
+        state.queued_backfill_messages =
+            state.queued_backfill_messages.saturating_sub(done.backfill);
+        let freed_slots = done.data + done.ctrl + done.backfill > 0;
         drop(state);
         if freed_slots {
             self.accounting.conn_space.notify_waiters();
@@ -2294,6 +2388,7 @@ impl ConnOutbound {
             state.overloaded |= overloaded;
             state.queued_data_messages = 0;
             state.queued_ctrl_messages = 0;
+            state.queued_backfill_messages = 0;
             std::mem::take(&mut state.outbox)
         };
         // Drops every queued `Outgoing` (body first, then permit) outside locks.
@@ -2315,6 +2410,10 @@ impl ConnOutbound {
                     }
                     OutboundBucket::Data => {
                         state.queued_data_messages = state.queued_data_messages.saturating_sub(1);
+                    }
+                    OutboundBucket::Backfill => {
+                        state.queued_backfill_messages =
+                            state.queued_backfill_messages.saturating_sub(1);
                     }
                 }
             } else {
@@ -2498,6 +2597,7 @@ struct Server {
     data_bytes: Arc<Semaphore>,
     outbound_bytes: Arc<AtomicUsize>,
     control_outbound_bytes: Arc<AtomicUsize>,
+    backfill_outbound_bytes: Arc<AtomicUsize>,
     read_cancelled_before_dispatch: Arc<AtomicU64>,
 }
 
@@ -2648,6 +2748,17 @@ impl Conn {
                 if is_control_method(method) && bytes.len() <= SMALL_CONTROL_REPLY_MAX =>
             {
                 (OutboundBucket::ControlError, bytes)
+            }
+            EncodedReply::Payload(bytes) if method == BACKFILL => {
+                if bytes.len() > self.outbound.backfill_hard_cap() {
+                    drop(bytes);
+                    (
+                        OutboundBucket::ControlError,
+                        error_reply("peer response exceeds outbound budget".into()),
+                    )
+                } else {
+                    (OutboundBucket::Backfill, bytes)
+                }
             }
             EncodedReply::Payload(bytes) if bytes.len() > self.outbound.data_hard_cap() => {
                 drop(bytes);
@@ -2856,7 +2967,7 @@ impl Server {
             primary_bytes: semaphore(limits.primary_bytes),
             decoders: semaphore(limits.decoders),
             replicas: semaphore(limits.replicas),
-            backfills: semaphore(2),
+            backfills: semaphore(BACKFILL_SLOTS),
             known_series: semaphore(KNOWN_SERIES_SLOTS),
             governance: semaphore(GOVERNANCE_SLOTS),
             governance_bytes: semaphore(GOVERNANCE_BYTES),
@@ -2868,6 +2979,7 @@ impl Server {
             data_bytes: semaphore(limits.data_bytes),
             outbound_bytes: Arc::new(AtomicUsize::new(0)),
             control_outbound_bytes: Arc::new(AtomicUsize::new(0)),
+            backfill_outbound_bytes: Arc::new(AtomicUsize::new(0)),
             read_cancelled_before_dispatch,
         }
     }
@@ -3066,11 +3178,16 @@ impl Server {
         if conn.running.lock().len() >= self.streams_per_connection {
             return Err(BUSY.into());
         }
-        if !is_raft_method(method)
-            && (conn.outbound.is_closed()
-                || (!is_control_method(method)
-                    && (conn.outbound.is_conn_overloaded()
-                        || conn.outbound.is_server_overloaded())))
+        if !is_raft_method(method) && conn.outbound.is_closed() {
+            return Err(BUSY.into());
+        }
+        if method == BACKFILL {
+            if conn.outbound.is_backfill_overloaded() {
+                return Err(BUSY.into());
+            }
+        } else if !is_raft_method(method)
+            && !is_control_method(method)
+            && (conn.outbound.is_conn_overloaded() || conn.outbound.is_server_overloaded())
         {
             return Err(BUSY.into());
         }
@@ -7355,6 +7472,338 @@ mod tests {
                 .expect("slow writer did not exit promptly on close");
         }
         drop(paused_readers);
+        assert_eq!(server.outbound_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn w3e_backfill_outbound_cap_invariant() {
+        let conn_cap = std::hint::black_box(CONN_BACKFILL_OUTBOUND_BYTES);
+        let server_cap = std::hint::black_box(SERVER_BACKFILL_OUTBOUND_BYTES);
+        assert!(reply_limit(BACKFILL) <= conn_cap);
+        assert!(conn_cap <= server_cap);
+        assert_eq!(conn_cap, MAX_BODY);
+        assert_eq!(server_cap, BACKFILL_SLOTS * MAX_BODY);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn w3e_backfill_large_page_succeeds_under_budgeted_server_and_stays_bounded() {
+        // Phase 1: End-to-end serve_budgeted(query_bytes = 8 MiB -> Data cap 2 MiB / 4 MiB).
+        // BACKFILL pages of 40 MiB and 96 MiB - 8 B must succeed, while oversized READ (> 2 MiB)
+        // remains rejected under Data's hard cap and healthy READ / HEARTBEAT stay unaffected.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peers = Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)]));
+        let server_rpc = PeerRpc::for_test(2, Arc::clone(&peers));
+        let peer_a = PeerRpc::for_test(1, Arc::clone(&peers));
+        let peer_b = PeerRpc::for_test(3, Arc::clone(&peers));
+
+        let server_task = tokio::spawn(server_rpc.serve_budgeted(
+            listener,
+            4,
+            8 << 20,
+            move |_, method, body| async move {
+                match method {
+                    BACKFILL => {
+                        let size: usize = serde_json::from_slice(&body).unwrap();
+                        Ok(Bytes::from(vec![0x5Au8; size]))
+                    }
+                    HEARTBEAT => Ok(Bytes::from(reply(Ok(HEARTBEAT)).unwrap())),
+                    READ => {
+                        let oversized: bool = serde_json::from_slice(&body).unwrap_or(false);
+                        if oversized {
+                            Ok(Bytes::from(ok_json_payload(5 << 20)))
+                        } else {
+                            Ok(Bytes::from(reply(Ok("healthy-read".to_string())).unwrap()))
+                        }
+                    }
+                    _ => Ok(Bytes::from(reply(Ok(method)).unwrap())),
+                }
+            },
+        ));
+
+        for size in [40 << 20, reply_limit(BACKFILL) - 8] {
+            let client = peer_a.clone();
+            let raw = tokio::task::spawn_blocking(move || {
+                client.call_bytes_with_timeout(2, BACKFILL, &size, Duration::from_secs(15))
+            })
+            .await
+            .unwrap()
+            .expect("BACKFILL RPC failed at transport layer");
+            assert_eq!(
+                raw.len(),
+                size,
+                "BACKFILL {size}-byte page was rejected under serve_budgeted(query_bytes=8MiB): {:?}",
+                String::from_utf8_lossy(&raw[..raw.len().min(200)])
+            );
+            assert_eq!(raw[0], 0x5A);
+            assert_eq!(raw[size - 1], 0x5A);
+        }
+
+        // Data bucket cap (2 MiB) must remain strictly enforced for oversized READ.
+        let read_err = timeout(
+            Duration::from_secs(2),
+            peer_a.call_async::<_, String>(2, READ, &true, Duration::from_secs(2)),
+        )
+        .await
+        .unwrap()
+        .expect_err("oversized 5 MiB READ must still be rejected under 2 MiB Data cap");
+        assert!(
+            read_err.to_string().contains("outbound budget"),
+            "unexpected error for oversized READ: {read_err}"
+        );
+
+        let read_ok: String = timeout(
+            Duration::from_secs(2),
+            peer_b.call_async(2, READ, &false, Duration::from_secs(2)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(read_ok, "healthy-read");
+        let hb: u8 = timeout(
+            Duration::from_secs(2),
+            peer_b.call_async(2, HEARTBEAT, &(), Duration::from_secs(2)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(hb, HEARTBEAT);
+        server_task.abort();
+
+        // Phase 2: Direct white-box verification of Backfill per-conn (MAX_BODY) and
+        // server-wide (2 * MAX_BODY) hard caps, zero cross-bucket interference with Data
+        // and ControlError, KIND_CANCEL eviction, write_timeout drain, and concurrent CAS.
+        let handler: Handler =
+            Arc::new(|_, _, _| Box::pin(async { Ok(Bytes::from_static(b"ok")) }));
+        let server = Arc::new(Server::new(
+            handler,
+            PeerDirectory::default(),
+            Limits {
+                conn_outbound_bytes: 2 << 20,
+                server_outbound_bytes: 4 << 20,
+                conn_outbound_messages: 16,
+                write_timeout: Duration::from_millis(120),
+                ..TEST_LIMITS
+            },
+            Arc::new(AtomicU64::new(0)),
+        ));
+        let full_page = Bytes::from(vec![0xA5u8; MAX_BODY]);
+        let small_page = Bytes::from(vec![0x3Cu8; 64 << 10]);
+
+        let register_stream = |conn: &Conn, stream: u32| -> Arc<StreamCancel> {
+            let cancel = StreamCancel::new();
+            let (tx, _rx) = oneshot::channel();
+            conn.running.lock().insert(
+                stream,
+                Running {
+                    _cancel: tx,
+                    stream_cancel: Arc::clone(&cancel),
+                },
+            );
+            cancel
+        };
+
+        // Two slow BACKFILL connections saturate 100% of server Backfill cap (2 * MAX_BODY).
+        let slow_bf1 = Conn::new(&server);
+        let slow_bf2 = Conn::new(&server);
+        let c1 = register_stream(&slow_bf1, 1);
+        slow_bf1
+            .finish(1, BACKFILL, &c1, Some(Ok(full_page.clone())))
+            .await;
+        let c2 = register_stream(&slow_bf2, 1);
+        slow_bf2
+            .finish(1, BACKFILL, &c2, Some(Ok(full_page.clone())))
+            .await;
+        assert_eq!(slow_bf1.outbound.conn_backfill_used(), MAX_BODY);
+        assert_eq!(slow_bf2.outbound.conn_backfill_used(), MAX_BODY);
+        assert_eq!(
+            server.backfill_outbound_bytes.load(Ordering::Acquire),
+            SERVER_BACKFILL_OUTBOUND_BYTES
+        );
+        assert_eq!(server.outbound_bytes.load(Ordering::Acquire), 0);
+        assert!(slow_bf1.outbound.is_backfill_overloaded());
+        assert!(!slow_bf1.outbound.is_conn_overloaded());
+        assert!(!slow_bf1.outbound.is_server_overloaded());
+
+        // Per-conn excess on slow_bf1 and server-wide excess on conn3 must return BUSY via
+        // ControlError without exceeding Backfill caps or closing healthy connections.
+        let c1_extra = register_stream(&slow_bf1, 2);
+        slow_bf1
+            .finish(2, BACKFILL, &c1_extra, Some(Ok(small_page.clone())))
+            .await;
+        let conn3 = Conn::new(&server);
+        assert!(conn3.outbound.is_backfill_overloaded());
+        let c3_bf = register_stream(&conn3, 1);
+        conn3
+            .finish(1, BACKFILL, &c3_bf, Some(Ok(small_page.clone())))
+            .await;
+        assert_eq!(
+            server.backfill_outbound_bytes.load(Ordering::Acquire),
+            SERVER_BACKFILL_OUTBOUND_BYTES
+        );
+        assert!(!conn3.outbound.is_closed());
+        let (s_err, b_err) = conn3.outbound.try_recv_test_reply().unwrap();
+        assert_eq!(s_err, 1);
+        assert!(decode_reply::<()>(&b_err)
+            .unwrap_err()
+            .to_string()
+            .contains(BUSY));
+
+        // While Backfill is 100% saturated, healthy READ (Data) and HEARTBEAT/BUSY (ControlError)
+        // on conn3 must succeed with zero cross-bucket interference.
+        let c3_read = register_stream(&conn3, 2);
+        conn3
+            .finish(
+                2,
+                READ,
+                &c3_read,
+                Some(Ok(Bytes::from(ok_json_payload(1 << 20)))),
+            )
+            .await;
+        let c3_hb = register_stream(&conn3, 3);
+        conn3
+            .finish(
+                3,
+                HEARTBEAT,
+                &c3_hb,
+                Some(Ok(Bytes::from(reply(Ok(HEARTBEAT)).unwrap()))),
+            )
+            .await;
+        conn3.reply_error(4, BUSY.into());
+        assert!(!conn3.outbound.is_closed());
+        let mut delivered = HashMap::new();
+        while let Some((s, b)) = conn3.outbound.try_recv_test_reply() {
+            delivered.insert(s, b);
+        }
+        assert_eq!(delivered.get(&2).map(Bytes::len), Some(1 << 20));
+        assert_eq!(
+            decode_reply::<u8>(delivered.get(&3).unwrap()).unwrap(),
+            HEARTBEAT
+        );
+        assert!(decode_reply::<()>(delivered.get(&4).unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains(BUSY));
+
+        // KIND_CANCEL eviction immediately releases queued unsent Backfill bytes.
+        slow_bf1.outbound.cancel_unsent_reply(1);
+        assert_eq!(slow_bf1.outbound.conn_backfill_used(), 0);
+        assert_eq!(
+            server.backfill_outbound_bytes.load(Ordering::Acquire),
+            MAX_BODY
+        );
+
+        // Saturate 100% of Data bucket (4 MiB across two connections) and verify healthy
+        // BACKFILL on conn3 is NOT blocked by Data overload.
+        let data_a = Conn::new(&server);
+        let data_b = Conn::new(&server);
+        let da_c = register_stream(&data_a, 1);
+        data_a
+            .finish(
+                1,
+                READ,
+                &da_c,
+                Some(Ok(Bytes::from(ok_json_payload(2 << 20)))),
+            )
+            .await;
+        let db_c = register_stream(&data_b, 1);
+        data_b
+            .finish(
+                1,
+                READ,
+                &db_c,
+                Some(Ok(Bytes::from(ok_json_payload(2 << 20)))),
+            )
+            .await;
+        assert!(conn3.outbound.is_server_overloaded());
+        assert!(!conn3.outbound.is_backfill_overloaded());
+        let c3_bf2 = register_stream(&conn3, 5);
+        conn3
+            .finish(5, BACKFILL, &c3_bf2, Some(Ok(full_page.clone())))
+            .await;
+        assert_eq!(conn3.outbound.conn_backfill_used(), MAX_BODY);
+        assert_eq!(
+            server.backfill_outbound_bytes.load(Ordering::Acquire),
+            SERVER_BACKFILL_OUTBOUND_BYTES
+        );
+        let (s_bf, b_bf) = conn3.outbound.try_recv_test_reply().unwrap();
+        assert_eq!(s_bf, 5);
+        assert_eq!(b_bf.len(), MAX_BODY);
+        drop(b_bf);
+        assert_eq!(conn3.outbound.conn_backfill_used(), 0);
+
+        // Stalled BACKFILL writer hits write_timeout and drains backfill counters to 0.
+        let (paused_rd, server_wr) = tokio::io::duplex(4 << 10);
+        let writer = tokio::spawn(write_server_frames(
+            server_wr,
+            Arc::clone(&slow_bf2.outbound),
+            Duration::from_millis(80),
+        ));
+        let write_err = timeout(Duration::from_secs(2), writer)
+            .await
+            .expect("stalled backfill writer did not time out promptly")
+            .unwrap()
+            .expect_err("stalled backfill writer must fail with TimedOut");
+        assert_eq!(write_err.kind(), io::ErrorKind::TimedOut);
+        drop(paused_rd);
+        assert_eq!(slow_bf2.outbound.conn_backfill_used(), 0);
+        assert_eq!(server.backfill_outbound_bytes.load(Ordering::Acquire), 0);
+
+        // Close remaining connections and verify all buckets return to exact zero.
+        slow_bf1.outbound.close(false);
+        slow_bf2.outbound.close(false);
+        conn3.outbound.close(false);
+        data_a.outbound.close(false);
+        data_b.outbound.close(false);
+        assert_eq!(server.outbound_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(server.backfill_outbound_bytes.load(Ordering::Acquire), 0);
+
+        // Concurrent CAS stress across 16 tasks racing Backfill reservations: never exceeds
+        // per-conn (MAX_BODY) or server-wide (2 * MAX_BODY) caps and returns strictly to zero.
+        let mut tasks = Vec::new();
+        for worker in 0..16u32 {
+            let server_c = Arc::clone(&server);
+            let page_c = full_page.clone();
+            tasks.push(tokio::spawn(async move {
+                let conn = Conn::new(&server_c);
+                for step in 1..=8u32 {
+                    let stream = worker * 32 + step;
+                    let cancel = StreamCancel::new();
+                    let (tx, _rx) = oneshot::channel();
+                    conn.running.lock().insert(
+                        stream,
+                        Running {
+                            _cancel: tx,
+                            stream_cancel: Arc::clone(&cancel),
+                        },
+                    );
+                    let payload = if step % 2 == 0 {
+                        page_c.clone()
+                    } else {
+                        page_c.slice(..(MAX_BODY / 2))
+                    };
+                    conn.finish(stream, BACKFILL, &cancel, Some(Ok(payload)))
+                        .await;
+                    assert!(conn.outbound.conn_backfill_used() <= CONN_BACKFILL_OUTBOUND_BYTES);
+                    assert!(
+                        server_c.backfill_outbound_bytes.load(Ordering::Acquire)
+                            <= SERVER_BACKFILL_OUTBOUND_BYTES
+                    );
+                    if step % 3 == 0 {
+                        conn.outbound.cancel_unsent_reply(stream);
+                    } else {
+                        let _ = conn.outbound.try_recv_test_reply();
+                    }
+                }
+                conn.outbound.close(false);
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(server.backfill_outbound_bytes.load(Ordering::Acquire), 0);
         assert_eq!(server.outbound_bytes.load(Ordering::Acquire), 0);
         assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
     }
