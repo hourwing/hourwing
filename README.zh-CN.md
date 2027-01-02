@@ -130,7 +130,7 @@ Hourwing 正在准备首个开发预览版。下列实测各有对应版本和�
 | 存储写入 `429` | 分片触发活跃序列数或新序列速率限制，或身份页恢复期间暂停接收新序列或未核实的序列。该分片整批都可能被拒，包括已有序列。同一请求的其他分片仍可能已提交。 | 勿将整笔请求当作全未写入，请按下方重试规则处理。写入配额 `429` 中的 Top 贡献者来自拒绝节点上该产品的主分片，可能与实际超限的分片不同。全集群配额压力请查 `/api/v1/status/cardinality`。身份页暂停时检查磁盘空间和 `hourwing_identity_page_failures_total`，等待恢复，调高配额无效。 |
 | 写入 `400`、`413` 或 `415` | 请求格式有误、过大，或编码、媒体类型不受支持。 | 修正请求后再发。 |
 | 查询 `429` | 租户查询并发过高。 | 降低该租户并发。 |
-| 查询 `503` | 历史数据覆盖不足，无法返回完整结果，或全局并发已满、共享内存不足（`query_memory`）、查询超时。 | 降载、缩小高开销查询范围并退避。覆盖不足时用 `hourwing status --json` 查 `data.tablets[]` 中的 `primary_caught_up` 和 `secondary_caught_up`，等待覆盖恢复。此时 `/-/ready` 仍可能返回 `200`。 |
+| 查询 `503` | 历史数据覆盖不足，无法返回完整结果，或全局并发已满、共享内存不足（`query_memory`）、查询超时。 | 降载、缩小高开销查询范围并退避。覆盖不足时在原生归档解压根目录运行 `./hourwing status --json`（严格鉴权模式加 `--bearer-token-file /path/to/admin.token`），查看 `data.tablets[]` 中的 `primary_caught_up` 和 `secondary_caught_up` 并等待覆盖恢复。此时 `/-/ready` 仍可能返回 `200`。 |
 | 查询 `422`（`cost_limit`） | 查询超出样本数、序列数或内存预算。 | 缩小查询条件或时间范围。 |
 
 **Remote Write 重试。** 退避后沿用原租户和产品路由、协议和时间戳，将压缩后的完整请求体逐字节原样重发，`429` 重试也一样。各分片凭有效回执对精确重试去重，默认上限为 `600 s`、`65,536` 条和 `8 MiB`，容量不足可提前淘汰。淘汰、过期、重打包或重压缩后重发，旧值可能覆盖同一时间戳上较新的更正。有此风险时先核对已存值。
@@ -177,9 +177,9 @@ Hourwing 正在准备首个开发预览版。下列实测各有对应版本和�
 ## 安装与从源码构建
 
 - **预编译包与容器镜像**：正式 Tag（`v*.*.*`）通过 [GitHub Releases](https://github.com/hourwing/hourwing/releases) 自动发布 Linux (`x86_64` / `aarch64`) 与 macOS (`arm64`) 压缩包和 `SHA256SUMS`，并推送 `linux/amd64` 和 `linux/arm64` 镜像 `ghcr.io/hourwing/hourwing:<版本号>`。Linux 压缩包需要 glibc 2.31 或更新，RHEL 9、Amazon Linux 2023、Debian 11 和 Ubuntu 20.04 都可以运行。滚动升级前先用 `hourwing --version` 检查新的二进制（见[兼容策略](docs/compatibility.md)）。
-- **备份工具**。用 `SHA256SUMS` 核对原生包，进入解包根目录执行 `./hourwing --version`。镜像和 Helm chart 不含这些脚本，使用者也需取与部署版本一致、匹配执行工具主机系统和架构的原生包。将 `tools/backup/online.py` 和 `offline.py` 保留在同一目录。两者需要 Python 3.9+ 和标准库，[在线 V2](docs/online-backup.md) 恢复还需要 OpenSSL 命令行。用独立保存的摘要验包时执行 `python3 -B tools/backup/online.py verify --hourwing-bin "$PWD/hourwing" --backup "$BUNDLE" --sha256 "$D"`。[离线备份](docs/offline-backup.md)仅用于停机后的托管集群。
-- **Helm 证书工具**。准备 POSIX shell 和指向目标集群的 `kubectl`，从解包根目录执行 `HOURWING=./hourwing ./deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring`，按需替换命名空间，离线保管 CA 私钥。
-- **Kubernetes**：[Helm chart](deploy/helm/hourwing/README.md) 用 StatefulSet 运行三到六个存储节点，可选用 Deployment 运行网关。节点之间用 Pod 的 DNS 名互相寻址，Pod 换了 IP 也不受影响。调大 `storage.replicas` 即可在线加存储节点。每次发版也会发布 chart：`oci://ghcr.io/hourwing/charts/hourwing`。想在一台机器上试，参照 [kind 测试说明](deploy/helm/test/README.md)。
+- **备份工具**。用 `SHA256SUMS` 核对原生包，进入解包根目录执行 `./hourwing --version`。镜像和 Helm chart 不含这些脚本，使用者也需取与部署版本一致、匹配执行工具主机系统和架构的原生包。将 `tools/backup/online.py` 和 `offline.py` 保留在同一目录。两者需要 Python 3.9+ 和标准库，[在线 V2](docs/online-backup.md) 恢复还需要 OpenSSL 命令行。发布归档不含 `docs/`；执行 `python3 -B tools/backup/online.py <subcommand> --help`（`cut`、`export-node`、`assemble`、`verify`、`restore-plan`、`restore`、`cleanup`）或 `python3 -B tools/backup/offline.py <subcommand> --help`（`create`、`verify`、`restore-plan`、`restore`）查看各子命令必填参数（顶层 `python3 -B tools/backup/online.py --help` 和 `python3 -B tools/backup/offline.py --help` 仅列出子命令名）。用独立保存的摘要验包时执行 `python3 -B tools/backup/online.py verify --hourwing-bin "$PWD/hourwing" --backup "$BUNDLE" --sha256 "$D"`。[离线备份](docs/offline-backup.md)仅用于停机后的托管集群。
+- **Helm 证书工具**（[`deploy/helm/create-peer-tls-secret.sh`](deploy/helm/create-peer-tls-secret.sh)）。准备 POSIX shell 和指向目标集群的 `kubectl`，从解包根目录执行 `HOURWING=./hourwing ./deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring`，按需替换命名空间，离线保管 CA 私钥。
+- **Kubernetes**：[Helm chart](deploy/helm/hourwing/README.md) 用 StatefulSet 运行三到六个存储节点，可选用 Deployment 运行网关。节点之间用 Pod 的 DNS 名互相寻址，Pod 换了 IP 也不受影响。调大 `storage.replicas` 即可在线加存储节点。每次发版也会发布 chart：`oci://ghcr.io/hourwing/charts/hourwing`（无源码检出时可执行 `helm show readme oci://ghcr.io/hourwing/charts/hourwing --version <release>` 查看说明）。想在一台机器上试，参照 [kind 测试说明](deploy/helm/test/README.md)。
 - **源码构建**：需要 Rust `1.88.0`（Linux 和 macOS 构建默认启用 `jemalloc`，如需使用系统分配器可加 `--no-default-features`）：
 
 ```bash
@@ -233,7 +233,22 @@ hourwing cert --out ./hourwing-tls   # ca.pem、ca.key、crl.pem、node-1/、nod
 
 - **磁盘身份不可变字段**包括 `cluster`、`tablets`、`peers` 和 `route_key_shared_k`。[新集群](docs/configuration.md#fixed-size-storage-clusters)可在首次启动时配置 3 至 6 个存储节点，投票节点固定为 3 个。4 至 6 节点仍处于实验阶段。已有集群可在 `join_peers` 追加地址，[逐台扩至 6 个存储节点](docs/configuration.md#online-storage-expansion)。证书可单独轮换。
 - **支持重启热改的运维策略字段**：`retention_period`、`self_monitoring`、`self_monitoring_interval`、`cardinality_quotas`、`require_route_key`、`auth_tokens_file`。
-- **客户端鉴权**：`require_route_key` 配合 `auth_tokens_file` 后，每个客户端请求都必须携带 Bearer 令牌（[`tokens.json` 格式](docs/configuration.md#3-multi-tenant-routing-routekey--strict-authentication)）。未开启时，进程只在回环地址的 `--listen` 上允许匿名访问；监听其他地址会拒绝启动，除非显式加 `--allow-anonymous`（仅在能访问该地址的客户端都可信时使用，例如位于带鉴权的代理之后）。
+- **客户端鉴权**：`require_route_key` 配合 `auth_tokens_file` 后，每个客户端请求都必须携带 Bearer 令牌（[`tokens.json` 格式](docs/configuration.md#3-multi-tenant-routing-routekey--strict-authentication)）。未开启时，进程只在回环地址的 `--listen` 上允许匿名访问；监听其他地址会拒绝启动，除非显式加 `--allow-anonymous`（仅在能访问该地址的客户端都可信时使用，例如位于带鉴权的代理之后）。最小 `tokens.json` 示例（请将 `<admin-token>` 与 `<route-token>` 替换为随机生成的密钥；`access` 取 `"read"`、`"write"` 或 `"read_write"`；仅向平台运维授予 `"route": "*"` 用于 `hourwing status`，向租户授予如 `"app:*"` 的受限路由）：
+
+```json
+[
+  {
+    "bearer": "<admin-token>",
+    "principal": "platform-ops",
+    "grants": [{ "route": "*", "access": "read_write" }]
+  },
+  {
+    "bearer": "<route-token>",
+    "principal": "app-metrics",
+    "grants": [{ "route": "app:*", "access": "read_write" }]
+  }
+]
+```
 
 ### 2. 启动存储节点与无状态网关
 
@@ -260,7 +275,9 @@ hourwing \
   --threads 4
 
 # 3. 命令行查看集群拓扑、Raft Leader、RF=2 Tablet 水位与自监控状态
-hourwing status --url http://127.0.0.1:9200
+# 从原生归档解压根目录运行（若已加入 PATH 可直接用 hourwing）。
+# 开启 require_route_key: true 时，传入具备 "route": "*" 只读权限的单行裸 Bearer token 文件（非 tokens.json）。
+./hourwing status --url http://127.0.0.1:9200 --bearer-token-file /path/to/admin.token
 ```
 
 ---

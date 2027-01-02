@@ -164,7 +164,8 @@ def split_sections(text: str) -> dict[str, str]:
     return {k: "\n".join(v) for k, v in sections.items()}
 
 
-def validate_tokens_json_examples(doc_name: str, text: str) -> None:
+def collect_tokens_json_errors(doc_name: str, text: str) -> list[str]:
+    errors: list[str] = []
     blocks = re.findall(r"^[ \t]*```json[ \t]*\n(.*?)\n[ \t]*```", text, flags=re.DOTALL | re.MULTILINE)
     token_arrays = []
     for raw in blocks:
@@ -172,13 +173,14 @@ def validate_tokens_json_examples(doc_name: str, text: str) -> None:
             parsed = json.loads(raw)
         except json.JSONDecodeError as exc:
             if "bearer" in raw or "grants" in raw:
-                fail(f"{doc_name}: invalid JSON in tokens.json example: {exc}")
+                errors.append(f"{doc_name}: invalid JSON in tokens.json example: {exc}")
             continue
         if isinstance(parsed, list) and parsed and all(isinstance(item, dict) for item in parsed):
             if any("grants" in item or "bearer" in item for item in parsed):
                 token_arrays.append(parsed)
     if not token_arrays:
-        fail(f"{doc_name}: lacks a parseable fenced JSON tokens.json example")
+        errors.append(f"{doc_name}: lacks a parseable fenced JSON tokens.json example")
+        return errors
     valid_access = {"read", "write", "read_write"}
     for arr in token_arrays:
         bearers = set()
@@ -189,34 +191,44 @@ def validate_tokens_json_examples(doc_name: str, text: str) -> None:
             principal = entry.get("principal")
             grants = entry.get("grants")
             if not isinstance(bearer, str) or not bearer.strip():
-                fail(f"{doc_name}: tokens.json[{idx}] missing non-empty string 'bearer'")
-            if bearer in bearers:
-                fail(f"{doc_name}: tokens.json[{idx}] duplicate 'bearer' value")
-            bearers.add(bearer)
+                errors.append(f"{doc_name}: tokens.json[{idx}] missing non-empty string 'bearer'")
+            elif bearer in bearers:
+                errors.append(f"{doc_name}: tokens.json[{idx}] duplicate 'bearer' value")
+            else:
+                bearers.add(bearer)
             if not isinstance(principal, str) or not principal.strip():
-                fail(f"{doc_name}: tokens.json[{idx}] missing non-empty string 'principal'")
+                errors.append(f"{doc_name}: tokens.json[{idx}] missing non-empty string 'principal'")
             if not isinstance(grants, list) or not grants:
-                fail(f"{doc_name}: tokens.json[{idx}] missing non-empty 'grants' list")
+                errors.append(f"{doc_name}: tokens.json[{idx}] missing non-empty 'grants' list")
+                continue
             for gidx, grant in enumerate(grants):
                 if not isinstance(grant, dict):
-                    fail(f"{doc_name}: tokens.json[{idx}].grants[{gidx}] must be an object")
+                    errors.append(f"{doc_name}: tokens.json[{idx}].grants[{gidx}] must be an object")
+                    continue
                 route = grant.get("route")
                 access = grant.get("access")
                 if not isinstance(route, str) or not route.strip():
-                    fail(f"{doc_name}: tokens.json[{idx}].grants[{gidx}] missing 'route'")
+                    errors.append(f"{doc_name}: tokens.json[{idx}].grants[{gidx}] missing 'route'")
                 if access not in valid_access:
-                    fail(
+                    errors.append(
                         f"{doc_name}: tokens.json[{idx}].grants[{gidx}] invalid access {access!r}; "
                         f"expected one of {sorted(valid_access)}"
                     )
                 if route == "*" and access in ("read", "read_write"):
                     has_platform_read = True
-                if route != "*":
+                if isinstance(route, str) and route.strip() and route != "*":
                     has_scoped_route = True
         if not has_platform_read:
-            fail(f"{doc_name}: tokens.json example must include a platform read grant (route '*')")
+            errors.append(f"{doc_name}: tokens.json example must include a platform read grant (route '*')")
         if not has_scoped_route:
-            fail(f"{doc_name}: tokens.json example must include a scoped tenant grant (route != '*')")
+            errors.append(f"{doc_name}: tokens.json example must include a scoped tenant grant (route != '*')")
+    return errors
+
+
+def validate_tokens_json_examples(doc_name: str, text: str) -> None:
+    errors = collect_tokens_json_errors(doc_name, text)
+    if errors:
+        fail("\n".join(errors))
 
 
 def clean_env(home_dir: Path, tmp_dir: Path) -> dict[str, str]:
@@ -289,39 +301,58 @@ def run_backup_help_checks(unpacked_native: Path, env: dict[str, str]) -> None:
         fail(f"unpacked create-peer-tls-secret.sh syntax check failed: {proc.stderr.strip()}")
 
 
-def validate_native_readme(doc_label: str, readme_path: Path, package_root: Path) -> None:
+def validate_native_readme(
+    doc_label: str,
+    readme_path: Path,
+    package_root: Path,
+    query_503_prefix: str = "| Query `503`",
+) -> None:
     if not readme_path.is_file():
         fail(f"{doc_label} missing: {readme_path}")
     native_readme = readme_path.read_text()
-    validate_tokens_json_examples(doc_label, native_readme)
+    errors = collect_tokens_json_errors(doc_label, native_readme)
     for required_tool in (
         "deploy/helm/create-peer-tls-secret.sh",
         "tools/backup/online.py",
         "tools/backup/offline.py",
     ):
         if not (package_root / required_tool).is_file():
-            fail(f"{doc_label}: missing archive tool {required_tool} under {package_root}")
+            errors.append(f"{doc_label}: missing archive tool {required_tool} under {package_root}")
     for want in (
         "(deploy/helm/create-peer-tls-secret.sh)",
+        "HOURWING=./hourwing ./deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring",
+        "`docs/`",
         "python3 -B tools/backup/online.py <subcommand> --help",
         "python3 -B tools/backup/offline.py <subcommand> --help",
         "helm show readme oci://ghcr.io/hourwing/charts/hourwing",
     ):
         if want not in native_readme:
-            fail(f"{doc_label} lacks self-contained native archive guidance: {want}")
+            errors.append(f"{doc_label} lacks self-contained native archive guidance: {want}")
     if re.search(r"`offline\.py\s+", native_readme):
-        fail(f"{doc_label} contains bare offline.py command")
+        errors.append(f"{doc_label} contains bare offline.py command")
+    q503_rows = [line for line in native_readme.splitlines() if line.startswith(query_503_prefix)]
+    if not q503_rows:
+        errors.append(f"{doc_label} missing Query 503 table row ({query_503_prefix})")
+    for row in q503_rows:
+        if "`./hourwing status --json`" not in row:
+            errors.append(f"{doc_label} Query 503 row must use `./hourwing status --json`: {row}")
+        if "`hourwing status --json`" in row:
+            errors.append(f"{doc_label} Query 503 row contains bare `hourwing status --json`: {row}")
+        if "--bearer-token-file" not in row:
+            errors.append(f"{doc_label} Query 503 row must include --bearer-token-file for strict mode: {row}")
     native_status_lines = [
         line.strip() for line in native_readme.splitlines()
         if re.match(r"^(?:\./)?hourwing status --url ", line.strip())
     ]
     if not native_status_lines:
-        fail(f"{doc_label} lacks strict-mode ./hourwing status --url example")
+        errors.append(f"{doc_label} lacks strict-mode ./hourwing status --url example")
     for line in native_status_lines:
         if not line.startswith("./hourwing status --url "):
-            fail(f"{doc_label} native status command must use explicit ./hourwing: {line}")
+            errors.append(f"{doc_label} native status command must use explicit ./hourwing: {line}")
         if "--bearer-token-file" not in line:
-            fail(f"{doc_label} strict-mode status example must include --bearer-token-file: {line}")
+            errors.append(f"{doc_label} strict-mode status example must include --bearer-token-file: {line}")
+    if errors:
+        fail("\n".join(errors))
 
 
 def check_native_commands(root: Path, env: dict[str, str]) -> None:
@@ -441,7 +472,8 @@ for forbidden in ("--bearer-token-file", "credentials_file:", "Authorization: Be
 # 4. Native archive verification:
 #    - When HOURWING_NATIVE_ARCHIVE is set, unpack and validate the ACTUAL archive's README.md,
 #      ./hourwing binary, and bundled tools (never substituting source-tree README.md).
-#    - Otherwise (CI/chart mode), validate the source-tree README.md and staged archive tools.
+#    - Otherwise (CI/chart mode), validate the source-tree README.md, README.zh-CN.md,
+#      and staged archive tools.
 env = clean_env(pkg_tmp / "clean-home", pkg_tmp / "clean-tmp")
 native_archive = os.environ.get("HOURWING_NATIVE_ARCHIVE", "").strip()
 if native_archive:
@@ -482,7 +514,11 @@ if native_archive:
 else:
     root_readme_path = repo_root / "README.md"
     if root_readme_path.is_file():
-        validate_native_readme("README.md", root_readme_path, repo_root)
+        validate_native_readme("README.md", root_readme_path, repo_root, query_503_prefix="| Query `503`")
+        root_readme_zh_path = repo_root / "README.zh-CN.md"
+        if not root_readme_zh_path.is_file():
+            fail(f"README.zh-CN.md missing alongside README.md: {root_readme_zh_path}")
+        validate_native_readme("README.zh-CN.md", root_readme_zh_path, repo_root, query_503_prefix="| 查询 `503`")
         stage = pkg_tmp / "native-scripts-unpack"
         (stage / "tools/backup").mkdir(parents=True)
         (stage / "deploy/helm").mkdir(parents=True)
