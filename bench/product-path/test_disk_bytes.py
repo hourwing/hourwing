@@ -109,6 +109,81 @@ class CategoryTest(unittest.TestCase):
             self.assertEqual(sample['hourwing']['total'],
                              file_usage(manifest, pending, meta, data, unreferenced, wal))
 
+    def test_crc32c_and_full_hwtbman2_per_generation_accounting(self):
+        # Standard RFC 3720 Castagnoli CRC32C check value.
+        self.assertEqual(probe.crc32c(b'123456789'), 0xE3069283)
+
+        def encode_v2_manifest(generation, node_lsn, meta_ord, meta_len, data_entries):
+            # data_entries: list of (tablet_id, pack_gen, pack_ord, pack_len, ref_count)
+            packs = [(generation, meta_ord, meta_len, 1)]
+            for _, p_gen, p_ord, p_len, p_cnt in data_entries:
+                packs.append((p_gen, p_ord, p_len, p_cnt))
+            body = bytearray()
+            body += b'HWTBMAN2'
+            body += struct.pack('<QQII', generation, node_lsn, len(data_entries), len(packs))
+            body += struct.pack('<QQQQ', generation, meta_ord, 0, meta_len)
+            for tid, p_gen, p_ord, p_len, _ in data_entries:
+                body += struct.pack('<QQQQQ', tid, p_gen, p_ord, 0, p_len)
+            for p_gen, p_ord, p_len, p_cnt in packs:
+                body += struct.pack('<QQQQ', p_gen, p_ord, p_len, p_cnt)
+            body += struct.pack('<I', probe.crc32c(bytes(body)))
+            return bytes(body)
+
+        with tempfile.TemporaryDirectory() as root:
+            node = Path(root) / 'data-1'
+            node.mkdir()
+            meta = node / 'catalog-0000000000000005-0000000000000001.hwc'
+            data = node / 'catalog-0000000000000001-0000000000000002.hwc'
+            retired = node / 'catalog-0000000000000004-0000000000000001.hwc'
+            staging = node / 'catalog-0000000000000006-0000000000000001.hwc'
+            tmp_man = node / 'MANIFEST.tmp'
+            meta.write_bytes(b'm' * 300)
+            data.write_bytes(b'd' * 700)
+            retired.write_bytes(b'r' * 280)
+            staging.write_bytes(b's' * 310)
+            tmp_man.write_bytes(b't' * 120)
+            manifest = node / 'MANIFEST'
+            manifest.write_bytes(encode_v2_manifest(5, 500, 1, 300, [(1, 1, 2, 700, 4)]))
+
+            parsed = probe.parse_hwtbman2_manifest(manifest)
+            self.assertTrue(parsed['valid'])
+            self.assertEqual(parsed['generation'], 5)
+            self.assertEqual(parsed['metadata_pack'], meta.name)
+            self.assertEqual(set(parsed['packs'].keys()), {meta.name, data.name})
+
+            sample = probe.hourwing_usage([node])
+            gens = sample['hourwing_catalog_generations']
+            self.assertIn('data-1', gens)
+            rec = gens['data-1']
+            self.assertTrue(rec['manifest']['valid'])
+            self.assertEqual(len(rec['referenced_packs']), 2)
+            self.assertTrue(all(p['len_matches_manifest'] for p in rec['referenced_packs']))
+            unref_by_name = {u['filename']: u for u in rec['unreferenced_packs']}
+            self.assertEqual(unref_by_name[retired.name]['relation'], 'older_than_manifest')
+            self.assertEqual(unref_by_name[staging.name]['relation'], 'newer_than_manifest')
+            self.assertEqual([t['filename'] for t in rec['manifest_tmp_files']], ['MANIFEST.tmp'])
+            # Exact accounting closure with categories.catalog.
+            cat = sample['hourwing']['categories']['catalog']
+            self.assertEqual(rec['totals']['catalog_allocated'], cat['allocated'])
+            self.assertEqual(rec['totals']['catalog_apparent'], cat['apparent'])
+            self.assertEqual(rec['totals']['catalog_files'], cat['files'])
+
+            # Corrupt CRC fails closed.
+            bad = bytearray(manifest.read_bytes())
+            bad[-1] ^= 0xFF
+            manifest.write_bytes(bytes(bad))
+            bad_parsed = probe.parse_hwtbman2_manifest(manifest)
+            self.assertFalse(bad_parsed['valid'])
+            self.assertEqual(bad_parsed['error'], 'hwtbman2_crc_mismatch')
+
+            # Oversized root fails closed before pure-Python CRC32C work.
+            self.assertEqual(probe.HWTBMAN2_MAX_ROOT_BYTES, 4_718_660)
+            manifest.write_bytes(b'HWTBMAN2' + b'\x00' * (probe.HWTBMAN2_MAX_ROOT_BYTES - 7))
+            with patch.object(probe, 'crc32c', side_effect=AssertionError('crc32c must not run')):
+                oversized = probe.parse_hwtbman2_manifest(manifest)
+            self.assertFalse(oversized['valid'])
+            self.assertEqual(oversized['error'], 'hwtbman2_root_too_large')
+
 
 class ArithmeticTest(unittest.TestCase):
     def test_windows_cover_the_run_and_end_at_its_end(self):

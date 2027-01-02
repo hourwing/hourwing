@@ -53,6 +53,7 @@ from urllib.parse import urlencode
 BENCH = Path(__file__).resolve().parent
 if str(BENCH) not in sys.path:
     sys.path.insert(0, str(BENCH))
+import capture_common
 import wire
 spec = importlib.util.spec_from_file_location('latency', BENCH / 'query-latency.py')
 ql = importlib.util.module_from_spec(spec)
@@ -66,6 +67,166 @@ RW_HEADERS = {
     'Content-Encoding': 'snappy',
     'X-Prometheus-Remote-Write-Version': '0.1.0',
 }
+
+HWTBMAN2_MAGIC = b'HWTBMAN2'
+HWTBMAN2_HEADER_BYTES = 64
+HWTBMAN2_CRC_BYTES = 4
+HWTBMAN2_TABLET_REF_BYTES = 40
+HWTBMAN2_PACK_REF_BYTES = 32
+HWTBMAN2_PACK_HEADER_BYTES = 53
+HWTBMAN2_MAX_TABLETS = 1 << 16
+HWTBMAN2_MAX_PACKS = 1 << 16
+HWTBMAN2_MAX_ROOT_BYTES = (
+    HWTBMAN2_HEADER_BYTES
+    + HWTBMAN2_MAX_TABLETS * HWTBMAN2_TABLET_REF_BYTES
+    + HWTBMAN2_MAX_PACKS * HWTBMAN2_PACK_REF_BYTES
+    + HWTBMAN2_CRC_BYTES
+)
+
+_CRC32C_TABLE = []
+for _crc_i in range(256):
+    _crc_v = _crc_i
+    for _ in range(8):
+        _crc_v = (_crc_v >> 1) ^ 0x82F63B78 if (_crc_v & 1) else (_crc_v >> 1)
+    _CRC32C_TABLE.append(_crc_v)
+
+
+def crc32c(data):
+    """Pure-Python Castagnoli CRC32C matching Rust `crc32c::crc32c`."""
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc = _CRC32C_TABLE[(crc ^ byte) & 0xFF] ^ (crc >> 8)
+    return crc ^ 0xFFFFFFFF
+
+
+def parse_catalog_pack_name(name):
+    """Parse `catalog-<16hex>-<16hex>.hwc` into `(generation, ordinal)`, or None."""
+    if not (name.startswith('catalog-') and name.endswith('.hwc')):
+        return None
+    body = name[len('catalog-'):-len('.hwc')]
+    parts = body.split('-')
+    if len(parts) != 2:
+        return None
+    gen_hex, ord_hex = parts
+    if any(len(part) != 16 or part == '0' * 16
+           or any(ch not in '0123456789abcdef' for ch in part)
+           for part in (gen_hex, ord_hex)):
+        return None
+    return int(gen_hex, 16), int(ord_hex, 16)
+
+
+def parse_hwtbman2_manifest(manifest_path):
+    """Decode and CRC32C-verify an HWTBMAN2 MANIFEST matching `manifest/v2.rs::decode_root`."""
+    try:
+        raw = Path(manifest_path).read_bytes()
+    except FileNotFoundError:
+        return {'exists': False, 'valid': False, 'error': 'manifest_missing', 'packs': {}}
+    except OSError as exc:
+        return {'exists': True, 'valid': False, 'error': f'manifest_read_error: {exc}', 'packs': {}}
+
+    magic_raw = raw[:8]
+    magic_str = magic_raw.decode('ascii', errors='replace')
+    if len(raw) < HWTBMAN2_HEADER_BYTES + HWTBMAN2_CRC_BYTES or magic_raw != HWTBMAN2_MAGIC:
+        return {
+            'exists': True, 'valid': False,
+            'error': 'invalid_hwtbman2_header', 'magic': magic_str, 'packs': {},
+        }
+    if len(raw) > HWTBMAN2_MAX_ROOT_BYTES:
+        return {
+            'exists': True, 'valid': False,
+            'error': 'hwtbman2_root_too_large', 'magic': magic_str, 'packs': {},
+        }
+    content_end = len(raw) - HWTBMAN2_CRC_BYTES
+    expected_crc = struct.unpack_from('<I', raw, content_end)[0]
+    if crc32c(raw[:content_end]) != expected_crc:
+        return {
+            'exists': True, 'valid': False,
+            'error': 'hwtbman2_crc_mismatch', 'magic': magic_str, 'packs': {},
+        }
+    generation, node_lsn, tablet_count, pack_count = struct.unpack_from('<QQII', raw, 8)
+    meta_gen, meta_ord, meta_off, meta_len = struct.unpack_from('<QQQQ', raw, 32)
+    expected_len = (
+        HWTBMAN2_HEADER_BYTES
+        + tablet_count * HWTBMAN2_TABLET_REF_BYTES
+        + pack_count * HWTBMAN2_PACK_REF_BYTES
+        + HWTBMAN2_CRC_BYTES
+    )
+    if (generation == 0 or meta_gen != generation or meta_ord == 0
+            or meta_off != 0 or meta_len <= HWTBMAN2_PACK_HEADER_BYTES
+            or tablet_count > HWTBMAN2_MAX_TABLETS
+            or pack_count == 0 or pack_count > HWTBMAN2_MAX_PACKS
+            or len(raw) != expected_len):
+        return {
+            'exists': True, 'valid': False,
+            'error': 'hwtbman2_bounds_invalid', 'magic': magic_str, 'packs': {},
+        }
+
+    offset = HWTBMAN2_HEADER_BYTES
+    tablets = {}
+    for _ in range(tablet_count):
+        tablet_id, t_gen, t_ord, t_off, t_len = struct.unpack_from('<QQQQQ', raw, offset)
+        offset += HWTBMAN2_TABLET_REF_BYTES
+        if (tablet_id in tablets or t_gen == 0 or t_gen > generation or t_ord == 0
+                or t_len <= HWTBMAN2_PACK_HEADER_BYTES
+                or (t_gen, t_ord) == (meta_gen, meta_ord)):
+            return {
+                'exists': True, 'valid': False,
+                'error': 'hwtbman2_tablet_ref_invalid', 'magic': magic_str, 'packs': {},
+            }
+        tablets[tablet_id] = (t_gen, t_ord, t_off, t_len)
+
+    meta_filename = f'catalog-{meta_gen:016x}-{meta_ord:016x}.hwc'
+    packs_by_id = {}
+    packs_by_name = {}
+    for _ in range(pack_count):
+        p_gen, p_ord, p_len, p_count = struct.unpack_from('<QQQQ', raw, offset)
+        offset += HWTBMAN2_PACK_REF_BYTES
+        pid = (p_gen, p_ord)
+        if (p_gen == 0 or p_gen > generation or p_ord == 0
+                or p_len == 0 or p_count == 0 or pid in packs_by_id):
+            return {
+                'exists': True, 'valid': False,
+                'error': 'hwtbman2_pack_entry_invalid', 'magic': magic_str, 'packs': {},
+            }
+        filename = f'catalog-{p_gen:016x}-{p_ord:016x}.hwc'
+        entry = {
+            'filename': filename,
+            'generation': p_gen,
+            'ordinal': p_ord,
+            'declared_len': p_len,
+            'ref_count': p_count,
+            'role': 'metadata_pack' if filename == meta_filename else 'data_pack',
+        }
+        packs_by_id[pid] = entry
+        packs_by_name[filename] = entry
+
+    meta_pack = packs_by_id.get((meta_gen, meta_ord))
+    if meta_pack is None or meta_pack['ref_count'] != 1 or meta_off + meta_len > meta_pack['declared_len']:
+        return {
+            'exists': True, 'valid': False,
+            'error': 'hwtbman2_metadata_pack_invalid', 'magic': magic_str, 'packs': {},
+        }
+    for t_gen, t_ord, t_off, t_len in tablets.values():
+        t_pack = packs_by_id.get((t_gen, t_ord))
+        if t_pack is None or t_off + t_len > t_pack['declared_len']:
+            return {
+                'exists': True, 'valid': False,
+                'error': 'hwtbman2_tablet_pack_bounds_invalid', 'magic': magic_str, 'packs': {},
+            }
+
+    return {
+        'exists': True,
+        'valid': True,
+        'error': None,
+        'magic': magic_str,
+        'generation': generation,
+        'node_lsn': node_lsn,
+        'tablet_count': tablet_count,
+        'pack_count': pack_count,
+        'metadata_pack': meta_filename,
+        'metadata_ref_len': meta_len,
+        'packs': packs_by_name,
+    }
 
 
 def hourwing_category(name):
@@ -230,15 +391,164 @@ def count_file(entry, stat):
     entry['files'] += 1
 
 
-def usage(roots, categorize, *, catalog_parts=None):
+def _stat_record(stat):
+    return {
+        'allocated': stat.st_blocks * 512,
+        'apparent': stat.st_size,
+        'blocks': stat.st_blocks,
+        'blksize': getattr(stat, 'st_blksize', 4096),
+        'ino': stat.st_ino,
+    }
+
+
+def _pack_relation(pack_gen, manifest_info):
+    if not manifest_info.get('valid'):
+        return 'manifest_invalid'
+    if pack_gen is None:
+        return 'unknown'
+    mgen = manifest_info['generation']
+    if pack_gen < mgen:
+        return 'older_than_manifest'
+    if pack_gen > mgen:
+        return 'newer_than_manifest'
+    return 'same_as_manifest'
+
+
+def _build_generation_record(manifest_info, catalog_files):
+    """Build per-directory manifest & pack generation accounting from one walk's lstat table."""
+    manifest_stat = catalog_files.get('MANIFEST')
+    manifest_tmp_files = [
+        {'filename': name, **catalog_files[name]}
+        for name in sorted(catalog_files)
+        if name.startswith('MANIFEST') and name != 'MANIFEST'
+    ]
+    referenced_packs = []
+    referenced_names = set()
+    if manifest_info.get('valid'):
+        for fname in sorted(manifest_info['packs']):
+            spec_entry = manifest_info['packs'][fname]
+            referenced_names.add(fname)
+            fstat = catalog_files.get(fname)
+            rec = {
+                'filename': fname,
+                'generation': spec_entry['generation'],
+                'ordinal': spec_entry['ordinal'],
+                'role': spec_entry['role'],
+                'declared_len': spec_entry['declared_len'],
+                'ref_count': spec_entry['ref_count'],
+                'present': fstat is not None,
+            }
+            if fstat is not None:
+                rec.update(fstat)
+                rec['len_matches_manifest'] = fstat['apparent'] == spec_entry['declared_len']
+            else:
+                rec.update({'allocated': 0, 'apparent': 0, 'blocks': 0, 'blksize': 4096,
+                            'ino': None, 'len_matches_manifest': False})
+            referenced_packs.append(rec)
+
+    unreferenced_packs = []
+    other_catalog_files = []
+    for fname in sorted(catalog_files):
+        if fname.startswith('MANIFEST') or fname in referenced_names:
+            continue
+        fstat = catalog_files[fname]
+        if fname.startswith('catalog-'):
+            parsed = parse_catalog_pack_name(fname)
+            p_gen, p_ord = parsed if parsed is not None else (None, None)
+            unreferenced_packs.append({
+                'filename': fname,
+                'generation': p_gen,
+                'ordinal': p_ord,
+                'relation': _pack_relation(p_gen, manifest_info),
+                **fstat,
+            })
+        else:
+            other_catalog_files.append({'filename': fname, **fstat})
+
+    def _sum_field(items, field):
+        return sum(item[field] for item in items)
+
+    ref_data = [p for p in referenced_packs if p['role'] == 'data_pack']
+    ref_meta = [p for p in referenced_packs if p['role'] == 'metadata_pack']
+    manifest_alloc = manifest_stat['allocated'] if manifest_stat else 0
+    manifest_app = manifest_stat['apparent'] if manifest_stat else 0
+    tmp_alloc = _sum_field(manifest_tmp_files, 'allocated')
+    tmp_app = _sum_field(manifest_tmp_files, 'apparent')
+    ref_alloc = _sum_field(referenced_packs, 'allocated')
+    ref_app = _sum_field(referenced_packs, 'apparent')
+    unref_alloc = _sum_field(unreferenced_packs, 'allocated')
+    unref_app = _sum_field(unreferenced_packs, 'apparent')
+    other_alloc = _sum_field(other_catalog_files, 'allocated')
+    other_app = _sum_field(other_catalog_files, 'apparent')
+
+    manifest_summary = {
+        'exists': manifest_info.get('exists', False),
+        'valid': manifest_info.get('valid', False),
+        'error': manifest_info.get('error'),
+        'magic': manifest_info.get('magic'),
+        'generation': manifest_info.get('generation'),
+        'node_lsn': manifest_info.get('node_lsn'),
+        'tablet_count': manifest_info.get('tablet_count'),
+        'pack_count': manifest_info.get('pack_count'),
+        'metadata_pack': manifest_info.get('metadata_pack'),
+        'stat': manifest_stat,
+    }
+    totals = {
+        'manifest_allocated': manifest_alloc,
+        'manifest_apparent': manifest_app,
+        'manifest_tmp_allocated': tmp_alloc,
+        'manifest_tmp_apparent': tmp_app,
+        'referenced_allocated': ref_alloc,
+        'referenced_apparent': ref_app,
+        'referenced_data_allocated': _sum_field(ref_data, 'allocated'),
+        'referenced_data_apparent': _sum_field(ref_data, 'apparent'),
+        'referenced_meta_allocated': _sum_field(ref_meta, 'allocated'),
+        'referenced_meta_apparent': _sum_field(ref_meta, 'apparent'),
+        'unreferenced_allocated': unref_alloc,
+        'unreferenced_apparent': unref_app,
+        'other_catalog_allocated': other_alloc,
+        'other_catalog_apparent': other_app,
+        'catalog_allocated': manifest_alloc + tmp_alloc + ref_alloc + unref_alloc + other_alloc,
+        'catalog_apparent': manifest_app + tmp_app + ref_app + unref_app + other_app,
+        'catalog_files': (
+            (1 if manifest_stat else 0)
+            + len(manifest_tmp_files)
+            + sum(1 for p in referenced_packs if p['present'])
+            + len(unreferenced_packs)
+            + len(other_catalog_files)
+        ),
+    }
+    return {
+        'manifest': manifest_summary,
+        'referenced_packs': referenced_packs,
+        'unreferenced_packs': unreferenced_packs,
+        'manifest_tmp_files': manifest_tmp_files,
+        'other_catalog_files': other_catalog_files,
+        'totals': totals,
+    }
+
+
+def usage(roots, categorize, *, catalog_parts=None, catalog_generations=None):
     """Count files by category and optionally split Hourwing's catalog in the same walk."""
     found = defaultdict(empty_usage)
-    for root in roots:
+    for root_idx, root in enumerate(roots):
+        root_path = Path(root)
         for directory, _, files in os.walk(root):
-            if catalog_parts is not None:
-                meta_name = metadata_pack_name(Path(directory) / 'MANIFEST')
+            dir_path = Path(directory)
+            manifest_info = None
+            meta_name = None
+            if catalog_generations is not None:
+                manifest_info = parse_hwtbman2_manifest(dir_path / 'MANIFEST')
+                meta_name = (
+                    manifest_info['metadata_pack']
+                    if manifest_info.get('valid')
+                    else metadata_pack_name(dir_path / 'MANIFEST')
+                )
+            elif catalog_parts is not None:
+                meta_name = metadata_pack_name(dir_path / 'MANIFEST')
+            dir_catalog_files = {} if catalog_generations is not None else None
             for name in files:
-                path = Path(directory) / name
+                path = dir_path / name
                 try:
                     stat = path.lstat()
                 except FileNotFoundError:
@@ -253,16 +563,38 @@ def usage(roots, categorize, *, catalog_parts=None):
                     else:
                         bucket = 'data_packs'
                     count_file(catalog_parts[bucket], stat)
+                if dir_catalog_files is not None and category == 'catalog':
+                    dir_catalog_files[name] = _stat_record(stat)
+            if (catalog_generations is not None
+                    and (dir_catalog_files or (manifest_info and manifest_info.get('exists')))):
+                rel_dir = dir_path.relative_to(root_path).as_posix()
+                base_label = root_path.name or f'root-{root_idx + 1}'
+                dir_key = base_label if rel_dir == '.' else f'{base_label}/{rel_dir}'
+                if dir_key in catalog_generations:
+                    dir_key = f'{root_idx + 1}:{dir_key}'
+                catalog_generations[dir_key] = _build_generation_record(
+                    manifest_info, dir_catalog_files
+                )
     total = {key: sum(entry[key] for entry in found.values())
              for key in ('allocated', 'apparent', 'files')}
     return {'total': total, 'categories': dict(sorted(found.items()))}
 
 
 def hourwing_usage(roots):
-    """Share each file's lstat across totals and parts. The walk is not an atomic snapshot."""
+    """Share each file's lstat across totals, breakdown, and per-generation manifest accounting."""
     parts = {key: empty_usage() for key in ('manifest', 'metadata_pack', 'data_packs')}
-    measured = usage(roots, lambda rel, name: hourwing_category(name), catalog_parts=parts)
-    return {'hourwing': measured, 'hourwing_catalog_breakdown': parts}
+    generations = {}
+    measured = usage(
+        roots,
+        lambda rel, name: hourwing_category(name),
+        catalog_parts=parts,
+        catalog_generations=generations,
+    )
+    return {
+        'hourwing': measured,
+        'hourwing_catalog_breakdown': parts,
+        'hourwing_catalog_generations': dict(sorted(generations.items())),
+    }
 
 
 def per_sample(measured, samples):
@@ -462,9 +794,13 @@ def main():
                            'pace_seconds': args.pace_seconds if args.fixed_series > 0 else None},
               'versions': {'hourwing': version(args.hourwing, '--version'),
                            **{name: version(path) for name, path in binaries.items()}},
+              'binary_sha256': {'hourwing': capture_common.sha256_file(args.hourwing),
+                                **{name: capture_common.sha256_file(path) for name, path in binaries.items()}},
               'timeline': []}
     if args.node_exporter:
         result['versions']['node_exporter'] = version(args.node_exporter, '--version')
+        result['binary_sha256']['node_exporter'] = capture_common.sha256_file(args.node_exporter)
+    recorder = capture_common.FirstErrorRecorder(work)
 
     ql.Cluster.create(work, route_key_shared_k={'large': TABLETS})
     cluster = ql.Cluster(work, args.hourwing.resolve(), 2,
@@ -627,7 +963,8 @@ def main():
                     'rows_sent': metric_sum(vmagent, 'vmagent_remotewrite_block_size_rows_sum')})
                 print(json.dumps({k: (v['total']['allocated'] if isinstance(v, dict) else v)
                                   for k, v in result['timeline'][-1].items()
-                                  if k != 'hourwing_catalog_breakdown'}), flush=True)
+                                  if k not in ('hourwing_catalog_breakdown',
+                                               'hourwing_catalog_generations')}), flush=True)
 
             drained = time.monotonic() + 300
             while metric_sum(vmagent, 'vmagent_remotewrite_pending_data_bytes') > 0:
@@ -739,12 +1076,18 @@ def main():
             }}
     except Exception as error:
         result['error'] = f'{type(error).__name__}: {error}'
+        recorder.record('disk-bytes', error)
     finally:
-        result['exits'] = procs.stop_all()
+        try:
+            result['exits'] = procs.stop_all()
+        except BaseException as error:
+            result['vm_stop_error'] = f'{type(error).__name__}: {error}'
+            recorder.record_cleanup_error('stop_vm', error)
         try:
             cluster.stop()
         except (OSError, RuntimeError) as error:
             result['hourwing_stop_error'] = str(error)
+            recorder.record_cleanup_error('stop_hourwing', error)
     (work / 'disk-bytes.json').write_text(json.dumps(result, indent=1))
     summary = {key: result.get(key) for key in ('counts', 'error')}
     summary['bytes_per_sample'] = result.get('measured', {}).get('bytes_per_sample')
