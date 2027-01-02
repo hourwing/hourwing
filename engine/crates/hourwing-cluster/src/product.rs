@@ -681,6 +681,35 @@ impl ProductNode {
                                 runtime.product_rpc_response(peer, method, &body)
                             })
                             .await?,
+                        peer_rpc::READ => {
+                            let cancel = body.cancel();
+                            if cancel.as_ref().is_some_and(|flag| flag.is_cancelled()) {
+                                runtime.record_storage_read_cancelled_pre_dispatch();
+                                return Err("query cancelled".to_owned());
+                            }
+                            let req: crate::runtime::product::ReadRequest =
+                                crate::control_plane::socket::parse(&body)?;
+                            let scope = req.primary_scope();
+                            let rt = Arc::clone(&runtime);
+                            match scheduler
+                                .run_read_with_cancel(scope, cancel.clone(), move || {
+                                    let _body = body;
+                                    rt.product_read_response_with_cancel(
+                                        peer,
+                                        req,
+                                        cancel.as_deref(),
+                                    )
+                                })
+                                .await
+                            {
+                                Ok(reply) => reply,
+                                Err(err) if err == "query cancelled" => {
+                                    runtime.record_storage_read_cancelled_pre_dispatch();
+                                    Err(err)
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
                         _ => {
                             let scope =
                                 crate::runtime::product::scheduler::extract_read_scope(

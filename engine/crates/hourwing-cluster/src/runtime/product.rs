@@ -21,6 +21,8 @@ mod fanout;
 mod governance_compat;
 mod move_evidence;
 mod partial_rate;
+#[cfg(test)]
+mod q5_phase1b_tests;
 pub(crate) mod repair;
 pub(crate) mod scheduler;
 mod wire;
@@ -553,7 +555,7 @@ const READ_TRACE: &str = "hourwing_cluster::read_coverage";
 const COVERAGE_UNAVAILABLE: &str = "read committed coverage unavailable";
 
 #[derive(Serialize, Deserialize)]
-struct ReadRequest {
+pub(crate) struct ReadRequest {
     group: ScopeGroupId,
     tablet: TabletId,
     minimum: ReadWatermark,
@@ -563,6 +565,12 @@ struct ReadRequest {
     selection: ReadSelection,
     #[serde(default)]
     binary_reply: bool,
+}
+
+impl ReadRequest {
+    pub(crate) fn primary_scope(&self) -> ScopeId {
+        self.scopes.first().copied().unwrap_or(ScopeId::DEFAULT)
+    }
 }
 
 enum PrimaryDiskRead {
@@ -3884,12 +3892,12 @@ impl ClusterRuntime {
         )
         .then(|| Arc::new(Mutex::new(StreamReadBudget::for_selection(selection))));
         let catalog = snap.catalog_version();
-        let call_peer_read = move |rpc: &PeerRpc,
-                                   memory: &Arc<QueryMemory>,
-                                   planned: &PlannedTabletRead,
-                                   request: &ReadRequest,
-                                   inspection: Option<&Mutex<StreamReadBudget>>,
-                                   cancel: Option<&AtomicBool>|
+        let decode_peer_read = move |rpc: &PeerRpc,
+                                     memory: &Arc<QueryMemory>,
+                                     planned: &PlannedTabletRead,
+                                     request: &ReadRequest,
+                                     raw: &bytes::Bytes,
+                                     inspection: Option<&Mutex<StreamReadBudget>>|
               -> Result<ReadReply, ClusterHttpError> {
             let target = planned.target_node;
             let rpc_error = |error: std::io::Error| {
@@ -3907,18 +3915,15 @@ impl ClusterRuntime {
                 }
                 error
             };
-            let raw = rpc
-                .call_query_with_cancel(target.0, peer_rpc::READ, request, memory, cancel)
-                .map_err(rpc_error)?;
-            if wire::is_binary_read_reply(&raw) {
-                wire::decode_read_reply(&raw, memory, inspection).map_err(|e| match e {
+            if wire::is_binary_read_reply(raw) {
+                wire::decode_read_reply(raw, memory, inspection).map_err(|e| match e {
                     wire::ReadReplyError::Decode(message) => {
                         query_rpc_error("committed read RPC decode", message)
                     }
                     wire::ReadReplyError::Admission(error) => error,
                 })
             } else {
-                let mut reply: ReadReply = peer_rpc::decode_reply(&raw).map_err(rpc_error)?;
+                let mut reply: ReadReply = peer_rpc::decode_reply(raw).map_err(rpc_error)?;
                 for view in &mut reply.views {
                     let mut held = memory.reservation();
                     held.add(vec_bytes(&view.series))?;
@@ -3939,8 +3944,47 @@ impl ClusterRuntime {
             }
         };
 
-        // Fan out distinct storage nodes in parallel while keeping at most one in-flight READ RPC
-        // per target peer per query (respecting PeerRpc's read concurrency semaphore).
+        let call_remote_node_reads = move |rpc: &PeerRpc,
+                                           memory: &Arc<QueryMemory>,
+                                           target: NodeId,
+                                           items: Vec<(usize, PlannedTabletRead, ReadRequest)>,
+                                           inspection: Option<&Mutex<StreamReadBudget>>,
+                                           cancel: Option<&AtomicBool>|
+              -> Result<
+            Vec<(usize, PlannedTabletRead, Instant, ReadReply)>,
+            ClusterHttpError,
+        > {
+            let requests: Vec<&ReadRequest> = items.iter().map(|(_, _, req)| req).collect();
+            let replies = rpc
+                .call_queries_pipelined(target.0, peer_rpc::READ, &requests, memory, cancel)
+                .map_err(|(fail_idx, error)| {
+                    let error = query_rpc_error("committed read RPC", error);
+                    if error.message.strip_prefix("committed read RPC: ")
+                        == Some(COVERAGE_UNAVAILABLE)
+                    {
+                        if let Some((_, planned, request)) = items.get(fail_idx) {
+                            tracing::debug!(target: READ_TRACE, parent: None,
+                                gateway = rpc.id, node = target.0, tablet = request.tablet.0,
+                                requested_epoch = request.minimum.epoch.0, minimum = request.minimum.committed_seq.0,
+                                catalog, fanout = total_reads, planned = planned.watermark.committed_seq.0,
+                                fallback = planned.historical_fallback.is_some(),
+                                export = matches!(request.selection, ReadSelection::Matched { engine: MatcherEngine::Export, .. }),
+                                full_range = request.range.min_ts == i64::MIN && request.range.max_ts == i64::MAX,
+                                "committed read plan rejected");
+                        }
+                    }
+                    error
+                })?;
+            let mut out = Vec::with_capacity(items.len());
+            for ((idx, planned, request), (sent, raw)) in items.into_iter().zip(replies) {
+                let reply = decode_peer_read(rpc, memory, &planned, &request, &raw, inspection)?;
+                out.push((idx, planned, sent, reply));
+            }
+            Ok(out)
+        };
+
+        // Fan out distinct storage nodes in parallel, pipelining per-node READ(9) streams
+        // over each target peer's shared Link under PeerRpc's per-link token cap.
         let run_node_reads = |target: NodeId,
                               items: Vec<(usize, PlannedTabletRead, ReadRequest)>|
          -> Result<
@@ -3949,13 +3993,13 @@ impl ClusterRuntime {
         > {
             let timer = trace.as_deref().and_then(|t| t.node(target));
             let mut permit_time = Duration::ZERO;
-            let mut out = Vec::with_capacity(items.len());
-            for (idx, planned, request) in items {
-                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    return Err(ClusterHttpError::cancelled());
-                }
-                let sent = Instant::now();
-                let reply: ReadReply = if target.0 == product.rpc.id {
+            let out = if target.0 == product.rpc.id {
+                let mut out = Vec::with_capacity(items.len());
+                for (idx, planned, request) in items {
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        return Err(ClusterHttpError::cancelled());
+                    }
+                    let sent = Instant::now();
                     let scope = request.scopes.first().copied().unwrap_or(ScopeId::DEFAULT);
                     let _read_permit = product
                         .scheduler
@@ -3975,24 +4019,25 @@ impl ClusterRuntime {
                         // Includes uncontended acquisition overhead, not just queue wait.
                         permit_time += sent.elapsed();
                     }
-                    self.receive_read_with_budget_and_cancel(
+                    let reply = self.receive_read_with_budget_and_cancel(
                         product.rpc.id,
                         request,
                         inspection_budget.as_deref(),
                         cancel.map(Arc::as_ref),
-                    )?
-                } else {
-                    call_peer_read(
-                        &product.rpc,
-                        &self.query_memory,
-                        &planned,
-                        &request,
-                        inspection_budget.as_deref(),
-                        cancel.map(Arc::as_ref),
-                    )?
-                };
-                out.push((idx, planned, sent, reply));
-            }
+                    )?;
+                    out.push((idx, planned, sent, reply));
+                }
+                out
+            } else {
+                call_remote_node_reads(
+                    &product.rpc,
+                    &self.query_memory,
+                    target,
+                    items,
+                    inspection_budget.as_deref(),
+                    cancel.map(Arc::as_ref),
+                )?
+            };
             if let (Some(timer), Some(first)) = (timer, out.first()) {
                 timer.read(
                     first.2,
@@ -4027,22 +4072,14 @@ impl ClusterRuntime {
                     let inspection_budget = inspection_budget.clone();
                     let cancel = cancel.cloned();
                     move || -> Result<Vec<(usize, PlannedTabletRead, Instant, ReadReply)>, ClusterHttpError> {
-                        let mut out = Vec::with_capacity(items.len());
-                        for (idx, planned, request) in items {
-                            if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                                return Err(ClusterHttpError::cancelled());
-                            }
-                            let sent = Instant::now();
-                            let reply = call_peer_read(
-                                &rpc,
-                                &memory,
-                                &planned,
-                                &request,
-                                inspection_budget.as_deref(),
-                                cancel.as_deref(),
-                            )?;
-                            out.push((idx, planned, sent, reply));
-                        }
+                        let out = call_remote_node_reads(
+                            &rpc,
+                            &memory,
+                            target,
+                            items,
+                            inspection_budget.as_deref(),
+                            cancel.as_deref(),
+                        )?;
                         if let (Some(timer), Some(first)) = (timer, out.first()) {
                             timer.read(first.2, out.len(), None);
                         }
@@ -4614,22 +4651,7 @@ impl ClusterRuntime {
             }
             peer_rpc::READ => {
                 let req: ReadRequest = parse(body)?;
-                let want_binary = req.binary_reply;
-                let reply = self
-                    .receive_read_with_budget_and_cancel(from, req, None, cancel_flag)
-                    .map_err(|e| e.message)?;
-                if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    self.record_storage_read_cancelled_in_scan();
-                    return Err("query cancelled".to_owned());
-                }
-                let mut held = self.query_memory.reservation();
-                let raw = if want_binary {
-                    wire::encode_read_reply(&reply, &mut held)
-                } else {
-                    peer_rpc::reply(Ok(&reply))
-                }
-                .map_err(|e| e.to_string())?;
-                return held.bind(raw).map_err(|_| QUERY_BUSY.to_owned());
+                return self.product_read_response_with_cancel(from, req, cancel);
             }
             peer_rpc::METADATA_READ => {
                 let (scope, metric): (ScopeId, Option<String>) = parse(body)?;
@@ -4664,6 +4686,31 @@ impl ClusterRuntime {
             _ => return Err("unknown data-plane RPC".into()),
         };
         bytes.map(bytes::Bytes::from).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn product_read_response_with_cancel(
+        &self,
+        from: u64,
+        req: ReadRequest,
+        cancel: Option<&peer_rpc::StreamCancel>,
+    ) -> Result<bytes::Bytes, String> {
+        let cancel_flag = cancel.map(peer_rpc::StreamCancel::flag);
+        let want_binary = req.binary_reply;
+        let reply = self
+            .receive_read_with_budget_and_cancel(from, req, None, cancel_flag)
+            .map_err(|e| e.message)?;
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            self.record_storage_read_cancelled_in_scan();
+            return Err("query cancelled".to_owned());
+        }
+        let mut held = self.query_memory.reservation();
+        let raw = if want_binary {
+            wire::encode_read_reply(&reply, &mut held)
+        } else {
+            peer_rpc::reply(Ok(&reply))
+        }
+        .map_err(|e| e.to_string())?;
+        held.bind(raw).map_err(|_| QUERY_BUSY.to_owned())
     }
 
     pub(crate) fn product_scheduler(&self) -> Result<Arc<StorageScheduler>, ClusterHttpError> {

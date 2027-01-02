@@ -35,7 +35,7 @@ use crate::peer_addr::{PeerAddr, PeerAddrAllowlist};
 use crate::peer_tls::{self, PeerIdentity, PeerTls, RevocationWatch};
 use crate::version::{peer_protocol, VersionRange};
 use bytes::Bytes;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use rustls::pki_types::CertificateDer;
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -473,10 +473,148 @@ struct Mux {
     read_cancelled_before_dispatch: Arc<AtomicU64>,
 }
 
+/// Maximum concurrent pipelined read streams per client->peer `Link`.
+/// Kept strictly below `Server::reads` (`read_slots + 16 >= 17`, `24` on 4 GiB nodes)
+/// so concurrent queries sharing a client connection never trigger self-inflicted `BUSY`.
+pub(crate) const MAX_PIPELINED_READS_PER_LINK: usize = 16;
+
+#[derive(Default)]
+struct ReadTokenState {
+    in_flight: usize,
+    active_queries: usize,
+    waiters: usize,
+}
+
+/// Shared per-target concurrency token pool for pipelined `READ` streams.
+struct ReadTokenPool {
+    limit: usize,
+    state: Mutex<ReadTokenState>,
+    available: Condvar,
+}
+
+struct ActiveQueryGuard {
+    pool: Arc<ReadTokenPool>,
+}
+
+impl Drop for ActiveQueryGuard {
+    fn drop(&mut self) {
+        let mut st = self.pool.state.lock();
+        st.active_queries = st.active_queries.saturating_sub(1);
+        self.pool.available.notify_all();
+    }
+}
+
+struct ReadTokenGuard {
+    pool: Arc<ReadTokenPool>,
+}
+
+impl Drop for ReadTokenGuard {
+    fn drop(&mut self) {
+        let mut st = self.pool.state.lock();
+        st.in_flight = st.in_flight.saturating_sub(1);
+        self.pool.available.notify_all();
+    }
+}
+
+impl ReadTokenPool {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            state: Mutex::new(ReadTokenState::default()),
+            available: Condvar::new(),
+        }
+    }
+
+    fn enter_query(self: &Arc<Self>) -> ActiveQueryGuard {
+        let mut st = self.state.lock();
+        st.active_queries += 1;
+        ActiveQueryGuard {
+            pool: Arc::clone(self),
+        }
+    }
+
+    /// Acquire one token when the caller currently holds zero tokens (deadlock-free).
+    fn acquire_one(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<ReadTokenGuard> {
+        struct WaiterCount<'a> {
+            pool: &'a ReadTokenPool,
+        }
+        impl Drop for WaiterCount<'_> {
+            fn drop(&mut self) {
+                let mut st = self.pool.state.lock();
+                st.waiters = st.waiters.saturating_sub(1);
+            }
+        }
+
+        let mut st = self.state.lock();
+        if st.in_flight < self.limit {
+            st.in_flight += 1;
+            return Ok(ReadTokenGuard {
+                pool: Arc::clone(self),
+            });
+        }
+        st.waiters += 1;
+        drop(st);
+        let _waiter_guard = WaiterCount { pool: self };
+
+        let mut st = self.state.lock();
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(rpc_cancelled());
+            }
+            if st.in_flight < self.limit {
+                st.in_flight += 1;
+                return Ok(ReadTokenGuard {
+                    pool: Arc::clone(self),
+                });
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(timed_out());
+            }
+            let step = if cancel.is_some() {
+                rem.min(CANCEL_POLL_STEP)
+            } else {
+                rem
+            };
+            self.available.wait_for(&mut st, step);
+        }
+    }
+
+    /// Non-blocking attempt to acquire an additional token while already holding
+    /// `my_in_flight >= 1` tokens. Never blocks so in-flight replies always drain.
+    fn try_acquire_more(self: &Arc<Self>, my_in_flight: usize) -> Option<ReadTokenGuard> {
+        let mut st = self.state.lock();
+        if st.in_flight >= self.limit || st.waiters > 0 {
+            return None;
+        }
+        if st.active_queries > 1 {
+            let fair_cap = (self.limit / st.active_queries).max(1);
+            if my_in_flight >= fair_cap {
+                return None;
+            }
+        }
+        st.in_flight += 1;
+        Some(ReadTokenGuard {
+            pool: Arc::clone(self),
+        })
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (usize, usize, usize) {
+        let st = self.state.lock();
+        (st.in_flight, st.active_queries, st.waiters)
+    }
+}
+
 #[derive(Default)]
 struct MuxState {
     runtime: Option<tokio::runtime::Runtime>,
     links: HashMap<(u64, Lane), Arc<Link>>,
+    read_tokens: HashMap<u64, Arc<ReadTokenPool>>,
 }
 
 impl Mux {
@@ -720,6 +858,210 @@ impl PeerRpc {
         Ok(reservation
             .ok_or_else(|| invalid("missing query reservation"))?
             .bind(body)?)
+    }
+
+    /// Pipelined variant of [`Self::call_query_with_cancel`] multiplexing multiple
+    /// query requests to `target` over its single `Link` under the shared per-target
+    /// token pool (`MAX_PIPELINED_READS_PER_LINK = 16`), without spawning OS threads.
+    ///
+    /// Returns `(sent_instant, reply_bytes)` in exact input index order, or `(idx, err)`
+    /// naming the request that failed.
+    pub(crate) fn call_queries_pipelined<Q: Serialize>(
+        &self,
+        target: u64,
+        method: u8,
+        requests: &[Q],
+        memory: &Arc<QueryMemory>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<(Instant, Bytes)>, (usize, io::Error)> {
+        self.call_queries_pipelined_with_timeout(
+            target,
+            method,
+            requests,
+            client_timeout(method),
+            memory,
+            cancel,
+        )
+    }
+
+    pub(crate) fn call_queries_pipelined_with_timeout<Q: Serialize>(
+        &self,
+        target: u64,
+        method: u8,
+        requests: &[Q],
+        timeout: Duration,
+        memory: &Arc<QueryMemory>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<(Instant, Bytes)>, (usize, io::Error)> {
+        let total = requests.len();
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let mut bodies = Vec::with_capacity(total);
+        for (idx, req) in requests.iter().enumerate() {
+            let frame = self.encode_json(method, req).map_err(|e| (idx, e))?;
+            bodies.push(Bytes::from(frame.body));
+        }
+
+        let deadline = Instant::now() + timeout;
+        let retryable = is_retryable(method);
+        let tokens = self.read_tokens(target);
+        let _active_query = tokens.enter_query();
+
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, io::Result<Received>)>();
+        let mut pending: VecDeque<usize> = (0..total).collect();
+        let mut retried = vec![false; total];
+        let mut sent_at: Vec<Option<Instant>> = vec![None; total];
+        let mut results: Vec<Option<(Instant, Bytes)>> = vec![None; total];
+        let mut in_flight: Vec<Option<(Started, ReadTokenGuard)>> =
+            (0..total).map(|_| None).collect();
+        let mut in_flight_count = 0usize;
+        let mut completed = 0usize;
+
+        let counter_idx = match method {
+            READ => Some(0),
+            READ_PARTIAL_RATE | READ_WINDOW_NODE => Some(1),
+            VERIFY | VERIFY_BATCH => Some(2),
+            _ => None,
+        };
+
+        while completed < total {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                let first = pending
+                    .front()
+                    .copied()
+                    .or_else(|| in_flight.iter().position(Option::is_some))
+                    .unwrap_or(0);
+                return Err((first, rpc_cancelled()));
+            }
+            while let Some(&next_idx) = pending.front() {
+                let token = if in_flight_count == 0 {
+                    tokens
+                        .acquire_one(deadline, cancel)
+                        .map_err(|err| (next_idx, err))?
+                } else {
+                    match tokens.try_acquire_more(in_flight_count) {
+                        Some(tok) => tok,
+                        None => break,
+                    }
+                };
+                pending.pop_front();
+                let sent = Instant::now();
+                let started = match self.start(
+                    target,
+                    method,
+                    &bodies[next_idx],
+                    Waiter::IndexedSync(next_idx, tx.clone(), Some(Arc::clone(memory))),
+                ) {
+                    Ok(started) => started,
+                    Err(err) => {
+                        drop(token);
+                        return Err((next_idx, err));
+                    }
+                };
+                sent_at[next_idx] = Some(sent);
+                in_flight[next_idx] = Some((started, token));
+                in_flight_count += 1;
+            }
+
+            let (idx, result) = if let Some(flag) = cancel {
+                loop {
+                    if flag.load(Ordering::Relaxed) {
+                        let first = in_flight.iter().position(Option::is_some).unwrap_or(0);
+                        return Err((first, rpc_cancelled()));
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        let first = in_flight.iter().position(Option::is_some).unwrap_or(0);
+                        return Err((first, timed_out()));
+                    }
+                    match rx.recv_timeout(rem.min(CANCEL_POLL_STEP)) {
+                        Ok(item) => break item,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            let first = in_flight.iter().position(Option::is_some).unwrap_or(0);
+                            return Err((first, lost()));
+                        }
+                    }
+                }
+            } else {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    let first = in_flight.iter().position(Option::is_some).unwrap_or(0);
+                    return Err((first, timed_out()));
+                }
+                match rx.recv_timeout(rem) {
+                    Ok(item) => item,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let first = in_flight.iter().position(Option::is_some).unwrap_or(0);
+                        return Err((first, timed_out()));
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        let first = in_flight.iter().position(Option::is_some).unwrap_or(0);
+                        return Err((first, lost()));
+                    }
+                }
+            };
+
+            if let Some((mut started, token)) = in_flight[idx].take() {
+                started.armed = false;
+                drop(started);
+                drop(token);
+                in_flight_count -= 1;
+            }
+            match result {
+                Ok((reply_body, reservation)) => {
+                    if let Some(c_idx) = counter_idx {
+                        self.mux.read_bytes[c_idx].fetch_add(
+                            (bodies[idx].len() + reply_body.len()) as u64,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    let bound = reservation
+                        .ok_or_else(|| (idx, invalid("missing query reservation")))?
+                        .bind(reply_body)
+                        .map_err(|err| (idx, io::Error::from(err)))?;
+                    results[idx] = Some((sent_at[idx].unwrap_or_else(Instant::now), bound));
+                    completed += 1;
+                }
+                Err(err)
+                    if retryable
+                        && !retried[idx]
+                        && is_connection_closed_err(&err)
+                        && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+                        && Instant::now() < deadline =>
+                {
+                    retried[idx] = true;
+                    pending.push_front(idx);
+                }
+                Err(err) => return Err((idx, err)),
+            }
+        }
+
+        Ok(results
+            .into_iter()
+            .map(|item| item.expect("all pipelined replies completed"))
+            .collect())
+    }
+
+    fn read_tokens(&self, target: u64) -> Arc<ReadTokenPool> {
+        let mut state = self.mux.state.lock();
+        Arc::clone(
+            state
+                .read_tokens
+                .entry(target)
+                .or_insert_with(|| Arc::new(ReadTokenPool::new(MAX_PIPELINED_READS_PER_LINK))),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_token_stats(&self, target: u64) -> (usize, usize, usize) {
+        self.mux
+            .state
+            .lock()
+            .read_tokens
+            .get(&target)
+            .map_or((0, 0, 0), |pool| pool.stats())
     }
 
     /// Calls with a caller-chosen deadline instead of the method's default.
@@ -1094,6 +1436,11 @@ enum Waiter {
         std::sync::mpsc::SyncSender<io::Result<Received>>,
         Option<Arc<QueryMemory>>,
     ),
+    IndexedSync(
+        usize,
+        std::sync::mpsc::Sender<(usize, io::Result<Received>)>,
+        Option<Arc<QueryMemory>>,
+    ),
     Async(oneshot::Sender<io::Result<Vec<u8>>>),
 }
 
@@ -1102,6 +1449,9 @@ impl Waiter {
         match self {
             Self::Sync(tx, _) => {
                 let _ = tx.try_send(result);
+            }
+            Self::IndexedSync(idx, tx, _) => {
+                let _ = tx.send((idx, result));
             }
             Self::Async(tx) => {
                 let _ = tx.send(result.map(|(body, _)| body));
@@ -1223,7 +1573,9 @@ impl LinkShared {
     fn reply_target(&self, stream: u32) -> Option<(u8, Option<QueryReservation>)> {
         self.state.lock().pending.get(&stream).map(|p| {
             let reservation = match &p.waiter {
-                Waiter::Sync(_, Some(memory)) => Some(memory.reservation()),
+                Waiter::Sync(_, Some(memory)) | Waiter::IndexedSync(_, _, Some(memory)) => {
+                    Some(memory.reservation())
+                }
                 _ => None,
             };
             (p.method, reservation)
@@ -7806,5 +8158,211 @@ mod tests {
         assert_eq!(server.backfill_outbound_bytes.load(Ordering::Acquire), 0);
         assert_eq!(server.outbound_bytes.load(Ordering::Acquire), 0);
         assert_eq!(server.control_outbound_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn q5_phase1b_pipelined_queries_preserve_order_cancel_timeout_backpressure_and_zero_leak()
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peers = Arc::new(BTreeMap::from([(1u64, addr), (2u64, addr)]));
+        let server_rpc = PeerRpc::for_test(2, Arc::clone(&peers));
+        let client_rpc = PeerRpc::for_test(1, Arc::clone(&peers));
+
+        let cancelled_on_server = Arc::new(AtomicUsize::new(0));
+        let cancelled_seen = Arc::clone(&cancelled_on_server);
+        let serve_task = tokio::spawn(server_rpc.serve_budgeted(
+            listener,
+            8,
+            32 << 20,
+            move |_peer, _method, body: PeerBody| {
+                let cancelled_seen = Arc::clone(&cancelled_seen);
+                async move {
+                    let req: (u32, u64, usize) = serde_json::from_slice(&body).unwrap();
+                    let (id, delay_ms, payload_len) = req;
+                    if delay_ms > 0 {
+                        if let Some(cancel) = body.cancel() {
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                                _ = cancel.cancelled() => {
+                                    cancelled_seen.fetch_add(1, Ordering::Relaxed);
+                                    return Err("query cancelled".to_owned());
+                                }
+                            }
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                    }
+                    let payload = format!("reply-{id}-{}", "x".repeat(payload_len));
+                    reply(Ok(payload))
+                        .map(Bytes::from)
+                        .map_err(|e| e.to_string())
+                }
+            },
+        ));
+
+        let memory = QueryMemory::new(4 << 20);
+        // 1. Out-of-order completion: reverse delays so higher indices finish first;
+        //    pipelined output must match serial call_query byte-for-byte in input order.
+        let reqs: Vec<(u32, u64, usize)> =
+            (0..11u32).map(|i| (i, u64::from(11 - i) * 3, 16)).collect();
+        let client_a = client_rpc.clone();
+        let mem_a = Arc::clone(&memory);
+        let reqs_a = reqs.clone();
+        let serial: Vec<Bytes> = tokio::task::spawn_blocking(move || {
+            reqs_a
+                .iter()
+                .map(|r| client_a.call_query(2, READ, r, &mem_a).unwrap())
+                .collect()
+        })
+        .await
+        .unwrap();
+
+        let client_b = client_rpc.clone();
+        let mem_b = Arc::clone(&memory);
+        let reqs_b = reqs.clone();
+        let pipelined: Vec<(Instant, Bytes)> = tokio::task::spawn_blocking(move || {
+            client_b
+                .call_queries_pipelined(2, READ, &reqs_b, &mem_b, None)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let pipelined_bytes: Vec<Bytes> = pipelined.into_iter().map(|(_, b)| b).collect();
+        assert_eq!(pipelined_bytes, serial);
+        drop(pipelined_bytes);
+        drop(serial);
+        assert_eq!(client_rpc.read_token_stats(2), (0, 0, 0));
+        assert_eq!(memory.used(), 0);
+        assert_eq!(client_rpc.links_opened(), 1);
+
+        // 2. Mid-flight cancellation releases all tokens, sends KIND_CANCEL, and leaks 0 memory.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel_flag);
+        let client_c = client_rpc.clone();
+        let mem_c = Arc::clone(&memory);
+        let slow_reqs: Vec<(u32, u64, usize)> = (0..8u32).map(|i| (i, 2_000, 16)).collect();
+        let cancel_task = tokio::task::spawn_blocking(move || {
+            client_c.call_queries_pipelined(2, READ, &slow_reqs, &mem_c, Some(&cancel_flag))
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancel_trigger.store(true, Ordering::Relaxed);
+        let (_, cancel_err) = cancel_task.await.unwrap().unwrap_err();
+        assert_eq!(cancel_err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(client_rpc.read_token_stats(2), (0, 0, 0));
+        assert_eq!(memory.used(), 0);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            cancelled_on_server.load(Ordering::Relaxed) >= 1,
+            "KIND_CANCEL must reach server handlers"
+        );
+
+        // 3. Timeout releases all tokens and memory cleanly.
+        let client_t = client_rpc.clone();
+        let mem_t = Arc::clone(&memory);
+        let timeout_reqs: Vec<(u32, u64, usize)> = (0..6u32).map(|i| (i, 1_000, 16)).collect();
+        let (_, timeout_err) = tokio::task::spawn_blocking(move || {
+            client_t.call_queries_pipelined_with_timeout(
+                2,
+                READ,
+                &timeout_reqs,
+                Duration::from_millis(40),
+                &mem_t,
+                None,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(timeout_err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(client_rpc.read_token_stats(2), (0, 0, 0));
+        assert_eq!(memory.used(), 0);
+
+        // 4. QueryMemory backpressure returns QUERY_BUSY without leaking tokens or memory.
+        let tiny_mem = QueryMemory::new(256);
+        let client_m = client_rpc.clone();
+        let mem_m = Arc::clone(&tiny_mem);
+        let big_reqs: Vec<(u32, u64, usize)> = (0..4u32).map(|i| (i, 0, 1024)).collect();
+        let (_, mem_err) = tokio::task::spawn_blocking(move || {
+            client_m.call_queries_pipelined(2, READ, &big_reqs, &mem_m, None)
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            mem_err.to_string().contains(QUERY_BUSY),
+            "expected QUERY_BUSY, got {mem_err}"
+        );
+        assert_eq!(client_rpc.read_token_stats(2), (0, 0, 0));
+        assert_eq!(tiny_mem.used(), 0);
+
+        serve_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn q5_phase1b_shared_link_tokens_cap_concurrent_queries_below_server_reads_zero_busy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peers = Arc::new(BTreeMap::from([(1u64, addr), (2u64, addr)]));
+        let server_rpc = PeerRpc::for_test(2, Arc::clone(&peers));
+        let client_rpc = PeerRpc::for_test(1, Arc::clone(&peers));
+
+        let cur_inflight = Arc::new(AtomicUsize::new(0));
+        let peak_inflight = Arc::new(AtomicUsize::new(0));
+        let cur_c = Arc::clone(&cur_inflight);
+        let peak_c = Arc::clone(&peak_inflight);
+        // Exact 4,096 MiB production setting: read_slots=8 -> Server::reads = 24, read_waiters = 0.
+        let serve_task = tokio::spawn(server_rpc.serve_budgeted(
+            listener,
+            8,
+            64 << 20,
+            move |_peer, _method, body: PeerBody| {
+                let cur = Arc::clone(&cur_c);
+                let peak = Arc::clone(&peak_c);
+                async move {
+                    let id: u32 = serde_json::from_slice(&body).unwrap();
+                    let n = cur.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak.fetch_max(n, Ordering::AcqRel);
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                    cur.fetch_sub(1, Ordering::AcqRel);
+                    reply(Ok(id)).map(Bytes::from).map_err(|e| e.to_string())
+                }
+            },
+        ));
+
+        let memory = QueryMemory::new(16 << 20);
+        // 6 concurrent queries x 11 tablets = 66 requests simultaneously.
+        // Without M=16 client tokens, 66 > Server::reads(24) would trigger BUSY.
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for q in 0..6u32 {
+            let rpc = client_rpc.clone();
+            let mem = Arc::clone(&memory);
+            let bar = Arc::clone(&barrier);
+            handles.push(tokio::task::spawn_blocking(move || {
+                let reqs: Vec<u32> = (0..11u32).map(|k| q * 100 + k).collect();
+                bar.wait();
+                let replies = rpc
+                    .call_queries_pipelined(2, READ, &reqs, &mem, None)
+                    .expect("shared M=16 tokens must prevent Server::reads BUSY");
+                assert_eq!(replies.len(), 11);
+                for (k, (_, raw)) in replies.into_iter().enumerate() {
+                    let got: u32 = decode_reply(&raw).unwrap();
+                    assert_eq!(got, q * 100 + k as u32);
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        let peak = peak_inflight.load(Ordering::Acquire);
+        assert!(
+            (8..=MAX_PIPELINED_READS_PER_LINK).contains(&peak),
+            "expected server peak in-flight in [8, {MAX_PIPELINED_READS_PER_LINK}], got {peak}"
+        );
+        assert_eq!(client_rpc.read_token_stats(2), (0, 0, 0));
+        assert_eq!(memory.used(), 0);
+        assert_eq!(client_rpc.links_opened(), 1);
+        serve_task.abort();
     }
 }
