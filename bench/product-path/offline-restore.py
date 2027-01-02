@@ -67,15 +67,63 @@ def serving(binary, folder, port, peer, count, fresh):
             raise RuntimeError("managed supervisor did not stop cleanly")
 
 
+TRANSIENT_REPLICA_ERRORS = (
+    "duplicate role or uncommitted write",
+    "divergent replica watermarks",
+)
+
+
+def dump_replica_diagnostics(folder, info, exc, *, log_lines=40, stream=None):
+    """Emit full tablet state and relevant node/supervisor log tails before failing."""
+    out = sys.stderr if stream is None else stream
+    print("=== offline-restore replica diagnostics ===", file=out)
+    print(f"error={exc!r}", file=out)
+    if isinstance(info, dict):
+        print("status_cluster_nodes=" + json.dumps(info.get("nodes", [])), file=out)
+        print("status_cluster_tablets=" + json.dumps(info.get("tablets", [])), file=out)
+    log_paths = []
+    supervisor_log = folder.parent / "supervisor.log"
+    if supervisor_log.is_file():
+        log_paths.append(supervisor_log)
+    if folder.is_dir():
+        log_paths.extend(sorted(p for p in folder.rglob("*.log") if p.is_file()))
+    for log_path in log_paths:
+        try:
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            tail = lines[-log_lines:] if log_lines > 0 else []
+            label = log_path.relative_to(folder.parent)
+            print(f"--- tail {label} ({len(tail)}/{len(lines)} lines) ---", file=out)
+            for line in tail:
+                print(line, file=out)
+        except OSError as read_err:
+            print(f"--- tail {log_path} error: {read_err!r} ---", file=out)
+    print("=== end offline-restore replica diagnostics ===", file=out, flush=True)
+
+
+def verify_replicas_converged(port, folder, count, *, timeout_s=3.0, poll_s=0.1, diag_stream=None):
+    """Wait briefly for in-flight background self-monitoring writes to commit before failing."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        code, body = online.latency.get(port, "/api/v1/status/cluster", timeout=5)
+        if code != 200 or not online.ready(info := json.loads(body)["data"], count):
+            raise RuntimeError("expected full coverage")
+        group = SimpleNamespace(
+            work=folder.parent,
+            procs={node["node_id"]: SimpleNamespace(pid=node["pid"]) for node in info["nodes"]},
+        )
+        try:
+            return online.verify_replicas(group, info)
+        except RuntimeError as exc:
+            if any(marker in str(exc) for marker in TRANSIENT_REPLICA_ERRORS) and time.monotonic() < deadline:
+                time.sleep(poll_s)
+                continue
+            dump_replica_diagnostics(folder, info, exc, stream=diag_stream)
+            raise
+
+
 def reconcile(port, folder, count, series, start, waves):
     points = online.verify_history(port, series, start, waves)
-    code, body = online.latency.get(port, "/api/v1/status/cluster", timeout=5)
-    if code != 200 or not online.ready(info := json.loads(body)["data"], count):
-        raise RuntimeError("expected full coverage")
-    group = SimpleNamespace(work=folder.parent,
-                            procs={node["node_id"]: SimpleNamespace(pid=node["pid"])
-                                   for node in info["nodes"]})
-    pairs = online.verify_replicas(group, info)
+    pairs = verify_replicas_converged(port, folder, count)
     print("reconciled", points, "points across", pairs, "pairs", flush=True)
 
 

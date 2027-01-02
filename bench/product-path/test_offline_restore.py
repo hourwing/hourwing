@@ -176,6 +176,84 @@ class OfflineRestoreArchiveTests(unittest.TestCase):
         self.assertTrue(all(not archive.exists() for archive in seen_archives))
         self.assertFalse((REPO / "hourwing").exists())
 
+    def test_verify_replicas_converged_retries_transient_watermarks_until_settled(self):
+        live = self.root / "source"
+        live.mkdir(mode=0o700)
+        status_payload = b'{"data":{"nodes":[{"node_id":1,"pid":101}]}}'
+        attempts = [
+            RuntimeError("duplicate role or uncommitted write on 1: {'committed': 4, 'durable': 5, 'tablet': 22}"),
+            RuntimeError("divergent replica watermarks on tablet 22"),
+            64,
+        ]
+        calls = 0
+
+        def fake_verify(_group, _info):
+            nonlocal calls
+            result = attempts[calls]
+            calls += 1
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        with patch.object(offline_restore.online.latency, "get", return_value=(200, status_payload)), \
+                patch.object(offline_restore.online, "ready", return_value=True), \
+                patch.object(offline_restore.online, "verify_replicas", side_effect=fake_verify), \
+                patch.object(offline_restore.time, "sleep") as sleep_mock:
+            pairs = offline_restore.verify_replicas_converged(15000, live, 3, timeout_s=3.0, poll_s=0.1)
+
+        self.assertEqual(pairs, 64)
+        self.assertEqual(calls, 3)
+        self.assertEqual(sleep_mock.call_count, 2)
+
+    def test_verify_replicas_converged_reraises_stuck_uncommitted_write_after_deadline(self):
+        live = self.root / "source"
+        live.mkdir(mode=0o700)
+        (self.root / "supervisor.log").write_text("sup-line-1\nsup-line-2\n", encoding="utf-8")
+        (live / "node-3.log").write_text("node3-tablet21-warn\n", encoding="utf-8")
+        status_payload = (
+            b'{"data":{"nodes":[{"node_id":3,"pid":103}],'
+            b'"tablets":[{"tablet_id":21,"primary_node":3,"primary_committed_seq":6}]}}'
+        )
+        stuck = RuntimeError("duplicate role or uncommitted write on 3: {'committed': 6, 'durable': 7, 'tablet': 21}")
+        clock = iter([100.0, 100.5, 102.9, 103.1])
+        diag = io.StringIO()
+
+        with patch.object(offline_restore.online.latency, "get", return_value=(200, status_payload)), \
+                patch.object(offline_restore.online, "ready", return_value=True), \
+                patch.object(offline_restore.online, "verify_replicas", side_effect=stuck), \
+                patch.object(offline_restore.time, "monotonic", side_effect=lambda: next(clock)), \
+                patch.object(offline_restore.time, "sleep") as sleep_mock:
+            with self.assertRaisesRegex(RuntimeError, "duplicate role or uncommitted write on 3"):
+                offline_restore.verify_replicas_converged(
+                    15000, live, 3, timeout_s=3.0, poll_s=0.1, diag_stream=diag
+                )
+
+        self.assertEqual(sleep_mock.call_count, 2)
+        output = diag.getvalue()
+        self.assertIn('"tablet_id": 21', output)
+        self.assertIn("sup-line-2", output)
+        self.assertIn("node3-tablet21-warn", output)
+
+    def test_verify_replicas_converged_fails_immediately_on_non_transient_error(self):
+        live = self.root / "source"
+        live.mkdir(mode=0o700)
+        status_payload = b'{"data":{"nodes":[{"node_id":1,"pid":101}],"tablets":[]}}'
+        fatal = RuntimeError("storage identity or durability failure on 1")
+        diag = io.StringIO()
+
+        with patch.object(offline_restore.online.latency, "get", return_value=(200, status_payload)), \
+                patch.object(offline_restore.online, "ready", return_value=True), \
+                patch.object(offline_restore.online, "verify_replicas", side_effect=fatal) as verify_mock, \
+                patch.object(offline_restore.time, "sleep") as sleep_mock:
+            with self.assertRaisesRegex(RuntimeError, "storage identity or durability failure on 1"):
+                offline_restore.verify_replicas_converged(
+                    15000, live, 3, timeout_s=3.0, poll_s=0.1, diag_stream=diag
+                )
+
+        verify_mock.assert_called_once()
+        sleep_mock.assert_not_called()
+        self.assertIn("storage identity or durability failure on 1", diag.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
