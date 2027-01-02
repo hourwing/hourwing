@@ -19,9 +19,11 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 type SeriesSpec<'a> = (&'a [(&'a str, &'a str)], &'a [(i64, f64)]);
 
@@ -38,9 +40,70 @@ struct RangeWindow {
     step_secs: u64,
 }
 
-fn free_addr() -> std::net::SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr")
+type ServeTask = tokio::task::JoinHandle<Result<(), String>>;
+
+async fn assert_tasks_alive(tasks: &mut BTreeMap<String, ServeTask>, context: &str) {
+    let finished: Vec<String> = tasks
+        .iter()
+        .filter_map(|(name, task)| task.is_finished().then_some(name.clone()))
+        .collect();
+    if let Some(name) = finished.into_iter().next() {
+        let task = tasks.remove(&name).expect("finished serve task");
+        let outcome = task.await;
+        panic!("{context}: {name} serve task exited unexpectedly: {outcome:?}");
+    }
+}
+
+async fn wait_for_http_healthy(addr: SocketAddr, label: &str, task: &mut ServeTask) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let request = b"GET /-/healthy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    loop {
+        if task.is_finished() {
+            let outcome = task.await;
+            panic!("{label} serve task exited before binding {addr}: {outcome:?}");
+        }
+        let probe = async {
+            let mut stream = tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(addr))
+                .await
+                .map_err(|_| "connect timeout".to_owned())?
+                .map_err(|e| e.to_string())?;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                stream.write_all(request).await?;
+                stream.flush().await
+            })
+            .await
+            .map_err(|_| "write timeout".to_owned())?
+            .map_err(|e| e.to_string())?;
+            let mut raw = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut raw))
+                .await
+                .map_err(|_| "read timeout".to_owned())?
+                .map_err(|e| e.to_string())?;
+            let status = std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|s| s.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok());
+            match status {
+                Some(200) => Ok(()),
+                Some(code) => Err(format!("HTTP {code}")),
+                None => Err("invalid HTTP response".to_owned()),
+            }
+        }
+        .await;
+        let last_err = match probe {
+            Ok(()) => return,
+            Err(err) => err,
+        };
+        if task.is_finished() {
+            let outcome = task.await;
+            panic!("{label} serve task exited while waiting for {addr}: {outcome:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {label} /-/healthy on {addr}: {last_err}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 /// Whole-second epoch timestamp in milliseconds so PromQL `time=` seconds are exact.
@@ -482,17 +545,23 @@ async fn t1_storage_pushdown_differential_vs_full_evaluator() {
     let tls = temp.path().join("tls");
     create_peer_certificates(&tls).expect("issue peer TLS identities");
 
-    let rpc_listeners: Vec<TcpListener> = (0..3)
-        .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind rpc"))
+    let mut rpc_listeners: BTreeMap<u64, TcpListener> = (1u64..=3)
+        .map(|id| (id, TcpListener::bind("127.0.0.1:0").expect("bind rpc")))
+        .collect();
+    let mut storage_http_listeners: BTreeMap<u64, TcpListener> = (1u64..=3)
+        .map(|id| (id, TcpListener::bind("127.0.0.1:0").expect("bind http")))
         .collect();
     let peers: BTreeMap<u64, String> = (1u64..=3)
-        .zip(
-            rpc_listeners
-                .iter()
-                .map(|l| l.local_addr().expect("rpc addr").to_string()),
-        )
+        .map(|id| {
+            (
+                id,
+                rpc_listeners[&id]
+                    .local_addr()
+                    .expect("rpc addr")
+                    .to_string(),
+            )
+        })
         .collect();
-    drop(rpc_listeners);
 
     let route_key = "t1-diff";
     let route_prefix = format!("/r/{route_key}");
@@ -513,8 +582,7 @@ async fn t1_storage_pushdown_differential_vs_full_evaluator() {
     )
     .expect("write manifest");
 
-    let mut storage_nodes = Vec::new();
-    let mut storage_tasks = Vec::new();
+    let mut storage_nodes_by_id = BTreeMap::new();
     for id in 1u64..=3 {
         let dir = temp.path().join(format!("node-{id}"));
         let opts = ProductOpenOptions {
@@ -532,14 +600,22 @@ async fn t1_storage_pushdown_differential_vs_full_evaluator() {
             )
             .expect("open storage node"),
         );
-        let http_addr = free_addr().to_string();
-        let serve_node = Arc::clone(&node);
-        let task = tokio::spawn(async move {
-            let _ = serve_node.serve(&http_addr).await;
-        });
-        storage_nodes.push(node);
-        storage_tasks.push(task);
+        storage_nodes_by_id.insert(id, node);
     }
+
+    let mut tasks: BTreeMap<String, ServeTask> = BTreeMap::new();
+    for id in [3u64, 2, 1] {
+        let rpc_listener = rpc_listeners.remove(&id).expect("rpc listener");
+        let http_listener = storage_http_listeners.remove(&id).expect("http listener");
+        let http_addr = http_listener.local_addr().expect("http addr");
+        let listen = http_addr.to_string();
+        let serve_node = Arc::clone(&storage_nodes_by_id[&id]);
+        drop((rpc_listener, http_listener));
+        let mut task = tokio::spawn(async move { serve_node.serve(&listen).await });
+        wait_for_http_healthy(http_addr, &format!("storage-{id}"), &mut task).await;
+        tasks.insert(format!("storage-{id}"), task);
+    }
+    let storage_nodes: Vec<Arc<ProductNode>> = storage_nodes_by_id.into_values().collect();
 
     let gw_opts = ProductOpenOptions {
         role: NodeRole::Gateway,
@@ -548,17 +624,16 @@ async fn t1_storage_pushdown_differential_vs_full_evaluator() {
     let gw = Arc::new(
         GatewayNode::open(&manifest_path, &tls.join("gateway"), gw_opts).expect("open gateway"),
     );
-    let gw_http = free_addr().to_string();
     let gw_task = {
         let g = Arc::clone(&gw);
-        tokio::spawn(async move {
-            let _ = g.serve(&gw_http).await;
-        })
+        tokio::spawn(async move { g.serve("127.0.0.1:0").await })
     };
+    tasks.insert("gateway".to_owned(), gw_task);
 
     // Wait for Raft leadership, catalog bootstrap, and all 16 primary leases.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
+        assert_tasks_alive(&mut tasks, "waiting for cluster readiness").await;
         let (st, _) = send_req(
             Arc::clone(gw.runtime()),
             Method::GET,
@@ -567,6 +642,7 @@ async fn t1_storage_pushdown_differential_vs_full_evaluator() {
             false,
         )
         .await;
+        assert_tasks_alive(&mut tasks, "waiting for cluster readiness").await;
         if st == StatusCode::OK {
             let (st_cluster, body) = send_req(
                 Arc::clone(gw.runtime()),
@@ -1225,10 +1301,11 @@ async fn t1_storage_pushdown_differential_vs_full_evaluator() {
     }
 
     // Clean shutdown.
+    let gw_task = tasks.remove("gateway").expect("gateway task");
     gw_task.abort();
     let _ = gw_task.await;
     gw.close().expect("gateway close");
-    for task in storage_tasks {
+    for task in tasks.into_values() {
         task.abort();
         let _ = task.await;
     }

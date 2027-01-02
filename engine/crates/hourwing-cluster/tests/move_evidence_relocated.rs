@@ -99,12 +99,52 @@ fn is_transient_503(status: u16, body: &[u8]) -> bool {
     doc.get("errorType").and_then(Value::as_str) == Some("unavailable")
 }
 
+type NodeTask = tokio::task::JoinHandle<Result<(), String>>;
+
+async fn assert_active_tasks_alive(tasks: &mut BTreeMap<u64, NodeTask>, context: &str) {
+    let finished: Vec<u64> = tasks
+        .iter()
+        .filter_map(|(&id, task)| task.is_finished().then_some(id))
+        .collect();
+    if let Some(id) = finished.into_iter().next() {
+        let task = tasks.remove(&id).expect("finished node task");
+        let outcome = task.await;
+        panic!("{context}: node {id} serve task exited unexpectedly: {outcome:?}");
+    }
+}
+
+async fn wait_for_http_healthy(addr: SocketAddr, id: u64, task: &mut NodeTask) {
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        if task.is_finished() {
+            let outcome = task.await;
+            panic!("node {id} serve task exited before binding {addr}: {outcome:?}");
+        }
+        let last_err = match http_json_request(addr, "GET", "/-/healthy", &[]).await {
+            Ok((200, _)) => return,
+            Ok((status, body)) => format!("HTTP {status}: {}", String::from_utf8_lossy(&body)),
+            Err(err) => err.to_string(),
+        };
+        if task.is_finished() {
+            let outcome = task.await;
+            panic!("node {id} serve task exited while waiting for {addr}: {outcome:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for node {id} /-/healthy on {addr}: {last_err}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 async fn wait_for_cluster_status(
     http_addr: SocketAddr,
+    expected_self_node_id: u64,
     expected_voters: &[u64],
     expected_learner: u64,
     expected_gen: Option<CpLogId>,
     require_settled_tablets: bool,
+    tasks: &mut BTreeMap<u64, NodeTask>,
 ) -> (CpLogId, Value) {
     let deadline = Instant::now() + WAIT_TIMEOUT;
     let voters_json = json!(expected_voters);
@@ -112,12 +152,18 @@ async fn wait_for_cluster_status(
     let learners_json = json!([expected_learner]);
     let mut last_seen = String::from("no HTTP response yet");
     loop {
-        if let Ok((status, body)) =
-            http_json_request(http_addr, "GET", "/api/v1/status/cluster", &[]).await
-        {
+        assert_active_tasks_alive(tasks, "waiting for cluster status").await;
+        let reply = http_json_request(http_addr, "GET", "/api/v1/status/cluster", &[]).await;
+        assert_active_tasks_alive(tasks, "waiting for cluster status").await;
+        if let Ok((status, body)) = reply {
             if status == 200 {
                 if let Ok(doc) = serde_json::from_slice::<Value>(&body) {
                     let data = &doc["data"];
+                    assert_eq!(
+                        data["self"]["node_id"].as_u64(),
+                        Some(expected_self_node_id),
+                        "unexpected responder node_id on {http_addr} (expected {expected_self_node_id}): {doc}"
+                    );
                     let raft = &data["raft"];
                     let leader_ok = raft["leader"]
                         .as_u64()
@@ -183,6 +229,7 @@ async fn post_relocate_until_settled(
     new_voter: u64,
     expected_gen: CpLogId,
     expected_voters: &[u64],
+    tasks: &mut BTreeMap<u64, NodeTask>,
 ) -> (u16, Value) {
     let payload = json!({
         "old_voter": old_voter,
@@ -193,14 +240,16 @@ async fn post_relocate_until_settled(
     .to_string();
     let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
-        let last_err = match http_json_request(
+        assert_active_tasks_alive(tasks, "waiting for voter relocate").await;
+        let reply = http_json_request(
             http_addr,
             "POST",
             "/api/v1/cluster/voters/relocate",
             payload.as_bytes(),
         )
-        .await
-        {
+        .await;
+        assert_active_tasks_alive(tasks, "waiting for voter relocate").await;
+        let last_err = match reply {
             Ok((status, body)) if is_transient_503(status, &body) => {
                 format!("HTTP {status}: {}", String::from_utf8_lossy(&body))
             }
@@ -229,15 +278,18 @@ async fn observe_evidence(
     expected_voters: &[u64],
     expected_gen: Option<CpLogId>,
     stopped_node: Option<u64>,
+    tasks: &mut BTreeMap<u64, NodeTask>,
 ) -> (CpLogId, Value) {
     let deadline = Instant::now() + WAIT_TIMEOUT;
     let configs_json = json!([expected_voters]);
     loop {
+        assert_active_tasks_alive(tasks, "observing move evidence").await;
         let observer = Arc::clone(runtime);
         let doc = tokio::task::spawn_blocking(move || observer.move_evidence_json(target))
             .await
             .expect("join move_evidence_json")
             .expect("product move evidence");
+        assert_active_tasks_alive(tasks, "observing move evidence").await;
         let samples = doc["nodes"].as_array().expect("node samples");
         if samples.len() == 4 && doc["after_stop"]["applied_voters"].is_array() {
             let mut common_leader = None;
@@ -408,23 +460,43 @@ async fn relocated_voter_separates_voting_and_founding_metadata_respondents() {
     let tls = temp.path().join("tls");
     create_peer_certificates_for_nodes(&tls, 4).expect("peer certificates for 4 nodes");
 
-    let peer_listeners: Vec<_> = (0..4)
-        .map(|_| TcpListener::bind("127.0.0.1:0").expect("reserve peer port"))
+    let mut peer_listeners: BTreeMap<u64, TcpListener> = (1u64..=4)
+        .map(|id| {
+            (
+                id,
+                TcpListener::bind("127.0.0.1:0").expect("reserve peer port"),
+            )
+        })
         .collect();
-    let http_listener_3 = TcpListener::bind("127.0.0.1:0").expect("reserve node 3 HTTP port");
-    let http_addr_3 = http_listener_3.local_addr().expect("node 3 HTTP address");
+    let mut http_listeners: BTreeMap<u64, TcpListener> = (1u64..=4)
+        .map(|id| {
+            (
+                id,
+                TcpListener::bind("127.0.0.1:0").expect("reserve HTTP port"),
+            )
+        })
+        .collect();
+    let http_addrs: BTreeMap<u64, SocketAddr> = http_listeners
+        .iter()
+        .map(|(&id, l)| (id, l.local_addr().expect("reserved HTTP address")))
+        .collect();
+    let http_addr_3 = http_addrs[&3];
 
     // Node 4 MUST enter only through `join_peers`, never as a founding peer in `peers`.
     let peers: BTreeMap<u64, String> = (1u64..=3)
-        .zip(
-            peer_listeners[..3]
-                .iter()
-                .map(|l| l.local_addr().expect("founding peer address").to_string()),
-        )
+        .map(|id| {
+            (
+                id,
+                peer_listeners[&id]
+                    .local_addr()
+                    .expect("founding peer address")
+                    .to_string(),
+            )
+        })
         .collect();
     let join_peers: BTreeMap<u64, String> = BTreeMap::from([(
         4u64,
-        peer_listeners[3]
+        peer_listeners[&4]
             .local_addr()
             .expect("join peer address")
             .to_string(),
@@ -436,11 +508,11 @@ async fn relocated_voter_separates_voting_and_founding_metadata_respondents() {
         "tablets": 4,
     });
     std::fs::write(&manifest, config.to_string()).expect("write cluster manifest");
-    drop(peer_listeners);
-    drop(http_listener_3);
 
+    // Open all 4 nodes before dropping any reserved listener, then start them sequentially
+    // (node 1 last so genesis initialization sees live peers) while holding unstarted nodes'
+    // peer and HTTP sockets so no sibling can steal a just-released port.
     let mut nodes = BTreeMap::new();
-    let mut tasks = BTreeMap::new();
     for id in 1u64..=4 {
         let node = Arc::new(
             ProductNode::open(
@@ -452,17 +524,45 @@ async fn relocated_voter_separates_voting_and_founding_metadata_respondents() {
             )
             .expect("open product node"),
         );
-        let serving = Arc::clone(&node);
-        let listen = if id == 3 {
-            http_addr_3.to_string()
-        } else {
-            "127.0.0.1:0".to_owned()
-        };
-        tasks.insert(
-            id,
-            tokio::spawn(async move { serving.serve(&listen).await }),
-        );
         nodes.insert(id, node);
+    }
+
+    let mut tasks: BTreeMap<u64, NodeTask> = BTreeMap::new();
+    for id in [3u64, 2, 4, 1] {
+        let http_addr = http_addrs[&id];
+        let listen = http_addr.to_string();
+        let peer_listener = peer_listeners.remove(&id).expect("peer listener");
+        let http_listener = http_listeners.remove(&id).expect("HTTP listener");
+        let serving = Arc::clone(&nodes[&id]);
+        drop((peer_listener, http_listener));
+        let mut task = tokio::spawn(async move { serving.serve(&listen).await });
+        wait_for_http_healthy(http_addr, id, &mut task).await;
+        tasks.insert(id, task);
+    }
+
+    // Verify every reserved HTTP listener is answered by its expected node ID.
+    for id in 1u64..=4 {
+        let addr = http_addrs[&id];
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        loop {
+            assert_active_tasks_alive(&mut tasks, "verifying node HTTP identities").await;
+            if let Ok((200, body)) =
+                http_json_request(addr, "GET", "/api/v1/status/cluster", &[]).await
+            {
+                let doc: Value = serde_json::from_slice(&body).expect("status JSON");
+                assert_eq!(
+                    doc["data"]["self"]["node_id"].as_u64(),
+                    Some(id),
+                    "HTTP address {addr} answered by wrong node_id: {doc}"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out verifying self.node_id={id} on {addr}"
+            );
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
     }
 
     // Observer node 3 stays alive across every phase and is both a founding peer and a voter.
@@ -471,9 +571,16 @@ async fn relocated_voter_separates_voting_and_founding_metadata_respondents() {
     // Phase 0: Wait until all three founding voters [1, 2, 3] and dynamically joined learner [4]
     // converge with no pending expansion, handoff, or removal.
     let (status_gen_before, _) =
-        wait_for_cluster_status(http_addr_3, &[1, 2, 3], 4, None, true).await;
-    let (gen_before, before) =
-        observe_evidence(&observer, 2, &[1, 2, 3], Some(status_gen_before), None).await;
+        wait_for_cluster_status(http_addr_3, 3, &[1, 2, 3], 4, None, true, &mut tasks).await;
+    let (gen_before, before) = observe_evidence(
+        &observer,
+        2,
+        &[1, 2, 3],
+        Some(status_gen_before),
+        None,
+        &mut tasks,
+    )
+    .await;
     assert_scope_limits(&before, 3, 2);
     assert_no_structural_gaps(&before);
     assert_leader_target_gap(&before, 2);
@@ -510,7 +617,7 @@ async fn relocated_voter_separates_voting_and_founding_metadata_respondents() {
     // Phase 1: Perform a real voter relocation 1 -> 4 through HTTP POST
     // /api/v1/cluster/voters/relocate with explicit log-generation preconditions.
     let (relocate_status, relocate_doc) =
-        post_relocate_until_settled(http_addr_3, 1, 4, gen_before, &[1, 2, 3]).await;
+        post_relocate_until_settled(http_addr_3, 1, 4, gen_before, &[1, 2, 3], &mut tasks).await;
     assert_eq!(
         relocate_status, 200,
         "real voter relocation 1->4 must succeed: {relocate_doc}"
@@ -542,9 +649,18 @@ async fn relocated_voter_separates_voting_and_founding_metadata_respondents() {
     );
 
     // Converge all 4 nodes on the new membership generation ([2, 3, 4], learner [1], no pending).
-    wait_for_cluster_status(http_addr_3, &[2, 3, 4], 1, Some(gen_after), false).await;
+    wait_for_cluster_status(
+        http_addr_3,
+        3,
+        &[2, 3, 4],
+        1,
+        Some(gen_after),
+        false,
+        &mut tasks,
+    )
+    .await;
     let (_, relocated_all_up) =
-        observe_evidence(&observer, 2, &[2, 3, 4], Some(gen_after), None).await;
+        observe_evidence(&observer, 2, &[2, 3, 4], Some(gen_after), None, &mut tasks).await;
     assert_scope_limits(&relocated_all_up, 3, 2);
     assert_no_structural_gaps(&relocated_all_up);
     assert_leader_target_gap(&relocated_all_up, 2);
@@ -608,7 +724,15 @@ async fn relocated_voter_separates_voting_and_founding_metadata_respondents() {
         "never stop a second node"
     );
 
-    let (_, separated) = observe_evidence(&observer, 2, &[2, 3, 4], Some(gen_after), Some(1)).await;
+    let (_, separated) = observe_evidence(
+        &observer,
+        2,
+        &[2, 3, 4],
+        Some(gen_after),
+        Some(1),
+        &mut tasks,
+    )
+    .await;
     assert_scope_limits(&separated, 3, 2);
     assert_no_structural_gaps(&separated);
     assert_leader_target_gap(&separated, 2);
@@ -655,8 +779,15 @@ async fn relocated_voter_separates_voting_and_founding_metadata_respondents() {
 
     // Observing the already-stopped learner 1 as target confirms it is outside the voter set and
     // is not double-subtracted from either denominator.
-    let (_, learner_target) =
-        observe_evidence(&observer, 1, &[2, 3, 4], Some(gen_after), Some(1)).await;
+    let (_, learner_target) = observe_evidence(
+        &observer,
+        1,
+        &[2, 3, 4],
+        Some(gen_after),
+        Some(1),
+        &mut tasks,
+    )
+    .await;
     assert_scope_limits(&learner_target, 3, 1);
     assert!(
         has_gap(&learner_target, "target_outside_voter_config"),
@@ -712,8 +843,18 @@ async fn relocated_voter_separates_voting_and_founding_metadata_respondents() {
     );
     nodes.insert(1, restarted);
 
-    wait_for_cluster_status(http_addr_3, &[2, 3, 4], 1, Some(gen_after), false).await;
-    let (_, recovered) = observe_evidence(&observer, 2, &[2, 3, 4], Some(gen_after), None).await;
+    wait_for_cluster_status(
+        http_addr_3,
+        3,
+        &[2, 3, 4],
+        1,
+        Some(gen_after),
+        false,
+        &mut tasks,
+    )
+    .await;
+    let (_, recovered) =
+        observe_evidence(&observer, 2, &[2, 3, 4], Some(gen_after), None, &mut tasks).await;
     assert_scope_limits(&recovered, 3, 2);
     assert_no_structural_gaps(&recovered);
     assert_leader_target_gap(&recovered, 2);

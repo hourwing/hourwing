@@ -9,10 +9,78 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+type NodeTask = tokio::task::JoinHandle<Result<(), String>>;
+
+async fn assert_active_tasks_alive(tasks: &mut BTreeMap<u64, NodeTask>, context: &str) {
+    let finished: Vec<u64> = tasks
+        .iter()
+        .filter_map(|(&id, task)| task.is_finished().then_some(id))
+        .collect();
+    if let Some(id) = finished.into_iter().next() {
+        let task = tasks.remove(&id).expect("finished node task");
+        let outcome = task.await;
+        panic!("{context}: node {id} serve task exited unexpectedly: {outcome:?}");
+    }
+}
+
+async fn wait_for_http_healthy(addr: SocketAddr, id: u64, task: &mut NodeTask) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let request = b"GET /-/healthy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    loop {
+        if task.is_finished() {
+            let outcome = task.await;
+            panic!("node {id} serve task exited before binding {addr}: {outcome:?}");
+        }
+        let probe = async {
+            let mut stream = tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(addr))
+                .await
+                .map_err(|_| "connect timeout".to_owned())?
+                .map_err(|e| e.to_string())?;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                stream.write_all(request).await?;
+                stream.flush().await
+            })
+            .await
+            .map_err(|_| "write timeout".to_owned())?
+            .map_err(|e| e.to_string())?;
+            let mut raw = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut raw))
+                .await
+                .map_err(|_| "read timeout".to_owned())?
+                .map_err(|e| e.to_string())?;
+            let status = std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|s| s.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok());
+            match status {
+                Some(200) => Ok(()),
+                Some(code) => Err(format!("HTTP {code}")),
+                None => Err("invalid HTTP response".to_owned()),
+            }
+        }
+        .await;
+        let last_err = match probe {
+            Ok(()) => return,
+            Err(err) => err,
+        };
+        if task.is_finished() {
+            let outcome = task.await;
+            panic!("node {id} serve task exited while waiting for {addr}: {outcome:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for node {id} /-/healthy on {addr}: {last_err}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
 
 const OPT_IN: &str = "HOURWING_BACKUP_V2_METRICS";
 const CUT: &str = "/api/v1/cluster/backup/v2/cut";
@@ -62,10 +130,12 @@ async fn metrics(runtime: &Arc<ClusterRuntime>) -> BTreeMap<String, String> {
     values
 }
 
-async fn wait_for_leases(runtime: &Arc<ClusterRuntime>) {
+async fn wait_for_leases(runtime: &Arc<ClusterRuntime>, tasks: &mut BTreeMap<u64, NodeTask>) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
+        assert_active_tasks_alive(tasks, "waiting for primary leases").await;
         let (status, body) = request(runtime, Method::GET, "/-/ready", &[]).await;
+        assert_active_tasks_alive(tasks, "waiting for primary leases").await;
         if status == StatusCode::OK {
             return;
         }
@@ -102,22 +172,27 @@ async fn check_application(enabled: bool) {
     let manifest = temp.path().join("cluster.json");
     let tls = temp.path().join("tls");
     create_peer_certificates(&tls).expect("peer certificates");
-    let listeners: Vec<_> = (0..3)
-        .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind peer"))
+    let mut peer_listeners: BTreeMap<u64, TcpListener> = (1u64..=3)
+        .map(|id| (id, TcpListener::bind("127.0.0.1:0").expect("bind peer")))
+        .collect();
+    let mut http_listeners: BTreeMap<u64, TcpListener> = (1u64..=3)
+        .map(|id| (id, TcpListener::bind("127.0.0.1:0").expect("bind HTTP")))
         .collect();
     let peers: BTreeMap<_, _> = (1u64..=3)
-        .zip(
-            listeners
-                .iter()
-                .map(|l| l.local_addr().expect("peer address").to_string()),
-        )
+        .map(|id| {
+            (
+                id,
+                peer_listeners[&id]
+                    .local_addr()
+                    .expect("peer address")
+                    .to_string(),
+            )
+        })
         .collect();
     let config = json!({"cluster": "backup-metrics", "peers": peers, "tablets": 4});
     std::fs::write(&manifest, config.to_string()).expect("manifest");
-    drop(listeners);
 
     let mut nodes = BTreeMap::new();
-    let mut tasks = Vec::new();
     for id in 1u64..=3 {
         let node = Arc::new(
             ProductNode::open(
@@ -140,19 +215,28 @@ async fn check_application(enabled: bool) {
         assert_eq!(initial["coordinator_attempts_total"], "0");
         assert_eq!(initial["coordinator_last_freeze_seconds"], "NaN");
         assert_eq!(initial["coordinator_last_cut_success"], "NaN");
-        let serving = Arc::clone(&node);
-        tasks.push(tokio::spawn(
-            async move { serving.serve("127.0.0.1:0").await },
-        ));
         nodes.insert(id, node);
+    }
+
+    let mut tasks: BTreeMap<u64, NodeTask> = BTreeMap::new();
+    for id in [3u64, 2, 1] {
+        let peer_listener = peer_listeners.remove(&id).expect("peer listener");
+        let http_listener = http_listeners.remove(&id).expect("HTTP listener");
+        let http_addr = http_listener.local_addr().expect("HTTP address");
+        let listen = http_addr.to_string();
+        let serving = Arc::clone(&nodes[&id]);
+        drop((peer_listener, http_listener));
+        let mut task = tokio::spawn(async move { serving.serve(&listen).await });
+        wait_for_http_healthy(http_addr, id, &mut task).await;
+        tasks.insert(id, task);
     }
     let gateway = GatewayNode::open(&manifest, &tls.join("gateway"), Default::default())
         .expect("open gateway");
     let gw = gateway.runtime();
     for node in nodes.values() {
-        wait_for_leases(node.runtime()).await;
+        wait_for_leases(node.runtime(), &mut tasks).await;
     }
-    wait_for_leases(gw).await;
+    wait_for_leases(gw, &mut tasks).await;
     let (status, body) = request(gw, Method::POST, CUT, PAYLOAD).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let started: Value = serde_json::from_str(&body).expect("cut response");
@@ -176,7 +260,9 @@ async fn check_application(enabled: bool) {
     assert_eq!(pending, u64::from(started["data"]["state"] == "pending"));
     let deadline = Instant::now() + Duration::from_secs(20);
     let receipt = loop {
+        assert_active_tasks_alive(&mut tasks, "waiting for backup v2 finalization").await;
         let (status, body) = request(gw, Method::GET, &path, &[]).await;
+        assert_active_tasks_alive(&mut tasks, "waiting for backup v2 finalization").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let poll: Value = serde_json::from_str(&body).expect("status response");
         if poll["data"]["state"] == "complete" {
@@ -260,7 +346,7 @@ async fn check_application(enabled: bool) {
     }
     assert_eq!(failures, 1);
     gateway.close().expect("close gateway");
-    for task in tasks {
+    for task in tasks.into_values() {
         task.abort();
         let _ = task.await;
     }

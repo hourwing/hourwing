@@ -15,13 +15,76 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
-fn free_addr() -> std::net::SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr")
+type ServeTask = tokio::task::JoinHandle<Result<(), String>>;
+
+async fn assert_tasks_alive(tasks: &mut BTreeMap<String, ServeTask>, context: &str) {
+    let finished: Vec<String> = tasks
+        .iter()
+        .filter_map(|(name, task)| task.is_finished().then_some(name.clone()))
+        .collect();
+    if let Some(name) = finished.into_iter().next() {
+        let task = tasks.remove(&name).expect("finished serve task");
+        let outcome = task.await;
+        panic!("{context}: {name} serve task exited unexpectedly: {outcome:?}");
+    }
+}
+
+async fn wait_for_http_healthy(addr: SocketAddr, label: &str, task: &mut ServeTask) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let request = b"GET /-/healthy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    loop {
+        if task.is_finished() {
+            let outcome = task.await;
+            panic!("{label} serve task exited before binding {addr}: {outcome:?}");
+        }
+        let probe = async {
+            let mut stream = tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(addr))
+                .await
+                .map_err(|_| "connect timeout".to_owned())?
+                .map_err(|e| e.to_string())?;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                stream.write_all(request).await?;
+                stream.flush().await
+            })
+            .await
+            .map_err(|_| "write timeout".to_owned())?
+            .map_err(|e| e.to_string())?;
+            let mut raw = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut raw))
+                .await
+                .map_err(|_| "read timeout".to_owned())?
+                .map_err(|e| e.to_string())?;
+            let status = std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|s| s.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok());
+            match status {
+                Some(200) => Ok(()),
+                Some(code) => Err(format!("HTTP {code}")),
+                None => Err("invalid HTTP response".to_owned()),
+            }
+        }
+        .await;
+        let last_err = match probe {
+            Ok(()) => return,
+            Err(err) => err,
+        };
+        if task.is_finished() {
+            let outcome = task.await;
+            panic!("{label} serve task exited while waiting for {addr}: {outcome:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {label} /-/healthy on {addr}: {last_err}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 fn now_ms() -> i64 {
@@ -77,18 +140,26 @@ async fn separated_storage_and_stateless_gateways_with_self_monitoring() {
     let tls = temp.path().join("tls");
     create_peer_certificates(&tls).expect("issue peer TLS identities");
 
-    // Reserve distinct ephemeral sockets for PeerRpc of storage nodes 1..=3 and HTTP ports.
-    let rpc_listeners: Vec<TcpListener> = (0..3)
-        .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind rpc"))
+    // Reserve distinct ephemeral sockets for all storage PeerRpc and HTTP endpoints up front.
+    let mut rpc_listeners: BTreeMap<u64, TcpListener> = (1u64..=3)
+        .map(|id| (id, TcpListener::bind("127.0.0.1:0").expect("bind rpc")))
         .collect();
+    let mut storage_http_listeners: BTreeMap<u64, TcpListener> = (1u64..=3)
+        .map(|id| (id, TcpListener::bind("127.0.0.1:0").expect("bind http")))
+        .collect();
+    let gw1_listener = TcpListener::bind("127.0.0.1:0").expect("bind gw1 http");
+    let gw2_listener = TcpListener::bind("127.0.0.1:0").expect("bind gw2 http");
     let peers: BTreeMap<u64, String> = (1u64..=3)
-        .zip(
-            rpc_listeners
-                .iter()
-                .map(|l| l.local_addr().expect("rpc addr").to_string()),
-        )
+        .map(|id| {
+            (
+                id,
+                rpc_listeners[&id]
+                    .local_addr()
+                    .expect("rpc addr")
+                    .to_string(),
+            )
+        })
         .collect();
-    drop(rpc_listeners);
 
     let manifest = json!({
         "cluster": "role-sep-e2e",
@@ -104,9 +175,8 @@ async fn separated_storage_and_stateless_gateways_with_self_monitoring() {
     )
     .expect("write manifest");
 
-    // Open 3 dedicated storage nodes (`--role=storage`).
-    let mut storage_nodes = Vec::new();
-    let mut storage_tasks = Vec::new();
+    // Open all 3 dedicated storage nodes (`--role=storage`) before dropping any listener.
+    let mut storage_nodes_by_id = BTreeMap::new();
     for id in 1u64..=3 {
         let dir = temp.path().join(format!("node-{id}"));
         let opts = ProductOpenOptions {
@@ -124,14 +194,23 @@ async fn separated_storage_and_stateless_gateways_with_self_monitoring() {
             )
             .expect("open storage node"),
         );
-        let http_addr = free_addr().to_string();
-        let serve_node = Arc::clone(&node);
-        let task = tokio::spawn(async move {
-            let _ = serve_node.serve(&http_addr).await;
-        });
-        storage_nodes.push(node);
-        storage_tasks.push(task);
+        storage_nodes_by_id.insert(id, node);
     }
+
+    // Start storage nodes sequentially (node 1 last) while unstarted sockets stay bound.
+    let mut tasks: BTreeMap<String, ServeTask> = BTreeMap::new();
+    for id in [3u64, 2, 1] {
+        let rpc_listener = rpc_listeners.remove(&id).expect("rpc listener");
+        let http_listener = storage_http_listeners.remove(&id).expect("http listener");
+        let http_addr = http_listener.local_addr().expect("http addr");
+        let listen = http_addr.to_string();
+        let serve_node = Arc::clone(&storage_nodes_by_id[&id]);
+        drop((rpc_listener, http_listener));
+        let mut task = tokio::spawn(async move { serve_node.serve(&listen).await });
+        wait_for_http_healthy(http_addr, &format!("storage-{id}"), &mut task).await;
+        tasks.insert(format!("storage-{id}"), task);
+    }
+    let storage_nodes: Vec<Arc<ProductNode>> = storage_nodes_by_id.into_values().collect();
 
     // Open 2 pure stateless gateways (`--role=gateway`, ZERO disk, ZERO node ID, ZERO bootstrap).
     let gw_opts = ProductOpenOptions {
@@ -146,26 +225,30 @@ async fn separated_storage_and_stateless_gateways_with_self_monitoring() {
         GatewayNode::open(&manifest_path, &tls.join("gateway"), gw_opts).expect("open gateway 2"),
     );
 
-    let gw1_http = free_addr().to_string();
-    let gw2_http = free_addr().to_string();
-    let gw1_task = {
+    let gw1_addr = gw1_listener.local_addr().expect("gw1 addr");
+    let gw1_listen = gw1_addr.to_string();
+    drop(gw1_listener);
+    let mut gw1_task = {
         let gw = Arc::clone(&gw1);
-        let addr = gw1_http.clone();
-        tokio::spawn(async move {
-            let _ = gw.serve(&addr).await;
-        })
+        tokio::spawn(async move { gw.serve(&gw1_listen).await })
     };
-    let gw2_task = {
+    wait_for_http_healthy(gw1_addr, "gateway-1", &mut gw1_task).await;
+    tasks.insert("gateway-1".to_owned(), gw1_task);
+
+    let gw2_addr = gw2_listener.local_addr().expect("gw2 addr");
+    let gw2_listen = gw2_addr.to_string();
+    drop(gw2_listener);
+    let mut gw2_task = {
         let gw = Arc::clone(&gw2);
-        let addr = gw2_http.clone();
-        tokio::spawn(async move {
-            let _ = gw.serve(&addr).await;
-        })
+        tokio::spawn(async move { gw.serve(&gw2_listen).await })
     };
+    wait_for_http_healthy(gw2_addr, "gateway-2", &mut gw2_task).await;
+    tasks.insert("gateway-2".to_owned(), gw2_task);
 
     // Wait for Raft election, catalog bootstrap, and active primary leases via Gateway 1 `/-/ready`.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
+        assert_tasks_alive(&mut tasks, "waiting for cluster readiness").await;
         let (st, _) = send_req(
             Arc::clone(gw1.runtime()),
             Method::GET,
@@ -174,6 +257,7 @@ async fn separated_storage_and_stateless_gateways_with_self_monitoring() {
             false,
         )
         .await;
+        assert_tasks_alive(&mut tasks, "waiting for cluster readiness").await;
         if st == StatusCode::OK {
             let (st_cluster, body) = send_req(
                 Arc::clone(gw1.runtime()),
@@ -323,6 +407,7 @@ async fn separated_storage_and_stateless_gateways_with_self_monitoring() {
     );
 
     // 3. Kill Gateway 1 -> Gateway 2 keeps serving writes & reads with zero Raft/storage disruption.
+    let gw1_task = tasks.remove("gateway-1").expect("gateway-1 task");
     gw1_task.abort();
     let _ = gw1_task.await;
     gw1.close().expect("gw1 close");
@@ -365,6 +450,7 @@ async fn separated_storage_and_stateless_gateways_with_self_monitoring() {
     let sm_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut saw_storage_and_gateway = false;
     while tokio::time::Instant::now() < sm_deadline {
+        assert_tasks_alive(&mut tasks, "waiting for self-monitoring series").await;
         let uri = format!("/r/{SELF_MONITORING_ROUTE_KEY}/api/v1/query?query=hourwing_self_up");
         let (st, body) = send_req(
             Arc::clone(gw2.runtime()),
@@ -463,10 +549,11 @@ async fn separated_storage_and_stateless_gateways_with_self_monitoring() {
     assert!(route_keys.contains(&SELF_MONITORING_ROUTE_KEY));
 
     // Clean shutdown.
+    let gw2_task = tasks.remove("gateway-2").expect("gateway-2 task");
     gw2_task.abort();
     let _ = gw2_task.await;
     gw2.close().expect("gw2 close");
-    for task in storage_tasks {
+    for task in tasks.into_values() {
         task.abort();
         let _ = task.await;
     }
