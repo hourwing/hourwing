@@ -6,7 +6,7 @@ Follow the website for milestones, dated measurements and planned work. For a sp
 
 ## Releases
 
-- **v0.1.0** is the planned developer preview and first compatibility baseline. Unreleased builds can require a full restart or a new data directory. Check the [upgrade policy](docs/compatibility.md) before changing versions.
+- **v0.1.0** is the planned developer preview and first compatibility baseline. Unreleased builds can require a full restart or a new data directory. Check the [upgrade policy](docs/compatibility.md) before changing versions. Experimental tenant latency isolation is off by default and deferred past `v0.1.0`; if hosted macOS ARM64 runners are unavailable at release time, `v0.1.0` publishes Linux (`x86_64`/`aarch64`) artifacts only and marks prebuilt macOS (`aarch64-apple-darwin`) archives unverified (build from source on macOS).
 - **v1.0** requires independent-host validation and a published compatibility policy for wire and storage formats.
 
 ## Deployment modes

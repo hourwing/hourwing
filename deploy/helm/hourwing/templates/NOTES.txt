@@ -1,4 +1,4 @@
-Hourwing {{ .Chart.AppVersion }}: {{ .Values.storage.replicas }} storage nodes{{ if .Values.gateway.enabled }} and {{ .Values.gateway.replicas }} gateways{{ end }}, {{ .Values.cluster.tablets }} tablets, two copies of every write.
+Hourwing {{ .Chart.AppVersion }} (developer preview; independent-host M1-G7/M1-G8 unverified; experimental tenant latency isolation off by default and deferred): {{ .Values.storage.replicas }} storage nodes{{ if .Values.gateway.enabled }} and {{ .Values.gateway.replicas }} gateways{{ end }}, {{ .Values.cluster.tablets }} tablets, two copies of every write.
 
 Endpoint inside the cluster:
   http://{{ include "hourwing.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
@@ -21,7 +21,9 @@ Grafana Prometheus data source:
 Wait until every node is ready, then check placement and replicas:
   kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ include "hourwing.fullname" . }}-storage
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "hourwing.fullname" . }} {{ .Values.service.port }}
-  # Run from the extracted root of the matching native archive (or use hourwing if installed on PATH):
+  # Run from the extracted root of the matching native archive (or use hourwing if installed on PATH).
+  # If a release omits prebuilt archives for your host platform (e.g., Linux-only v0.1.0 when hosted macOS ARM64
+  # runners are unavailable and macOS prebuilt archives are marked unverified), build ./hourwing from the matching source tag:
 {{- if .Values.auth.existingSecret }}
   # Strict mode (auth.existingSecret={{ .Values.auth.existingSecret }}): pass a single-line raw Bearer token file
   # with platform read access ("route": "*"), not tokens.json.
@@ -30,4 +32,4 @@ Wait until every node is ready, then check placement and replicas:
   ./hourwing status --url http://127.0.0.1:{{ .Values.service.port }}
 {{- end }}
 
-Add storage nodes with --set storage.replicas=N (up to 6). Storage nodes cannot be removed.
+Add storage nodes with --set storage.replicas=N (up to 6; 4-6 nodes and online expansion are experimental in v0.1.0 preview). Storage nodes cannot be removed.

@@ -1,6 +1,6 @@
 # Hourwing Helm Chart
 
-This chart runs a Hourwing cluster on Kubernetes: three to six storage nodes in a StatefulSet and, optionally, stateless gateways in a Deployment. Every write is acknowledged once two storage nodes have it on disk (see `README.md` in the native archive or source repository).
+This chart runs a Hourwing cluster on Kubernetes: three to six storage nodes in a StatefulSet and, optionally, stateless gateways in a Deployment. Every write is acknowledged once two storage nodes have it on disk (see `README.md` in the native archive or source repository). Hourwing `v0.1.0` is a developer preview: independent-host `M1-G7` / `M1-G8` recovery and scale-out gates remain unverified, 4–6 storage nodes and online expansion are experimental, and experimental tenant latency isolation scheduling is off by default and deferred past `v0.1.0`.
 
 | Object | Purpose |
 | --- | --- |
@@ -13,7 +13,7 @@ This chart runs a Hourwing cluster on Kubernetes: three to six storage nodes in 
 
 ## Install
 
-1. Use the native archive matching the chart's Hourwing version and the operator host's OS and architecture. The chart and container image omit the helper and backup scripts. Verify the archive against `SHA256SUMS`, enter the extracted root, and check `./hourwing --version`. Use a POSIX shell with `kubectl` configured for the target cluster and an existing `monitoring` namespace.
+1. Use the native archive matching the chart's Hourwing version and the operator host's OS and architecture. The chart and container image omit the helper and backup scripts. Verify the archive against `SHA256SUMS`, enter the extracted root, and check `./hourwing --version`. If a release omits prebuilt archives for your operator host platform (for example, if hosted macOS ARM64 runners are unavailable at `v0.1.0` release time so only Linux `x86_64`/`aarch64` archives are published and macOS prebuilt archives are marked unverified), build `./hourwing` from the matching source tag with Rust 1.88.0 and run `deploy/helm/create-peer-tls-secret.sh` and `tools/backup/` directly from that checkout. Use a POSIX shell with `kubectl` configured for the target cluster and an existing `monitoring` namespace.
 
    Create the peer TLS Secret. Storage nodes and gateways prove their identity to each other with certificates from a cluster CA. The script runs `hourwing cert` and stores the identities of nodes 1 to 6 and the gateway, but not the CA key:
 
@@ -63,7 +63,7 @@ Prometheus writes to `http://hourwing.monitoring.svc:9201/r/<route>/api/v1/write
 | `cluster.genesisNodes` | `3` | Storage nodes created at install; nodes 1 to 3 vote in the metadata log. Fixed at install. |
 | `cluster.retentionPeriod`, `cluster.selfMonitoring` | unset, `false` | Can change at any time; storage pods restart one at a time. |
 | `cluster.extraConfig` | `{}` | Other `cluster.json` fields (`docs/configuration.md` in the source repository), such as `cardinality_quotas` or `route_key_shared_k` (fixed at install). |
-| `storage.replicas` | `3` | `genesisNodes` to 6. Raising it adds nodes online; it cannot be lowered. |
+| `storage.replicas` | `3` | `genesisNodes` to 6 (4–6 nodes and online expansion are experimental in `v0.1.0` preview). Raising it adds nodes online; it cannot be lowered. |
 | `storage.persistence.*` | `20Gi`, default StorageClass | One ReadWriteOnce volume per node. Supports optional `labels` and `annotations` on `volumeClaimTemplates[0].metadata` (for example TKE/multi-AZ binding hints or managed labels). Use local or block storage with low `fdatasync` latency. |
 | `storage.resources`, `gateway.resources` | unset | Hourwing sizes its caches from the container memory limit (`storage.memoryPercent`, default 60). |
 | `storage.podAntiAffinity` | `soft` | `hard` requires one storage pod per Kubernetes node, so a node failure stops only one copy of any tablet. Use `hard` in production. |
@@ -102,6 +102,8 @@ storage:
 ```
 
 ## Adding Storage Nodes
+
+Online storage expansion and 4–6 storage nodes are experimental in the `v0.1.0` developer preview. The command below assumes a source checkout; from the native archive directory, replace `deploy/helm/hourwing` with `oci://ghcr.io/hourwing/charts/hourwing --version <release>` to use a published chart:
 
 ```bash
 helm upgrade hourwing deploy/helm/hourwing --namespace monitoring --reuse-values --set storage.replicas=4

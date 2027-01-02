@@ -35,7 +35,7 @@ hourwing join --cluster ./hourwing-data --node 4
 
 起步是 3 个独立存储进程、1 个网关和 64 个分片。大租户 `large` 的写入地址为 `http://127.0.0.1:9201/r/large/api/v1/write`，查询路径为 `/r/large/api/v1/query`。逐台加入 5、6 号节点时，客户端地址保持不变。按 Ctrl-C 停止，执行 `hourwing start --dir ./hourwing-data` 用原盘重启。双副本和 3 个投票节点最初都在同一台机器上，整机故障会导致集群不可用。跨机器加节点请看[网络与授权包说明](docs/configuration.md#add-a-storage-process-on-another-host)。
 
-迁移本地集群前，先停掉所有进程，再按[离线备份与恢复指南](docs/offline-backup.md)操作。备份里含有私钥，请妥善保管。
+迁移本地集群前，先停掉所有进程，再按[离线备份与恢复指南](docs/offline-backup.md)操作（或在解包后的发布归档根目录运行 `python3 -B tools/backup/offline.py --help` 查看子命令，并用 `<subcommand> --help` 查看必填参数）。备份里含有私钥，请妥善保管。查询内存上限及临时索引页统计方法见[进程内存预算](docs/configuration.md#process-memory-targets)。
 
 ### 单机版：单进程，一份数据
 
@@ -115,7 +115,7 @@ Hourwing 正在准备首个开发预览版。下列实测各有对应版本和�
 
 - **升级与恢复**。参见[兼容策略](docs/compatibility.md)、[副本迁回](docs/evidence/2026-12-13-planned-return.md)、[滚动重启与慢盘恢复](docs/evidence/2026-12-13-rolling-upgrade.md)和[本机 Kubernetes 扩容](docs/evidence/2026-12-12-helm-elasticity-on-kind.md)。尚无前序正式版本可用于跨版本升级验证。
 - **故障与运维**。单台 Linux 主机上的[断电、分区和慢盘测试](docs/evidence/2026-12-13-single-host-failure-gate.md)未丢失已确认写入。支持不停机[吊销节点或网关证书](docs/evidence/2026-12-13-certificate-revocation.md)。
-- **指标与链路**。[OTLP 对照测试](docs/evidence/2026-12-13-otlp-and-exemplars.md)在相同输入下对比了 Hourwing 与 Prometheus 3.17 的结果。当前版本把[有效的 exemplar](docs/configuration.md#8-otlp-metrics--exemplars)随样本写入 WAL 和数据文件，重启后仍可查询。完整链路由外部系统保存。
+- **指标与链路**。[OTLP 对照测试](docs/evidence/2026-12-13-otlp-and-exemplars.md)在相同输入下对比了 Hourwing 与 Prometheus 3.17 的结果。当前版本仅把[有效的 exemplar](docs/configuration.md#8-otlp-metrics--exemplars)随样本写入 WAL 和数据文件（非法或超预算的 exemplar 会被丢弃并计数，不会持久化），重启后仍可查询。完整链路由外部系统保存。
 - **资源与性能**。[共享 WAL 报告](docs/evidence/2026-12-15-engine-performance-and-catalog.md)记录了未达标的单写入者场景。[磁盘用量对照](docs/evidence/2026-12-13-product-path-disk-bytes.md)区分了目录数据块和包含重试记录的完整目录。
 - **使用限制**。集群固定采用双副本。[可选副本数](docs/product-design.md#集群副本数如何选择)仍在设计中。实验性租户调度默认关闭。预览版中隔离效果尚未验证，相关验收已后移至后续阶段。
 
@@ -176,9 +176,9 @@ Hourwing 正在准备首个开发预览版。下列实测各有对应版本和�
 
 ## 安装与从源码构建
 
-- **预编译包与容器镜像**：正式 Tag（`v*.*.*`）通过 [GitHub Releases](https://github.com/hourwing/hourwing/releases) 自动发布 Linux (`x86_64` / `aarch64`) 与 macOS (`arm64`) 压缩包和 `SHA256SUMS`，并推送 `linux/amd64` 和 `linux/arm64` 镜像 `ghcr.io/hourwing/hourwing:<版本号>`。Linux 压缩包需要 glibc 2.31 或更新，RHEL 9、Amazon Linux 2023、Debian 11 和 Ubuntu 20.04 都可以运行。滚动升级前先用 `hourwing --version` 检查新的二进制（见[兼容策略](docs/compatibility.md)）。
+- **预编译包与容器镜像**：正式 Tag（`v*.*.*`）通过 [GitHub Releases](https://github.com/hourwing/hourwing/releases) 自动发布 Linux (`x86_64` / `aarch64`) 与 macOS (`arm64`) 压缩包和 `SHA256SUMS`，并推送 `linux/amd64` 和 `linux/arm64` 镜像 `ghcr.io/hourwing/hourwing:<版本号>`。若发版时缺乏 macOS ARM64 托管执行机，`v0.1.0` 预览版仅发布 Linux（`x86_64` / `aarch64`）预编译包与双架构容器镜像并标明 macOS 预编译包未验，macOS 用户可按下方[源码构建](#安装与从源码构建)自行编译。Linux 压缩包需要 glibc 2.31 或更新，RHEL 9、Amazon Linux 2023、Debian 11 和 Ubuntu 20.04 都可以运行。滚动升级前先用 `hourwing --version` 检查新的二进制（见[兼容策略](docs/compatibility.md)）。
 - **备份工具**。用 `SHA256SUMS` 核对原生包，进入解包根目录执行 `./hourwing --version`。镜像和 Helm chart 不含这些脚本，使用者也需取与部署版本一致、匹配执行工具主机系统和架构的原生包。将 `tools/backup/online.py` 和 `offline.py` 保留在同一目录。两者需要 Python 3.9+ 和标准库，[在线 V2](docs/online-backup.md) 恢复还需要 OpenSSL 命令行。发布归档不含 `docs/`；执行 `python3 -B tools/backup/online.py <subcommand> --help`（`cut`、`export-node`、`assemble`、`verify`、`restore-plan`、`restore`、`cleanup`）或 `python3 -B tools/backup/offline.py <subcommand> --help`（`create`、`verify`、`restore-plan`、`restore`）查看各子命令必填参数（顶层 `python3 -B tools/backup/online.py --help` 和 `python3 -B tools/backup/offline.py --help` 仅列出子命令名）。用独立保存的摘要验包时执行 `python3 -B tools/backup/online.py verify --hourwing-bin "$PWD/hourwing" --backup "$BUNDLE" --sha256 "$D"`。[离线备份](docs/offline-backup.md)仅用于停机后的托管集群。
-- **Helm 证书工具**（[`deploy/helm/create-peer-tls-secret.sh`](deploy/helm/create-peer-tls-secret.sh)）。准备 POSIX shell 和指向目标集群的 `kubectl`，从解包根目录执行 `HOURWING=./hourwing ./deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring`，按需替换命名空间，离线保管 CA 私钥。
+- **Helm 证书工具**（[`deploy/helm/create-peer-tls-secret.sh`](deploy/helm/create-peer-tls-secret.sh)）。准备 POSIX shell 和指向目标集群的 `kubectl`，从解包根目录执行 `HOURWING=./hourwing ./deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring`，按需替换命名空间（吊销与 `HOURWING_CA_DIR` 等选项见脚本头部注释），离线保管 CA 私钥。
 - **Kubernetes**：[Helm chart](deploy/helm/hourwing/README.md) 用 StatefulSet 运行三到六个存储节点，可选用 Deployment 运行网关。节点之间用 Pod 的 DNS 名互相寻址，Pod 换了 IP 也不受影响。调大 `storage.replicas` 即可在线加存储节点。每次发版也会发布 chart：`oci://ghcr.io/hourwing/charts/hourwing`（无源码检出时可执行 `helm show readme oci://ghcr.io/hourwing/charts/hourwing --version <release>` 查看说明）。想在一台机器上试，参照 [kind 测试说明](deploy/helm/test/README.md)。
 - **源码构建**：需要 Rust `1.88.0`（Linux 和 macOS 构建默认启用 `jemalloc`，如需使用系统分配器可加 `--no-default-features`）：
 
@@ -292,5 +292,5 @@ hourwing \
 
 ## 文档、贡献与安全
 
-- 文档导航见 [docs/README.md](docs/README.md)，完整配置手册见 [docs/configuration.md](docs/configuration.md)，发布条件见 [ROADMAP.md](ROADMAP.md#releases)，变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+- 文档导航见 [docs/README.md](docs/README.md)，完整配置手册见 [docs/configuration.md](docs/configuration.md)，常用 CLI 参数、HTTP API 速查表与仓库目录说明见英文 [README.md](README.md#key-cli-flags)（[HTTP API 速查](README.md#http-api-summary) · [仓库结构](README.md#repository-layout--documentation)），发布条件见 [ROADMAP.md](ROADMAP.md#releases)，变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 - 贡献指南见 [CONTRIBUTING.md](CONTRIBUTING.md)，社区行为准则见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)，安全漏洞披露流程见 [SECURITY.md](SECURITY.md)，项目采用 [Apache-2.0](LICENSE) 开源协议。
