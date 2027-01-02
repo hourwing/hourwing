@@ -254,6 +254,21 @@ impl<'a, F: Fs> Rebuild<'a, F> {
         Ok(())
     }
 
+    pub(in crate::store_pool) fn apply_without_label_index(
+        &mut self,
+        directory: &mut Arc<ReplicaSeriesDirectory>,
+        def: SeriesDef,
+    ) -> Result<hourwing_tablet_contract::series::DefinitionChange> {
+        let seal = self.boundary(&def);
+        let change = Arc::make_mut(directory).apply_series_def_without_label_index(def)?;
+        if seal {
+            let plan = directory.page_plan(0);
+            self.cut_directory(directory, plan);
+            self.account(|| directory.unpaged_work_bytes())?;
+        }
+        Ok(change)
+    }
+
     pub(in crate::store_pool) fn finish_directory(
         &mut self,
         directory: &mut Arc<ReplicaSeriesDirectory>,

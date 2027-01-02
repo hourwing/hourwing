@@ -275,27 +275,73 @@ fn reserve(cache: &Arc<LabelCache>, bytes: usize) -> io::Result<IndexCharge> {
         .ok_or_else(|| io::Error::other("insufficient shared label budget for paging"))
 }
 
-fn plan_kept_runs(old_images: &[Arc<Image>], source_rows: usize) -> usize {
+/// Keep the rightmost recent paged generations isolated from historical cold
+/// archives (together with the newly sealed `source`, preserving 3 isolated
+/// recent paged generations plus the active heap generation).
+const RESERVED_RECENT_RUNS: usize = 2;
+
+/// Plan a cold-only merge range `(start, end)` within the oldest runs
+/// `old_images[..old_images.len() - RESERVED_RECENT_RUNS]` when `old_images`
+/// has reached `MAX_LABEL_RUNS`. Never merges `source` or the rightmost recent
+/// runs with historical cold archives.
+fn plan_cold_merge(old_images: &[Arc<Image>]) -> Option<(usize, usize)> {
     if old_images.len() < MAX_LABEL_RUNS {
-        return old_images.len();
+        return None;
     }
-    let mut kept = old_images.len();
-    let mut incoming = source_rows;
-    while kept > 0 {
-        let prev = old_images[kept - 1].series_count;
-        if kept < MAX_LABEL_RUNS && prev > incoming {
+    let cold_end = old_images.len().saturating_sub(RESERVED_RECENT_RUNS);
+    if cold_end < 2 {
+        return None;
+    }
+    let cold = &old_images[..cold_end];
+    let mut best: Option<(usize, usize)> = None;
+    for i in 0..(cold_end - 1) {
+        let Some(sum) = cold[i].series_count.checked_add(cold[i + 1].series_count) else {
+            continue;
+        };
+        if u32::try_from(sum).is_err() {
+            continue;
+        }
+        // Strict `<` breaks ties toward the leftmost (oldest) cold pair.
+        if best.is_none_or(|(_, best_sum)| sum < best_sum) {
+            best = Some((i, sum));
+        }
+    }
+    let (best_i, mut combined) = best?;
+    let mut start = best_i;
+    let mut end = best_i + 2;
+    // When all 4 oldest cold runs are uniformly small (initial 6-run boundary),
+    // collapse the full cold prefix into one 4x archive so run count drops cleanly.
+    if best_i == 0
+        && cold_end == 4
+        && cold[2].series_count <= cold[0].series_count
+        && cold[3].series_count <= cold[0].series_count
+    {
+        if let Some(full) = combined
+            .checked_add(cold[2].series_count)
+            .and_then(|s| s.checked_add(cold[3].series_count))
+            .filter(|&s| u32::try_from(s).is_ok())
+        {
+            end = 4;
+            combined = full;
+        }
+    }
+    // Cascade left into adjacent older archives while keeping geometric tier ratios
+    // bounded (amortized O(log N) write amplification).
+    while start > 0 {
+        let prev = cold[start - 1].series_count;
+        if prev > combined.saturating_mul(2) {
             break;
         }
-        let Some(combined) = incoming.checked_add(prev) else {
+        let Some(next_sum) = combined.checked_add(prev) else {
             break;
         };
-        if u32::try_from(combined).is_err() {
+        if u32::try_from(next_sum).is_err() {
             break;
         }
-        incoming = combined;
-        kept -= 1;
+        combined = next_sum;
+        start -= 1;
     }
-    kept
+    Some((start, end))
 }
 
 /// Sliding buffered reader over a `Column`'s sorted `(hash: u64, cum_end: u32)` table
@@ -447,8 +493,10 @@ pub struct LabelPlanCost {
 pub struct PreparedLabelPage {
     index: Arc<LabelIndex>,
     source: Arc<IndexState>,
+    consumes_source: bool,
     previous: Option<Arc<Pages>>,
-    kept: Vec<Arc<Image>>,
+    kept_prefix: Vec<Arc<Image>>,
+    kept_suffix: Vec<Arc<Image>>,
     columns: Vec<Column>,
     hasher: foldhash::fast::RandomState,
     filter: FingerprintFilter,
@@ -493,9 +541,10 @@ impl PreparedLabelPage {
             _charge: self.image_charge,
         });
 
-        let mut images = Vec::with_capacity(self.kept.len() + 1);
-        images.extend(self.kept);
+        let mut images = Vec::with_capacity(self.kept_prefix.len() + 1 + self.kept_suffix.len());
+        images.extend(self.kept_prefix);
         images.push(image);
+        images.extend(self.kept_suffix);
 
         let mut stats = LabelIndexStats::default();
         for img in &images {
@@ -529,8 +578,10 @@ impl PreparedLabelPage {
             return false;
         }
         state.pages = Some(next);
-        state.sealed.remove(0);
-        state.next_compaction = state.next_compaction.saturating_sub(1);
+        if self.consumes_source {
+            state.sealed.remove(0);
+            state.next_compaction = state.next_compaction.saturating_sub(1);
+        }
         self.build_guard
             .mark_published(image_charge_bytes, self.page_bytes);
         true
@@ -553,18 +604,30 @@ impl LabelPagePlan {
         self.source.series.len()
     }
 
-    /// Lock-free scheduling cost estimate covering both `source` and any older
-    /// runs folded by `plan_kept_runs`, plus transient builder heap bytes.
+    /// Lock-free scheduling cost estimate covering either a cold-only merge
+    /// (`plan_cold_merge`) or a fresh isolated source publication, plus
+    /// transient builder heap bytes.
     pub fn cost(&self) -> LabelPlanCost {
         let source = &self.source;
         let old_images = self
             .previous
             .as_deref()
             .map_or(&[][..], |p| p.images.as_slice());
-        let kept_count = plan_kept_runs(old_images, source.series.len());
-        let kept = &old_images[..kept_count];
-        let merged = &old_images[kept_count..];
-        let source_rows = source.series.len();
+        let cold_merge = plan_cold_merge(old_images);
+        let (kept_prefix, merged, kept_suffix, consumes_source) = match cold_merge {
+            Some((start, end)) => (
+                &old_images[..start],
+                &old_images[start..end],
+                &old_images[end..],
+                false,
+            ),
+            None => (old_images, &[][..], &[][..], true),
+        };
+        let source_rows = if consumes_source {
+            source.series.len()
+        } else {
+            0
+        };
         let merged_old_rows = merged
             .iter()
             .fold(0usize, |acc, img| acc + img.series_count);
@@ -574,32 +637,41 @@ impl LabelPagePlan {
         } else {
             4usize
         };
-        let total_entries: u64 = merged
-            .iter()
-            .map(|img| img.stats.entries)
-            .fold(source.entries, u64::saturating_add);
-        let max_postings: u64 = merged
-            .iter()
-            .map(|img| img.stats.postings)
-            .fold(source.postings, u64::saturating_add);
-        let largest_source = source
-            .scopes
-            .values()
-            .flat_map(|idx| idx.names.iter())
-            .map(|(_, values)| match values {
-                LabelValues::Exact(dict) => dict.postings.len(),
-                LabelValues::Compact(table) => table.len(),
-            })
-            .max()
-            .unwrap_or(0);
+        let total_entries: u64 = merged.iter().map(|img| img.stats.entries).fold(
+            if consumes_source { source.entries } else { 0 },
+            u64::saturating_add,
+        );
+        let max_postings: u64 = merged.iter().map(|img| img.stats.postings).fold(
+            if consumes_source { source.postings } else { 0 },
+            u64::saturating_add,
+        );
+        let largest_source = if consumes_source {
+            source
+                .scopes
+                .values()
+                .flat_map(|idx| idx.names.iter())
+                .map(|(_, values)| match values {
+                    LabelValues::Exact(dict) => dict.postings.len(),
+                    LabelValues::Compact(table) => table.len(),
+                })
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let max_filter_budget = self
             .index
             .cache
             .as_ref()
             .map_or(0, |c| (c.stats().budget / 32).min(1 << 20));
-        let kept_filter: usize = kept.iter().map(|img| img.filter_bytes).sum();
+        let kept_len = kept_prefix.len() + kept_suffix.len();
+        let kept_filter: usize = kept_prefix
+            .iter()
+            .chain(kept_suffix.iter())
+            .map(|img| img.filter_bytes)
+            .sum();
         let remaining_filter = max_filter_budget.saturating_sub(kept_filter);
-        let slots_left = MAX_LABEL_RUNS.saturating_sub(kept.len()).max(1);
+        let slots_left = MAX_LABEL_RUNS.saturating_sub(kept_len).max(1);
         let run_filter_cap = if slots_left == 1 {
             remaining_filter
         } else {
@@ -677,14 +749,26 @@ impl LabelPagePlan {
         let old = self.previous.as_deref();
         let old_images = old.map_or(&[][..], |p| p.images.as_slice());
 
-        let kept_count = plan_kept_runs(old_images, source.series.len());
-        let kept = &old_images[..kept_count];
-        let merged = &old_images[kept_count..];
+        let cold_merge = plan_cold_merge(old_images);
+        let (kept_prefix, merged, kept_suffix, consumes_source) = match cold_merge {
+            Some((start, end)) => (
+                &old_images[..start],
+                &old_images[start..end],
+                &old_images[end..],
+                false,
+            ),
+            None => (old_images, &[][..], &[][..], true),
+        };
 
+        let source_rows = if consumes_source {
+            source.series.len()
+        } else {
+            0
+        };
         let merged_old_rows = merged
             .iter()
             .fold(0usize, |acc, img| acc + img.series_count);
-        let total_series = source.series.len() + merged_old_rows;
+        let total_series = source_rows + merged_old_rows;
         let ordinal_width: u8 = if total_series <= u16::MAX as usize + 1 {
             2
         } else {
@@ -698,26 +782,24 @@ impl LabelPagePlan {
         for img in merged {
             slot_bounds.merge_from(&img.slot_bounds);
         }
-        for ordinal in 0..source.series.len() {
-            let id = source
-                .series
-                .get(ordinal)
-                .ok_or_else(|| io::Error::other("missing label ordinal"))?;
-            slot_bounds.record(id);
+        if consumes_source {
+            slot_bounds.merge_from(&source.slot_bounds);
         }
         slot_bounds.shrink_to_fit();
 
         // Collect all distinct (scope, name, compact) columns and upper-bound sizes.
         let mut col_specs: BTreeSet<(ScopeId, Box<[u8]>, bool)> = BTreeSet::new();
         let mut largest_source = 0usize;
-        for (&scope, index) in &source.scopes {
-            for (name, values) in &index.names {
-                let compact = matches!(values, LabelValues::Compact(_));
-                col_specs.insert((scope, name.clone(), compact));
-                largest_source = largest_source.max(match values {
-                    LabelValues::Exact(dict) => dict.postings.len(),
-                    LabelValues::Compact(table) => table.len(),
-                });
+        if consumes_source {
+            for (&scope, index) in &source.scopes {
+                for (name, values) in &index.names {
+                    let compact = matches!(values, LabelValues::Compact(_));
+                    col_specs.insert((scope, name.clone(), compact));
+                    largest_source = largest_source.max(match values {
+                        LabelValues::Exact(dict) => dict.postings.len(),
+                        LabelValues::Compact(table) => table.len(),
+                    });
+                }
             }
         }
         for img in merged {
@@ -726,23 +808,28 @@ impl LabelPagePlan {
             }
         }
 
-        let total_entries: u64 = merged
-            .iter()
-            .map(|img| img.stats.entries)
-            .fold(source.entries, u64::saturating_add);
-        let max_postings: u64 = merged
-            .iter()
-            .map(|img| img.stats.postings)
-            .fold(source.postings, u64::saturating_add);
+        let total_entries: u64 = merged.iter().map(|img| img.stats.entries).fold(
+            if consumes_source { source.entries } else { 0 },
+            u64::saturating_add,
+        );
+        let max_postings: u64 = merged.iter().map(|img| img.stats.postings).fold(
+            if consumes_source { source.postings } else { 0 },
+            u64::saturating_add,
+        );
 
-        let list_count = kept.len() + 1;
+        let kept_len = kept_prefix.len() + kept_suffix.len();
+        let list_count = kept_len + 1;
         let list_bytes = size_of::<Pages>() + ARC_HEADER + list_count * size_of::<Arc<Image>>();
         let list_charge = reserve(cache, list_bytes)?;
 
         let max_filter_budget = (cache.stats().budget / 32).min(1 << 20);
-        let kept_filter: usize = kept.iter().map(|img| img.filter_bytes).sum();
+        let kept_filter: usize = kept_prefix
+            .iter()
+            .chain(kept_suffix.iter())
+            .map(|img| img.filter_bytes)
+            .sum();
         let remaining_filter = max_filter_budget.saturating_sub(kept_filter);
-        let slots_left = MAX_LABEL_RUNS.saturating_sub(kept.len()).max(1);
+        let slots_left = MAX_LABEL_RUNS.saturating_sub(kept_len).max(1);
         let run_filter_cap = if slots_left == 1 {
             remaining_filter
         } else {
@@ -768,12 +855,7 @@ impl LabelPagePlan {
             + CHUNK
             + merge_scratch;
         let scratch = reserve(cache, scratch_bytes)?;
-        build_guard.record_plan(
-            source.series.len(),
-            merged_old_rows,
-            merged.len(),
-            scratch_bytes,
-        );
+        build_guard.record_plan(source_rows, merged_old_rows, merged.len(), scratch_bytes);
 
         let expected =
             total_series * ID + max_postings as usize * KEY + total_entries as usize * ord_w;
@@ -797,19 +879,26 @@ impl LabelPagePlan {
             next_ord += img.series_count;
         }
         let source_base = next_ord as u32;
-        for ordinal in 0..source.series.len() {
-            let id = source
-                .series
-                .get(ordinal)
-                .ok_or_else(|| io::Error::other("missing label ordinal"))?;
-            buffer.extend_from_slice(&id.0.to_le_bytes());
-            flush_full(writer, &mut buffer)?;
+        if consumes_source {
+            for ordinal in 0..source.series.len() {
+                let id = source
+                    .series
+                    .get(ordinal)
+                    .ok_or_else(|| io::Error::other("missing label ordinal"))?;
+                buffer.extend_from_slice(&id.0.to_le_bytes());
+                flush_full(writer, &mut buffer)?;
+            }
+            writer.append(&buffer)?;
+            buffer.clear();
         }
-        writer.append(&buffer)?;
-        buffer.clear();
 
         // Phase 2: write columns (fast path for single unmerged generation,
-        // streaming k-way merge when folding older runs).
+        // streaming k-way merge when folding older cold runs).
+        let image_hasher = if consumes_source {
+            source.hasher
+        } else {
+            merged[0].hasher
+        };
         let mut columns = Vec::with_capacity(ncolumns);
         let mut filter = FingerprintFilter::new(max_postings as usize, filter_bytes);
         let mut physical_postings = 0u64;
@@ -819,25 +908,28 @@ impl LabelPagePlan {
             let mut collision_ords: Vec<u32> = Vec::new();
             for (scope, name, compact) in col_specs {
                 entries.clear();
-                let source_has = source
-                    .scopes
-                    .get(&scope)
-                    .and_then(|idx| idx.values(&source.hasher, &name))
-                    .filter(|values| matches!(values, LabelValues::Compact(_)) == compact);
-                if let Some(values) = source_has {
-                    match values {
-                        LabelValues::Exact(dict) => {
-                            for (i, &raw) in dict.postings.iter().enumerate() {
-                                entries.push((source.hasher.hash_one(dict.value(i as u32)), raw));
+                if consumes_source {
+                    let source_has = source
+                        .scopes
+                        .get(&scope)
+                        .and_then(|idx| idx.values(&source.hasher, &name))
+                        .filter(|values| matches!(values, LabelValues::Compact(_)) == compact);
+                    if let Some(values) = source_has {
+                        match values {
+                            LabelValues::Exact(dict) => {
+                                for (i, &raw) in dict.postings.iter().enumerate() {
+                                    entries
+                                        .push((source.hasher.hash_one(dict.value(i as u32)), raw));
+                                }
+                            }
+                            LabelValues::Compact(table) => {
+                                for &(key, raw) in table.iter() {
+                                    entries.push((source.hasher.hash_one(key), raw));
+                                }
                             }
                         }
-                        LabelValues::Compact(table) => {
-                            for &(key, raw) in table.iter() {
-                                entries.push((source.hasher.hash_one(key), raw));
-                            }
-                        }
+                        entries.sort_unstable_by_key(|&(hash, _)| hash);
                     }
-                    entries.sort_unstable_by_key(|&(hash, _)| hash);
                 }
 
                 let mut img_inputs: Vec<MergeImageInput<'_>> = Vec::new();
@@ -947,7 +1039,7 @@ impl LabelPagePlan {
                             count += source.posting(entries[src_idx].1).len() as u32;
                             src_idx += 1;
                         }
-                        mark(source.hasher.hash_one((start, hash)));
+                        mark(image_hasher.hash_one((start, hash)));
                         end += count;
                         buffer.extend_from_slice(&hash.to_le_bytes());
                         buffer.extend_from_slice(&end.to_le_bytes());
@@ -1068,15 +1160,17 @@ impl LabelPagePlan {
         let bytes = writer.position() - base_offset;
         drop(buffer);
         drop(scratch);
-        let kept_vec = kept.to_vec();
-        let source_hasher = source.hasher;
+        let kept_prefix_vec = kept_prefix.to_vec();
+        let kept_suffix_vec = kept_suffix.to_vec();
         Ok(PreparedLabelPage {
             index: self.index,
             source: self.source,
+            consumes_source,
             previous: self.previous,
-            kept: kept_vec,
+            kept_prefix: kept_prefix_vec,
+            kept_suffix: kept_suffix_vec,
             columns,
-            hasher: source_hasher,
+            hasher: image_hasher,
             filter,
             filter_bytes,
             slot_bounds,

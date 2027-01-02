@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use hourwing_faultfs::RealFs;
+use hourwing_faultfs::{DirEntry, Fs, Metadata, Open, RealFs};
 use hourwing_tablet_contract::{
     CanonicalLabel, CommittedReadView, CoverageManifest, Epoch, LabelTerm, NodeReplicateBatch,
     OriginSeq, ReadWatermark, SampleValue, ScopeGroupId, ScopeId, SeriesDef, SeriesId, SimClock,
@@ -384,14 +384,14 @@ fn repeated_expiry_pages_unique_ids_and_reuses_old_labels_after_restart() {
     drop(pool);
     let reopened = open(1 << 20);
     let original_id = row.series_id;
-    assert_eq!(query_all(&reopened, seq, 1, base, now), [row]);
+    assert_eq!(query_all(&reopened, seq, 1, base, now), [row.clone()]);
     let window = TimeRange::inclusive(base, now).unwrap();
     let view = reopened
         .open_selected_read_view(TABLET, SCOPE, ReadWatermark::new(EPOCH, seq), &[window])
         .unwrap();
     let stats = reopened.label_cache_stats().unwrap();
     assert_eq!(stats.label_filter_bytes, 1 << 15);
-    assert!(stats.demotions > 0, "{stats:?}");
+    assert_eq!(stats.demotions, 0, "{stats:?}");
     let filter = [vec![LabelTerm::Require {
         name: b"id",
         values: ValueSelector::Exact(b"s1"),
@@ -400,6 +400,61 @@ fn repeated_expiry_pages_unique_ids_and_reuses_old_labels_after_restart() {
     assert_eq!(
         reopened.label_cache_stats().unwrap().label_rejects,
         stats.label_rejects
+    );
+    drop(view);
+    drop(reopened);
+
+    // Also verify the demoted Bloom-filter fallback when scratch paging is unavailable.
+    #[derive(Clone, Default)]
+    struct NoPageWriterFs(RealFs);
+    impl Fs for NoPageWriterFs {
+        type File = <RealFs as Fs>::File;
+        fn open(&self, p: &std::path::Path, flags: Open) -> std::io::Result<Self::File> {
+            self.0.open(p, flags)
+        }
+        fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+            self.0.rename(from, to)
+        }
+        fn unlink(&self, p: &std::path::Path) -> std::io::Result<()> {
+            self.0.unlink(p)
+        }
+        fn mkdir(&self, p: &std::path::Path) -> std::io::Result<()> {
+            self.0.mkdir(p)
+        }
+        fn read_dir(&self, p: &std::path::Path) -> std::io::Result<Vec<DirEntry>> {
+            self.0.read_dir(p)
+        }
+        fn sync_dir(&self, p: &std::path::Path) -> std::io::Result<()> {
+            self.0.sync_dir(p)
+        }
+        fn metadata(&self, p: &std::path::Path) -> std::io::Result<Metadata> {
+            self.0.metadata(p)
+        }
+    }
+    let reopened_demoted = PersistentTabletPool::open(
+        NoPageWriterFs::default(),
+        root.path(),
+        Arc::new(SimClock::default()),
+        TabletPoolConfig {
+            label_cache_bytes: Some(1 << 20),
+            retention_period_ms: Some(60_000),
+            ..TabletPoolConfig::default()
+        },
+    )
+    .unwrap();
+    let demoted_view = reopened_demoted
+        .open_selected_read_view(TABLET, SCOPE, ReadWatermark::new(EPOCH, seq), &[window])
+        .unwrap();
+    let demoted_stats = reopened_demoted.label_cache_stats().unwrap();
+    assert_eq!(demoted_stats.label_filter_bytes, 1 << 15);
+    assert!(demoted_stats.demotions > 0, "{demoted_stats:?}");
+    assert_eq!(
+        demoted_view.label_candidates(&filter),
+        Some(vec![original_id])
+    );
+    assert_eq!(
+        reopened_demoted.label_cache_stats().unwrap().label_rejects,
+        demoted_stats.label_rejects
     );
 }
 

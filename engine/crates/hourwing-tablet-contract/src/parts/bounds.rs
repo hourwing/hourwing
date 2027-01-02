@@ -95,6 +95,27 @@ impl SlotLocalBounds {
         self.entries.capacity() * size_of::<(u16, u64, u64)>()
     }
 
+    #[inline]
+    pub fn next_growth_bytes(&self, id: SeriesId) -> usize {
+        if self.entries.len() < self.entries.capacity() {
+            return 0;
+        }
+        let slot = id.slot().0;
+        if self
+            .entries
+            .binary_search_by_key(&slot, |&(s, _, _)| s)
+            .is_ok()
+        {
+            return 0;
+        }
+        let next_cap = if self.entries.capacity() == 0 {
+            1
+        } else {
+            (self.entries.capacity() * 2).max(4)
+        };
+        next_cap * size_of::<(u16, u64, u64)>()
+    }
+
     pub fn shrink_to_fit(&mut self) {
         self.entries.shrink_to_fit();
     }
@@ -113,7 +134,12 @@ impl SlotLocalBounds {
                     entry.2 = local;
                 }
             }
-            Err(pos) => self.entries.insert(pos, (slot, local, local)),
+            Err(pos) => {
+                if self.entries.capacity() == 0 {
+                    self.entries.reserve_exact(1);
+                }
+                self.entries.insert(pos, (slot, local, local));
+            }
         }
     }
 

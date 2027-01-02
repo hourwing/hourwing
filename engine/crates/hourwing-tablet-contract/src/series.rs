@@ -3056,8 +3056,65 @@ impl ReplicaSeriesDirectory {
     /// packed copy while a reader pins the base directory.
     pub fn apply_series_def_ref(&mut self, def: &SeriesDef) -> Result<()> {
         let change = self.classify_definition(def)?;
-        self.install_definition(def, change, None);
+        self.install_definition(def, change, None, true);
         Ok(())
+    }
+
+    /// Cold recovery Pass 1: validate and install the identity definition without
+    /// inserting into `LabelIndex` yet so Pass 2 can populate `LabelIndex` in
+    /// ascending `first_origin` write order.
+    pub fn apply_series_def_without_label_index(
+        &mut self,
+        def: SeriesDef,
+    ) -> Result<DefinitionChange> {
+        let change = self.classify_definition(&def)?;
+        self.install_definition(&def, change, None, false);
+        Ok(change)
+    }
+
+    /// Cold recovery Pass 2: insert an already-installed series into `LabelIndex`
+    /// directly from the compact arena without heap-allocating `CanonicalLabel`s.
+    /// Returns `true` when at least one sealed label generation is ready for paging.
+    pub fn insert_existing_into_label_index(&self, series_id: SeriesId) -> bool {
+        if self.label_index.is_demoted() {
+            return false;
+        }
+        let mut pairs: smallvec::SmallVec<[(&[u8], &[u8]); 32]> = smallvec::SmallVec::new();
+        if !self.delta.is_empty() {
+            if let Some(pending) = self.delta.get(&series_id) {
+                for (name, value) in pending.pairs() {
+                    pairs.push((name.as_bytes(), value.as_bytes()));
+                }
+                return self.label_index.insert_pairs_and_report_sealed(
+                    pending.scope_id,
+                    series_id,
+                    &pairs,
+                );
+            }
+        }
+        let Some(slot) = self.store.get_slot(series_id) else {
+            return false;
+        };
+        self.store
+            .arena
+            .visit_labels(slot.slab_idx(), slot.offset(), slot.len(), |name, value| {
+                pairs.push((name.as_bytes(), value.as_bytes()));
+                true
+            });
+        self.label_index
+            .insert_pairs_and_report_sealed(slot.scope_id, series_id, &pairs)
+    }
+
+    /// Return the stored `first_origin` for an installed `series_id`, if present.
+    pub fn series_first_origin(&self, series_id: SeriesId) -> Option<OriginSeq> {
+        if !self.delta.is_empty() {
+            if let Some(pending) = self.delta.get(&series_id) {
+                return Some(pending.first_origin);
+            }
+        }
+        self.store
+            .get_slot(series_id)
+            .map(CompactSeriesSlot::first_origin)
     }
 
     /// Validate against the current view before a copy-on-write mutation.
@@ -3100,7 +3157,7 @@ impl ReplicaSeriesDirectory {
             }
         }
         if change.changed() {
-            Arc::make_mut(self).install_definition(def, change, key);
+            Arc::make_mut(self).install_definition(def, change, key, true);
         }
         Ok(change)
     }
@@ -3151,6 +3208,7 @@ impl ReplicaSeriesDirectory {
         def: &SeriesDef,
         change: DefinitionChange,
         mut key: Option<(u64, Arc<[u8]>)>,
+        index_labels: bool,
     ) {
         match change {
             DefinitionChange::Unchanged => return,
@@ -3186,8 +3244,10 @@ impl ReplicaSeriesDirectory {
                 &mut self.posting_version,
             );
         }
-        self.label_index
-            .insert(def.scope_id, def.series_id, &def.canonical_labels);
+        if index_labels {
+            self.label_index
+                .insert(def.scope_id, def.series_id, &def.canonical_labels);
+        }
         self.insert_definition(def, key.map(|(_, bytes)| bytes));
     }
 
@@ -5197,7 +5257,7 @@ mod tests {
         let insert = |dir: &mut Arc<ReplicaSeriesDirectory>, fp, def: &SeriesDef| {
             let change = dir.classify_definition(def).unwrap();
             let key = (fp, PendingDefinition::pack(def).packed);
-            Arc::make_mut(dir).install_definition(def, change, Some(key));
+            Arc::make_mut(dir).install_definition(def, change, Some(key), true);
         };
         let pinned = dir.clone();
         let first = cold_definition(1, 2, "a");

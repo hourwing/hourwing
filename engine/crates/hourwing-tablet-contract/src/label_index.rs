@@ -369,6 +369,8 @@ impl Generations {
         // generation. Old postings and their ID tables stay charged.
         // The immutable source may outlive publication. Its charge travels
         // with the Arc until the last builder or snapshot releases it.
+        let hasher = self.active.hasher;
+        self.active.slot_bounds.shrink_to_fit();
         self.active.nested_bytes += (size_of::<IndexState>() + 2 * size_of::<usize>()) as u64;
         self.active.settle(true).then_some(())?;
         let next = self
@@ -394,7 +396,6 @@ impl Generations {
                 headers.resize(bytes, bytes).then_some(())?;
             }
         }
-        let hasher = self.active.hasher;
         self.active.sealed_at = Some(std::time::Instant::now());
         self.sealed.push(Arc::new(std::mem::take(&mut self.active)));
         self.generations_sealed = self.generations_sealed.saturating_add(1);
@@ -408,6 +409,28 @@ impl Generations {
         scope: ScopeId,
         series: SeriesId,
         labels: &[CanonicalLabel],
+    ) -> bool {
+        self.insert_series_with(scope, series, |active| {
+            active.insert_series(scope, series, labels)
+        })
+    }
+
+    fn insert_series_pairs(
+        &mut self,
+        scope: ScopeId,
+        series: SeriesId,
+        pairs: &[(&[u8], &[u8])],
+    ) -> bool {
+        self.insert_series_with(scope, series, |active| {
+            active.insert_series_pairs(scope, series, pairs)
+        })
+    }
+
+    fn insert_series_with(
+        &mut self,
+        _scope: ScopeId,
+        _series: SeriesId,
+        insert_active: impl FnOnce(&mut IndexState) -> bool,
     ) -> bool {
         let rows = self.effective_rollover_rows();
         if self.active.series.len() >= rows && self.seal().is_none() {
@@ -431,7 +454,7 @@ impl Generations {
                 self.next_compaction += 1;
             }
         }
-        if self.active.insert_series(scope, series, labels) {
+        if insert_active(&mut self.active) {
             return true;
         }
         // An eager index is only usable if it covers every generation.
@@ -474,6 +497,8 @@ struct IndexState {
     charge: Option<IndexCharge>,
     /// Insertion ordinal to series ID.
     series: SeriesIds,
+    /// Per-slot `[min_local, max_local]` zone map for O(1) generation pruning.
+    slot_bounds: crate::parts::SlotLocalBounds,
     scopes: HashMap<ScopeId, ScopeIndex>,
     repeated: Vec<RepeatedPosting>,
     /// Allocations inside scopes and bitmaps. Updated only for touched columns.
@@ -973,6 +998,7 @@ impl Posting<'_> {
 impl IndexState {
     fn heap_bytes(&self) -> usize {
         self.series.heap_bytes()
+            + self.slot_bounds.heap_bytes()
             + self.repeated.capacity() * size_of::<RepeatedPosting>()
             + self.scopes.allocation_size()
             + self.nested_bytes as usize
@@ -981,9 +1007,20 @@ impl IndexState {
     /// A new tenant owns several minimum-sized allocations even for one
     /// short label. Admit these up front, then settle against actual capacities.
     fn first_row_cost(&self, labels: &[CanonicalLabel]) -> usize {
+        self.first_row_cost_pairs(
+            labels.len(),
+            labels.iter().map(|l| (l.name.len(), l.value.len())),
+        )
+    }
+
+    fn first_row_cost_pairs(
+        &self,
+        label_count: usize,
+        lens: impl Iterator<Item = (usize, usize)>,
+    ) -> usize {
         // Vec starts at four entries. Allow up to two hash buckets per
         // name slot and a trailing group of control bytes (hashbrown 0.15).
-        let slots = labels.len().next_power_of_two().max(4);
+        let slots = label_count.next_power_of_two().max(4);
         let per_slot = size_of::<(Box<[u8]>, LabelValues)>()
             + size_of::<(u32, u32)>()
             + 2 * (size_of::<u32>() + 1);
@@ -996,8 +1033,8 @@ impl IndexState {
         // Each exact dictionary starts with two u32 vectors, four hash
         // buckets and a byte vector with a minimum capacity of eight.
         let dictionary = 2 * 4 * size_of::<u32>() + 4 * (size_of::<u32>() + 1) + 16;
-        labels.iter().fold(cost, |total, label| {
-            total.saturating_add(dictionary + label.name.len() + label.value.len().max(8))
+        lens.fold(cost, |total, (nlen, vlen)| {
+            total.saturating_add(dictionary + nlen + vlen.max(8))
         })
     }
 
@@ -1074,8 +1111,10 @@ impl IndexState {
             return false;
         }
         let mut reconcile = false;
+        let bounds_before = self.slot_bounds.heap_bytes();
         if self.charge.is_some() {
             let (id_cost, changed_block) = self.series.append_cost(series);
+            let bounds_cost = self.slot_bounds.next_growth_bytes(series);
             let first_row = !self.scopes.contains_key(&scope);
             reconcile = first_row || changed_block;
             let cost = if first_row {
@@ -1085,12 +1124,59 @@ impl IndexState {
                     total.saturating_add(64 + label.name.len() + label.value.len())
                 })
             };
-            if self.reserve(cost.saturating_add(id_cost)).is_none() {
+            if self
+                .reserve(cost.saturating_add(id_cost).saturating_add(bounds_cost))
+                .is_none()
+            {
                 self.demote();
                 return false;
             }
         }
         self.insert(scope, series, pairs(labels));
+        reconcile |= self.slot_bounds.heap_bytes() != bounds_before;
+        if self.overflowed || !self.settle(reconcile) {
+            self.demote();
+            return false;
+        }
+        true
+    }
+
+    fn insert_series_pairs(
+        &mut self,
+        scope: ScopeId,
+        series: SeriesId,
+        label_pairs: &[(&[u8], &[u8])],
+    ) -> bool {
+        if self.overflowed {
+            return false;
+        }
+        let mut reconcile = false;
+        let bounds_before = self.slot_bounds.heap_bytes();
+        if self.charge.is_some() {
+            let (id_cost, changed_block) = self.series.append_cost(series);
+            let bounds_cost = self.slot_bounds.next_growth_bytes(series);
+            let first_row = !self.scopes.contains_key(&scope);
+            reconcile = first_row || changed_block;
+            let cost = if first_row {
+                self.first_row_cost_pairs(
+                    label_pairs.len(),
+                    label_pairs.iter().map(|(n, v)| (n.len(), v.len())),
+                )
+            } else {
+                label_pairs.iter().fold(64usize, |total, (n, v)| {
+                    total.saturating_add(64 + n.len() + v.len())
+                })
+            };
+            if self
+                .reserve(cost.saturating_add(id_cost).saturating_add(bounds_cost))
+                .is_none()
+            {
+                self.demote();
+                return false;
+            }
+        }
+        self.insert(scope, series, label_pairs.iter().copied());
+        reconcile |= self.slot_bounds.heap_bytes() != bounds_before;
         if self.overflowed || !self.settle(reconcile) {
             self.demote();
             return false;
@@ -1122,6 +1208,7 @@ impl IndexState {
             }
         };
         self.series.push(series);
+        self.slot_bounds.record(series);
         let Self {
             scopes,
             repeated,
@@ -1607,6 +1694,39 @@ impl LabelIndex {
         self.insert_after_drain(&mut state, scope, series, labels);
     }
 
+    /// Zero-allocation insert path for cold recovery rebuilds. Returns `true`
+    /// if at least one sealed generation is ready for paging.
+    pub(crate) fn insert_pairs_and_report_sealed(
+        &self,
+        scope: ScopeId,
+        series: SeriesId,
+        label_pairs: &[(&[u8], &[u8])],
+    ) -> bool {
+        if self.demoted.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Ok(mut state) = self.state.write() else {
+            return false;
+        };
+        if let Ok(mut queued) = self.queued.lock() {
+            for entry in std::mem::take(&mut *queued) {
+                drop(entry.charge);
+                if !state.insert_series(entry.scope, entry.series, &entry.labels) {
+                    break;
+                }
+            }
+        }
+        if !state.insert_series_pairs(scope, series, label_pairs) {
+            self.demoted.store(true, Ordering::Relaxed);
+            let mut queued = self.queued.lock().unwrap_or_else(|err| err.into_inner());
+            let discarded = std::mem::take(&mut *queued);
+            drop(queued);
+            drop(discarded);
+            return false;
+        }
+        !state.sealed.is_empty()
+    }
+
     fn insert_after_drain(
         &self,
         state: &mut Generations,
@@ -1655,6 +1775,9 @@ impl LabelIndex {
             return on_demoted();
         }
         let values = state.iter().filter_map(|generation| {
+            if bounds.is_some_and(|b| !generation.slot_bounds.overlaps(b)) {
+                return None;
+            }
             let index = generation.scopes.get(&scope)?;
             Some((generation, index.values(&generation.hasher, b"__name__")?))
         });
@@ -1782,6 +1905,9 @@ impl LabelIndex {
         let mut out = Vec::new();
         let pages = state.pages.clone();
         for generation in state.iter() {
+            if bounds.is_some_and(|b| !generation.slot_bounds.overlaps(b)) {
+                continue;
+            }
             if let Some(index) = generation.scopes.get(&scope) {
                 let before = out.len();
                 generation.append_candidates(index, clauses, &mut out, &mut admit)?;
@@ -2020,17 +2146,21 @@ mod tests {
             for n in 1..IDS_PER_BLOCK {
                 index.insert(scope, id(1, n as u64), &row);
             }
-            let before = {
+            let (before, bounds_before, bounds_growth) = {
                 let mut guard = index.state.write().unwrap();
                 let state = &mut guard.active;
                 assert!(state.settle(true));
                 assert_eq!(state.series.append_cost(wide).0, replacement);
-                state.heap_bytes()
+                (
+                    state.heap_bytes(),
+                    state.slot_bounds.heap_bytes(),
+                    state.slot_bounds.next_growth_bytes(wide),
+                )
             };
             // The smaller allowance covers the net increase but cannot hold
             // both buffers. The larger includes the existing label estimate.
             let room = if fits {
-                replacement + 64 + 64 + 3 + 1
+                replacement + bounds_growth + 64 + 64 + 3 + 1
             } else {
                 replacement - 1
             };
@@ -2040,7 +2170,10 @@ mod tests {
             assert!(cache.resize(other, 0));
             let found = index.candidates(scope, &[vec![exact("job", "m")]]);
             if fits {
-                let expected = before + replacement - IDS_PER_BLOCK * size_of::<u32>();
+                let bounds_after = index.state.read().unwrap().active.slot_bounds.heap_bytes();
+                let expected = before + replacement - IDS_PER_BLOCK * size_of::<u32>()
+                    + bounds_after
+                    - bounds_before;
                 assert_eq!(cache.measured_bytes(), expected);
                 assert_eq!(cache.stats().eager_bytes, expected);
                 assert_eq!(cache.stats().demotions, 0);
@@ -2513,7 +2646,9 @@ mod tests {
             let next = id(1, u64::from(n));
             let allowance = {
                 let state = &index.state.read().unwrap().active;
-                state.first_row_cost(&row) + state.series.append_cost(next).0
+                state.first_row_cost(&row)
+                    + state.series.append_cost(next).0
+                    + state.slot_bounds.next_growth_bytes(next)
             };
             index.insert(ScopeId(n), next, &row);
             let state = &index.state.read().unwrap().active;
@@ -2522,7 +2657,9 @@ mod tests {
             }
             // Independent census of the allocations in this singleton workload.
             assert!(state.repeated.is_empty());
-            let mut bytes = series_allocations(&state.series) + state.scopes.allocation_size();
+            let mut bytes = series_allocations(&state.series)
+                + state.slot_bounds.heap_bytes()
+                + state.scopes.allocation_size();
             for scope in state.scopes.values() {
                 bytes += scope.buffer_bytes() as usize;
                 for (name, values) in &scope.names {
@@ -2818,6 +2955,7 @@ mod tests {
                 0
             };
             let expected = series_allocations(&state.series)
+                + state.slot_bounds.heap_bytes()
                 + state.scopes.allocation_size()
                 + column.buffer_bytes() as usize
                 + name.len()
@@ -3806,22 +3944,24 @@ mod tests {
 
     #[test]
     fn merged_label_pages_widen_ordinals_past_u16_boundary() {
-        // Previously this test inserted 18 x 4,096 rows, which `plan_kept_runs`
-        // compacted into three u16 runs (28,672 / 24,576 / 20,480) and never
-        // reached `ordinal_width == 4`. Here we:
-        //   1. Write 7 generations of 11,000 rows -> single 77,000-row u32 page.
-        //   2. Write 6 more generations of 11,000 rows -> second 66,000-row u32 page.
-        //   3. Retune to 16,384 rows/gen and write 5 generations -> merges BOTH
-        //      u32 pages (base_ordinal 0 and 77,000) + four u16 pages + source
-        //      into a single 224,920-row u32 page.
+        // Under cold-cold left merge + active generation isolation (A-Zero-3):
+        //   1. Write 7 generations of 36,000 rows -> oldest 4 fold into a 144,000-row
+        //      u32 page while keeping 3 recent 36,000-row u16 generations isolated.
+        //   2. Retune to 16,384 rows/gen and write 7 more generations -> creates a
+        //      second u32 cold page (68,768 rows) alongside the first (216,000 rows).
+        //   3. Write 1 final 16,384-row generation -> re-merges BOTH u32 cold pages
+        //      (base_ordinal 0 and 216,000) + two u16 cold pages into a single
+        //      333,920-row u32 cold archive while keeping the 3 newest u16 generations
+        //      isolated.
         //   4. Exhaustively verify every series and multi-label intersections.
         let cache = Arc::new(LabelCache::new(64 << 20));
         let index = Arc::new(LabelIndex::with_cache(Some(cache.clone())));
-        const PHASE1_GEN_ROWS: u64 = 11_000;
+        const PHASE1_GEN_ROWS: u64 = 36_000;
         const PHASE2_GEN_ROWS: u64 = 16_384;
-        const FIRST_U32_ROWS: u64 = 7 * PHASE1_GEN_ROWS; // 77,000
-        const SECOND_U32_END: u64 = 13 * PHASE1_GEN_ROWS; // 143,000
-        const TOTAL_PAGED: u64 = SECOND_U32_END + 5 * PHASE2_GEN_ROWS; // 224,920
+        const PHASE1_TOTAL: u64 = 7 * PHASE1_GEN_ROWS; // 252,000
+        const FIRST_U32_ROWS: u64 = 4 * PHASE1_GEN_ROWS; // 144,000
+        const SECOND_U32_AT: u64 = PHASE1_TOTAL + 5 * PHASE2_GEN_ROWS; // 333,920 (gen 12)
+        const TOTAL_PAGED: u64 = PHASE1_TOTAL + 8 * PHASE2_GEN_ROWS; // 383,072 (gen 15)
 
         index.set_generation_rows(PHASE1_GEN_ROWS as usize);
         let scope = ScopeId(1);
@@ -3831,7 +3971,7 @@ mod tests {
             let cohort = format!("c{}", n % 7);
             let stage = if n < FIRST_U32_ROWS {
                 "u32_a"
-            } else if n < SECOND_U32_END {
+            } else if n < PHASE1_TOTAL {
                 "u32_b"
             } else {
                 "u16_tail"
@@ -3851,73 +3991,81 @@ mod tests {
             }
         };
 
-        // Phase 1a + 1b: 13 generations of 11,000 rows, plus row 143,000 to seal gen 13.
-        for n in 0..=SECOND_U32_END {
+        // Phase 1: 7 generations of 36,000 rows, plus row PHASE1_TOTAL to seal gen 7.
+        for n in 0..=PHASE1_TOTAL {
             insert_series(n);
             if n > 0 && n % PHASE1_GEN_ROWS == 0 {
                 publish_all();
-                if n == FIRST_U32_ROWS {
+            }
+        }
+        assert_eq!(
+            index.paged_image_shapes(),
+            vec![
+                (FIRST_U32_ROWS as usize, 4),
+                (PHASE1_GEN_ROWS as usize, 2),
+                (PHASE1_GEN_ROWS as usize, 2),
+                (PHASE1_GEN_ROWS as usize, 2),
+            ],
+            "7 x 36,000 rows must widen oldest 4 into a u32 archive while keeping 3 active runs isolated"
+        );
+        for probe in [0u64, 65_535, 65_536, FIRST_U32_ROWS - 1] {
+            let expected_sid = id((probe % 4) as u16, probe / 4 + 1);
+            let bucket = format!("b{}", probe % 1024);
+            let cohort = format!("c{}", probe % 7);
+            let got = index
+                .candidates(
+                    scope,
+                    &[vec![
+                        exact("__name__", "wide_metric"),
+                        exact("bucket", &bucket),
+                        exact("cohort", &cohort),
+                        exact("stage", "u32_a"),
+                    ]],
+                )
+                .unwrap();
+            assert!(
+                got.binary_search(&expected_sid).is_ok(),
+                "missing series at first u32 page ordinal {probe}"
+            );
+        }
+
+        // Phase 2: row `PHASE1_TOTAL` is already row 0 of generation 8.
+        // Retune to 16,384 rows/gen and write 7 more generations (gens 8..=14) so two u32
+        // cold archives coexist before gen 15 folds them together.
+        index.tune_generation((PHASE2_GEN_ROWS as usize) * 256);
+        for n in (PHASE1_TOTAL + 1)..TOTAL_PAGED {
+            insert_series(n);
+            if (n - PHASE1_TOTAL) % PHASE2_GEN_ROWS == 0 {
+                publish_all();
+                if n == SECOND_U32_AT {
                     assert_eq!(
                         index.paged_image_shapes(),
-                        vec![(FIRST_U32_ROWS as usize, 4)],
-                        "7 x 11,000 rows must widen into a single u32 page"
+                        vec![
+                            (216_000, 4),
+                            (68_768, 4),
+                            (PHASE2_GEN_ROWS as usize, 2),
+                            (PHASE2_GEN_ROWS as usize, 2),
+                            (PHASE2_GEN_ROWS as usize, 2),
+                        ],
+                        "expected two u32 cold pages alongside isolated recent u16 runs"
                     );
-                    for probe in [0u64, 65_535, 65_536, FIRST_U32_ROWS - 1] {
-                        let expected_sid = id((probe % 4) as u16, probe / 4 + 1);
-                        let bucket = format!("b{}", probe % 1024);
-                        let cohort = format!("c{}", probe % 7);
-                        let got = index
-                            .candidates(
-                                scope,
-                                &[vec![
-                                    exact("__name__", "wide_metric"),
-                                    exact("bucket", &bucket),
-                                    exact("cohort", &cohort),
-                                    exact("stage", "u32_a"),
-                                ]],
-                            )
-                            .unwrap();
-                        assert!(
-                            got.binary_search(&expected_sid).is_ok(),
-                            "missing series at first u32 page ordinal {probe}"
-                        );
-                    }
                 }
             }
         }
         assert_eq!(
             index.paged_image_shapes(),
             vec![
-                (FIRST_U32_ROWS as usize, 4),
-                ((6 * PHASE1_GEN_ROWS) as usize, 4),
-            ],
-            "expected two u32 pages before re-merging them as inputs"
-        );
-
-        // Phase 2: row `SECOND_U32_END` is already row 0 of generation 14.
-        // Retune to 16,384 rows/gen so 4 generations fill MAX_LABEL_RUNS and the 5th
-        // (5 * 16,384 = 81,920 >= 77,000) folds both u32 inputs + four u16 inputs.
-        index.tune_generation((PHASE2_GEN_ROWS as usize) * 256);
-        for n in (SECOND_U32_END + 1)..TOTAL_PAGED {
-            insert_series(n);
-            if (n - SECOND_U32_END) % PHASE2_GEN_ROWS == 0 {
-                publish_all();
-            }
-        }
-        assert_eq!(
-            index.paged_image_shapes(),
-            vec![
-                (FIRST_U32_ROWS as usize, 4),
-                ((6 * PHASE1_GEN_ROWS) as usize, 4),
-                (PHASE2_GEN_ROWS as usize, 2),
+                (216_000, 4),
+                (68_768, 4),
+                ((2 * PHASE2_GEN_ROWS) as usize, 2),
                 (PHASE2_GEN_ROWS as usize, 2),
                 (PHASE2_GEN_ROWS as usize, 2),
                 (PHASE2_GEN_ROWS as usize, 2),
             ],
-            "expected 2 u32 + 4 u16 runs right before the final fold"
+            "expected 2 u32 + 4 u16 runs right before the final cold re-merge"
         );
 
-        // Seal the final 16,384-row generation with a sentinel row to trigger the u32 re-merge.
+        // Seal gen 15 with a sentinel row to trigger the two-u32 cold archive re-merge.
         let sentinel = id(0, TOTAL_PAGED + 10);
         index.insert(
             scope,
@@ -3933,11 +4081,16 @@ mod tests {
 
         assert_eq!(
             index.paged_image_shapes(),
-            vec![(TOTAL_PAGED as usize, 4)],
-            "final merge must fold both u32 inputs and four u16 inputs into one u32 page"
+            vec![
+                (SECOND_U32_AT as usize, 4),
+                (PHASE2_GEN_ROWS as usize, 2),
+                (PHASE2_GEN_ROWS as usize, 2),
+                (PHASE2_GEN_ROWS as usize, 2),
+            ],
+            "final cold merge must fold both u32 archives + 2 u16 cold runs into one 333,920-row u32 archive while keeping 3 recent u16 runs isolated"
         );
         let st = index.stats();
-        assert_eq!(st.paged_images, 1);
+        assert_eq!(st.paged_images, 4);
         assert_eq!(st.paged_series, TOTAL_PAGED);
         assert_eq!(st.series, TOTAL_PAGED + 1);
         assert_eq!(cache.measured_bytes(), st.heap_bytes as usize);
@@ -3969,18 +4122,20 @@ mod tests {
             65_536,
             FIRST_U32_ROWS - 1,
             FIRST_U32_ROWS,
-            SECOND_U32_END - 1,
-            SECOND_U32_END,
+            PHASE1_TOTAL - 1,
+            PHASE1_TOTAL,
+            SECOND_U32_AT - 1,
+            SECOND_U32_AT,
             TOTAL_PAGED - 1,
         ] {
             let bucket_val = probe % 1024;
             let cohort_val = probe % 7;
             let (stage, range) = if probe < FIRST_U32_ROWS {
                 ("u32_a", 0..FIRST_U32_ROWS)
-            } else if probe < SECOND_U32_END {
-                ("u32_b", FIRST_U32_ROWS..SECOND_U32_END)
+            } else if probe < PHASE1_TOTAL {
+                ("u32_b", FIRST_U32_ROWS..PHASE1_TOTAL)
             } else {
-                ("u16_tail", SECOND_U32_END..TOTAL_PAGED)
+                ("u16_tail", PHASE1_TOTAL..TOTAL_PAGED)
             };
             let bucket = format!("b{bucket_val}");
             let cohort = format!("c{cohort_val}");
@@ -4029,7 +4184,7 @@ mod tests {
         let mut bounds = crate::parts::SlotLocalBounds::new();
         let sid_for = |n: u64| id((n % 4) as u16, n / 4 + 1);
         let p_a = sid_for(65_536);
-        let p_b = sid_for(SECOND_U32_END);
+        let p_b = sid_for(SECOND_U32_AT);
         bounds.record(p_a);
         bounds.record(p_b);
         let bounded = index
@@ -4045,7 +4200,7 @@ mod tests {
             .unwrap();
         assert!(bounded.binary_search(&p_a).is_ok());
         assert!(bounded.binary_search(&sid_for(0)).is_err());
-        assert!(bounded.binary_search(&sid_for(224_256)).is_err());
+        assert!(bounded.binary_search(&sid_for(TOTAL_PAGED - 1024)).is_err());
         assert!(bounded.iter().all(|&sid| bounds.may_contain(sid)));
 
         assert_eq!(
@@ -4068,6 +4223,247 @@ mod tests {
                 ]],
             ),
             Some(Vec::new())
+        );
+
+        drop(index);
+        assert_eq!((cache.stats().eager_bytes, cache.measured_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn q5_phase1a_heap_generations_skip_disjoint_slot_local_bounds() {
+        let cache = Arc::new(LabelCache::new(16 << 20));
+        let index = Arc::new(LabelIndex::with_cache(Some(cache.clone())));
+        index.set_generation_rows(64);
+        let scope = ScopeId(1);
+        let mut all = Vec::new();
+        // 5 retired sealed heap generations (waves 0..=4, 32 "hot" rows each) + 1 active
+        // heap generation (wave 5, 10 "hot" rows). Do NOT publish paged images so all 6
+        // generations remain on the heap.
+        for wave in 0..6u64 {
+            let hot_limit = if wave == 5 { 10 } else { 32 };
+            for i in 0..64u64 {
+                let slot = (i % 4) as u16;
+                let local = wave * 16 + (i / 4) + 1;
+                let sid = id(slot, local);
+                let bucket = if i < hot_limit { "hot" } else { "cold" };
+                let row = labels(&[
+                    ("__name__", "heap_prune_metric"),
+                    ("bucket", bucket),
+                    ("wave", &format!("w{wave}")),
+                ]);
+                index.insert(scope, sid, &row);
+                all.push((wave, i, sid));
+            }
+        }
+        assert_eq!(index.stats().paged_images, 0);
+        assert_eq!(index.stats().sealed_generations, 5);
+
+        let mut active_bounds = crate::parts::SlotLocalBounds::new();
+        let mut expected_active_hot = Vec::new();
+        let mut expected_active_all = Vec::new();
+        for &(w, i, sid) in &all {
+            if w == 5 {
+                active_bounds.record(sid);
+                expected_active_all.push(sid);
+                if i < 10 {
+                    expected_active_hot.push(sid);
+                }
+            }
+        }
+        expected_active_hot.sort_unstable();
+        expected_active_all.sort_unstable();
+
+        // With heap-generation SlotLocalBounds pruning (A-Zero-2), the 5 disjoint retired
+        // sealed generations (each holding 32 "hot" rows) are skipped before expansion,
+        // so a tight admit cap of 10 succeeds instead of blowing up on retired matches.
+        let got_hot = index
+            .candidates_if_bounds(
+                scope,
+                &[vec![
+                    exact("__name__", "heap_prune_metric"),
+                    exact("bucket", "hot"),
+                ]],
+                Some(&active_bounds),
+                |count| count <= 10,
+            )
+            .expect("disjoint sealed heap generations must be skipped before admit check");
+        assert_eq!(got_hot, expected_active_hot);
+
+        let got_metric = index
+            .bounded_metric_candidates_for_bounds(
+                scope,
+                b"heap_prune_metric",
+                64,
+                Some(&active_bounds),
+                || panic!("not demoted"),
+            )
+            .expect("bounded metric query with active bounds must succeed");
+        assert_eq!(got_metric, expected_active_all);
+
+        // Returning old series from wave 0 widens its slot bounds and MUST never be missed.
+        let returning_sid = all[0].2;
+        active_bounds.record(returning_sid);
+        let got_with_returning = index
+            .candidates_if_bounds(
+                scope,
+                &[vec![
+                    exact("__name__", "heap_prune_metric"),
+                    exact("bucket", "hot"),
+                    exact("wave", "w0"),
+                ]],
+                Some(&active_bounds),
+                |count| count <= 32,
+            )
+            .expect("returning old series must remain discoverable");
+        assert!(got_with_returning.contains(&returning_sid));
+
+        drop(index);
+        assert_eq!((cache.stats().eager_bytes, cache.measured_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn q5_phase1a_plan_kept_runs_cold_left_merge_isolates_active_generation() {
+        let cache = Arc::new(LabelCache::new(16 << 20));
+        let index = Arc::new(LabelIndex::with_cache(Some(cache.clone())));
+        const GEN_ROWS: u64 = 32;
+        index.set_generation_rows(GEN_ROWS as usize);
+        let scope = ScopeId(1);
+        let mut all = Vec::new();
+
+        let publish_all = |idx: &Arc<LabelIndex>| {
+            while let Some(plan) = idx.page_plan() {
+                assert!(plan.publish(page_writer()).unwrap());
+                assert!(idx.stats().paged_images <= MAX_LABEL_RUNS as u64);
+            }
+        };
+
+        // Insert 7 full waves + 1 sentinel row to cross the MAX_LABEL_RUNS = 6 merge boundary.
+        for wave in 0..7u64 {
+            for i in 0..GEN_ROWS {
+                let slot = (i % 4) as u16;
+                let local = wave * (GEN_ROWS / 4) + (i / 4) + 1;
+                let sid = id(slot, local);
+                let row = labels(&[
+                    ("__name__", "left_merge_metric"),
+                    ("pod", &format!("p-w{wave}-{}", i % 4)),
+                    ("slot_group", &format!("g{}", i % 4)),
+                ]);
+                index.insert(scope, sid, &row);
+                all.push((wave, i, sid));
+            }
+            publish_all(&index);
+        }
+        // Trigger rollover of wave 6 so wave 6 is published across the MAX_LABEL_RUNS boundary.
+        let trigger_sid = id(0, 10_000);
+        index.insert(
+            scope,
+            trigger_sid,
+            &labels(&[
+                ("__name__", "trigger_only"),
+                ("pod", "trigger"),
+                ("slot_group", "g0"),
+            ]),
+        );
+        publish_all(&index);
+
+        let shapes = index.paged_image_shapes();
+        assert!(
+            shapes.len() >= 2 && shapes.last().copied() == Some((GEN_ROWS as usize, 2)),
+            "active wave 6 must stay isolated as its own {GEN_ROWS}-row image instead of merging with cold history; got shapes={shapes:?}"
+        );
+
+        let mut wave6_bounds = crate::parts::SlotLocalBounds::new();
+        let mut expected_wave6 = Vec::new();
+        for &(w, _, sid) in &all {
+            if w == 6 {
+                wave6_bounds.record(sid);
+                expected_wave6.push(sid);
+            }
+        }
+        expected_wave6.sort_unstable();
+
+        let before = label_page_query_stats();
+        let got_wave6 = index
+            .bounded_metric_candidates_for_bounds(
+                scope,
+                b"left_merge_metric",
+                128,
+                Some(&wave6_bounds),
+                || panic!("not demoted"),
+            )
+            .unwrap();
+        let after = label_page_query_stats();
+        assert_eq!(got_wave6, expected_wave6);
+        let skipped = after.skipped_by_bounds - before.skipped_by_bounds;
+        let probed = after.probes - before.probes;
+        assert_eq!(
+            probed, 1,
+            "only the isolated wave 6 image should be probed; probed={probed}, skipped={skipped}, shapes={shapes:?}"
+        );
+        assert!(
+            skipped >= 3,
+            "older cold images must be skipped via disjoint SlotLocalBounds; probed={probed}, skipped={skipped}, shapes={shapes:?}"
+        );
+
+        // Continue up to 33 waves across repeated cold-cold merges and verify the newest
+        // active wave remains isolated at every step, while wave 0 returning IDs stay visible.
+        for wave in 7..33u64 {
+            for i in 0..GEN_ROWS {
+                let slot = (i % 4) as u16;
+                let local = wave * (GEN_ROWS / 4) + (i / 4) + 1;
+                let sid = id(slot, local);
+                let row = labels(&[
+                    ("__name__", "left_merge_metric"),
+                    ("pod", &format!("p-w{wave}-{}", i % 4)),
+                    ("slot_group", &format!("g{}", i % 4)),
+                ]);
+                index.insert(scope, sid, &row);
+                all.push((wave, i, sid));
+            }
+            publish_all(&index);
+        }
+        let trigger2 = id(0, 20_000);
+        index.insert(
+            scope,
+            trigger2,
+            &labels(&[
+                ("__name__", "trigger_only"),
+                ("pod", "trigger2"),
+                ("slot_group", "g0"),
+            ]),
+        );
+        publish_all(&index);
+
+        let shapes_33 = index.paged_image_shapes();
+        assert!(
+            shapes_33.len() <= MAX_LABEL_RUNS
+                && shapes_33.last().copied() == Some((GEN_ROWS as usize, 2)),
+            "after 33 waves newest generation must stay isolated; got {shapes_33:?}"
+        );
+
+        // Returning old series from wave 0 must still be found inside the cold archive.
+        let returning_w0 = all[0].2;
+        let mut mixed_bounds = crate::parts::SlotLocalBounds::new();
+        for &(w, _, sid) in &all {
+            if w == 32 {
+                mixed_bounds.record(sid);
+            }
+        }
+        mixed_bounds.record(returning_w0);
+        let got_returning = index
+            .candidates_if_bounds(
+                scope,
+                &[vec![
+                    exact("__name__", "left_merge_metric"),
+                    exact("pod", "p-w0-0"),
+                ]],
+                Some(&mixed_bounds),
+                |_| true,
+            )
+            .unwrap();
+        assert!(
+            got_returning.contains(&returning_w0),
+            "returning wave 0 series must never be lost after repeated cold-cold left merges"
         );
 
         drop(index);

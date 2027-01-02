@@ -36,7 +36,7 @@ fn exact_term<'a>(name: &'a str, value: &'a str) -> LabelTerm<'a> {
 #[test]
 fn s52_u32_wide_ordinal_7x11000_retry_and_snapshot() {
     const GEN_ROWS: usize = 11_000;
-    const TOTAL_GENS: usize = 7;
+    const TOTAL_GENS: usize = 10;
     const GROUPS: u64 = 1875;
 
     let cache = Arc::new(LabelCache::new(64 << 20));
@@ -115,8 +115,14 @@ fn s52_u32_wide_ordinal_7x11000_retry_and_snapshot() {
     let shapes = index.paged_image_shapes();
     assert_eq!(
         shapes,
-        vec![(TOTAL_GENS * GEN_ROWS, 4)],
-        "7 x 11,000 must widen to a single 77,000-row u32 (width=4) page"
+        vec![
+            (6 * GEN_ROWS, 4),
+            (GEN_ROWS, 2),
+            (GEN_ROWS, 2),
+            (GEN_ROWS, 2),
+            (GEN_ROWS, 2),
+        ],
+        "10 x 11,000 must widen cold prefix (66,000 rows) to u32 (width=4) while keeping recent runs isolated"
     );
 
     expected_inst0_ns0.sort_unstable();
@@ -211,7 +217,7 @@ fn s53_fanout_128_indexes_three_node_budgets_43_43_42() {
 
     for (_, idx) in &indexes {
         let st = idx.stats();
-        assert_eq!(st.paged_images, 1);
+        assert_eq!(st.paged_images, 4);
         assert_eq!(st.paged_series, (GENS * GEN_ROWS) as u64);
         assert_eq!(st.sealed_generations, 0);
         assert!(!idx.is_demoted());

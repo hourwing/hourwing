@@ -78,6 +78,8 @@ mod online;
 #[cfg(test)]
 mod orphan_tests;
 mod part_pins;
+#[cfg(test)]
+mod q5_phase1a_tests;
 mod rate_read;
 mod rate_window;
 mod repair;
@@ -3494,6 +3496,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let mut expected_wal_seq: BTreeMap<TabletId, u64> = BTreeMap::new();
 
         let identity_threshold = identity::threshold(&config, snapshot.tablets.len());
+        let label_share = config
+            .label_cache_bytes
+            .map(|bytes| bytes / snapshot.tablets.len().max(1));
+        let mut fs_supports_label_paging = label_cache.is_some();
+        let mut origin_order: Vec<(u64, u64, u32, SeriesId)> = Vec::new();
         let mut identity_page_failures = 0;
         let recovery_limit = identity::RecoveryLimit::new(&config);
         let mut restored = 0usize;
@@ -3511,6 +3518,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 slot_range,
                 label_cache.clone(),
             ));
+            if let Some(share) = label_share {
+                directory.tune_label_generation_for_tablet(share, tid);
+            }
             let mut rebuild = identity::Rebuild::new(
                 fs.as_ref(),
                 &root,
@@ -3518,6 +3528,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 &mut identity_page_failures,
             )
             .with_limit(recovery_limit.after(restored));
+            origin_order.clear();
+            let mut had_origin_correction = false;
+            let collect_for_label_index = orphan_check.is_none();
             if let Some(catalog) = &catalog_root {
                 catalog.visit_tablet_defs(fs.as_ref(), &root, tid, |def| {
                     // Always decode and validate every leaf, even if the
@@ -3528,11 +3541,83 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     {
                         return Ok(());
                     }
-                    rebuild.apply(&mut directory, def)
+                    let origin = def.first_origin;
+                    let sid = def.series_id;
+                    let change = rebuild.apply_without_label_index(&mut directory, def)?;
+                    if collect_for_label_index {
+                        if change.inserted() {
+                            origin_order.push((
+                                origin.epoch,
+                                origin.tablet_seq,
+                                origin.ordinal,
+                                sid,
+                            ));
+                        } else if change
+                            == hourwing_tablet_contract::series::DefinitionChange::EarlierOrigin
+                        {
+                            had_origin_correction = true;
+                        }
+                    }
+                    Ok(())
                 })?;
             } else {
                 for def in entry.series_defs {
-                    rebuild.apply(&mut directory, def)?;
+                    let origin = def.first_origin;
+                    let sid = def.series_id;
+                    let change = rebuild.apply_without_label_index(&mut directory, def)?;
+                    if collect_for_label_index {
+                        if change.inserted() {
+                            origin_order.push((
+                                origin.epoch,
+                                origin.tablet_seq,
+                                origin.ordinal,
+                                sid,
+                            ));
+                        } else if change
+                            == hourwing_tablet_contract::series::DefinitionChange::EarlierOrigin
+                        {
+                            had_origin_correction = true;
+                        }
+                    }
+                }
+            }
+            if collect_for_label_index
+                && !origin_order.is_empty()
+                && !directory.label_index_demoted()
+            {
+                if had_origin_correction {
+                    for entry in &mut origin_order {
+                        if let Some(origin) = directory.series_first_origin(entry.3) {
+                            entry.0 = origin.epoch;
+                            entry.1 = origin.tablet_seq;
+                            entry.2 = origin.ordinal;
+                        }
+                    }
+                }
+                origin_order.sort_unstable();
+                let mut tablet_label_paging = fs_supports_label_paging;
+                for &(_, _, _, sid) in &origin_order {
+                    if directory.insert_existing_into_label_index(sid) && tablet_label_paging {
+                        while let Some(plan) = directory.label_page_plan() {
+                            match fs.page_writer(&root) {
+                                Ok(Some(writer)) => {
+                                    if plan.publish(writer).is_err() {
+                                        tablet_label_paging = false;
+                                        break;
+                                    }
+                                }
+                                Ok(None) => {
+                                    fs_supports_label_paging = false;
+                                    tablet_label_paging = false;
+                                    break;
+                                }
+                                Err(_) => {
+                                    tablet_label_paging = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -3690,6 +3775,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
         }
 
+        drop(origin_order);
         let mut closed_segments: Vec<ClosedWalSegmentMeta> = Vec::new();
         let mut active_segment_seq = snapshot.active_wal_segment_seq;
         let mut active_tablet_max_seq: BTreeMap<TabletId, TabletSeq> = BTreeMap::new();
@@ -3993,6 +4079,22 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 identity_threshold,
                 &mut identity_page_failures,
             );
+            if fs_supports_label_paging {
+                while let Some(plan) = state.directory.label_page_plan() {
+                    match fs.page_writer(&root) {
+                        Ok(Some(writer)) => {
+                            if plan.publish(writer).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            fs_supports_label_paging = false;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
             restored = restored
                 .saturating_sub(previous)
                 .saturating_add(state.directory.unpaged_work_bytes())

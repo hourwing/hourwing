@@ -303,7 +303,7 @@ fn s52_six_gen_sync_boundary_total_input_budget_red_then_green() {
     let pool_r = shared.read();
     let post_l = aggregate_label_stats(&pool_r);
     assert_eq!(post_l.sealed_generations, 0, "all 8 tablets must drain");
-    assert_eq!(post_l.paged_images, TABLETS as u64);
+    assert_eq!(post_l.paged_images, (TABLETS * 4) as u64);
     assert!(pool_r
         .series_directories()
         .iter()
