@@ -199,12 +199,7 @@ fn read_minimum_for(
     node_id: u64,
     tablet: TabletId,
 ) -> Vec<ReadWatermark> {
-    cluster
-        .recorded(node_id)
-        .into_iter()
-        .filter(|r| r.method == peer_rpc::READ && r.tablets.contains(&tablet))
-        .filter_map(|r| r.read_minimum)
-        .collect()
+    cluster.ordinary_read_minimums(node_id, tablet)
 }
 
 fn verify_watermarks_for(
@@ -359,14 +354,24 @@ async fn q9_underreport_local_ahead_of_control_plane_serves_confirmed_points_wit
         "storage primary must sign T1 read ticket at local committed_seq=1, not minimum=0"
     );
     assert_eq!(
-        cluster.method_count(1, peer_rpc::READ),
-        2,
-        "node1 must receive exactly 1 READ each for T1 and T2"
+        cluster.method_count(1, peer_rpc::READ_BATCH),
+        1,
+        "node1 must receive exactly 1 batched READ_BATCH covering T1 and T2"
     );
     assert_eq!(
-        cluster.method_count(2, peer_rpc::READ),
-        2,
-        "node2 must receive exactly 1 READ each for T3 and T4"
+        cluster.ordinary_read_tablets(1),
+        BTreeSet::from([TabletId(1), TabletId(2)]),
+        "node1 ordinary read batch must cover both T1 and T2"
+    );
+    assert_eq!(
+        cluster.method_count(2, peer_rpc::READ_BATCH),
+        1,
+        "node2 must receive exactly 1 batched READ_BATCH covering T3 and T4"
+    );
+    assert_eq!(
+        cluster.ordinary_read_tablets(2),
+        BTreeSet::from([TabletId(3), TabletId(4)]),
+        "node2 ordinary read batch must cover both T3 and T4"
     );
     assert!(
         cluster.take_read_trace().is_empty(),
@@ -508,15 +513,11 @@ async fn q9_leader_failover_fanout_borrowed_vs_expired_claims_and_post_open_veri
     );
     // Planning succeeded via borrowed claims -> entered data-plane RPC on BOTH Node 1 (T1) and Node 2 (T3).
     assert!(
-        cluster
-            .tablets_for_method(1, peer_rpc::READ)
-            .contains(&tablet_a),
+        cluster.ordinary_read_tablets(1).contains(&tablet_a),
         "2.1: valid borrowed claims must enter RPC and read Tablet A on Node 1"
     );
     assert!(
-        cluster
-            .tablets_for_method(2, peer_rpc::READ)
-            .contains(&tablet_b),
+        cluster.ordinary_read_tablets(2).contains(&tablet_b),
         "2.1: valid borrowed claims must enter RPC and hit refused Tablet B on Node 2"
     );
     assert_eq!(
@@ -616,12 +617,12 @@ async fn q9_leader_failover_fanout_borrowed_vs_expired_claims_and_post_open_veri
         cell_2_4_raw.1
     );
     assert_eq!(
-        cluster.tablets_for_method(1, peer_rpc::READ),
+        cluster.ordinary_read_tablets(1),
         BTreeSet::from([TabletId(1), TabletId(2)]),
         "2.4a: ordinary READ views must have opened on Node 1 before verify"
     );
     assert_eq!(
-        cluster.tablets_for_method(2, peer_rpc::READ),
+        cluster.ordinary_read_tablets(2),
         BTreeSet::from([TabletId(3), TabletId(4)]),
         "2.4a: ordinary READ views must have opened on Node 2 before verify"
     );
@@ -685,7 +686,7 @@ async fn q9_leader_failover_fanout_borrowed_vs_expired_claims_and_post_open_veri
         "2.4c: expected real receive_verify_batch lease rejection, got {body_2_4_real}"
     );
     assert_eq!(
-        cluster.tablets_for_method(2, peer_rpc::READ),
+        cluster.ordinary_read_tablets(2),
         BTreeSet::from([TabletId(3), TabletId(4)]),
         "2.4c: READ views must have opened before real lease revocation"
     );

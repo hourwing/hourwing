@@ -38,6 +38,11 @@ const REPLICATE_MAGIC: &[u8; 5] = b"HWRP\x01";
 const REPLICATE_MAGIC_V2: &[u8; 5] = b"HWRP\x02";
 const READ_REPLY_MAGIC: &[u8; 5] = b"HWRD\x01";
 const INSPECTION_REPLY_MAGIC: &[u8; 5] = b"HWRD\x02";
+const READ_BATCH_REPLY_MAGIC: &[u8; 5] = b"HWRB\x01";
+const READ_BATCH_STATUS_OK: u8 = 0;
+const READ_BATCH_STATUS_TABLET_ERR: u8 = 1;
+const READ_BATCH_HEADER_LEN: usize = READ_BATCH_REPLY_MAGIC.len() + 2;
+pub(super) const MAX_READ_BATCH_TARGETS: usize = 64;
 const MAX_LABELS_PER_SERIES: usize = 512;
 
 fn too_large() -> io::Error {
@@ -66,6 +71,10 @@ pub(super) fn is_binary_replicate(bytes: &[u8]) -> bool {
 
 pub(super) fn is_binary_read_reply(bytes: &[u8]) -> bool {
     bytes.starts_with(READ_REPLY_MAGIC) || bytes.starts_with(INSPECTION_REPLY_MAGIC)
+}
+
+pub(super) fn is_binary_read_batch_reply(bytes: &[u8]) -> bool {
+    bytes.starts_with(READ_BATCH_REPLY_MAGIC)
 }
 
 pub(super) fn estimate_primary_writes_len(subs: &[RoutedTabletWrite]) -> usize {
@@ -743,10 +752,20 @@ pub(super) fn encode_read_reply(
     held: &mut QueryReservation,
 ) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
+    encode_read_reply_into(reply, &mut out, held)?;
+    Ok(out)
+}
+
+pub(super) fn encode_read_reply_into(
+    reply: &ReadReply,
+    out: &mut Vec<u8>,
+    held: &mut QueryReservation,
+) -> io::Result<()> {
     let inspection = reply.views.first().is_some_and(|view| view.stats.is_some());
     if inspection {
         let bytes = inspection_reply_len(reply)?;
-        held.resize(bytes)?;
+        let needed = out.len().saturating_add(bytes);
+        held.resize(needed)?;
         out.reserve_exact(bytes);
     }
     out.extend_from_slice(if inspection {
@@ -756,25 +775,25 @@ pub(super) fn encode_read_reply(
     });
     // TicketLease
     let t = &reply.lease.ticket;
-    put_len_bytes(&mut out, t.generation.as_bytes());
-    put_uvarint(&mut out, u64::from(t.group.0));
-    put_uvarint(&mut out, t.ticket.tablet_id.0);
-    put_uvarint(&mut out, t.ticket.watermark.epoch.0);
-    put_uvarint(&mut out, t.ticket.watermark.committed_seq.0);
-    put_uvarint(&mut out, t.ticket.deadline.0);
+    put_len_bytes(out, t.generation.as_bytes());
+    put_uvarint(out, u64::from(t.group.0));
+    put_uvarint(out, t.ticket.tablet_id.0);
+    put_uvarint(out, t.ticket.watermark.epoch.0);
+    put_uvarint(out, t.ticket.watermark.committed_seq.0);
+    put_uvarint(out, t.ticket.deadline.0);
     match t.rate_scope {
         Some((scope, range)) => {
             out.push(1);
-            put_uvarint(&mut out, u64::from(scope.0));
-            put_varint(&mut out, range.min_ts);
-            put_varint(&mut out, range.max_ts);
+            put_uvarint(out, u64::from(scope.0));
+            put_varint(out, range.min_ts);
+            put_varint(out, range.max_ts);
         }
         None => out.push(0),
     }
-    put_uvarint(&mut out, reply.lease.remaining_ns);
-    put_uvarint(&mut out, reply.lease.queued_ns);
+    put_uvarint(out, reply.lease.remaining_ns);
+    put_uvarint(out, reply.lease.queued_ns);
     out.push(u8::from(reply.has_label_aliases));
-    put_uvarint(&mut out, reply.views.len() as u64);
+    put_uvarint(out, reply.views.len() as u64);
     for view in &reply.views {
         if inspection != view.stats.is_some() {
             return Err(io::Error::new(
@@ -783,23 +802,23 @@ pub(super) fn encode_read_reply(
             ));
         }
         if let Some(stats) = view.stats {
-            put_uvarint(&mut out, stats.chunk_count);
+            put_uvarint(out, stats.chunk_count);
             if stats.chunk_count > 0 {
-                put_varint(&mut out, stats.min_time);
-                put_varint(&mut out, stats.max_time);
+                put_varint(out, stats.min_time);
+                put_varint(out, stats.max_time);
             }
         }
-        put_uvarint(&mut out, u64::from(view.scope.0));
-        put_uvarint(&mut out, view.watermark.epoch.0);
-        put_uvarint(&mut out, view.watermark.committed_seq.0);
-        put_uvarint(&mut out, view.series.len() as u64);
+        put_uvarint(out, u64::from(view.scope.0));
+        put_uvarint(out, view.watermark.epoch.0);
+        put_uvarint(out, view.watermark.committed_seq.0);
+        put_uvarint(out, view.series.len() as u64);
         for series in &view.series {
-            series.definition.encode(&mut out);
-            put_uvarint(&mut out, series.rows.len() as u64);
+            series.definition.encode(out);
+            put_uvarint(out, series.rows.len() as u64);
             held.resize(out.capacity())?;
             for row in &series.rows {
                 let previous = out.capacity();
-                encode_timed_sample(&mut out, row);
+                encode_timed_sample(out, row);
                 if out.capacity() != previous {
                     held.resize(out.capacity())?;
                 }
@@ -807,7 +826,120 @@ pub(super) fn encode_read_reply(
         }
     }
     held.resize(out.capacity())?;
+    Ok(())
+}
+
+pub(super) fn begin_read_batch_reply(held: &mut QueryReservation) -> Result<Vec<u8>, QueryBusy> {
+    let mut out = Vec::with_capacity(256);
+    held.resize(out.capacity())?;
+    out.extend_from_slice(READ_BATCH_REPLY_MAGIC);
+    out.push(READ_BATCH_STATUS_OK);
+    // Count placeholder (always <= MAX_READ_BATCH_TARGETS = 64 < 128).
+    out.push(0);
+    debug_assert_eq!(out.len(), READ_BATCH_HEADER_LEN);
     Ok(out)
+}
+
+pub(super) fn append_read_batch_reply_entry(
+    out: &mut Vec<u8>,
+    reply: &ReadReply,
+    held: &mut QueryReservation,
+) -> io::Result<()> {
+    let len_pos = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let payload_start = out.len();
+    encode_read_reply_into(reply, out, held)?;
+    let payload_len = out.len() - payload_start;
+    let len_u32 = u32::try_from(payload_len).map_err(|_| too_large())?;
+    out[len_pos..len_pos + 4].copy_from_slice(&len_u32.to_le_bytes());
+    held.resize(out.capacity())?;
+    Ok(())
+}
+
+pub(super) fn finish_read_batch_reply(out: &mut [u8], completed: usize) {
+    debug_assert!(completed <= MAX_READ_BATCH_TARGETS && completed <= u8::MAX as usize);
+    debug_assert!(out.len() >= READ_BATCH_HEADER_LEN);
+    out[READ_BATCH_REPLY_MAGIC.len() + 1] = completed as u8;
+}
+
+pub(super) fn encode_read_batch_tablet_error(
+    index: usize,
+    message: &str,
+    held: &mut QueryReservation,
+) -> Result<Vec<u8>, QueryBusy> {
+    let mut out = Vec::with_capacity(READ_BATCH_REPLY_MAGIC.len() + 16 + message.len());
+    out.extend_from_slice(READ_BATCH_REPLY_MAGIC);
+    out.push(READ_BATCH_STATUS_TABLET_ERR);
+    put_uvarint(&mut out, index as u64);
+    put_len_bytes(&mut out, message.as_bytes());
+    held.resize(out.capacity())?;
+    Ok(out)
+}
+
+pub(super) enum DecodedReadBatch {
+    Replies(Vec<ReadReply>),
+    TabletError { index: usize, message: String },
+}
+
+pub(super) fn decode_read_batch_reply(
+    bytes: &[u8],
+    max_expected: usize,
+    memory: &Arc<QueryMemory>,
+    inspection_budget: Option<&Mutex<StreamReadBudget>>,
+) -> Result<DecodedReadBatch, ReadReplyError> {
+    let body = bytes
+        .strip_prefix(READ_BATCH_REPLY_MAGIC)
+        .ok_or_else(|| "invalid binary read batch reply magic".to_owned())?;
+    let mut reader = Reader::new(body);
+    let status = read_u8(&mut reader, "read batch status")?;
+    match status {
+        READ_BATCH_STATUS_OK => {
+            let count = usize::from(read_u8(&mut reader, "read batch count")?);
+            if count > max_expected || count > MAX_READ_BATCH_TARGETS {
+                return Err(
+                    format!("read batch count {count} exceeds expected {max_expected}").into(),
+                );
+            }
+            let mut replies = Vec::with_capacity(count);
+            for _ in 0..count {
+                let len_bytes: [u8; 4] = reader
+                    .bytes(4)
+                    .map_err(|e| format!("read batch entry length: {e}"))?
+                    .try_into()
+                    .map_err(|_| "read batch entry length".to_owned())?;
+                let entry_len = u32::from_le_bytes(len_bytes) as usize;
+                let entry = reader
+                    .bytes(entry_len)
+                    .map_err(|e| format!("read batch entry body: {e}"))?;
+                let reply = decode_read_reply(entry, memory, inspection_budget)?;
+                replies.push(reply);
+            }
+            if reader.remaining() != 0 {
+                return Err("trailing bytes in binary read batch reply"
+                    .to_owned()
+                    .into());
+            }
+            Ok(DecodedReadBatch::Replies(replies))
+        }
+        READ_BATCH_STATUS_TABLET_ERR => {
+            let index = usize::try_from(read_u64_varint(&mut reader, "read batch error index")?)
+                .map_err(|_| "read batch error index overflow".to_owned())?;
+            if index >= max_expected {
+                return Err(format!(
+                    "read batch error index {index} out of range for {max_expected}"
+                )
+                .into());
+            }
+            let message = read_utf8(&mut reader, "read batch error message")?.to_owned();
+            if reader.remaining() != 0 {
+                return Err("trailing bytes in binary read batch error"
+                    .to_owned()
+                    .into());
+            }
+            Ok(DecodedReadBatch::TabletError { index, message })
+        }
+        _ => Err(format!("invalid read batch status {status}").into()),
+    }
 }
 
 #[derive(Debug)]

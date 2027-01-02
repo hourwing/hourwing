@@ -98,6 +98,9 @@ pub(crate) const BACKUP_SNAPSHOT: u8 = 37;
 pub(crate) const BACKUP_SNAPSHOT_MAX_REQUEST_BYTES: usize = 64 << 10;
 /// Storage-node-only A1 internal dynamic quota scheduling & two-phase transfer coordination (W8 Step 11).
 pub(crate) const QUOTA_SCHEDULE: u8 = 38;
+/// Query-only node-level batch read extension (Q5 Phase 2; older peers return
+/// `unknown peer RPC method` and coordinators fall back cleanly to pipelined `READ`).
+pub(crate) const READ_BATCH: u8 = 39;
 
 /// Sender ID of stateless gateways (`--role=gateway`). Gateways prove the shared gateway
 /// certificate and may call only client-coordinator and status RPCs (never Raft or replication).
@@ -296,7 +299,7 @@ impl std::ops::Deref for PeerBody {
 fn is_cancellable_read_method(method: u8) -> bool {
     matches!(
         method,
-        READ | READ_PARTIAL_RATE | READ_WINDOW_NODE | VERIFY_BATCH
+        READ | READ_BATCH | READ_PARTIAL_RATE | READ_WINDOW_NODE | VERIFY_BATCH
     )
 }
 
@@ -333,6 +336,7 @@ fn is_known_method(method: u8) -> bool {
             | NODE_ADMIN
             | BACKUP_SNAPSHOT
             | QUOTA_SCHEDULE
+            | READ_BATCH
     )
 }
 
@@ -373,6 +377,7 @@ pub(crate) fn is_gateway_method(method: u8) -> bool {
             | ENSURE_ROUTE
             | PRIMARY_WRITE
             | READ
+            | READ_BATCH
             | READ_PARTIAL_RATE
             | READ_WINDOW_NODE
             | VERIFY
@@ -394,6 +399,7 @@ fn is_retryable(method: u8) -> bool {
         ROUTING
             | HEARTBEAT
             | READ
+            | READ_BATCH
             | READ_PARTIAL_RATE
             | READ_WINDOW_NODE
             | VERIFY
@@ -919,7 +925,7 @@ impl PeerRpc {
         let mut completed = 0usize;
 
         let counter_idx = match method {
-            READ => Some(0),
+            READ | READ_BATCH => Some(0),
             READ_PARTIAL_RATE | READ_WINDOW_NODE => Some(1),
             VERIFY | VERIFY_BATCH => Some(2),
             _ => None,
@@ -1213,7 +1219,7 @@ impl PeerRpc {
                 }
                 result => {
                     let counter = match method {
-                        READ => Some(0),
+                        READ | READ_BATCH => Some(0),
                         READ_PARTIAL_RATE | READ_WINDOW_NODE => Some(1),
                         VERIFY | VERIFY_BATCH => Some(2),
                         _ => None,
@@ -3578,14 +3584,16 @@ impl Server {
             REPLICATE => Gate::Permit(try_permit(&self.replicas)?),
             KNOWN_SERIES => Gate::Permit(try_permit(&self.known_series)?),
             CARDINALITY_STATUS => Gate::Permit(try_permit(&self.governance)?),
-            READ | READ_PARTIAL_RATE | READ_WINDOW_NODE => match Arc::clone(&self.reads)
-                .try_acquire_owned()
-            {
-                Ok(permit) => Gate::Permit(permit),
-                // A few reads may wait for a read slot; any more are busy.
-                Err(TryAcquireError::NoPermits) => Gate::Waiter(try_permit(&self.read_waiters)?),
-                Err(TryAcquireError::Closed) => return Err(BUSY.into()),
-            },
+            READ | READ_BATCH | READ_PARTIAL_RATE | READ_WINDOW_NODE => {
+                match Arc::clone(&self.reads).try_acquire_owned() {
+                    Ok(permit) => Gate::Permit(permit),
+                    // A few reads may wait for a read slot; any more are busy.
+                    Err(TryAcquireError::NoPermits) => {
+                        Gate::Waiter(try_permit(&self.read_waiters)?)
+                    }
+                    Err(TryAcquireError::Closed) => return Err(BUSY.into()),
+                }
+            }
             _ => Gate::None,
         };
         Ok((gate, credit))
@@ -3876,7 +3884,13 @@ impl StreamTask {
             let call = (server.handle)(sender, method, body);
             if matches!(
                 method,
-                REPLICATE | READ | READ_PARTIAL_RATE | READ_WINDOW_NODE | BACKFILL | VERIFY_BATCH
+                REPLICATE
+                    | READ
+                    | READ_BATCH
+                    | READ_PARTIAL_RATE
+                    | READ_WINDOW_NODE
+                    | BACKFILL
+                    | VERIFY_BATCH
             ) {
                 // Never `select!` around the dispatched handler: a timeout or
                 // cancel must not release `slot`/`permit` while blocking work runs.
@@ -3983,7 +3997,7 @@ fn body_limit(method: u8) -> usize {
         BACKUP_SNAPSHOT => BACKUP_SNAPSHOT_MAX_REQUEST_BYTES,
         READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
         // A Raft snapshot travels whole, so it shares the largest data limit.
-        SNAPSHOT | PRIMARY_WRITE | REPLICATE | READ => MAX_BODY,
+        SNAPSHOT | PRIMARY_WRITE | REPLICATE | READ | READ_BATCH => MAX_BODY,
         _ => MAX_RAFT_BODY,
     }
 }
@@ -4891,6 +4905,7 @@ mod tests {
             ENSURE_ROUTE,
             PRIMARY_WRITE,
             READ,
+            READ_BATCH,
             READ_PARTIAL_RATE,
             READ_WINDOW_NODE,
             VERIFY,
@@ -4932,6 +4947,22 @@ mod tests {
             assert!(err.to_string().contains("not allowed"), "{err}");
         }
         server_task.abort();
+    }
+
+    #[test]
+    fn q5_phase2_rpc39_read_batch_method_registration_and_protocol_unchanged() {
+        assert_eq!(READ_BATCH, 39);
+        assert!(is_known_method(READ_BATCH));
+        assert!(!is_control_method(READ_BATCH));
+        assert!(!is_raft_method(READ_BATCH));
+        assert!(is_gateway_method(READ_BATCH));
+        assert!(is_retryable(READ_BATCH));
+        assert!(is_cancellable_read_method(READ_BATCH));
+        assert_eq!(body_limit(READ_BATCH), MAX_BODY);
+        assert_eq!(reply_limit(READ_BATCH), MAX_BODY);
+        // Mixed-version rolling upgrade compatibility: PEER_PROTOCOL.min must stay 1.
+        assert_eq!(peer_protocol().min, 1);
+        assert_eq!(peer_protocol().max, 1);
     }
 
     #[test]
@@ -5220,7 +5251,13 @@ mod tests {
         })
         .await;
 
-        for method in [READ, READ_PARTIAL_RATE, READ_WINDOW_NODE, VERIFY_BATCH] {
+        for method in [
+            READ,
+            READ_BATCH,
+            READ_PARTIAL_RATE,
+            READ_WINDOW_NODE,
+            VERIFY_BATCH,
+        ] {
             let flag = Arc::new(AtomicBool::new(false));
             let c = client.clone();
             let f = Arc::clone(&flag);

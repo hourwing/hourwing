@@ -48,7 +48,7 @@ const HWNW_MAGIC: &[u8] = b"HWNW\x01";
 struct RecordedRpc {
     method: u8,
     tablets: Vec<TabletId>,
-    read_minimum: Option<ReadWatermark>,
+    read_minimums: Vec<(TabletId, ReadWatermark)>,
     verify_tickets: Vec<(TabletId, ReadWatermark)>,
 }
 
@@ -171,14 +171,12 @@ struct WireNodeWindow {
     more: Vec<(ScopeGroupId, TabletId, ReadWatermark)>,
 }
 
+type TabletWatermarks = Vec<(TabletId, ReadWatermark)>;
+
 fn extract_rpc_metadata(
     method: u8,
     body: &[u8],
-) -> (
-    Vec<TabletId>,
-    Option<ReadWatermark>,
-    Vec<(TabletId, ReadWatermark)>,
-) {
+) -> (Vec<TabletId>, TabletWatermarks, TabletWatermarks) {
     match method {
         peer_rpc::READ_WINDOW_NODE => {
             let req: WireNodeWindow =
@@ -186,16 +184,31 @@ fn extract_rpc_metadata(
             let mut out = Vec::with_capacity(1 + req.more.len());
             out.push(req.plan.tablet);
             out.extend(req.more.into_iter().map(|(_, tablet, _)| tablet));
-            (out, None, Vec::new())
+            (out, Vec::new(), Vec::new())
         }
         peer_rpc::READ_PARTIAL_RATE => {
             let req: RateRequest =
                 serde_json::from_slice(body).expect("valid READ_PARTIAL_RATE payload");
-            (vec![req.tablet], Some(req.minimum), Vec::new())
+            (
+                vec![req.tablet],
+                vec![(req.tablet, req.minimum)],
+                Vec::new(),
+            )
         }
         peer_rpc::READ => {
             let req: ReadRequest = serde_json::from_slice(body).expect("valid READ payload");
-            (vec![req.tablet], Some(req.minimum), Vec::new())
+            (
+                vec![req.tablet],
+                vec![(req.tablet, req.minimum)],
+                Vec::new(),
+            )
+        }
+        peer_rpc::READ_BATCH => {
+            let req: ReadBatchRequest =
+                serde_json::from_slice(body).expect("valid READ_BATCH payload");
+            let read_minimums = req.target_minimums();
+            let tablets = read_minimums.iter().map(|&(tablet, _)| tablet).collect();
+            (tablets, read_minimums, Vec::new())
         }
         peer_rpc::VERIFY_BATCH => {
             let tickets: Vec<ProductReadTicket> =
@@ -205,18 +218,18 @@ fn extract_rpc_metadata(
                 .into_iter()
                 .map(|t| (t.ticket.tablet_id, t.ticket.watermark))
                 .collect();
-            (tablets, None, verify_tickets)
+            (tablets, Vec::new(), verify_tickets)
         }
         peer_rpc::VERIFY => {
             let ticket: ProductReadTicket =
                 serde_json::from_slice(body).expect("valid VERIFY payload");
             (
                 vec![ticket.ticket.tablet_id],
-                None,
+                Vec::new(),
                 vec![(ticket.ticket.tablet_id, ticket.ticket.watermark)],
             )
         }
-        _ => (Vec::new(), None, Vec::new()),
+        _ => (Vec::new(), Vec::new(), Vec::new()),
     }
 }
 
@@ -534,7 +547,7 @@ impl MixedWindowCluster {
                     let node_log = Arc::clone(&node_log);
                     let node_trace = Arc::clone(&node_trace);
                     async move {
-                        let (tablets, read_minimum, verify_tickets) =
+                        let (tablets, read_minimums, verify_tickets) =
                             extract_rpc_metadata(method, &body);
                         node_log
                             .lock()
@@ -543,7 +556,7 @@ impl MixedWindowCluster {
                             .push(RecordedRpc {
                                 method,
                                 tablets: tablets.clone(),
-                                read_minimum,
+                                read_minimums,
                                 verify_tickets,
                             });
 
@@ -554,13 +567,13 @@ impl MixedWindowCluster {
                         let mode = behavior.read().clone();
                         match (method, mode) {
                             (
-                                peer_rpc::READ_WINDOW_NODE,
+                                peer_rpc::READ_WINDOW_NODE | peer_rpc::READ_BATCH,
                                 PeerBehavior::LegacyReject33Accept12 { error }
                                 | PeerBehavior::LegacyReject33Decline12 { rpc33_error: error }
                                 | PeerBehavior::LegacyReject33And12 { rpc33_error: error },
                             ) => Err(error.to_owned()),
                             (
-                                peer_rpc::READ_WINDOW_NODE,
+                                peer_rpc::READ_WINDOW_NODE | peer_rpc::READ_BATCH,
                                 PeerBehavior::Reject33Accept12ThenFailVerifyOnTablet { .. }
                                 | PeerBehavior::Reject33And12ThenFailReadOnTablet { .. }
                                 | PeerBehavior::Reject33And12ThenFailVerifyOnTablet { .. }
@@ -671,7 +684,7 @@ impl MixedWindowCluster {
                                 peer_rpc::reply(Ok(RateReply::Timeout)).map_err(|e| e.to_string())
                             }
                             (
-                                peer_rpc::READ,
+                                peer_rpc::READ | peer_rpc::READ_BATCH,
                                 PeerBehavior::Reject33And12ThenFailReadOnTablet {
                                     fail_tablet,
                                     error,
@@ -690,7 +703,7 @@ impl MixedWindowCluster {
                             }
                             (_, mode) => {
                                 if let (
-                                    peer_rpc::READ,
+                                    peer_rpc::READ | peer_rpc::READ_BATCH,
                                     PeerBehavior::NotifyReadOnTablet { tablet, entered },
                                 ) = (method, &mode)
                                 {
@@ -853,6 +866,28 @@ impl MixedWindowCluster {
             .into_iter()
             .filter(|r| r.method == method)
             .count()
+    }
+
+    fn ordinary_read_tablets(&self, node_id: u64) -> BTreeSet<TabletId> {
+        self.recorded(node_id)
+            .into_iter()
+            .filter(|r| r.method == peer_rpc::READ || r.method == peer_rpc::READ_BATCH)
+            .flat_map(|r| r.tablets)
+            .collect()
+    }
+
+    fn ordinary_read_count(&self, node_id: u64) -> usize {
+        self.method_count(node_id, peer_rpc::READ)
+            + self.method_count(node_id, peer_rpc::READ_BATCH)
+    }
+
+    fn ordinary_read_minimums(&self, node_id: u64, tablet: TabletId) -> Vec<ReadWatermark> {
+        self.recorded(node_id)
+            .into_iter()
+            .filter(|r| r.method == peer_rpc::READ || r.method == peer_rpc::READ_BATCH)
+            .flat_map(|r| r.read_minimums)
+            .filter_map(|(tid, wm)| (tid == tablet).then_some(wm))
+            .collect()
     }
 
     async fn ingest(&self, raw_write: Vec<u8>) {
@@ -1532,8 +1567,8 @@ async fn mixed_version_range_fallback_to_ordinary_read_matches_ground_truth_acro
         );
         assert_eq!(cluster.method_count(1, peer_rpc::READ_PARTIAL_RATE), 0);
         assert_eq!(cluster.method_count(2, peer_rpc::READ_PARTIAL_RATE), 0);
-        assert_eq!(cluster.method_count(1, peer_rpc::READ), 0);
-        assert_eq!(cluster.method_count(2, peer_rpc::READ), 0);
+        assert_eq!(cluster.ordinary_read_count(1), 0);
+        assert_eq!(cluster.ordinary_read_count(2), 0);
         assert_eq!(
             cluster.tablets_for_method(1, peer_rpc::VERIFY_BATCH),
             all_n1
@@ -1622,7 +1657,7 @@ async fn mixed_version_range_fallback_to_ordinary_read_matches_ground_truth_acro
 
             // Verify exact wire sequence & complete shard coverage including empty shard T4:
             // 1) Node 1 served RPC 33 on [T1, T2], then after Node 2 declined, coordinator
-            //    discarded Node 1's partials and issued ordinary READ (RPC 9) + VERIFY_BATCH
+            //    discarded Node 1's partials and issued ordinary READ_BATCH (RPC 39) + VERIFY_BATCH
             //    across [T1, T2].
             assert_eq!(
                 cluster.tablets_for_method(1, peer_rpc::READ_WINDOW_NODE),
@@ -1635,7 +1670,7 @@ async fn mixed_version_range_fallback_to_ordinary_read_matches_ground_truth_acro
                 "{mode_name} Node 1 must not receive RPC 12 for {expr}"
             );
             assert_eq!(
-                cluster.tablets_for_method(1, peer_rpc::READ),
+                cluster.ordinary_read_tablets(1),
                 all_n1,
                 "{mode_name} Node 1 ordinary READ coverage for {expr}"
             );
@@ -1646,8 +1681,9 @@ async fn mixed_version_range_fallback_to_ordinary_read_matches_ground_truth_acro
             );
 
             // 2) Node 2 received RPC 33 ONCE covering [T3, T4] -> fell back to RPC 12 on T3 ->
-            //    aborted partial fanout -> received ordinary READ (RPC 9) covering BOTH T3 and
-            //    empty shard T4 -> VERIFY_BATCH covering BOTH T3 and T4.
+            //    aborted partial fanout -> tried READ_BATCH (RPC 39) once and downgraded to
+            //    ordinary READ (RPC 9) covering BOTH T3 and empty shard T4 -> VERIFY_BATCH
+            //    covering BOTH T3 and T4.
             assert_eq!(
                 cluster.method_count(2, peer_rpc::READ_WINDOW_NODE),
                 1,
@@ -1683,6 +1719,7 @@ async fn mixed_version_range_fallback_to_ordinary_read_matches_ground_truth_acro
                 vec![
                     peer_rpc::READ_WINDOW_NODE,
                     peer_rpc::READ_PARTIAL_RATE,
+                    peer_rpc::READ_BATCH,
                     peer_rpc::READ,
                     peer_rpc::READ,
                     peer_rpc::VERIFY_BATCH,
@@ -1741,7 +1778,7 @@ async fn mixed_version_range_fallback_to_ordinary_read_matches_ground_truth_acro
                         .unwrap_or_else(|e| {
                             panic!("{mode_name} instant@{eval_ts_ms} failed for {expr}: {e:?}")
                         });
-                assert_eq!(cluster.tablets_for_method(1, peer_rpc::READ), all_n1);
+                assert_eq!(cluster.ordinary_read_tablets(1), all_n1);
                 assert_eq!(cluster.tablets_for_method(2, peer_rpc::READ), all_n2);
                 assert_eq!(
                     cluster.tablets_for_method(1, peer_rpc::VERIFY_BATCH),
@@ -1859,7 +1896,7 @@ async fn mixed_version_rpc33_unsupported_falls_back_to_rpc12_per_tablet_without_
                 cluster.tablets_for_method(2, peer_rpc::READ_PARTIAL_RATE),
                 all_n2
             );
-            assert_eq!(cluster.method_count(2, peer_rpc::READ), 0);
+            assert_eq!(cluster.ordinary_read_count(2), 0);
             assert_eq!(
                 cluster.tablets_for_method(2, peer_rpc::VERIFY_BATCH),
                 all_n2
@@ -1993,12 +2030,12 @@ async fn normal_rpc33_and_rpc12_errors_and_timeouts_fail_closed_without_ordinary
             "{label}: must NOT fall back to RPC 12"
         );
         assert_eq!(
-            cluster.method_count(1, peer_rpc::READ),
+            cluster.ordinary_read_count(1),
             0,
             "{label}: Node 1 must NOT fall back to ordinary READ"
         );
         assert_eq!(
-            cluster.method_count(2, peer_rpc::READ),
+            cluster.ordinary_read_count(2),
             0,
             "{label}: Node 2 must NOT fall back to ordinary READ"
         );
@@ -2047,12 +2084,12 @@ async fn normal_rpc33_and_rpc12_errors_and_timeouts_fail_closed_without_ordinary
             "{label}: Node 2 must stop after RPC 12 error"
         );
         assert_eq!(
-            cluster.method_count(1, peer_rpc::READ),
+            cluster.ordinary_read_count(1),
             0,
             "{label}: Node 1 must NOT issue ordinary READ"
         );
         assert_eq!(
-            cluster.method_count(2, peer_rpc::READ),
+            cluster.ordinary_read_count(2),
             0,
             "{label}: Node 2 must NOT issue ordinary READ"
         );
@@ -2114,12 +2151,12 @@ async fn missing_or_mismatched_receipts_in_rpc33_never_masquerade_as_success() {
             "{label}: receipt mismatch must not downgrade to RPC 12"
         );
         assert_eq!(
-            cluster.method_count(1, peer_rpc::READ),
+            cluster.ordinary_read_count(1),
             0,
             "{label}: receipt mismatch must not downgrade to ordinary READ"
         );
         assert_eq!(
-            cluster.method_count(2, peer_rpc::READ),
+            cluster.ordinary_read_count(2),
             0,
             "{label}: receipt mismatch must not downgrade to ordinary READ"
         );
@@ -2291,7 +2328,7 @@ async fn live_rolling_upgrade_from_ordinary_fallback_to_rpc12_to_rpc33_keeps_pro
         cluster.tablets_for_method(2, peer_rpc::READ_PARTIAL_RATE),
         all_n2
     );
-    assert_eq!(cluster.method_count(2, peer_rpc::READ), 0);
+    assert_eq!(cluster.ordinary_read_count(2), 0);
     let _ = gw_stage2.close();
 
     // Stage 3: Node 2 upgraded to full new build (both nodes serve RPC 33 batched HWNW frames).
@@ -2311,7 +2348,7 @@ async fn live_rolling_upgrade_from_ordinary_fallback_to_rpc12_to_rpc33_keeps_pro
         all_n2
     );
     assert_eq!(cluster.method_count(2, peer_rpc::READ_PARTIAL_RATE), 0);
-    assert_eq!(cluster.method_count(2, peer_rpc::READ), 0);
+    assert_eq!(cluster.ordinary_read_count(2), 0);
     let _ = gw_stage3.close();
 
     assert_eq!(stage1_first, stage2);

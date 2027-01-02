@@ -1002,10 +1002,12 @@ pub(crate) fn extract_read_scope(method: u8, body: &[u8]) -> ScopeId {
     }
 
     match method {
-        crate::peer_rpc::READ => serde_json::from_slice::<PeekRead>(body)
-            .ok()
-            .and_then(|r| r.scopes.first().copied())
-            .unwrap_or(ScopeId::DEFAULT),
+        crate::peer_rpc::READ | crate::peer_rpc::READ_BATCH => {
+            serde_json::from_slice::<PeekRead>(body)
+                .ok()
+                .and_then(|r| r.scopes.first().copied())
+                .unwrap_or(ScopeId::DEFAULT)
+        }
         crate::peer_rpc::READ_PARTIAL_RATE => serde_json::from_slice::<PeekRate>(body)
             .map(|r| r.scope)
             .unwrap_or(ScopeId::DEFAULT),

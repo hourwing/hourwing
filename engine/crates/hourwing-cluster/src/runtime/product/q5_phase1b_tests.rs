@@ -121,6 +121,11 @@ fn q5_phase1b_coordinator_remote_reads_pipeline_on_single_link() {
                                 })
                                 .await?
                         }
+                        peer_rpc::READ_BATCH => {
+                            // Simulate a pre-READ_BATCH peer so this regression continues
+                            // verifying Phase 1B B-Zero-b READ(9) pipelining on fallback.
+                            Err("unknown peer RPC method".into())
+                        }
                         peer_rpc::READ => {
                             let now_in = cur.fetch_add(1, Ordering::AcqRel) + 1;
                             peak.fetch_max(now_in, Ordering::AcqRel);

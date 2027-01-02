@@ -23,6 +23,8 @@ mod move_evidence;
 mod partial_rate;
 #[cfg(test)]
 mod q5_phase1b_tests;
+#[cfg(test)]
+mod q5_phase2_readbatch_tests;
 pub(crate) mod repair;
 pub(crate) mod scheduler;
 mod wire;
@@ -570,6 +572,52 @@ pub(crate) struct ReadRequest {
 impl ReadRequest {
     pub(crate) fn primary_scope(&self) -> ScopeId {
         self.scopes.first().copied().unwrap_or(ScopeId::DEFAULT)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ReadBatchTarget {
+    group: ScopeGroupId,
+    tablet: TabletId,
+    minimum: ReadWatermark,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ReadBatchRequest {
+    targets: Vec<ReadBatchTarget>,
+    scopes: Vec<ScopeId>,
+    range: TimeRange,
+    #[serde(default)]
+    selection: ReadSelection,
+    #[serde(default)]
+    binary_reply: bool,
+}
+
+impl ReadBatchRequest {
+    pub(crate) fn primary_scope(&self) -> ScopeId {
+        self.scopes.first().copied().unwrap_or(ScopeId::DEFAULT)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn target_minimums(&self) -> Vec<(TabletId, ReadWatermark)> {
+        self.targets
+            .iter()
+            .map(|target| (target.tablet, target.minimum))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+static TEST_READ_BATCH_SOFT_CAP: Mutex<BTreeMap<usize, usize>> =
+    parking_lot::const_mutex(BTreeMap::new());
+
+#[cfg(test)]
+pub(super) struct ReadBatchSoftCapGuard(usize);
+
+#[cfg(test)]
+impl Drop for ReadBatchSoftCapGuard {
+    fn drop(&mut self) {
+        TEST_READ_BATCH_SOFT_CAP.lock().remove(&self.0);
     }
 }
 
@@ -3954,31 +4002,164 @@ impl ClusterRuntime {
             Vec<(usize, PlannedTabletRead, Instant, ReadReply)>,
             ClusterHttpError,
         > {
-            let requests: Vec<&ReadRequest> = items.iter().map(|(_, _, req)| req).collect();
-            let replies = rpc
-                .call_queries_pipelined(target.0, peer_rpc::READ, &requests, memory, cancel)
-                .map_err(|(fail_idx, error)| {
-                    let error = query_rpc_error("committed read RPC", error);
-                    if error.message.strip_prefix("committed read RPC: ")
-                        == Some(COVERAGE_UNAVAILABLE)
-                    {
-                        if let Some((_, planned, request)) = items.get(fail_idx) {
-                            tracing::debug!(target: READ_TRACE, parent: None,
-                                gateway = rpc.id, node = target.0, tablet = request.tablet.0,
-                                requested_epoch = request.minimum.epoch.0, minimum = request.minimum.committed_seq.0,
-                                catalog, fanout = total_reads, planned = planned.watermark.committed_seq.0,
-                                fallback = planned.historical_fallback.is_some(),
-                                export = matches!(request.selection, ReadSelection::Matched { engine: MatcherEngine::Export, .. }),
-                                full_range = request.range.min_ts == i64::MIN && request.range.max_ts == i64::MAX,
-                                "committed read plan rejected");
+            let log_coverage_rejection = |planned: &PlannedTabletRead, request: &ReadRequest| {
+                tracing::debug!(target: READ_TRACE, parent: None,
+                    gateway = rpc.id, node = target.0, tablet = request.tablet.0,
+                    requested_epoch = request.minimum.epoch.0, minimum = request.minimum.committed_seq.0,
+                    catalog, fanout = total_reads, planned = planned.watermark.committed_seq.0,
+                    fallback = planned.historical_fallback.is_some(),
+                    export = matches!(request.selection, ReadSelection::Matched { engine: MatcherEngine::Export, .. }),
+                    full_range = request.range.min_ts == i64::MIN && request.range.max_ts == i64::MAX,
+                    "committed read plan rejected");
+            };
+            let run_pipelined = |slice: Vec<(usize, PlannedTabletRead, ReadRequest)>| -> Result<
+                Vec<(usize, PlannedTabletRead, Instant, ReadReply)>,
+                ClusterHttpError,
+            > {
+                let requests: Vec<&ReadRequest> = slice.iter().map(|(_, _, req)| req).collect();
+                let replies = rpc
+                    .call_queries_pipelined(target.0, peer_rpc::READ, &requests, memory, cancel)
+                    .map_err(|(fail_idx, error)| {
+                        let error = query_rpc_error("committed read RPC", error);
+                        if error.message.strip_prefix("committed read RPC: ")
+                            == Some(COVERAGE_UNAVAILABLE)
+                        {
+                            if let Some((_, planned, request)) = slice.get(fail_idx) {
+                                log_coverage_rejection(planned, request);
+                            }
+                        }
+                        error
+                    })?;
+                let mut out = Vec::with_capacity(slice.len());
+                for ((idx, planned, request), (sent, raw)) in slice.into_iter().zip(replies) {
+                    let reply =
+                        decode_peer_read(rpc, memory, &planned, &request, &raw, inspection)?;
+                    out.push((idx, planned, sent, reply));
+                }
+                Ok(out)
+            };
+
+            if items.len() <= 1 {
+                return run_pipelined(items);
+            }
+
+            let mut out = Vec::with_capacity(items.len());
+            let mut remaining = items;
+            while !remaining.is_empty() {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Err(ClusterHttpError::cancelled());
+                }
+                let run_len = {
+                    let first_req = &remaining[0].2;
+                    remaining
+                        .iter()
+                        .take(wire::MAX_READ_BATCH_TARGETS)
+                        .take_while(|(_, _, req)| {
+                            req.scopes == first_req.scopes
+                                && req.range == first_req.range
+                                && req.binary_reply == first_req.binary_reply
+                        })
+                        .count()
+                };
+                if run_len <= 1 {
+                    let tail = remaining.split_off(1);
+                    out.extend(run_pipelined(remaining)?);
+                    remaining = tail;
+                    continue;
+                }
+                let batch_req = ReadBatchRequest {
+                    targets: remaining[..run_len]
+                        .iter()
+                        .map(|(_, _, req)| ReadBatchTarget {
+                            group: req.group,
+                            tablet: req.tablet,
+                            minimum: req.minimum,
+                        })
+                        .collect(),
+                    scopes: remaining[0].2.scopes.clone(),
+                    range: remaining[0].2.range,
+                    selection: remaining[0].2.selection.clone(),
+                    binary_reply: remaining[0].2.binary_reply,
+                };
+                let sent = Instant::now();
+                match rpc.call_query_with_cancel(
+                    target.0,
+                    peer_rpc::READ_BATCH,
+                    &batch_req,
+                    memory,
+                    cancel,
+                ) {
+                    Ok(raw) => {
+                        if !wire::is_binary_read_batch_reply(&raw) {
+                            let err = match peer_rpc::decode_reply::<()>(raw.as_ref()) {
+                                Err(err) => err,
+                                Ok(()) => std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "unexpected non-binary read batch reply",
+                                ),
+                            };
+                            if matches!(
+                                err.to_string().as_str(),
+                                "unknown peer RPC method" | "unknown data-plane RPC"
+                            ) {
+                                out.extend(run_pipelined(remaining)?);
+                                return Ok(out);
+                            }
+                            return Err(query_rpc_error("committed read RPC", err));
+                        }
+                        let decoded =
+                            wire::decode_read_batch_reply(&raw, run_len, memory, inspection)
+                                .map_err(|e| match e {
+                                    wire::ReadReplyError::Decode(message) => {
+                                        query_rpc_error("committed read RPC decode", message)
+                                    }
+                                    wire::ReadReplyError::Admission(error) => error,
+                                })?;
+                        match decoded {
+                            wire::DecodedReadBatch::Replies(replies) => {
+                                if replies.is_empty() {
+                                    // First tablet alone exceeded batch soft cap: fall back cleanly
+                                    // to per-tablet pipelined READ(9) without risking outbound cap.
+                                    out.extend(run_pipelined(remaining)?);
+                                    return Ok(out);
+                                }
+                                let completed = replies.len();
+                                let tail = remaining.split_off(completed);
+                                for ((idx, planned, _), reply) in remaining.into_iter().zip(replies)
+                                {
+                                    out.push((idx, planned, sent, reply));
+                                }
+                                remaining = tail;
+                            }
+                            wire::DecodedReadBatch::TabletError { index, message } => {
+                                let error = query_rpc_error(
+                                    "committed read RPC",
+                                    std::io::Error::other(message),
+                                );
+                                if error.message.strip_prefix("committed read RPC: ")
+                                    == Some(COVERAGE_UNAVAILABLE)
+                                {
+                                    if let Some((_, planned, request)) = remaining.get(index) {
+                                        log_coverage_rejection(planned, request);
+                                    }
+                                }
+                                return Err(error);
+                            }
                         }
                     }
-                    error
-                })?;
-            let mut out = Vec::with_capacity(items.len());
-            for ((idx, planned, request), (sent, raw)) in items.into_iter().zip(replies) {
-                let reply = decode_peer_read(rpc, memory, &planned, &request, &raw, inspection)?;
-                out.push((idx, planned, sent, reply));
+                    // Pre-READ_BATCH peer refuses RPC 39 before evaluating it: transparently
+                    // downgrade to Phase 1B pipelined READ(9) with zero errors.
+                    Err(e)
+                        if matches!(
+                            e.to_string().as_str(),
+                            "unknown peer RPC method" | "unknown data-plane RPC"
+                        ) =>
+                    {
+                        out.extend(run_pipelined(remaining)?);
+                        return Ok(out);
+                    }
+                    Err(e) => return Err(query_rpc_error("committed read RPC", e)),
+                }
             }
             Ok(out)
         };
@@ -4151,17 +4332,13 @@ impl ClusterRuntime {
         inspection_budget: Option<&Mutex<StreamReadBudget>>,
         cancel: Option<&AtomicBool>,
     ) -> Result<ReadReply, ClusterHttpError> {
-        let check_cancel = || -> Result<(), ClusterHttpError> {
-            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                self.record_storage_read_cancelled_in_scan();
-                return Err(ClusterHttpError::cancelled());
-            }
-            Ok(())
-        };
-        check_cancel()?;
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            self.record_storage_read_cancelled_in_scan();
+            return Err(ClusterHttpError::cancelled());
+        }
         let (id, node) = self.product_node()?;
         let snapshot = self.refresh_snapshot()?;
-        let mut budget = StreamReadBudget::for_selection(&request.selection);
+        let base_budget = StreamReadBudget::for_selection(&request.selection);
         let inspect = matches!(
             request.selection,
             ReadSelection::Definitions | ReadSelection::TimeBounds
@@ -4173,6 +4350,54 @@ impl ClusterRuntime {
         }
         let discovery = request.selection.is_discovery();
         let selection = request.selection.compile(request.range)?;
+        self.read_tablet_with_shared_context(
+            id,
+            node,
+            &snapshot,
+            gateway,
+            ReadBatchTarget {
+                group: request.group,
+                tablet: request.tablet,
+                minimum: request.minimum,
+            },
+            &request.scopes,
+            request.range,
+            inspect,
+            stats_window,
+            discovery,
+            selection.as_ref(),
+            base_budget,
+            inspection_budget,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_tablet_with_shared_context(
+        &self,
+        id: NodeId,
+        node: &StorageNode,
+        snapshot: &RoutingTableSnapshot,
+        gateway: u64,
+        target: ReadBatchTarget,
+        scopes: &[ScopeId],
+        range: TimeRange,
+        inspect: bool,
+        stats_window: Option<TimeRange>,
+        discovery: bool,
+        selection: Option<&crate::runtime::read_selection::CompiledReadSelection>,
+        mut budget: StreamReadBudget,
+        inspection_budget: Option<&Mutex<StreamReadBudget>>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ReadReply, ClusterHttpError> {
+        let check_cancel = || -> Result<(), ClusterHttpError> {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                self.record_storage_read_cancelled_in_scan();
+                return Err(ClusterHttpError::cancelled());
+            }
+            Ok(())
+        };
+        check_cancel()?;
         const IN_FLIGHT_COMMIT_WAIT: Duration = Duration::from_millis(250);
         enum ReadPinOutcome<T> {
             Ready(T),
@@ -4188,9 +4413,9 @@ impl ClusterRuntime {
                 let pool = node.pool.read();
                 check_product_storage_health(&pool)?;
                 let fence = pool
-                    .tablet_fence_state(request.tablet)
+                    .tablet_fence_state(target.tablet)
                     .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
-                let Some(route) = active_primary(&snapshot, request.group, id, fence) else {
+                let Some(route) = active_primary(snapshot, target.group, id, fence) else {
                     return Err(ClusterHttpError::unavailable(
                         "read primary placement unavailable",
                     ));
@@ -4198,17 +4423,17 @@ impl ClusterRuntime {
                 let required = route
                     .secondary
                     .as_ref()
-                    .map_or(request.minimum.committed_seq, |secondary| {
-                        secondary.committed_seq.max(request.minimum.committed_seq)
+                    .map_or(target.minimum.committed_seq, |secondary| {
+                        secondary.committed_seq.max(target.minimum.committed_seq)
                     });
                 let cov = pool
-                    .tablet_coverage(request.tablet)
+                    .tablet_coverage(target.tablet)
                     .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
-                let current = fence.installed_epoch == request.minimum.epoch;
+                let current = fence.installed_epoch == target.minimum.epoch;
                 let coverage = (current && fence.committed_seq >= required)
-                    .then(|| cov.evaluate_query(fence.committed_seq, request.range));
+                    .then(|| cov.evaluate_query(fence.committed_seq, range));
                 if !matches!(coverage, Some(CoverageCheck::Complete)) {
-                    if fence.installed_epoch == request.minimum.epoch
+                    if fence.installed_epoch == target.minimum.epoch
                         && fence.committed_seq < required
                         && fence.durable_seq >= required
                         && Instant::now() < commit_wait_deadline
@@ -4241,8 +4466,8 @@ impl ClusterRuntime {
                             Some(CoverageCheck::Complete) => "complete",
                         };
                         tracing::debug!(target: READ_TRACE, parent: None,
-                            gateway, node = id.0, tablet = request.tablet.0,
-                            requested_epoch = request.minimum.epoch.0, minimum = request.minimum.committed_seq.0,
+                            gateway, node = id.0, tablet = target.tablet.0,
+                            requested_epoch = target.minimum.epoch.0, minimum = target.minimum.committed_seq.0,
                             catalog = snapshot.catalog_version(), installed_epoch,
                             secondary = route.secondary.as_ref().map(|s| s.committed_seq.0),
                             required = required.0, committed, durable, manifest,
@@ -4255,24 +4480,23 @@ impl ClusterRuntime {
                 } else {
                     let leases = node.leases.read();
                     let ticket = leases
-                        .get(&request.tablet)
+                        .get(&target.tablet)
                         .ok_or_else(|| ClusterHttpError::unavailable("read lease missing"))?
                         .check_before_read(
-                            request.minimum.epoch,
+                            target.minimum.epoch,
                             fence.committed_seq,
                             Some(required),
                             self.clock.as_ref(),
                         )
                         .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
-                    let views = request
-                        .scopes
+                    let views = scopes
                         .iter()
                         .copied()
                         .map(|scope| {
-                            let view = match &selection {
+                            let view = match selection {
                                 Some(selection) => pool
                                     .open_selected_read_view(
-                                        request.tablet,
+                                        target.tablet,
                                         scope,
                                         ticket.watermark,
                                         selection.windows(),
@@ -4280,14 +4504,14 @@ impl ClusterRuntime {
                                     .map(|view| PrimaryDiskRead::Selected(scope, view)),
                                 None if inspect => pool
                                     .open_inspection_read(
-                                        request.tablet,
+                                        target.tablet,
                                         scope,
                                         ticket.watermark,
                                         stats_window,
                                     )
                                     .map(|pin| PrimaryDiskRead::Inspection(scope, pin)),
                                 None => pool
-                                    .open_read_view(request.tablet, scope, ticket.watermark)
+                                    .open_read_view(target.tablet, scope, ticket.watermark)
                                     .map(PrimaryDiskRead::FullDirectory),
                             };
                             view.map_err(|e| ClusterHttpError::unavailable(e.to_string()))
@@ -4339,7 +4563,7 @@ impl ClusterRuntime {
                         }
                         budget.charge_series_and_labels(&definition.canonical_labels)?;
                         let rows = disk
-                            .query_series_samples(definition.series_id, request.range)
+                            .query_series_samples(definition.series_id, range)
                             .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
                         budget.charge_samples(&rows)?;
                         reserve_one(&mut series, &mut held)?;
@@ -4350,7 +4574,7 @@ impl ClusterRuntime {
                 }
                 PrimaryDiskRead::Selected(scope, disk) => {
                     has_label_aliases |= disk.has_label_aliases();
-                    let selection = selection.as_ref().ok_or_else(|| {
+                    let selection = selection.ok_or_else(|| {
                         ClusterHttpError::internal("selected read missing its matchers")
                     })?;
                     let candidates = if discovery {
@@ -4396,7 +4620,7 @@ impl ClusterRuntime {
             });
         }
         check_cancel()?;
-        let lease = self.ticket_lease(request.group, ticket, self.product()?);
+        let lease = self.ticket_lease(target.group, ticket, self.product()?);
         self.receive_verify(&lease.ticket)?;
         check_cancel()?;
         Ok(ReadReply {
@@ -4404,6 +4628,28 @@ impl ClusterRuntime {
             views,
             has_label_aliases,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn override_read_batch_soft_cap(&self, cap: usize) -> ReadBatchSoftCapGuard {
+        let key = self as *const Self as usize;
+        TEST_READ_BATCH_SOFT_CAP.lock().insert(key, cap);
+        ReadBatchSoftCapGuard(key)
+    }
+
+    fn read_batch_reply_soft_cap(&self) -> usize {
+        #[cfg(test)]
+        {
+            let key = self as *const Self as usize;
+            if let Some(&cap) = TEST_READ_BATCH_SOFT_CAP.lock().get(&key) {
+                return cap;
+            }
+        }
+        // PeerRpc::serve_budgeted sets conn_outbound_bytes = (query_bytes / 4).clamp(2 MiB, 32 MiB).
+        // Capping each READ_BATCH reply at <= half of conn_outbound_bytes (1..8 MiB) prevents wide
+        // Q2/Q3 or export batches from tripping PeerRpc's per-connection outbound cap.
+        let conn_outbound = (self.config().memory.query_bytes() / 4).clamp(2 << 20, 32 << 20);
+        (conn_outbound / 2).clamp(1 << 20, 8 << 20)
     }
 
     pub(super) fn receive_verify(
@@ -4653,6 +4899,10 @@ impl ClusterRuntime {
                 let req: ReadRequest = parse(body)?;
                 return self.product_read_response_with_cancel(from, req, cancel);
             }
+            peer_rpc::READ_BATCH => {
+                let req: ReadBatchRequest = parse(body)?;
+                return self.product_read_batch_response_with_cancel(from, req, cancel);
+            }
             peer_rpc::METADATA_READ => {
                 let (scope, metric): (ScopeId, Option<String>) = parse(body)?;
                 peer_rpc::reply(Ok(self.local_metadata(scope, metric.as_deref())))
@@ -4711,6 +4961,105 @@ impl ClusterRuntime {
         }
         .map_err(|e| e.to_string())?;
         held.bind(raw).map_err(|_| QUERY_BUSY.to_owned())
+    }
+
+    pub(crate) fn product_read_batch_response_with_cancel(
+        &self,
+        from: u64,
+        req: ReadBatchRequest,
+        cancel: Option<&peer_rpc::StreamCancel>,
+    ) -> Result<bytes::Bytes, String> {
+        let cancel_flag = cancel.map(peer_rpc::StreamCancel::flag);
+        let check_cancel = || -> Result<(), String> {
+            if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                self.record_storage_read_cancelled_in_scan();
+                return Err("query cancelled".to_owned());
+            }
+            Ok(())
+        };
+        check_cancel()?;
+        if req.targets.is_empty() || req.targets.len() > wire::MAX_READ_BATCH_TARGETS {
+            return Err("invalid read batch target count".to_owned());
+        }
+        if !req.binary_reply {
+            return Err("read batch requires binary reply".to_owned());
+        }
+        let (id, node) = self.product_node().map_err(|e| e.message)?;
+        let snapshot = self.refresh_snapshot().map_err(|e| e.message)?;
+        let base_budget = StreamReadBudget::for_selection(&req.selection);
+        let inspect = matches!(
+            req.selection,
+            ReadSelection::Definitions | ReadSelection::TimeBounds
+        );
+        let stats_window = matches!(req.selection, ReadSelection::TimeBounds).then_some(req.range);
+        if let Ok(product) = self.product() {
+            product.writes.record_query();
+        }
+        let discovery = req.selection.is_discovery();
+        let compiled = req.selection.compile(req.range).map_err(|e| e.message)?;
+        let soft_cap = self.read_batch_reply_soft_cap();
+
+        let mut held = self.query_memory.reservation();
+        let mut out = wire::begin_read_batch_reply(&mut held).map_err(|_| QUERY_BUSY.to_owned())?;
+        let mut completed = 0usize;
+
+        for (idx, target) in req.targets.into_iter().enumerate() {
+            check_cancel()?;
+            if idx > 0 && out.len() >= soft_cap {
+                break;
+            }
+            match self.read_tablet_with_shared_context(
+                id,
+                node,
+                &snapshot,
+                from,
+                target,
+                &req.scopes,
+                req.range,
+                inspect,
+                stats_window,
+                discovery,
+                compiled.as_ref(),
+                base_budget,
+                None,
+                cancel_flag,
+            ) {
+                Ok(reply) => {
+                    check_cancel()?;
+                    let before_len = out.len();
+                    let encode_res =
+                        wire::append_read_batch_reply_entry(&mut out, &reply, &mut held);
+                    drop(reply);
+                    encode_res.map_err(|e| e.to_string())?;
+                    if out.len() > soft_cap {
+                        out.truncate(before_len);
+                        if idx == 0 {
+                            completed = 0;
+                        }
+                        break;
+                    }
+                    completed += 1;
+                }
+                Err(err) if err.error_type == "cancelled" => {
+                    return Err("query cancelled".to_owned());
+                }
+                Err(err) if err.message == QUERY_BUSY => {
+                    return Err(QUERY_BUSY.to_owned());
+                }
+                Err(err) => {
+                    drop(out);
+                    drop(held);
+                    let mut err_held = self.query_memory.reservation();
+                    let encoded =
+                        wire::encode_read_batch_tablet_error(idx, &err.message, &mut err_held)
+                            .map_err(|_| QUERY_BUSY.to_owned())?;
+                    return err_held.bind(encoded).map_err(|_| QUERY_BUSY.to_owned());
+                }
+            }
+        }
+        check_cancel()?;
+        wire::finish_read_batch_reply(&mut out, completed);
+        held.bind(out).map_err(|_| QUERY_BUSY.to_owned())
     }
 
     pub(crate) fn product_scheduler(&self) -> Result<Arc<StorageScheduler>, ClusterHttpError> {

@@ -427,13 +427,8 @@ async fn export_coverage_matrix_in_flight_publish_not_durable_and_placement_hand
         cluster.take_read_trace().is_empty(),
         "in-flight commit published inside wait window must emit 0 coverage rejections"
     );
-    // Check gateway's sent READ minimum for T1 was (e1, seq=1) (driven by secondary heartbeat).
-    let t1_read_mins: Vec<ReadWatermark> = cluster
-        .recorded(1)
-        .into_iter()
-        .filter(|r| r.method == peer_rpc::READ && r.tablets.contains(&tablet))
-        .filter_map(|r| r.read_minimum)
-        .collect();
+    // Check gateway's sent ordinary read minimum for T1 was (e1, seq=1) (driven by secondary heartbeat).
+    let t1_read_mins = cluster.ordinary_read_minimums(1, tablet);
     assert_eq!(
         t1_read_mins,
         vec![ReadWatermark::new(Epoch(1), TabletSeq(1))],
@@ -556,17 +551,10 @@ async fn export_coverage_matrix_in_flight_publish_not_durable_and_placement_hand
         "placement refusal must happen at active_primary before coverage rejection logging"
     );
     assert!(
-        cluster
-            .tablets_for_method(1, peer_rpc::READ)
-            .contains(&tablet),
+        cluster.ordinary_read_tablets(1).contains(&tablet),
         "stale gateway must have targeted old primary Node 1 for T1"
     );
-    let stale_t1_mins: Vec<ReadWatermark> = cluster
-        .recorded(1)
-        .into_iter()
-        .filter(|r| r.method == peer_rpc::READ && r.tablets.contains(&tablet))
-        .filter_map(|r| r.read_minimum)
-        .collect();
+    let stale_t1_mins = cluster.ordinary_read_minimums(1, tablet);
     assert_eq!(
         stale_t1_mins,
         vec![ReadWatermark::new(Epoch(1), TabletSeq(2))],
@@ -599,16 +587,12 @@ async fn export_coverage_matrix_in_flight_publish_not_durable_and_placement_hand
     complete(export(gateway.clone(), EXPORT).await, &expected);
     assert!(cluster.take_read_trace().is_empty());
     assert!(
-        !cluster
-            .tablets_for_method(1, peer_rpc::READ)
-            .contains(&tablet),
-        "after handoff, Node 1 must no longer receive READ for T1"
+        !cluster.ordinary_read_tablets(1).contains(&tablet),
+        "after handoff, Node 1 must no longer receive ordinary read for T1"
     );
     assert!(
-        cluster
-            .tablets_for_method(2, peer_rpc::READ)
-            .contains(&tablet),
-        "after handoff, promoted Node 2 must serve READ for T1"
+        cluster.ordinary_read_tablets(2).contains(&tablet),
+        "after handoff, promoted Node 2 must serve ordinary read for T1"
     );
     let post_handoff_t1_tickets: Vec<ReadWatermark> = cluster
         .recorded(2)

@@ -8677,6 +8677,7 @@ impl PinnedClusterRead {
     }
 }
 
+#[derive(Clone, Copy)]
 struct StreamReadBudget {
     remaining_series: u64,
     remaining_rows: usize,
