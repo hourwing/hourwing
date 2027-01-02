@@ -193,9 +193,9 @@ const I18N = {
     "gov_unavailable": "Cardinality governance endpoint (/api/v1/status/cardinality) is unavailable on this backend.",
     "gov_disabled": "Churn governance tracking is disabled (governance_enabled=false); showing active totals only.",
     "gov_no_churn": "No churning labels detected in the selected window.",
-    "gov_unverified_churn": "Incomplete data — churn cannot be verified.",
-    "gov_partial_prefix": "Partial results (some storage nodes did not return complete governance data)",
-    "gov_incomplete_badge": "partial",
+    "gov_unverified_churn": "Incomplete data; churn cannot be verified.",
+    "gov_partial_prefix": "Partial result (some storage nodes did not return complete governance data)",
+    "gov_incomplete_badge": "Incomplete",
     "gov_rate_unsupported": "This backend does not expose independent new-series-rate Top-N fields.",
     "docs": "Docs",
     "load_title": "Active series by node",
@@ -272,7 +272,10 @@ function applyLang(lang, persist = false) {
     if (key && dict[key]) node.textContent = dict[key];
   });
   const btn = $("console-lang-toggle");
-  if (btn) btn.textContent = activeLang === "en" ? "中文" : "EN";
+  if (btn) {
+    btn.textContent = activeLang === "en" ? "中文" : "EN";
+    btn.setAttribute("aria-label", activeLang === "en" ? "切换到中文" : "Switch to English");
+  }
   if (persist) {
     try {
       localStorage.setItem(LANG_STORAGE_KEY, activeLang);
